@@ -1166,3 +1166,72 @@ it.effect(
       yield* fixture.acknowledge("r6-p1-1-after-interrupt");
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "cancels reverse approval during blocking native configuration on an established route while retaining the route (R6 P1-2)",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<EffectAcpSchema.RequestPermissionResponse>();
+      let arm = false;
+      const fixture = yield* open({
+        onSetMode: (sid, ask) =>
+          !arm || sid !== "sess-a"
+            ? Effect.void
+            : Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(
+                  ask(
+                    {
+                      sessionId: sid,
+                      toolCall: {
+                        toolCallId: "r6-p1-2-mode",
+                        kind: "edit",
+                        title: "Mode approval",
+                      },
+                      options: [
+                        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+                        { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+                      ],
+                    },
+                    { requestId: "r6-p1-2-mode", method: "session/request_permission" },
+                  ),
+                ),
+                Effect.tap((reply) => Deferred.succeed(answered, reply)),
+                Effect.asVoid,
+              ),
+      });
+      yield* fixture.runtime.resumeThread({
+        providerThread: fixture.otherThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      arm = true;
+      const activation = yield* fixture.runtime
+        .resumeThread({
+          providerThread: fixture.thread,
+          modelSelection,
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      const replyOption = yield* Deferred.poll(answered);
+      assert.ok(
+        Option.isSome(replyOption),
+        "reverse approval during native configuration must cancel instead of waiting on permit",
+      );
+      if (Option.isSome(replyOption)) {
+        assert.deepEqual((yield* replyOption.value).outcome, { outcome: "cancelled" });
+      }
+      assert.equal(fixture.offers.length, 0);
+      yield* Fiber.join(activation);
+
+      // The established route for sess-a is retained after resume finishes.
+      const detached = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.equal(fixture.offers.length, 1);
+      assert.equal(fixture.offers[0]?.threadId, threadId);
+      yield* fixture.offers[0]!.clearIfCurrent!();
+      assert.deepEqual((yield* Fiber.join(detached)).outcome, { outcome: "cancelled" });
+    }).pipe(Effect.provide(layer)),
+);

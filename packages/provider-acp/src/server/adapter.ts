@@ -2322,7 +2322,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const activeSessionId = yield* Ref.make<string | null>(null);
         // session/load replays history before activeSessionId names the loaded session.
         const loadingSessionId = yield* Ref.make<string | null>(null);
-        // Tracks only the in-flight native load/resume call so post-reply work can admit same-owner wakes.
+        // Tracks blocking native load/resume and configuration RPCs so reverse requests cancel while post-reply wake joins still work.
         const nativeLoadInFlightSessionId = yield* Ref.make<string | null>(null);
         let forkInFlight = false;
         const contextUsageBySessionId = yield* Ref.make(
@@ -8499,283 +8499,296 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
-        const configureSession = Effect.fnUntraced(function* (
-          startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult,
-          modelSelection: ModelSelection,
-          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
-          unsetOptionDefaults: NonNullable<ModelSelection["options"]> = [],
-        ) {
-          yield* Ref.set(activeSelection, null);
-          yield* validateModelSelection(modelSelection);
-          const requestedModel = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
-          // Invalid params is the agent refusing the value, and the runtime
-          // raises the same code when the session's model option does not offer
-          // it. Other failures, such as sign-in or a lost connection, keep their
-          // own error.
-          const rejectedModel = (error: EffectAcpErrors.AcpError) =>
-            error._tag === "AcpRequestError" && error.code === -32602
-              ? new AcpModelSelectionError({ model: modelSelection.model, cause: error })
-              : error;
-          let appliedModel: string | undefined;
-          if (flavor.applyModelSelection !== undefined) {
-            appliedModel = yield* flavor
-              .applyModelSelection({
-                runtime,
-                startResult,
-                modelSelection,
-              })
-              .pipe(Effect.mapError(rejectedModel));
-          } else if (requestedModel.length > 0) {
-            // Stored catalog choices can expire; explicitly configured custom IDs
-            // are validated by the agent instead.
-            const isCustomModel = flavor.customModels?.includes(requestedModel) === true;
-            const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
-            const modelState = startResult.sessionSetupResult.models;
-            if (modelOption?.type === "select") {
-              if (
-                isCustomModel ||
-                flattenSelectChoices(modelOption.options).some(
-                  (choice) => choice.value === requestedModel,
-                )
+        const configureSession = Effect.fnUntraced(
+          function* (
+            startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+            modelSelection: ModelSelection,
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+            unsetOptionDefaults: NonNullable<ModelSelection["options"]> = [],
+          ) {
+            yield* Ref.set(activeSelection, null);
+            yield* validateModelSelection(modelSelection);
+            const requestedModel = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
+            // Invalid params is the agent refusing the value, and the runtime
+            // raises the same code when the session's model option does not offer
+            // it. Other failures, such as sign-in or a lost connection, keep their
+            // own error.
+            const rejectedModel = (error: EffectAcpErrors.AcpError) =>
+              error._tag === "AcpRequestError" && error.code === -32602
+                ? new AcpModelSelectionError({ model: modelSelection.model, cause: error })
+                : error;
+            let appliedModel: string | undefined;
+            if (flavor.applyModelSelection !== undefined) {
+              appliedModel = yield* flavor
+                .applyModelSelection({
+                  runtime,
+                  startResult,
+                  modelSelection,
+                })
+                .pipe(Effect.mapError(rejectedModel));
+            } else if (requestedModel.length > 0) {
+              // Stored catalog choices can expire; explicitly configured custom IDs
+              // are validated by the agent instead.
+              const isCustomModel = flavor.customModels?.includes(requestedModel) === true;
+              const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
+              const modelState = startResult.sessionSetupResult.models;
+              if (modelOption?.type === "select") {
+                if (
+                  isCustomModel ||
+                  flattenSelectChoices(modelOption.options).some(
+                    (choice) => choice.value === requestedModel,
+                  )
+                ) {
+                  yield* runtime
+                    .setConfigOption(modelOption.id, requestedModel, {
+                      resendCurrentValue: flavor.alwaysSetModel === true,
+                    })
+                    .pipe(Effect.mapError(rejectedModel));
+                  appliedModel = requestedModel;
+                }
+              } else if (
+                modelState != null &&
+                (isCustomModel ||
+                  modelState.availableModels.some((model) => model.modelId === requestedModel))
               ) {
-                yield* runtime
-                  .setConfigOption(modelOption.id, requestedModel, {
-                    resendCurrentValue: flavor.alwaysSetModel === true,
-                  })
-                  .pipe(Effect.mapError(rejectedModel));
+                if (modelState.currentModelId !== requestedModel) {
+                  yield* runtime
+                    .setSessionModel(requestedModel)
+                    .pipe(Effect.mapError(rejectedModel));
+                }
                 appliedModel = requestedModel;
               }
-            } else if (
-              modelState != null &&
-              (isCustomModel ||
-                modelState.availableModels.some((model) => model.modelId === requestedModel))
-            ) {
-              if (modelState.currentModelId !== requestedModel) {
-                yield* runtime.setSessionModel(requestedModel).pipe(Effect.mapError(rejectedModel));
-              }
-              appliedModel = requestedModel;
             }
-          }
-          if (appliedModel !== undefined) {
-            const applied = appliedModel;
-            yield* Ref.update(activeSessionSetup, (setup) => {
-              if (setup === null) {
-                return setup;
+            if (appliedModel !== undefined) {
+              const applied = appliedModel;
+              yield* Ref.update(activeSessionSetup, (setup) => {
+                if (setup === null) {
+                  return setup;
+                }
+                const models = setup.sessionSetupResult.models;
+                if (models == null || models.currentModelId === applied) {
+                  return setup;
+                }
+                return {
+                  ...setup,
+                  sessionSetupResult: {
+                    ...setup.sessionSetupResult,
+                    models: { ...models, currentModelId: applied },
+                  },
+                };
+              });
+            }
+            const configOptions = yield* runtime.getConfigOptions;
+            // A picked mode applies only when the flavor places it within the bound; an unknown mode
+            // could be the agent's own skip-approval mode. Modes known to be permission levels are
+            // also bounded by the thread's runtime mode, so model options cannot widen it.
+            const ceiling =
+              flavor.runtimeModeForSessionMode === undefined ||
+              (runtimePolicy.maxRuntimeMode !== undefined &&
+                isRuntimeModeAbove(runtimePolicy.runtimeMode, runtimePolicy.maxRuntimeMode))
+                ? runtimePolicy.maxRuntimeMode
+                : runtimePolicy.runtimeMode;
+            const isModeChoice = (id: string) =>
+              id === ACP_SESSION_MODE_OPTION_ID ||
+              configOptions.some(
+                (option) =>
+                  option.id === id &&
+                  (option.category === "mode" || option.category === "collaboration_mode"),
+              );
+            const withinCeiling = (selection: { readonly id: string; readonly value: unknown }) => {
+              if (
+                ceiling === undefined ||
+                ceiling === "full-access" ||
+                !isModeChoice(selection.id)
+              ) {
+                return true;
               }
-              const models = setup.sessionSetupResult.models;
-              if (models == null || models.currentModelId === applied) {
-                return setup;
-              }
-              return {
-                ...setup,
-                sessionSetupResult: {
-                  ...setup.sessionSetupResult,
-                  models: { ...models, currentModelId: applied },
-                },
-              };
-            });
-          }
-          const configOptions = yield* runtime.getConfigOptions;
-          // A picked mode applies only when the flavor places it within the bound; an unknown mode
-          // could be the agent's own skip-approval mode. Modes known to be permission levels are
-          // also bounded by the thread's runtime mode, so model options cannot widen it.
-          const ceiling =
-            flavor.runtimeModeForSessionMode === undefined ||
-            (runtimePolicy.maxRuntimeMode !== undefined &&
-              isRuntimeModeAbove(runtimePolicy.runtimeMode, runtimePolicy.maxRuntimeMode))
-              ? runtimePolicy.maxRuntimeMode
-              : runtimePolicy.runtimeMode;
-          const isModeChoice = (id: string) =>
-            id === ACP_SESSION_MODE_OPTION_ID ||
-            configOptions.some(
-              (option) =>
-                option.id === id &&
-                (option.category === "mode" || option.category === "collaboration_mode"),
+              const granted =
+                typeof selection.value === "string"
+                  ? flavor.runtimeModeForSessionMode?.(selection.value)
+                  : undefined;
+              return granted !== undefined && !isRuntimeModeAbove(granted, ceiling);
+            };
+            const explicitSelections = modelSelection.options ?? [];
+            const implicitSelections = unsetOptionDefaults.filter(
+              (implicit) => !explicitSelections.some((selection) => selection.id === implicit.id),
             );
-          const withinCeiling = (selection: { readonly id: string; readonly value: unknown }) => {
-            if (ceiling === undefined || ceiling === "full-access" || !isModeChoice(selection.id)) {
-              return true;
-            }
-            const granted =
-              typeof selection.value === "string"
-                ? flavor.runtimeModeForSessionMode?.(selection.value)
-                : undefined;
-            return granted !== undefined && !isRuntimeModeAbove(granted, ceiling);
-          };
-          const explicitSelections = modelSelection.options ?? [];
-          const implicitSelections = unsetOptionDefaults.filter(
-            (implicit) => !explicitSelections.some((selection) => selection.id === implicit.id),
-          );
-          const optionSelections = [...explicitSelections, ...implicitSelections].flatMap(
-            (selection) => {
-              if (flavor.ownedModelOptionIds?.includes(selection.id) === true) return [];
-              if (!withinCeiling(selection)) return [];
-              return [
-                selection.value === ACP_EMPTY_OPTION_VALUE
-                  ? { ...selection, value: "" }
-                  : selection,
-              ];
-            },
-          );
-          const availableConfigIds = new Set(configOptions.map((option) => option.id));
-          const hasNativeConfigWithSyntheticModeId = availableConfigIds.has(
-            ACP_SESSION_MODE_OPTION_ID,
-          );
-          const modeSelection = hasNativeConfigWithSyntheticModeId
-            ? undefined
-            : optionSelections.find((selection) => selection.id === ACP_SESSION_MODE_OPTION_ID);
-          const configSelections = hasNativeConfigWithSyntheticModeId
-            ? optionSelections
-            : optionSelections.filter((selection) => selection.id !== ACP_SESSION_MODE_OPTION_ID);
-          // Probe descriptors union models; skip options absent from the live session and use agent defaults.
-          const unsupportedConfigIds = configSelections
-            .map((selection) => selection.id)
-            .filter((id) => !availableConfigIds.has(id));
-          if (unsupportedConfigIds.length > 0) {
-            yield* Effect.logWarning(
-              "ACP session does not expose requested configuration option(s)",
-              {
-                driver,
-                sessionId: startResult.sessionId,
-                optionIds: unsupportedConfigIds,
+            const optionSelections = [...explicitSelections, ...implicitSelections].flatMap(
+              (selection) => {
+                if (flavor.ownedModelOptionIds?.includes(selection.id) === true) return [];
+                if (!withinCeiling(selection)) return [];
+                return [
+                  selection.value === ACP_EMPTY_OPTION_VALUE
+                    ? { ...selection, value: "" }
+                    : selection,
+                ];
               },
             );
-          }
-          for (const selection of configSelections) {
-            if (!availableConfigIds.has(selection.id)) continue;
-            // Advertised values union models; skip per-model rejections instead of failing session open.
-            const option = configOptions.find((candidate) => candidate.id === selection.id);
-            if (
-              option !== undefined &&
-              option.type === "select" &&
-              typeof selection.value === "string"
-            ) {
+            const availableConfigIds = new Set(configOptions.map((option) => option.id));
+            const hasNativeConfigWithSyntheticModeId = availableConfigIds.has(
+              ACP_SESSION_MODE_OPTION_ID,
+            );
+            const modeSelection = hasNativeConfigWithSyntheticModeId
+              ? undefined
+              : optionSelections.find((selection) => selection.id === ACP_SESSION_MODE_OPTION_ID);
+            const configSelections = hasNativeConfigWithSyntheticModeId
+              ? optionSelections
+              : optionSelections.filter((selection) => selection.id !== ACP_SESSION_MODE_OPTION_ID);
+            // Probe descriptors union models; skip options absent from the live session and use agent defaults.
+            const unsupportedConfigIds = configSelections
+              .map((selection) => selection.id)
+              .filter((id) => !availableConfigIds.has(id));
+            if (unsupportedConfigIds.length > 0) {
+              yield* Effect.logWarning(
+                "ACP session does not expose requested configuration option(s)",
+                {
+                  driver,
+                  sessionId: startResult.sessionId,
+                  optionIds: unsupportedConfigIds,
+                },
+              );
+            }
+            for (const selection of configSelections) {
+              if (!availableConfigIds.has(selection.id)) continue;
+              // Advertised values union models; skip per-model rejections instead of failing session open.
+              const option = configOptions.find((candidate) => candidate.id === selection.id);
+              if (
+                option !== undefined &&
+                option.type === "select" &&
+                typeof selection.value === "string"
+              ) {
+                const advertisedValues = option.options.flatMap((entry) =>
+                  "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
+                );
+                if (!advertisedValues.includes(selection.value)) continue;
+              }
+              yield* runtime.setConfigOption(selection.id, selection.value).pipe(
+                Effect.catchTags({
+                  AcpRequestError: (error) =>
+                    error.code === -32602
+                      ? Effect.logWarning("ACP session rejected a configuration option value", {
+                          optionId: selection.id,
+                          value: selection.value,
+                          detail: error.message,
+                        })
+                      : Effect.fail(error),
+                }),
+              );
+            }
+            for (const selection of flavor.sessionConfigForPolicy?.(runtimePolicy) ?? []) {
+              const option = (yield* runtime.getConfigOptions).find(
+                (candidate) => candidate.id === selection.id,
+              );
+              if (option?.type !== "select" || option.currentValue === selection.value) continue;
               const advertisedValues = option.options.flatMap((entry) =>
                 "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
               );
               if (!advertisedValues.includes(selection.value)) continue;
+              yield* runtime.setConfigOption(selection.id, selection.value);
             }
-            yield* runtime.setConfigOption(selection.id, selection.value).pipe(
-              Effect.catchTags({
-                AcpRequestError: (error) =>
-                  error.code === -32602
-                    ? Effect.logWarning("ACP session rejected a configuration option value", {
-                        optionId: selection.id,
-                        value: selection.value,
-                        detail: error.message,
-                      })
-                    : Effect.fail(error),
-              }),
-            );
-          }
-          for (const selection of flavor.sessionConfigForPolicy?.(runtimePolicy) ?? []) {
-            const option = (yield* runtime.getConfigOptions).find(
-              (candidate) => candidate.id === selection.id,
-            );
-            if (option?.type !== "select" || option.currentValue === selection.value) continue;
-            const advertisedValues = option.options.flatMap((entry) =>
-              "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
-            );
-            if (!advertisedValues.includes(selection.value)) continue;
-            yield* runtime.setConfigOption(selection.id, selection.value);
-          }
-          const policyMode = flavor.sessionModeForPolicy?.(runtimePolicy);
-          const modeLocked = flavor.lockSessionModeToPolicy && policyMode !== undefined;
-          if (policyMode !== undefined) {
-            yield* runtime.setMode(policyMode);
-          }
-          const modeState = yield* runtime.getModeState;
-          if (
-            !modeLocked &&
-            modeSelection !== undefined &&
-            typeof modeSelection.value === "string" &&
-            modeState?.availableModes.some((mode) => mode.id === modeSelection.value) === true &&
-            modeState.currentModeId !== modeSelection.value
-          ) {
-            yield* runtime.setMode(modeSelection.value);
-          }
-          const effectiveModeState = yield* runtime.getModeState;
-          const effectiveConfigOptions = yield* runtime.getConfigOptions;
-          const planSensitiveOptions = effectiveConfigOptions.filter(
-            (
-              option,
-            ): option is Extract<
-              EffectAcpSchema.SessionConfigOption,
-              { readonly type: "select" }
-            > =>
-              option.type === "select" &&
-              (option.category === "mode" || option.category === "collaboration_mode"),
-          );
-          if (runtimePolicy.interactionMode === "plan") {
-            if (!nativeBuildConfigurationBySessionId.has(startResult.sessionId)) {
-              nativeBuildConfigurationBySessionId.set(startResult.sessionId, {
-                ...(effectiveModeState === undefined
-                  ? {}
-                  : { modeId: effectiveModeState.currentModeId }),
-                configOptions: planSensitiveOptions.map((option) => ({
-                  id: option.id,
-                  value: option.currentValue,
-                })),
-              });
+            const policyMode = flavor.sessionModeForPolicy?.(runtimePolicy);
+            const modeLocked = flavor.lockSessionModeToPolicy && policyMode !== undefined;
+            if (policyMode !== undefined) {
+              yield* runtime.setMode(policyMode);
             }
-            const planMode = effectiveModeState?.availableModes.find((mode) =>
-              isAcpPlanModeId(mode.id),
-            );
-            if (planMode !== undefined && effectiveModeState?.currentModeId !== planMode.id) {
-              yield* runtime.setMode(planMode.id);
+            const modeState = yield* runtime.getModeState;
+            if (
+              !modeLocked &&
+              modeSelection !== undefined &&
+              typeof modeSelection.value === "string" &&
+              modeState?.availableModes.some((mode) => mode.id === modeSelection.value) === true &&
+              modeState.currentModeId !== modeSelection.value
+            ) {
+              yield* runtime.setMode(modeSelection.value);
             }
-            for (const option of planSensitiveOptions) {
-              const choices = option.options.flatMap((entry) =>
-                "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
+            const effectiveModeState = yield* runtime.getModeState;
+            const effectiveConfigOptions = yield* runtime.getConfigOptions;
+            const planSensitiveOptions = effectiveConfigOptions.filter(
+              (
+                option,
+              ): option is Extract<
+                EffectAcpSchema.SessionConfigOption,
+                { readonly type: "select" }
+              > =>
+                option.type === "select" &&
+                (option.category === "mode" || option.category === "collaboration_mode"),
+            );
+            if (runtimePolicy.interactionMode === "plan") {
+              if (!nativeBuildConfigurationBySessionId.has(startResult.sessionId)) {
+                nativeBuildConfigurationBySessionId.set(startResult.sessionId, {
+                  ...(effectiveModeState === undefined
+                    ? {}
+                    : { modeId: effectiveModeState.currentModeId }),
+                  configOptions: planSensitiveOptions.map((option) => ({
+                    id: option.id,
+                    value: option.currentValue,
+                  })),
+                });
+              }
+              const planMode = effectiveModeState?.availableModes.find((mode) =>
+                isAcpPlanModeId(mode.id),
               );
-              const requested = choices.find(isAcpPlanModeId);
-              if (requested !== undefined && option.currentValue !== requested) {
-                yield* runtime.setConfigOption(option.id, requested);
+              if (planMode !== undefined && effectiveModeState?.currentModeId !== planMode.id) {
+                yield* runtime.setMode(planMode.id);
               }
-            }
-          } else {
-            const nativeBuild = nativeBuildConfigurationBySessionId.get(startResult.sessionId);
-            if (nativeBuild !== undefined) {
-              if (
-                policyMode === undefined &&
-                nativeBuild.modeId !== undefined &&
-                effectiveModeState?.currentModeId !== nativeBuild.modeId &&
-                effectiveModeState?.availableModes.some(
-                  (mode) => mode.id === nativeBuild.modeId,
-                ) === true
-              ) {
-                yield* runtime.setMode(nativeBuild.modeId);
-              }
-              for (const saved of nativeBuild.configOptions) {
-                const option = effectiveConfigOptions.find(
-                  (candidate) => candidate.type === "select" && candidate.id === saved.id,
-                );
-                if (
-                  option === undefined ||
-                  option.type !== "select" ||
-                  (policyMode !== undefined && option.category === "mode")
-                )
-                  continue;
+              for (const option of planSensitiveOptions) {
                 const choices = option.options.flatMap((entry) =>
                   "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
                 );
-                if (option.currentValue !== saved.value && choices.includes(saved.value)) {
-                  yield* runtime.setConfigOption(option.id, saved.value);
+                const requested = choices.find(isAcpPlanModeId);
+                if (requested !== undefined && option.currentValue !== requested) {
+                  yield* runtime.setConfigOption(option.id, requested);
                 }
               }
-              nativeBuildConfigurationBySessionId.delete(startResult.sessionId);
+            } else {
+              const nativeBuild = nativeBuildConfigurationBySessionId.get(startResult.sessionId);
+              if (nativeBuild !== undefined) {
+                if (
+                  policyMode === undefined &&
+                  nativeBuild.modeId !== undefined &&
+                  effectiveModeState?.currentModeId !== nativeBuild.modeId &&
+                  effectiveModeState?.availableModes.some(
+                    (mode) => mode.id === nativeBuild.modeId,
+                  ) === true
+                ) {
+                  yield* runtime.setMode(nativeBuild.modeId);
+                }
+                for (const saved of nativeBuild.configOptions) {
+                  const option = effectiveConfigOptions.find(
+                    (candidate) => candidate.type === "select" && candidate.id === saved.id,
+                  );
+                  if (
+                    option === undefined ||
+                    option.type !== "select" ||
+                    (policyMode !== undefined && option.category === "mode")
+                  )
+                    continue;
+                  const choices = option.options.flatMap((entry) =>
+                    "value" in entry ? [entry.value] : entry.options.map((choice) => choice.value),
+                  );
+                  if (option.currentValue !== saved.value && choices.includes(saved.value)) {
+                    yield* runtime.setConfigOption(option.id, saved.value);
+                  }
+                }
+                nativeBuildConfigurationBySessionId.delete(startResult.sessionId);
+              }
             }
-          }
-          yield* validateModelSelection(modelSelection);
-          yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
-          yield* (
-            flavor.onSessionConfigurationUpdate?.(
-              yield* runtime.getConfigOptions,
-              yield* runtime.getModeState,
-              (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models,
-            ) ?? Effect.void
-          );
-        });
+            yield* validateModelSelection(modelSelection);
+            yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
+            yield* (
+              flavor.onSessionConfigurationUpdate?.(
+                yield* runtime.getConfigOptions,
+                yield* runtime.getModeState,
+                (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models,
+              ) ?? Effect.void
+            );
+          },
+          (effect, startResult) =>
+            Ref.set(nativeLoadInFlightSessionId, startResult.sessionId).pipe(
+              Effect.andThen(effect),
+              Effect.ensuring(Ref.set(nativeLoadInFlightSessionId, null)),
+            ),
+        );
 
         yield* configureSession(
           started,
