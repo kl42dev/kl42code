@@ -459,8 +459,12 @@ function hasManagedModelAutoCompactWindow(
 
 function matchesClaudeRootModel(reported: string, apiModelId: string): boolean {
   if (reported === apiModelId) return true;
+  const selectionHas1m = /\[1m\]$/i.test(apiModelId);
+  const reportedHas1m = /\[1m\]$/i.test(reported);
+  if (reportedHas1m && !selectionHas1m) return false;
   const base = apiModelId.replace(/\[1m\]$/i, "");
-  return reported === base || reported.replace(/-\d{8}$/, "") === base;
+  const reportedBase = reported.replace(/\[1m\]$/i, "");
+  return reportedBase === base || reportedBase.replace(/-\d{8}$/, "") === base;
 }
 
 function claudeObservedModelWindow(input: {
@@ -479,12 +483,17 @@ function claudeObservedModelWindow(input: {
     return undefined;
   }
 
-  // Prefer the independently identified root row over its canonical alias; never borrow another dated row.
+  // Prefer the literal independently identified root row before normalizing aliases.
+  const literalRootWindow = windows.get(rootModel);
+  if (literalRootWindow !== undefined) return literalRootWindow;
+
+  // Derive the canonical alias from the identified root and accept it only when unambiguous
+  // and compatible with the selected window; never borrow another dated sibling row.
   const has1mSuffix = /\[1m\]$/i.test(input.apiModelId);
-  const base = input.apiModelId.replace(/\[1m\]$/i, "");
   const rootBase = rootModel.replace(/\[1m\]$/i, "");
-  let rootWindow: number | undefined;
-  let rootConflict = false;
+  const canonicalRoot = rootBase.replace(/-\d{8}$/, "");
+  let rootBaseWindow: number | undefined;
+  let rootBaseConflict = false;
   let canonicalWindow: number | undefined;
   let canonicalConflict = false;
   let hasOtherDatedSibling = false;
@@ -492,23 +501,23 @@ function claudeObservedModelWindow(input: {
     const keyHas1mSuffix = /\[1m\]$/i.test(key);
     if (keyHas1mSuffix && !has1mSuffix) continue;
     const keyBase = keyHas1mSuffix ? key.replace(/\[1m\]$/i, "") : key;
-    if (keyBase === rootBase) {
-      if (rootWindow !== undefined && rootWindow !== windowTokens) rootConflict = true;
-      else rootWindow = windowTokens;
+    if (rootBase !== canonicalRoot && keyBase === rootBase) {
+      if (rootBaseWindow !== undefined && rootBaseWindow !== windowTokens) rootBaseConflict = true;
+      else rootBaseWindow = windowTokens;
       continue;
     }
-    if (keyBase === base) {
+    if (keyBase === canonicalRoot) {
       if (canonicalWindow !== undefined && canonicalWindow !== windowTokens)
         canonicalConflict = true;
       else canonicalWindow = windowTokens;
       continue;
     }
-    if (keyBase.replace(/-\d{8}$/, "") === base) {
+    if (keyBase.replace(/-\d{8}$/, "") === canonicalRoot) {
       hasOtherDatedSibling = true;
     }
   }
-  if (rootConflict) return undefined;
-  if (rootWindow !== undefined) return rootWindow;
+  if (rootBaseConflict) return undefined;
+  if (rootBaseWindow !== undefined) return rootBaseWindow;
   if (canonicalConflict || hasOtherDatedSibling) return undefined;
   return canonicalWindow;
 }

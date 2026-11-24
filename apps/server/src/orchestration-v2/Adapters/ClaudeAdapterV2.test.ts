@@ -5755,7 +5755,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           };
           const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
             ...qualification,
-            models: new Map([["claude-sonnet-4-6", new Set([200_000, 1_000_000])]]),
+            models: new Map([
+              ["claude-sonnet-4-6", new Set([200_000, 1_000_000])],
+              ["claude-sonnet-4-6[1m]", new Set([200_000, 1_000_000])],
+              ["claude-sonnet-4-6-20260514", new Set([200_000, 1_000_000])],
+            ]),
           };
           const usageEntry = (contextWindow: number) => ({
             inputTokens: 75_000,
@@ -5908,6 +5912,145 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
           assert.isUndefined(binding(ambiguousCanonical)?.basis.windowTokens);
           assert.deepEqual(binding(ambiguousCanonical)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 5. Identified [1m] root with conflicting plain row -> prefer the literal [1m] root row (1_000_000).
+          const claude1m = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "contextWindow", value: "1m" }],
+          };
+          const literal1mRoot = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            readContextPolicy: () =>
+              Effect.succeed(enabled("claude-sonnet-4-6[1m]", 533_000, 500_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const desired1m = policy(1, share(5_000), { modelSelection: claude1m });
+          yield* literal1mRoot.runtime.startTurn(turn(literal1mRoot, now, 1, desired1m));
+          yield* literal1mRoot.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6[1m]",
+              claude_code_version: version,
+            }),
+          );
+          yield* literal1mRoot.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001316",
+              text: "Literal 1M root conflicts with plain row.",
+              model: "claude-sonnet-4-6[1m]",
+            }),
+          );
+          yield* result(literal1mRoot, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+            "claude-sonnet-4-6[1m]": usageEntry(1_000_000),
+          });
+          assert.equal(binding(literal1mRoot)?.basis.windowTokens, 1_000_000);
+          assert.deepEqual(binding(literal1mRoot)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // 6. Explicitly dated selection with uniquely identified dated root and sole canonical usage alias -> learns 200_000.
+          const datedSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6-20260514",
+            options: [],
+          };
+          const datedAlias = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* datedAlias.runtime.startTurn(
+            turn(datedAlias, now, 1, policy(1, share(5_000), { modelSelection: datedSelection })),
+          );
+          yield* datedAlias.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* datedAlias.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001317",
+              text: "Dated selection with sole canonical alias.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(datedAlias, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+          });
+          assert.equal(binding(datedAlias)?.basis.windowTokens, 200_000);
+          assert.deepEqual(binding(datedAlias)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // 7. Explicitly dated selection with canonical alias + another dated sibling -> learn nothing.
+          const datedAliasSibling = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* datedAliasSibling.runtime.startTurn(
+            turn(
+              datedAliasSibling,
+              now,
+              1,
+              policy(1, share(5_000), { modelSelection: datedSelection }),
+            ),
+          );
+          yield* datedAliasSibling.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* datedAliasSibling.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001318",
+              text: "Dated selection with canonical alias and another dated sibling.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(datedAliasSibling, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+            "claude-sonnet-4-6-20260601": usageEntry(1_000_000),
+          });
+          assert.isUndefined(binding(datedAliasSibling)?.basis.windowTokens);
+          assert.deepEqual(binding(datedAliasSibling)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 8. [1m] root missing its literal row with plain alias + another dated sibling -> learn nothing.
+          const oneMillionSibling = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* oneMillionSibling.runtime.startTurn(turn(oneMillionSibling, now, 1, desired1m));
+          yield* oneMillionSibling.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6[1m]",
+              claude_code_version: version,
+            }),
+          );
+          yield* oneMillionSibling.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001319",
+              text: "1M root missing literal row with plain alias and other dated sibling.",
+              model: "claude-sonnet-4-6[1m]",
+            }),
+          );
+          yield* result(oneMillionSibling, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+            "claude-sonnet-4-6-20260601": usageEntry(1_000_000),
+          });
+          assert.isUndefined(binding(oneMillionSibling)?.basis.windowTokens);
+          assert.deepEqual(binding(oneMillionSibling)?.result, {
             status: "pending",
             reason: "unknownWindow",
           });
