@@ -380,6 +380,15 @@ export const layerExecutor: Layer.Layer<
               );
           }
           case "provider-turn.steer":
+            if (effect.request.providerSessionId === undefined) {
+              return Effect.fail(
+                new OrchestrationEffectExecutionError({
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                  cause: "A locally sealed steer is never sent.",
+                }),
+              );
+            }
             return providerTurnControl
               .steer({
                 threadId: effect.threadId,

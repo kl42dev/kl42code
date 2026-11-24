@@ -412,6 +412,7 @@ const assertRetiredStart = Effect.fn("test.assertRetiredStart")(function* (effec
 const prepareFixtureStart = Effect.fn("test.prepareFixtureStart")(function* (
   run: OrchestrationV2Run,
   effect: EffectOutbox.OrchestrationEffectV2,
+  currentRunOnly = false,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sink = yield* EventSinkV2;
@@ -434,6 +435,7 @@ const prepareFixtureStart = Effect.fn("test.prepareFixtureStart")(function* (
     messageId: run.userMessageId,
   };
   const envelope: PiDurablePreparedDelivery = {
+    ...(currentRunOnly ? { currentRunOnly: true as const } : {}),
     version: 1,
     operation: "start",
     binding,
@@ -456,9 +458,14 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   run: OrchestrationV2Run,
   effect: EffectOutbox.OrchestrationEffectV2,
   providerSessionId: ProviderSessionId | null = null,
+  currentRunOnly = false,
 ) {
   const sink = yield* EventSinkV2;
-  const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(run, effect);
+  const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(
+    run,
+    effect,
+    currentRunOnly,
+  );
   const { envelope, owner } = grant;
   const {
     binding,
@@ -863,5 +870,31 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
     assert.isUndefined(sealed?.envelope);
     assert.deepEqual(sealed?.proof, proof);
     assert.deepEqual(yield* sink.getPiDurableLinkedSteerSeal(queued.id, handoff.attemptId), proof);
+  }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("queues a stale protected steer under the original binding without releasing Stop", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const initial = message(stoppedThread, "stopped-steer-target");
+    yield* orchestrator.dispatch(create(stoppedThread));
+    yield* orchestrator.dispatch(initial);
+    const target = yield* runFor(initial);
+    const start = yield* claimStart(target.id);
+    const receipt = yield* useFixtureReceipt(target, start, null, true);
+    yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+    assert.equal(yield* receipt.finish, "committed");
+    const steer = {
+      ...message(stoppedThread, "stale-protected-steer"),
+      dispatchMode: { type: "steer_active", targetRunId: target.id },
+    } as const;
+    yield* orchestrator.dispatch(steer);
+    assert.isTrue((yield* orchestrator.dispatch(steer)).replayed);
+    const queued = yield* runFor(steer);
+    assert.include(queued, { status: "queued", queueHeld: true });
+    const seal = yield* sink.getPiDurableLinkedSteerSeal(queued.id, queued.activeAttemptId!);
+    assert.equal(seal?.reason, "never-authorized");
+    assert.deepEqual(seal?.binding, receipt.binding);
   }).pipe(Effect.provide(layerQueue)),
 );

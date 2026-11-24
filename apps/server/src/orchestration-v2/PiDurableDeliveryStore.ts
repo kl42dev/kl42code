@@ -162,6 +162,23 @@ export const recordQueueRecheck = Effect.fn("PiDurableDeliveryStore.recordQueueR
   return rows[0] === undefined ? undefined : ThreadId.make(rows[0].thread_id);
 });
 
+export const getAdmittedStart = Effect.fn("PiDurableDeliveryStore.getAdmittedStart")(function* (
+  threadId: ThreadId,
+  runId: RunId,
+  attemptId: RunAttemptId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly effect_id: string }>`
+    SELECT effect_id FROM orchestration_v2_pi_durable_deliveries
+    WHERE thread_id = ${threadId} AND run_id = ${runId}
+      AND attempt_id = ${attemptId} AND operation = 'start'
+      AND phase IN ('admitted', 'terminal')
+    LIMIT 2
+  `.pipe(NodeSqliteClient.readOnly);
+  if (rows.length !== 1) return undefined;
+  return yield* getDelivery(rows[0]!.effect_id);
+});
+
 export const pendingQueueRechecks = Effect.fn("PiDurableDeliveryStore.pendingQueueRechecks")(
   function* (threadId?: ThreadId) {
     const sql = yield* SqlClient.SqlClient;

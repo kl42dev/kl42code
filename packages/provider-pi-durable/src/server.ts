@@ -34,4 +34,5 @@ export {
   piDurableWaitId,
   piDurableActionFingerprint,
   piDurableLinkedStartKey,
+  protectedSteerFingerprint,
 } from "./protocol/admissionFingerprint.ts";

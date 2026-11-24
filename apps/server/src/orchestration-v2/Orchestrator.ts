@@ -1,4 +1,10 @@
-import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
+import {
+  piDurableLinkedStartKey,
+  protectedSteerFingerprint,
+  runUsesPiDurable,
+} from "@t3tools/provider-pi-durable/server";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { ProviderTurnId, withMessageSenderNote } from "@t3tools/contracts";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
@@ -8054,6 +8060,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       goalCommand === null
         ? resolveMessageDispatch(projection, command)
         : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
+    const explicitSteerTarget =
+      command.dispatchMode.type === "steer_active" ? command.dispatchMode.targetRunId : undefined;
+    const protectedSourceRun =
+      goalCommand === null &&
+      explicitSteerTarget !== undefined &&
+      command.attachments.length === 0 &&
+      command.freshContext !== true &&
+      command.outputSchema === undefined
+        ? projection.runs.find(
+            (run) =>
+              run.id === explicitSteerTarget &&
+              run.providerInstanceId === modelSelection.instanceId,
+          )
+        : undefined;
+    const protectedSourceThread = projection.providerThreads.find(
+      (thread) =>
+        thread.id === protectedSourceRun?.providerThreadId && isPiDurableDriver(thread.driver),
+    );
+    const protectedStart =
+      protectedSourceThread !== undefined && protectedSourceRun?.activeAttemptId != null
+        ? yield* eventSink
+            .getPiDurableAdmittedStart(
+              command.threadId,
+              protectedSourceRun.id,
+              protectedSourceRun.activeAttemptId,
+            )
+            .pipe(mapDispatchError(command))
+        : undefined;
+    const localSteer =
+      protectedStart?.envelope?.currentRunOnly === true &&
+      protectedSourceRun !== undefined &&
+      protectedSourceThread !== undefined &&
+      (["completed", "failed", "interrupted", "cancelled"].includes(protectedSourceRun.status) ||
+        (yield* providerHostQueueHold(protectedSourceRun.providerInstanceId).pipe(
+          mapDispatchError(command),
+        )) !== undefined)
+        ? {
+            start: protectedStart,
+            envelope: protectedStart.envelope,
+            run: protectedSourceRun,
+            ownerThread: protectedSourceThread,
+          }
+        : undefined;
+    if (localSteer !== undefined) {
+      yield* ensureSteeringMessage(command, command);
+      dispatchMode = { type: "queue_after_active" };
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -8414,7 +8467,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.runtimeModeChange != null &&
       projection.thread.runtimeModeChange.status !== "applied";
     if (runtimeModePending) dispatchMode = { type: "queue_after_active" };
-    const sentByUserFromClient = isClientUserMessage(command);
+    const sentByUserFromClient = localSteer === undefined && isClientUserMessage(command);
     const managedQueueBarrier = sentByUserFromClient
       ? undefined
       : yield* heldManagedRun(projection, modelSelection.instanceId);
@@ -8495,6 +8548,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     const activeProviderThread =
+      localSteer?.ownerThread ??
       continuation?.thread ??
       dispatchProviderThread(projection, { ...command, delegatedCompletion }, freshContext);
     const activeRun = projection.runs.find(isActiveRun);
@@ -8515,7 +8569,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
     const queueBehindRun =
-      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? managedQueueBarrier;
+      activeRun ??
+      worktreeMissingRun ??
+      localSteer?.run ??
+      steerFollowUpSource ??
+      managedQueueBarrier;
     const pendingMergeBackTransfers =
       continuation === undefined ? pendingMergeBackTransfersForThread(projection) : [];
     const startsOrQueuesRun =
@@ -8925,6 +8983,68 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: message,
       });
+      if (localSteer !== undefined) {
+        const { identity: original } = localSteer.envelope.input;
+        const providerTurnId = ProviderTurnId.make(original.providerTurnId);
+        const effectId = `effect:${command.commandId}:provider-turn.steer:${providerTurnId}`;
+        const linkedStartKey = piDurableLinkedStartKey(effectId);
+        const identity = { ...original, deliveryId: effectId, messageId: message.id };
+        const binding = localSteer.start.binding;
+        const fingerprint = protectedSteerFingerprint(run.providerInstanceId, binding, {
+          version: 1,
+          identity,
+          text: withMessageSenderNote(
+            message,
+            projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            }),
+          ),
+          target: {
+            deliveryId: localSteer.start.effectId,
+            fingerprint: localSteer.envelope.fingerprint,
+          },
+        });
+        yield* Ref.update(effects, (pending) => [
+          ...pending,
+          {
+            id: effectId,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "provider-turn.steer",
+              providerThreadId: localSteer.ownerThread.id,
+              providerTurnId,
+              messageId: message.id,
+            },
+            piDurableLocalHandoff: {
+              sourceEffectId: localSteer.start.effectId,
+              proof: {
+                version: 1,
+                kind: "steer-seal",
+                revision: 1,
+                reason: "never-authorized",
+                identity,
+                binding,
+                fingerprint,
+                linkedStartKey,
+              },
+              handoff: {
+                version: 1,
+                steerEffectId: effectId,
+                linkedStartKey,
+                binding,
+                runId,
+                attemptId,
+                rootNodeId,
+                messageId: message.id,
+                queueOrdinal: run.queuePosition ?? run.ordinal,
+                held: run.queueHeld === true,
+              },
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+      }
       const existingItem = projection.turnItems.find(
         (item) => item.type === "user_message" && item.messageId === command.messageId,
       );

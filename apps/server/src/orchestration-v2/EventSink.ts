@@ -166,6 +166,12 @@ export interface EventSinkV2Shape {
     Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getLinkedSteerSeal>>,
     EventSinkV2Error
   >;
+  readonly getPiDurableAdmittedStart: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getAdmittedStart>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getAdmittedStart>>,
+    EventSinkV2Error
+  >;
   readonly getPiDurableWait: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getWait>
   ) => Effect.Effect<
@@ -1049,6 +1055,19 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          const localHandoffs = yield* Effect.forEach(
+            input.effects.flatMap((effect) =>
+              effect.piDurableLocalHandoff === undefined ? [] : [effect.piDurableLocalHandoff],
+            ),
+            Effect.fnUntraced(function* (handoff) {
+              if (!(yield* PiDurableDeliveryStore.sealNeverAuthorizedSteer(handoff))) return;
+              const effectId = handoff.proof.identity.deliveryId;
+              return {
+                effectId,
+                recheck: yield* PiDurableDeliveryStore.recordQueueRecheck(effectId),
+              };
+            }),
+          ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           const cancellation = input.cancelUnsettledEffects;
           const cancelledEffectIds =
             cancellation === undefined
@@ -1083,6 +1102,7 @@ const layerBase: Layer.Layer<
             outcomes,
             committed: true as const,
             cancelledEffectIds: cancelled,
+            localHandoffs,
           };
         }),
         (result) =>
@@ -1091,7 +1111,15 @@ const layerBase: Layer.Layer<
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            if (result.committed) {
+              yield* publishStoredEvents(result.storedEvents, result.outcomes);
+              for (const local of result.localHandoffs) {
+                if (local === undefined) continue;
+                yield* effectOutbox.signalPiDurableSettlement(local.effectId);
+                if (local.recheck !== undefined)
+                  yield* PubSub.publish(piDurableQueueRechecks, local.recheck);
+              }
+            }
           }),
       );
       return {
@@ -1538,6 +1566,11 @@ const layerBase: Layer.Layer<
         ),
       getPiDurableLinkedSteerSeal: (...args) =>
         PiDurableDeliveryStore.getLinkedSteerSeal(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableAdmittedStart: (...args) =>
+        PiDurableDeliveryStore.getAdmittedStart(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),

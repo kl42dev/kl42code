@@ -1774,6 +1774,11 @@ export const makePiDurableSessionRuntime = Object.assign(
             yield* turn.piDurableDelivery
               .authorize(durableOwner, {
                 version: 1,
+                ...(!compact &&
+                feed.peer.agreement.data.state === "compatible" &&
+                feed.peer.agreement.data.version.features.includes(CURRENT_RUN_ONLY_FEATURE)
+                  ? { currentRunOnly: true as const }
+                  : {}),
                 operation: compact ? "maintenance" : "start",
                 binding: resource.binding,
                 input: submit.input,

@@ -74,7 +74,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.steer"),
-    providerSessionId: ProviderSessionId,
+    providerSessionId: Schema.optionalKey(ProviderSessionId),
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
     messageId: MessageId,
@@ -206,6 +206,9 @@ export interface PendingOrchestrationEffectV2 {
   readonly request: OrchestrationEffectRequestV2;
   readonly availableAt?: DateTime.Utc;
   readonly piDurableDecision?: "approve" | "deny";
+  readonly piDurableLocalHandoff?: Parameters<
+    typeof PiDurableDeliveryStore.sealNeverAuthorizedSteer
+  >[0];
 }
 
 export class EffectOutboxError extends Schema.TaggedError<EffectOutboxError>()(

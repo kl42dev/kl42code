@@ -603,6 +603,7 @@ export type PiDurableDecisionResult = typeof PiDurableDecisionResult.Type;
 
 export const PiDurablePreparedDelivery = Schema.Struct({
   version: Schema.Literal(1),
+  currentRunOnly: Schema.optionalKey(Schema.Literal(true)),
   operation: Schema.Literals(["start", "steer", "maintenance"]),
   binding: PiDurableBinding,
   input: PiDurableInput,
