@@ -43,6 +43,7 @@ import * as Exit from "effect/Exit";
 import { TestClock } from "effect/testing";
 
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
@@ -5577,15 +5578,14 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
   );
 
   it.effect.each([
-    {
-      external: false,
-      name: "sends only existing supported images as turn and steer prompt files with path text",
-    },
-    {
-      external: true,
-      name: "keeps turn and steer attachment paths without local files for external servers",
-    },
-  ])("$name", ({ external }) =>
+    { delivery: "both", case: "readable", external: false },
+    { delivery: "both", case: "file-only", external: true },
+    ...(["start", "steer"] as const).flatMap((delivery) =>
+      (["missing", "unresolved", "unreadable", "unsupported", "external"] as const).map(
+        (scenario) => ({ delivery, case: scenario, external: scenario === "external" }),
+      ),
+    ),
+  ])("prepares OpenCode $delivery for $case", ({ delivery, case: scenario, external }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
@@ -5600,9 +5600,32 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           sizeBytes: 4,
         });
       const screenshot = image("12345678", "screen shot.png");
-      const chart = image("abcdefab", "chart.webp", "image/webp");
+      const chart = ChatFileAttachment.make({
+        type: "file",
+        id: ChatAttachmentId.make("thread-opencode2-adapter-abcdefab-1234-1234-1234-123456789abc"),
+        name: "chart.webp",
+        mimeType: "IMAGE/WEBP",
+        sizeBytes: 4,
+      });
       const missing = image("23456789", "missing.png");
       const unsupported = image("34567890", "diagram.svg", "image/svg+xml");
+      const denied = image("45678901", "denied.png");
+      const unresolved = { ...missing, id: "../not-allowed" };
+      const refused = {
+        missing,
+        unresolved,
+        unreadable: denied,
+        unsupported,
+        external: screenshot,
+        readable: undefined,
+        "file-only": undefined,
+      }[scenario];
+      const reason =
+        scenario === "unsupported"
+          ? /image format/i
+          : scenario === "external"
+            ? /local OpenCode server/i
+            : /reattach/i;
       const document = ChatFileAttachment.make({
         type: "file",
         id: ChatAttachmentId.make("thread-opencode2-adapter-45678901-1234-1234-1234-123456789abc"),
@@ -5610,7 +5633,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         mimeType: "application/pdf",
         sizeBytes: 4,
       });
-      for (const attachment of [screenshot, chart, unsupported, document]) {
+      for (const attachment of [screenshot, chart, denied, unsupported, document]) {
         yield* fileSystem.writeFileString(
           resolveAttachmentPath({ attachmentsDir, attachment })!,
           "data",
@@ -5635,20 +5658,46 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           event("session.inbox.delivered", { sessionID: SESSION, inboxID: steerId }),
           event("session.execution.succeeded", { sessionID: SESSION }),
         ],
-        { attachmentsDir, external, onPrompt: (input) => prompts.push(input) },
+        {
+          attachmentsDir,
+          external,
+          onPrompt: (input) => prompts.push(input),
+          fileSystem: {
+            ...fileSystem,
+            access: (path, options) =>
+              fileSystem.access(
+                path === resolveAttachmentPath({ attachmentsDir, attachment: denied }) &&
+                  options?.readable
+                  ? resolveAttachmentPath({ attachmentsDir, attachment: missing })!
+                  : path,
+                options,
+              ),
+          },
+        },
       );
       const ids = yield* IdAllocator.IdAllocatorV2;
       const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
       const input = turnInput(thread);
-      yield* runtime.startTurn({
-        ...input,
-        message: {
-          ...input.message,
-          text: "What is in this image?",
-          attachments: [screenshot, missing, unsupported, document],
-        },
-      });
-      yield* runtime.steerTurn({
+      const message = {
+        ...input.message,
+        text: "What is in this image?",
+        attachments: external ? [document] : [screenshot, document],
+      };
+      if (delivery === "start" && refused !== undefined) {
+        const result = yield* runtime
+          .startTurn({
+            ...input,
+            message: { ...message, attachments: [document, refused] },
+          })
+          .pipe(Effect.result);
+        assert.isEmpty(prompts, "a refused send must not call session.prompt");
+        assert.match(
+          knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ?? "",
+          reason,
+        );
+      }
+      yield* runtime.startTurn({ ...input, message });
+      const steerInput = {
         threadId,
         runId: input.runId,
         providerThread: thread,
@@ -5660,9 +5709,27 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           ...input.message,
           messageId: MessageId.make("message:opencode2-adapter:steer"),
           text: "And this one?",
-          attachments: [chart, missing, unsupported, document],
+          attachments: external ? [document] : [chart, document],
         },
-      });
+      };
+      if (delivery === "steer" && refused !== undefined) {
+        const result = yield* runtime
+          .steerTurn({
+            ...steerInput,
+            message: {
+              ...steerInput.message,
+              messageId: MessageId.make("message:opencode2-adapter:refused"),
+              attachments: [document, refused],
+            },
+          })
+          .pipe(Effect.result);
+        assert.lengthOf(prompts, 1, "a refused steer must not call session.prompt");
+        assert.match(
+          knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ?? "",
+          reason,
+        );
+      }
+      yield* runtime.steerTurn(steerInput);
       assert.equal((yield* Fiber.join(terminal))?.status, "completed");
       assert.equal(prompts.length, 2);
       for (const [index, attachment] of [screenshot, chart].entries()) {
@@ -5670,10 +5737,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         assert.deepInclude(prompts[index], {
           text: [
             index === 0 ? "What is in this image?" : "And this one?",
-            `[Attached image "${attachment.name}" is saved at: ${path}]`,
-            `[Attached image "missing.png" is saved at: ${attachmentsDir}/${missing.id}.png]`,
-            `[Attached image "diagram.svg" is saved at: ${attachmentsDir}/${unsupported.id}.svg]`,
-            `[Attached file "requirements.pdf" is saved at: ${attachmentsDir}/${document.id}.pdf]`,
+            ...(external
+              ? []
+              : [`[Attached ${attachment.type} "${attachment.name}" is saved at: ${path}]`]),
+            `[Attached file "requirements.pdf" is saved at: ${resolveAttachmentPath({ attachmentsDir, attachment: document })}]`,
           ].join("\n\n"),
         });
         if (external) {
@@ -5772,14 +5839,14 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
               : {}),
             fileSystem: {
               ...fileSystem,
-              exists: (file) =>
+              access: (file, options) =>
                 lookup === "image" && file === path
                   ? Effect.gen(function* () {
                       yield* Deferred.succeed(resolving, undefined);
                       yield* Deferred.await(release);
-                      return yield* fileSystem.exists(file);
+                      yield* fileSystem.access(file, options);
                     })
-                  : fileSystem.exists(file),
+                  : fileSystem.access(file, options),
             },
           },
         );

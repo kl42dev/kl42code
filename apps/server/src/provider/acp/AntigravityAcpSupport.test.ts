@@ -302,24 +302,31 @@ const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmen
 );
 
 it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
-  it.effect("sends image bytes as native image content alongside the user prompt", () =>
+  it.effect.each([
+    imageAttachment,
+    { ...imageAttachment, type: "file", name: "screen.bmp", mimeType: "IMAGE/BMP" },
+  ] as const)("sends $name as native image content alongside the user prompt", (attachment) =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
       const bytes = Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY9kAAAAASUVORK5CYII=",
         "base64",
       );
-      yield* fixture.write(imageAttachment, bytes);
+      yield* fixture.write(attachment, bytes);
       const prompt = yield* buildAntigravityPrompt({
         input: "  Explain this image.  ",
-        attachments: [imageAttachment],
+        attachments: [attachment],
         resolveAttachmentPath: fixture.resolve,
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
       });
 
       expect(prompt).toEqual([
         { type: "text", text: "Explain this image." },
-        { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
+        {
+          type: "image",
+          data: bytes.toString("base64"),
+          mimeType: attachment.mimeType.toLowerCase(),
+        },
       ]);
     }),
   );
@@ -421,7 +428,7 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
   );
 
   it.effect.each([undefined, {}, { image: false, audio: false, embeddedContext: false }])(
-    "keeps attachments path-only when native prompt capabilities are absent: %s",
+    "refuses images and keeps ordinary files path-only when native prompt capabilities are absent: %s",
     (promptCapabilities) =>
       Effect.gen(function* () {
         const fixture = yield* makeAttachmentFixture();
@@ -431,31 +438,34 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
           name: "audio.wav",
           mimeType: "audio/wav",
         };
-        const gifAttachment = {
-          ...imageAttachment,
-          id: "unsupported-gif",
-          name: "animation.gif",
-          mimeType: "image/gif",
-        };
-        const gif = yield* fixture.write(gifAttachment, "GIF89a");
         const image = yield* fixture.write(imageAttachment, "pixels");
         const pdf = yield* fixture.write(pdfAttachment, "%PDF-1.7");
         const text = yield* fixture.write(textAttachment, "hello");
         const sound = yield* fixture.write(audio, "RIFF");
-        const input = `Read ${image.filePath}, ${gif.filePath}, ${pdf.filePath}, ${text.filePath}, and ${sound.filePath}`;
-        const prompt = yield* buildAntigravityPrompt({
+        const input = `Read ${pdf.filePath}, ${text.filePath}, and ${sound.filePath}`;
+        const pathOnly = {
           input,
-          attachments: [imageAttachment, gifAttachment, pdfAttachment, textAttachment, audio],
+          attachments: [pdfAttachment, textAttachment, audio],
           resolveAttachmentPath: fixture.resolve,
           promptCapabilities,
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fixture.fs,
-            stream: () =>
-              Effect.die("Unnegotiated attachments must not be read").pipe(Stream.fromEffect),
-          }),
-        );
-        expect(prompt).toEqual([{ type: "text", text: input }]);
+        };
+        const withoutReads = Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stream: () =>
+            Effect.die("Unnegotiated attachments must not be read").pipe(Stream.fromEffect),
+        });
+        expect(yield* buildAntigravityPrompt(pathOnly).pipe(withoutReads)).toEqual([
+          { type: "text", text: input },
+        ]);
+        const error = yield* buildAntigravityPrompt({
+          ...pathOnly,
+          input: `${input} with ${image.filePath}`,
+          attachments: [...pathOnly.attachments, imageAttachment],
+        }).pipe(withoutReads, Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "ProviderAdapterProtocolError",
+          reason: "image_attachment_unsupported_mode",
+        });
         expect(
           yield* buildAntigravityPrompt({
             input: "Continue",
@@ -492,47 +502,49 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
-  it.effect.each([{ image: true }])(
-    "keeps unsupported image formats path-only with capabilities %s",
-    (promptCapabilities) =>
-      Effect.gen(function* () {
-        const fixture = yield* makeAttachmentFixture();
-        const attachment = { ...imageAttachment, name: "animation.gif", mimeType: "image/gif" };
-        const upload = yield* fixture.write(attachment, "GIF89a");
-        const input = `Analyze the image at ${upload.filePath}`;
-        const prompt = yield* buildAntigravityPrompt({
-          input,
-          attachments: [attachment],
-          resolveAttachmentPath: fixture.resolve,
-          promptCapabilities,
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fixture.fs,
-            stream: () => Effect.die("Unsupported images must not be read").pipe(Stream.fromEffect),
-          }),
-        );
-
-        expect(prompt).toEqual([{ type: "text", text: input }]);
-      }),
-  );
-
-  it.effect("rejects oversized images using file size instead of upload metadata", () =>
+  it.effect("refuses GIF even when image prompts were negotiated", () =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
-      const upload = yield* fixture.write(imageAttachment, "");
-      yield* fixture.fs.truncate(upload.filePath, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1);
+      const attachment = { ...imageAttachment, name: "animation.gif", mimeType: "image/gif" };
+      yield* fixture.write(attachment, "GIF89a");
       const error = yield* buildAntigravityPrompt({
-        input: "Read this attachment.",
-        attachments: [imageAttachment],
+        input: "Analyze these images.",
+        attachments: [attachment],
         resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      }).pipe(Effect.flip);
+        promptCapabilities: { image: true },
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fixture.fs,
+          stream: () => Effect.die("Unsupported images must not be read").pipe(Stream.fromEffect),
+        }),
+        Effect.flip,
+      );
       expect(error).toMatchObject({
-        _tag: "AcpRequestError",
-        code: -32602,
-        errorMessage: expect.stringContaining("'screen.png' is too large"),
+        _tag: "ProviderAdapterProtocolError",
+        reason: "image_attachment_unsupported_format",
       });
     }),
+  );
+
+  it.effect.each(["image", "file"] as const)(
+    "rejects an oversized %s-kind image using file size instead of upload metadata",
+    (type) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const attachment = { ...imageAttachment, type };
+        const upload = yield* fixture.write(attachment, "");
+        yield* fixture.fs.truncate(upload.filePath, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1);
+        const error = yield* buildAntigravityPrompt({
+          input: "Read this attachment.",
+          attachments: [attachment],
+          resolveAttachmentPath: fixture.resolve,
+          promptCapabilities: { image: true, audio: true, embeddedContext: true },
+        }).pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "ProviderAdapterProtocolError",
+          reason: "image_attachment_budget_exhausted",
+        });
+      }),
   );
 
   it.effect("keeps PDF overflow on the file-path route", () =>
@@ -599,8 +611,8 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         promptCapabilities: { image: true, audio: true, embeddedContext: true },
       }).pipe(Effect.flip);
       expect(error).toMatchObject({
-        _tag: "AcpRequestError",
-        errorMessage: expect.stringContaining("'screen.png' is too large"),
+        _tag: "ProviderAdapterProtocolError",
+        reason: "image_attachment_budget_exhausted",
       });
     }),
   );
@@ -673,9 +685,8 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
       }).pipe(Effect.flip);
 
       expect(error).toMatchObject({
-        _tag: "AcpRequestError",
-        code: -32602,
-        errorMessage: "Could not read attachment 'screen.png'.",
+        _tag: "ProviderAdapterProtocolError",
+        reason: "image_attachment_unreadable",
       });
     }),
   );

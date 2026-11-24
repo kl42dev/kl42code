@@ -547,12 +547,39 @@ export class ProviderAdapterEventStreamError extends Schema.TaggedError<Provider
   }
 }
 
+const ImageAttachmentFailureReason = Schema.Literals([
+  "image_attachment_unsupported_format",
+  "image_attachment_unsupported_mode",
+  "image_attachment_unreadable",
+  "image_attachment_budget_exhausted",
+  "image_attachment_external_server",
+]);
+type ImageAttachmentFailureReason = typeof ImageAttachmentFailureReason.Type;
+export const isImageAttachmentFailureReason = Schema.is(ImageAttachmentFailureReason);
+
 // Only fixed reasons reach failure messages; detail can contain private configuration.
-const ProviderAdapterFailureReason = Schema.Literals([
-  "previous_turn_active",
-  "attachment_unreadable",
+const ProviderAdapterFailureReason = Schema.Union([
+  Schema.Literals(["previous_turn_active", "attachment_unreadable"]),
+  ImageAttachmentFailureReason,
 ]);
 export type ProviderAdapterFailureReason = typeof ProviderAdapterFailureReason.Type;
+
+const IMAGE_ATTACHMENT_FAILURE_MESSAGES: Record<ImageAttachmentFailureReason, string> = {
+  image_attachment_unsupported_format:
+    "This image format is not supported by the provider. Convert it to PNG or JPEG and send the message again.",
+  image_attachment_unsupported_mode:
+    "Image attachments are not supported in this provider mode. Send the image in a supported turn or remove it and resend.",
+  image_attachment_unreadable:
+    "An image attachment could not be read. Reattach the image and send the message again.",
+  image_attachment_budget_exhausted:
+    "The image attachments exceed the provider's remaining allowance. Send smaller images, send fewer images, or start a new thread if earlier messages used the allowance.",
+  image_attachment_external_server:
+    "Image attachments require a local OpenCode server started by T3 Code. Use a local OpenCode server or remove the image and resend.",
+};
+
+export function imageAttachmentFailureMessage(reason: ImageAttachmentFailureReason): string {
+  return IMAGE_ATTACHMENT_FAILURE_MESSAGES[reason];
+}
 
 export class ProviderAdapterProtocolError extends Schema.TaggedError<ProviderAdapterProtocolError>()(
   "ProviderAdapterProtocolError",
@@ -564,6 +591,17 @@ export class ProviderAdapterProtocolError extends Schema.TaggedError<ProviderAda
     payload: Schema.optional(Schema.Unknown),
   },
 ) {
+  static imageAttachment(
+    driver: ProviderDriverKind,
+    reason: ImageAttachmentFailureReason,
+  ): ProviderAdapterProtocolError {
+    return new ProviderAdapterProtocolError({
+      driver,
+      reason,
+      detail: imageAttachmentFailureMessage(reason),
+    });
+  }
+
   override get message(): string {
     return `${this.driver} provider protocol error: ${this.detail}.`;
   }
@@ -864,6 +902,10 @@ export interface ProviderAdapterV2SessionRuntime {
       readonly providerThread: OrchestrationV2ProviderThread;
     },
   ) => Effect.Effect<boolean, ProviderAdapterV2Error>;
+  /** Prepare native images before text-only history injection. Pass the prepared input and its attachments through to startTurn. */
+  readonly prepareStartTurn?: (
+    input: ProviderAdapterV2TurnInput,
+  ) => Effect.Effect<ProviderAdapterV2TurnInput, ProviderAdapterV2Error>;
   readonly startTurn: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

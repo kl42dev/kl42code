@@ -20,6 +20,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { assert, beforeAll, describe, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CheckpointId,
   EnvironmentId,
   type ModelSelection,
@@ -78,6 +79,8 @@ import {
 } from "@t3tools/provider-grok/testing";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -1128,6 +1131,167 @@ const optionValues = (question: OrchestrationV2UserInputQuestion | undefined) =>
 
 describe("AcpAdapterV2", () => {
   beforeAll(() => bundleAgents);
+
+  it.live.each([
+    { image: false, steeringMode: "native", override: false },
+    { image: false, steeringMode: "prompt", override: false },
+    { image: true, steeringMode: "native", override: false },
+    { image: true, steeringMode: "prompt", override: false },
+    { image: false, steeringMode: "native", override: true },
+  ] as const)(
+    "guards ACP image delivery with advertised image support $image, $steeringMode steer and override $override",
+    ({ image, steeringMode, override }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const instanceId = ProviderInstanceId.make("acp-image-delivery");
+        const threadId = ThreadId.make("thread-acp-image-delivery");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          cwd: host.paths.cwd,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+        const steers: typeof prompts = [];
+        const promptStarted = yield* Deferred.make<void>();
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            supportsImagePrompts: override,
+            ...(steeringMode === "prompt"
+              ? { steersWithPrompt: () => true }
+              : {
+                  steering: {
+                    send: (_runtime, _sessionId, text, images) =>
+                      Effect.sync(() => {
+                        steers.push([{ type: "text", text }, ...images]);
+                        return undefined;
+                      }),
+                  },
+                }),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                start: () =>
+                  runtime.start().pipe(
+                    Effect.map((started) => ({
+                      ...started,
+                      initializeResult: {
+                        ...started.initializeResult,
+                        agentCapabilities: {
+                          ...started.initializeResult.agentCapabilities,
+                          promptCapabilities: { image },
+                        },
+                      },
+                    })),
+                  ),
+                prompt: (payload, options) =>
+                  Effect.gen(function* () {
+                    prompts.push(payload.prompt);
+                    if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+                    yield* Deferred.succeed(promptStarted, undefined);
+                    return yield* Effect.never;
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-image-delivery-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const input = makeTurnInput({
+          threadId,
+          instanceId,
+          providerThread,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        });
+        const png = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("acp-test-png"),
+          name: "attachment.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const unsupported = {
+          ...png,
+          id: ChatAttachmentId.make("acp-test-svg"),
+          name: "attachment.svg",
+          mimeType: "image/svg+xml",
+        };
+        const path = host.resolveAttachmentPath(png)!;
+        yield* fileSystem.writeFile(path, new Uint8Array([1, 2, 3]));
+        const rejected = {
+          ...input.message,
+          text: "Read both attachments.",
+          attachments: [png, unsupported],
+        };
+        const accepted = { ...input.message, text: "Read the attachment.", attachments: [png] };
+        const reason = image || override ? /image format/i : /image attachments.*not supported/i;
+        const start = yield* runtime.startTurn({ ...input, message: rejected }).pipe(Effect.result);
+        assert.isEmpty(prompts);
+        assert.match(
+          knownProviderFailureMessage(start._tag === "Failure" ? start.failure : undefined) ?? "",
+          reason,
+        );
+        yield* runtime.startTurn({
+          ...input,
+          message: image || override ? accepted : input.message,
+        });
+        yield* Deferred.await(promptStarted);
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const providerTurnId = ids.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(
+            instanceId,
+            `${providerThread.nativeThreadRef?.nativeId}:turn:1`,
+          ),
+        });
+        const steerInput = {
+          threadId,
+          runId: input.runId,
+          providerThread,
+          providerTurnId,
+          message: rejected,
+        };
+        const steer = yield* runtime.steerTurn(steerInput).pipe(Effect.result);
+        assert.lengthOf(prompts, 1, "a refused steer must not send another prompt");
+        assert.isEmpty(steers, "a refused steer must not send any native steering input");
+        assert.match(
+          knownProviderFailureMessage(steer._tag === "Failure" ? steer.failure : undefined) ?? "",
+          reason,
+        );
+        if (image || override) {
+          const check = (blocks: ReadonlyArray<EffectAcpSchema.ContentBlock>) => {
+            assert.deepInclude(blocks, { type: "image", data: "AQID", mimeType: "image/png" });
+            assert.isTrue(
+              blocks.some(
+                (block) =>
+                  block.type === "text" &&
+                  block.text.includes(`[Attached file "attachment.png" is saved at: ${path}]`),
+              ),
+            );
+          };
+          check(prompts[0]!);
+          yield* runtime.steerTurn({ ...steerInput, message: accepted });
+          check(steeringMode === "native" ? steers[0]! : prompts[1]!);
+        }
+      }).pipe(Effect.provide(layerTest)),
+  );
 
   it.live("keeps a completed tool's status when its linked ACP terminal streams output", () =>
     Effect.gen(function* () {
@@ -10517,203 +10681,406 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("keeps a buffered continuation current when a user turn starts before dispatch", () =>
-    Effect.gen(function* () {
-      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const selfInvocation = yield* resolveSelfInvocation();
-      const mockAgentPath = yield* bundledMockAgentPath;
-      const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
-        [];
-      const userPromptStarted = yield* Deferred.make<void>();
-      const releaseUserPrompt = yield* Deferred.make<void>();
-      const bufferedAssistantText = "BUFFERED_WAKE_QUEUED_AFTER_USER";
-      let promptOrdinal = 0;
-      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
-      let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
-      const instanceId = ProviderInstanceId.make("acp-test");
-      const adapter = yield* makeAcpAdapterV2({
-        instanceId,
-        flavor: {
-          driver: ACP_TEST_DRIVER,
-          capabilities: AcpProviderCapabilitiesV2,
-          deferFinalizeForBackgroundWork: true,
-          enablePostSettleContinuation: true,
-          makeRuntime: makeMockRuntime({
-            childProcessSpawner,
-            mockAgentPath,
-            wrapRuntime: (runtime) => ({
-              ...runtime,
-              handleSessionUpdate: (handler) =>
-                Effect.sync(() => {
-                  sessionUpdateHandler = handler;
-                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
-              prompt: (payload) =>
-                Effect.gen(function* () {
-                  promptOrdinal += 1;
-                  const currentPromptOrdinal = promptOrdinal;
-                  const result = yield* runtime.prompt(payload);
-                  if (currentPromptOrdinal === 2) {
-                    yield* Deferred.succeed(userPromptStarted, undefined);
-                    yield* Deferred.await(releaseUserPrompt);
-                  }
-                  return result;
-                }),
-            }),
-          }),
-        },
-        selfInvocation,
-        continuationRequests: {
-          offer: (request) =>
-            Effect.sync(() => {
-              continuationRequests.push(request);
-            }),
-        },
-      });
-      const threadId = ThreadId.make("thread-acp-buffered-continuation-user-race");
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        cwd: process.cwd(),
-      });
-      const modelSelection = { instanceId, model: "default" } as const;
-      const runtime = yield* adapter.openSession({
-        threadId,
-        providerSessionId: ProviderSessionId.make(
-          "provider-session-acp-buffered-continuation-user-race",
-        ),
-        modelSelection,
-        runtimePolicy,
-      });
-      if (runtime.hasPendingBackgroundWork === undefined) {
-        return yield* Effect.die(
-          "ACP runtime must expose hasPendingBackgroundWork when post-settle continuation is enabled.",
-        );
-      }
-      const hasPendingBackgroundWork = runtime.hasPendingBackgroundWork;
-      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-      yield* runtime.events.pipe(
-        Stream.runForEach((event) => Queue.offer(events, event)),
-        Effect.forkScoped,
-      );
-      const providerThread = yield* runtime.ensureThread({
-        threadId,
-        modelSelection,
-        runtimePolicy,
-      });
-      yield* runtime.startTurn(
-        makeTurnInput({
-          threadId,
-          providerThread,
+  it.effect.each(["failure", "interruption"] as const)(
+    "restores the ACP thread identity after image activation %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const loadEntered = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("acp-activation-cleanup");
+        const threadId = ThreadId.make("thread-acp-activation-cleanup");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          cwd: null,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        });
+        const adapter = yield* makeAcpAdapterV2({
           instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                loadSession: () =>
+                  Deferred.succeed(loadEntered, undefined).pipe(
+                    Effect.andThen(
+                      outcome === "failure"
+                        ? Effect.fail(
+                            EffectAcpErrors.AcpRequestError.internalError("Mock load failed"),
+                          )
+                        : Effect.never,
+                    ),
+                  ),
+              }),
+            }),
+          },
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-activation-cleanup-session"),
+          modelSelection,
           runtimePolicy,
+        });
+        const selection = { threadId, modelSelection, runtimePolicy };
+        const original = yield* runtime.ensureThread(selection);
+        assert.equal(original.nativeMetadata?.itemIdentityVersion, 2);
+        const { nativeMetadata: _legacy, ...legacyThread } = original;
+        const input = makeTurnInput({
+          ...selection,
+          instanceId,
+          providerThread: {
+            ...legacyThread,
+            nativeThreadRef: { ...original.nativeThreadRef!, nativeId: "mock-session-2" },
+          },
           now: yield* DateTime.now,
-        }),
-      );
-      const firstProviderTurnId = idAllocator.derive.providerTurn({
-        driver: ACP_TEST_DRIVER,
-        nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
-      });
-      let firstTerminalStatus: string | null = null;
-      while (firstTerminalStatus === null) {
-        const event = yield* Queue.take(events);
-        if (event.type === "turn.terminal" && event.providerTurnId === firstProviderTurnId) {
-          firstTerminalStatus = event.status;
+        });
+        const start = runtime.startTurn({
+          ...input,
+          message: {
+            ...input.message,
+            attachments: [
+              {
+                type: "image",
+                id: ChatAttachmentId.make("acp-activation-cleanup-image"),
+                name: "image.png",
+                mimeType: "image/png",
+                sizeBytes: 3,
+              },
+            ],
+          },
+        });
+        const fiber = yield* start.pipe(Effect.forkScoped);
+        yield* Deferred.await(loadEntered);
+        if (outcome === "interruption") yield* Fiber.interrupt(fiber);
+        assert.isTrue(Exit.isFailure(yield* Fiber.await(fiber)));
+        const restored = yield* runtime.ensureThread(selection);
+        assert.deepEqual(restored.nativeThreadRef, original.nativeThreadRef);
+        assert.equal(restored.nativeMetadata?.itemIdentityVersion, 2);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["text", "image", "active refusal", "activation refusal"] as const)(
+    "keeps a buffered continuation current through an ACP start with %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* bundledMockAgentPath;
+        const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
+          [];
+        const userPromptStarted = yield* Deferred.make<void>();
+        const releaseUserPrompt = yield* Deferred.make<void>();
+        const bufferedAssistantText = "BUFFERED_WAKE_QUEUED_AFTER_USER";
+        const nativeCalls: string[] = [];
+        const record = (call: string) =>
+          Effect.sync(() => {
+            nativeCalls.push(call);
+          });
+        let promptOrdinal = 0;
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const withImageCapability = (started: AcpSessionRuntime.AcpSessionRuntimeStartResult) => ({
+          ...started,
+          initializeResult: {
+            ...started.initializeResult,
+            agentCapabilities: {
+              ...started.initializeResult.agentCapabilities,
+              promptCapabilities: { image: started.sessionId !== "mock-session-2" },
+            },
+          },
+        });
+        let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        const instanceId = ProviderInstanceId.make("acp-test");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            deferFinalizeForBackgroundWork: true,
+            enablePostSettleContinuation: true,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdateHandler = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                start: (...args) => runtime.start(...args).pipe(Effect.map(withImageCapability)),
+                loadSession: (sessionId, options) =>
+                  record(`load:${sessionId}`).pipe(
+                    Effect.andThen(runtime.loadSession(sessionId, options)),
+                    Effect.map(withImageCapability),
+                  ),
+                getModeState: Effect.succeed({
+                  availableModes: [
+                    { id: "code", name: "Code" },
+                    { id: "plan", name: "Plan" },
+                  ],
+                  currentModeId: "code",
+                }),
+                setConfigOption: (id, value) =>
+                  record(`option:${id}=${String(value)}`).pipe(Effect.as({ configOptions: [] })),
+                setSessionModel: (id) => record(`model:${id}`).pipe(Effect.as({})),
+                setMode: (id) => record(`mode:${id}`).pipe(Effect.as({})),
+                prompt: (payload) =>
+                  Effect.gen(function* () {
+                    nativeCalls.push(
+                      payload.prompt.some((part) => part.type === "image")
+                        ? "prompt:image"
+                        : "prompt:text",
+                    );
+                    promptOrdinal += 1;
+                    const currentPromptOrdinal = promptOrdinal;
+                    const result = yield* runtime.prompt(payload);
+                    if (currentPromptOrdinal === 2) {
+                      yield* Deferred.succeed(userPromptStarted, undefined);
+                      yield* Deferred.await(releaseUserPrompt);
+                    }
+                    return result;
+                  }),
+              }),
+            }),
+          },
+          selfInvocation,
+          continuationRequests: {
+            offer: (request) =>
+              Effect.sync(() => {
+                continuationRequests.push(request);
+              }),
+          },
+        });
+        const threadId = ThreadId.make("thread-acp-buffered-continuation-user-race");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            "provider-session-acp-buffered-continuation-user-race",
+          ),
+          modelSelection,
+          runtimePolicy,
+        });
+        if (runtime.hasPendingBackgroundWork === undefined) {
+          return yield* Effect.die(
+            "ACP runtime must expose hasPendingBackgroundWork when post-settle continuation is enabled.",
+          );
         }
-      }
-      assert.equal(firstTerminalStatus, "completed");
-      assert.isDefined(sessionUpdateHandler, "session update handler must be wired");
+        const hasPendingBackgroundWork = runtime.hasPendingBackgroundWork;
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        const firstProviderTurnId = idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
+        });
+        let firstTerminalStatus: string | null = null;
+        while (firstTerminalStatus === null) {
+          const event = yield* Queue.take(events);
+          if (event.type === "turn.terminal" && event.providerTurnId === firstProviderTurnId) {
+            firstTerminalStatus = event.status;
+          }
+        }
+        assert.equal(firstTerminalStatus, "completed");
+        assert.isDefined(sessionUpdateHandler, "session update handler must be wired");
 
-      yield* sessionUpdateHandler!({
-        sessionId: "mock-session-1",
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: bufferedAssistantText },
-        },
-      });
-      assert.lengthOf(continuationRequests, 1);
-      const continuationRequest = continuationRequests[0]!;
-      assert.isDefined(continuationRequest.dispatchIfCurrent);
+        yield* sessionUpdateHandler!({
+          sessionId: "mock-session-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: bufferedAssistantText },
+          },
+        });
+        assert.lengthOf(continuationRequests, 1);
+        const planPolicy = { ...runtimePolicy, interactionMode: "plan" } as const;
+        const activates = scenario === "activation refusal";
+        const refuses = activates || scenario === "active refusal";
+        const image = {
+          type: "image" as const,
+          id: ChatAttachmentId.make("acp-wake-image"),
+          name: "attachment.png",
+          mimeType: "image/png",
+          sizeBytes: 3,
+        };
+        let refusedCalls: string[] = [];
+        if (refuses) {
+          // A released offer leaves the frames for the next native wake.
+          yield* continuationRequests[0]!.clearIfCurrent!();
+          const target = activates
+            ? {
+                ...providerThread,
+                nativeThreadRef: { ...providerThread.nativeThreadRef!, nativeId: "mock-session-2" },
+              }
+            : providerThread;
+          const rejected = makeTurnInput({
+            threadId,
+            providerThread: target,
+            instanceId,
+            runtimePolicy: planPolicy,
+            now: yield* DateTime.now,
+            ordinal: 2,
+          });
+          nativeCalls.length = 0;
+          const failure = yield* runtime
+            .startTurn({
+              ...rejected,
+              message: {
+                ...rejected.message,
+                attachments: activates
+                  ? [image]
+                  : [{ ...image, name: "attachment.svg", mimeType: "image/svg+xml" }],
+              },
+            })
+            .pipe(Effect.flip);
+          assert.match(
+            knownProviderFailureMessage(failure) ?? "",
+            activates ? /image attachments.*not supported/i : /image format/i,
+          );
+          refusedCalls = nativeCalls.slice();
+          if (activates) {
+            yield* runtime.resumeThread({ providerThread, modelSelection, runtimePolicy });
+          }
+          yield* sessionUpdateHandler!({
+            sessionId: "mock-session-1",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Additional wake output." },
+            },
+          });
+          assert.lengthOf(continuationRequests, 2);
+        }
+        const continuationRequest = continuationRequests.at(-1)!;
+        assert.isDefined(continuationRequest.dispatchIfCurrent);
 
-      yield* runtime.startTurn(
-        makeTurnInput({
+        const accepted = makeTurnInput({
           threadId,
           providerThread,
           instanceId,
-          runtimePolicy,
+          runtimePolicy: planPolicy,
           now: yield* DateTime.now,
           ordinal: 2,
           messageText: "User turn won the continuation dispatch race.",
-        }),
-      );
-      yield* Deferred.await(userPromptStarted);
-      let continuationDispatched = false;
-      const dispatchOutcome = yield* continuationRequest.dispatchIfCurrent!(
-        Effect.sync(() => {
-          continuationDispatched = true;
-        }),
-      );
-      assert.isTrue(
-        Option.isSome(dispatchOutcome),
-        "queue_after_active dispatch must remain current while the user run is active",
-      );
-      assert.isTrue(continuationDispatched);
-      yield* Deferred.succeed(releaseUserPrompt, undefined);
+        });
+        if (scenario === "image") {
+          const host = yield* ProviderHost.ProviderHost;
+          const fileSystem = yield* FileSystem.FileSystem;
+          yield* fileSystem.writeFile(
+            host.resolveAttachmentPath(image)!,
+            new Uint8Array([1, 2, 3]),
+          );
+        }
+        nativeCalls.length = 0;
+        yield* runtime.startTurn({
+          ...accepted,
+          message: { ...accepted.message, attachments: scenario === "image" ? [image] : [] },
+        });
+        yield* Deferred.await(userPromptStarted);
+        if (!refuses) {
+          assert.deepEqual(nativeCalls, [
+            "option:model=default",
+            "mode:plan",
+            "option:mode=architect",
+            `prompt:${scenario}`,
+          ]);
+        }
+        let continuationDispatched = false;
+        const dispatchOutcome = yield* continuationRequest.dispatchIfCurrent!(
+          Effect.sync(() => {
+            continuationDispatched = true;
+          }),
+        );
+        assert.isTrue(
+          Option.isSome(dispatchOutcome),
+          "queue_after_active dispatch must remain current while the user run is active",
+        );
+        assert.isTrue(continuationDispatched);
+        yield* Deferred.succeed(releaseUserPrompt, undefined);
 
-      const userProviderTurnId = idAllocator.derive.providerTurn({
-        driver: ACP_TEST_DRIVER,
-        nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:2"),
-      });
-      let userTerminalStatus: string | null = null;
-      while (userTerminalStatus === null) {
-        const event = yield* Queue.take(events);
-        if (event.type === "turn.terminal" && event.providerTurnId === userProviderTurnId) {
-          userTerminalStatus = event.status;
+        const userProviderTurnId = idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:2"),
+        });
+        let userTerminalStatus: string | null = null;
+        while (userTerminalStatus === null) {
+          const event = yield* Queue.take(events);
+          if (event.type === "turn.terminal" && event.providerTurnId === userProviderTurnId) {
+            userTerminalStatus = event.status;
+          }
         }
-      }
-      assert.equal(userTerminalStatus, "completed");
-      assert.isTrue(
-        yield* hasPendingBackgroundWork,
-        "the queued continuation must retain ownership of its buffered wake traffic",
-      );
+        assert.equal(userTerminalStatus, "completed");
+        assert.isTrue(
+          yield* hasPendingBackgroundWork,
+          "the queued continuation must retain ownership of its buffered wake traffic",
+        );
 
-      yield* runtime.startTurn(
-        makeTurnInput({
-          threadId,
-          providerThread,
-          instanceId,
-          runtimePolicy,
-          now: yield* DateTime.now,
-          ordinal: 3,
-          messageCreatedBy: "agent",
-          messageCreationSource: "provider",
-          messageText: "Background task completed.",
-        }),
-      );
-      yield* TestClock.adjust("3 seconds");
-      const continuationProviderTurnId = idAllocator.derive.providerTurn({
-        driver: ACP_TEST_DRIVER,
-        nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:3"),
-      });
-      let continuationTerminalStatus: string | null = null;
-      let bufferedTextSeen = false;
-      while (continuationTerminalStatus === null) {
-        const event = yield* Queue.take(events);
-        if (
-          event.type === "message.updated" &&
-          event.message.role === "assistant" &&
-          event.message.text.includes(bufferedAssistantText)
-        ) {
-          bufferedTextSeen = true;
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+            messageText: "Background task completed.",
+          }),
+        );
+        yield* TestClock.adjust("3 seconds");
+        const continuationProviderTurnId = idAllocator.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:3"),
+        });
+        let continuationTerminalStatus: string | null = null;
+        let bufferedTextSeen = false;
+        while (continuationTerminalStatus === null) {
+          const event = yield* Queue.take(events);
+          if (
+            event.type === "message.updated" &&
+            event.message.role === "assistant" &&
+            event.message.text.includes(bufferedAssistantText)
+          ) {
+            bufferedTextSeen = true;
+          }
+          if (
+            event.type === "turn.terminal" &&
+            event.providerTurnId === continuationProviderTurnId
+          ) {
+            continuationTerminalStatus = event.status;
+          }
         }
-        if (event.type === "turn.terminal" && event.providerTurnId === continuationProviderTurnId) {
-          continuationTerminalStatus = event.status;
-        }
-      }
-      assert.equal(continuationTerminalStatus, "completed");
-      assert.isTrue(bufferedTextSeen, "continuation must drain the wake buffer after the user run");
-      assert.isFalse(yield* hasPendingBackgroundWork);
-    }).pipe(Effect.provide(layerTest)),
+        assert.equal(continuationTerminalStatus, "completed");
+        assert.deepEqual(
+          { refusedCalls, bufferedTextSeen },
+          { refusedCalls: activates ? ["load:mock-session-2"] : [], bufferedTextSeen: true },
+        );
+        assert.isFalse(yield* hasPendingBackgroundWork);
+      }).pipe(Effect.provide(layerTest)),
   );
 
   it.effect.each(["unpolled", "polled"] as const)(

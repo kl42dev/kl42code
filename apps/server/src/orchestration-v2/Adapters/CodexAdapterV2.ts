@@ -178,7 +178,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
-  isProviderNativeImageAttachment,
+  readProviderImageAttachments,
   providerMessageTextWithAttachmentPaths,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import {
@@ -190,6 +190,9 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const CODEX_PROVIDER = T3_INSTRUCTION_DRIVERS.codex;
+const preparedCodexImages = Symbol("preparedCodexImages");
+type CodexPromptImages = Effect.Success<ReturnType<typeof readProviderImageAttachments>>;
+
 const CODEX_CAPACITY_MAX_RETRIES = 5;
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
@@ -3955,50 +3958,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return planId;
           });
 
-        const resolveCodexAttachment = Effect.fn("CodexAdapterV2.resolveCodexAttachment")(
-          function* (attachment: ChatAttachment) {
-            const attachmentPath = resolveAttachmentPath({
-              attachmentsDir: serverConfig.attachmentsDir,
-              attachment,
-            });
-            if (attachmentPath === null) {
-              return yield* toProtocolError(`Invalid attachment id '${attachment.id}'`);
-            }
-            const bytes = yield* fileSystem.readFile(attachmentPath).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver: CODEX_PROVIDER,
-                    detail: `Failed to read attachment '${attachment.id}'.`,
-                    reason: "attachment_unreadable",
-                    payload: cause,
-                  }),
-              ),
-            );
-            return {
-              type: "image" as const,
-              url: `data:${attachment.mimeType};base64,${Buffer.from(bytes).toString("base64")}`,
-            } satisfies CodexSchema.V2TurnStartParams__UserInput;
-          },
-        );
-
+        const resolveSavedPath = (attachment: ChatAttachment) =>
+          resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment });
+        const readCodexImages = (attachments: ReadonlyArray<ChatAttachment>) =>
+          readProviderImageAttachments({
+            driver: CODEX_PROVIDER,
+            attachments,
+            fileSystem,
+            resolveAttachmentPath: resolveSavedPath,
+          });
         const toCodexInput = Effect.fn("CodexAdapterV2.toCodexInput")(function* (
           turnInput: Pick<
             | ProviderAdapter.ProviderAdapterV2TurnInput
             | ProviderAdapter.ProviderAdapterV2SteerInput,
             "message"
           >,
+          preparedImages?: CodexPromptImages,
         ) {
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
+          const attachments = turnInput.message.attachments;
+          const images = preparedImages ?? (yield* readCodexImages(attachments));
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: codexSkillMentionText(turnInput.message.text),
-            attachments: turnInput.message.attachments,
+            attachments,
             resolveExtractedTextPath: (path) =>
               DocumentText.resolveExtractedTextPath(path).pipe(
                 Effect.provideService(FileSystem.FileSystem, fileSystem),
               ),
-            resolveAttachmentPath: (attachment) =>
-              resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment }),
+            resolveAttachmentPath: resolveSavedPath,
           });
           if (text.length > 0) {
             inputItems.push({
@@ -4006,12 +3993,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               text,
             });
           }
-          const attachmentItems = yield* Effect.forEach(
-            turnInput.message.attachments.filter(isProviderNativeImageAttachment),
-            resolveCodexAttachment,
-            { concurrency: 1 },
-          );
-          inputItems.push(...attachmentItems);
+          for (const { mimeType, data } of images) {
+            inputItems.push({ type: "image", url: `data:${mimeType};base64,${data}` });
+          }
           if (inputItems.length === 0) {
             return yield* toProtocolError("Turn requires non-empty text or attachments.");
           }
@@ -7967,13 +7951,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           threadId: string,
           codexInput: ReturnType<typeof toCodexInput>,
         ) {
+          const inputItems = yield* codexInput;
           goalsPausedForWake.delete(threadId);
           // Hold fast first turns until activation.
           const activation = { stopped: false };
           goalActivations.set(threadId, activation);
           yield* Effect.gen(function* () {
             yield* applyThreadName(threadId, turnInput.appThread.title);
-            yield* startNativeTurn(turnInput, yield* codexInput);
+            yield* startNativeTurn(turnInput, inputItems);
             if (activation.stopped) return;
             const { goal } = yield* client.request("thread/goal/set", {
               threadId,
@@ -8464,42 +8449,56 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ),
           ),
           resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
-          startTurn: (turnInput) => {
-            const continuation =
-              turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
-            const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
-            if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
-            const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
-            return Effect.gen(function* () {
+          prepareStartTurn: Effect.fn("CodexAdapterV2.prepareStartTurn")(function* (turnInput) {
+            const images = yield* readCodexImages(turnInput.message.attachments);
+            return { ...turnInput, [preparedCodexImages]: images };
+          }),
+          startTurn: Effect.fn("CodexAdapterV2.startTurn")(
+            function* (
+              input: ProviderAdapter.ProviderAdapterV2TurnInput & {
+                readonly [preparedCodexImages]?: CodexPromptImages;
+              },
+            ) {
+              const { [preparedCodexImages]: images, ...turnInput } = input;
+              const continuation =
+                turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
+              const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
+              if (goalCommand !== null) return yield* runGoalCommand(turnInput, goalCommand);
+              const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
               if (
                 !continuation &&
                 nativeThreadId != null &&
                 goalsPausedForWake.has(nativeThreadId) &&
                 goalsByNativeThread.get(nativeThreadId)?.status === "paused"
               ) {
-                return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
+                return yield* activateGoal(
+                  turnInput,
+                  nativeThreadId,
+                  toCodexInput(turnInput, images),
+                );
               }
+              const codexInput = !continuation ? yield* toCodexInput(turnInput, images) : [];
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
               }
-              yield* startNativeTurn(
-                turnInput,
-                !continuation ? yield* toCodexInput(turnInput) : [],
-              );
-            }).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: CODEX_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+              yield* startNativeTurn(turnInput, codexInput);
+            },
+            (effect, turnInput) =>
+              effect.pipe(
+                Effect.mapError((cause) =>
+                  cause._tag === "ProviderAdapterTurnStartError"
+                    ? cause
+                    : new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: CODEX_PROVIDER,
+                        threadId: turnInput.threadId,
+                        providerThreadId: turnInput.providerThread.id,
+                        runId: turnInput.runId,
+                        cause,
+                      }),
+                ),
               ),
-            );
-          },
+          ),
           steerTurn: Effect.fn("CodexAdapterV2.steerTurn")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
@@ -8525,8 +8524,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 );
               }
 
-              yield* applyServiceTier(threadId, turnInput.modelSelection);
               const codexInput = yield* toCodexInput(turnInput);
+              yield* applyServiceTier(threadId, turnInput.modelSelection);
               // turn/steer takes no additionalContext, so notes the thread has not been sent go
               // as quoted user input, the way restoreAdditionalContext resends them.
               const sentContext = (yield* Ref.get(additionalContextByThread)).get(threadId);

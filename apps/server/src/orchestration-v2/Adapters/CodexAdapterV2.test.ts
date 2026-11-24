@@ -1,5 +1,8 @@
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  knownProviderFailureMessage,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import {
   makeProviderTextDeltaCoalescer,
   type ProviderTextDeltaUpdate,
@@ -7,6 +10,7 @@ import {
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CommandId,
   CheckpointId,
   CodexSettings,
@@ -46,7 +50,7 @@ import * as Predicate from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
-import { resolveAttachmentPathById } from "../../attachmentStore.ts";
+import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -55,6 +59,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
@@ -1311,6 +1316,7 @@ function codexReplayPreamble(input: {
   readonly nativeTurnId: string;
   readonly prompt: string;
   readonly sentPrompt?: string;
+  readonly sentInput?: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>;
   readonly effort?: string;
   readonly turnPolicy?: Pick<
     typeof CodexClient.V2TurnStartParams.Type,
@@ -1407,7 +1413,7 @@ function codexReplayPreamble(input: {
         method: "turn/start",
         params: {
           threadId: input.nativeThreadId,
-          input: [{ type: "text", text: input.sentPrompt ?? input.prompt }],
+          input: input.sentInput ?? [{ type: "text", text: input.sentPrompt ?? input.prompt }],
           cwd: "/workspace",
           model: "gpt-5.4",
           approvalPolicy: "never",
@@ -2164,7 +2170,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   });
 
   const makeCodexReplayHarness = (
-    transcript: CodexReplay.CodexAppServerReplayTranscript,
+    fixture:
+      | CodexReplay.CodexAppServerReplayTranscript
+      | {
+          readonly scenario: string;
+          readonly transcript: (
+            attachmentsDir: string,
+          ) => CodexReplay.CodexAppServerReplayTranscript;
+        },
     onEvent: (event: ProviderAdapter.ProviderAdapterV2Event) => Effect.Effect<unknown> = () =>
       Effect.void,
     onRequest: (method: string, params: unknown) => Effect.Effect<void> = () => Effect.void,
@@ -2179,8 +2192,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const fileSystem = yield* FileSystem.FileSystem;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const serverConfig = yield* ProviderReplayHarness.makeReplayServerConfig(
-        transcript.scenario,
+        fixture.scenario,
       ).pipe(Effect.orDie);
+      const transcript =
+        "transcript" in fixture ? fixture.transcript(serverConfig.attachmentsDir) : fixture;
       const changes = yield* makeChangeSignal;
       const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
         [];
@@ -2647,6 +2662,177 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
       }).pipe(
         Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect.each(["native", "prepared", "start", "steer"] as const)(
+    "delivers a file-kind image or rejects a mixed image prompt before the Codex request (%s)",
+    (delivery) =>
+      Effect.gen(function* () {
+        const scenario = `codex-image-delivery-${delivery}`;
+        const nativeThreadId = `${scenario}-thread`;
+        const nativeTurnId = `${scenario}-turn`;
+        const image = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("codex-delivery-png"),
+          name: "diagram.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const unsupported = {
+          type: "image" as const,
+          id: ChatAttachmentId.make("codex-delivery-svg"),
+          name: "drawing.svg",
+          mimeType: "image/svg+xml",
+          sizeBytes: 3,
+        };
+        const path = yield* Path.Path;
+        const attachmentInput = (attachmentsDir: string) => [
+          {
+            type: "text" as const,
+            text: `Inspect.\n\n[Attached file "diagram.png" is saved at: ${path.join(attachmentsDir, "codex-delivery-png.png")}]`,
+          },
+          { type: "image" as const, url: "data:image/png;base64,AQID" },
+        ];
+        const requests: Array<{ method: string; params: unknown }> = [];
+        const settingsRequests: string[] = [];
+        const harness = yield* makeCodexReplayHarness(
+          {
+            scenario,
+            transcript: (attachmentsDir) =>
+              makeCodexReplayTranscript({
+                scenario,
+                entries: [
+                  ...codexReplayPreamble({
+                    nativeThreadId,
+                    nativeTurnId,
+                    prompt: "Inspect.",
+                    ...(delivery === "native" || delivery === "prepared"
+                      ? { sentInput: attachmentInput(attachmentsDir) }
+                      : {}),
+                  }),
+                  {
+                    type: "expect_outbound",
+                    frame: {
+                      id: 4,
+                      method: "turn/steer",
+                      params: {
+                        threadId: nativeThreadId,
+                        expectedTurnId: nativeTurnId,
+                        input: attachmentInput(attachmentsDir),
+                      },
+                    },
+                  },
+                  { type: "emit_inbound", frame: { id: 4, result: { turnId: nativeTurnId } } },
+                ],
+              }),
+          },
+          undefined,
+          (method, params) =>
+            Effect.sync(() => {
+              if (method === "turn/start" || method === "turn/steer")
+                requests.push({ method, params });
+              if (method === "thread/name/set" || method === "thread/settings/update")
+                settingsRequests.push(method);
+            }),
+        );
+        const fileSystem = yield* FileSystem.FileSystem;
+        const attachmentsDir = harness.serverConfig.attachmentsDir;
+        const imagePath = resolveAttachmentPath({ attachmentsDir, attachment: image })!;
+        yield* fileSystem.writeFile(imagePath, new Uint8Array([1, 2, 3]));
+        const input = makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(scenario),
+          text: "Inspect.",
+        });
+        if (delivery === "prepared") {
+          const prepared = yield* harness.runtime.prepareStartTurn!({
+            ...input,
+            message: {
+              ...input.message,
+              text: "Text before choosing a handoff.",
+              attachments: [image],
+            },
+          });
+          yield* fileSystem.remove(imagePath);
+          yield* harness.runtime.startTurn({
+            ...prepared,
+            message: { ...prepared.message, text: input.message.text },
+          });
+          assert.deepInclude(requests[0]?.params, { input: attachmentInput(attachmentsDir) });
+          return;
+        }
+        const rejected = { ...input.message, attachments: [image, unsupported] };
+        if (delivery === "start") {
+          const result = yield* harness.runtime
+            .startTurn({ ...input, message: rejected })
+            .pipe(Effect.result);
+          assert.isEmpty(requests, "a refused send must not publish a turn/start request");
+          assert.isEmpty(settingsRequests, "a refused send must not rename the native thread");
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        const started = yield* harness.runtime
+          .startTurn(
+            delivery === "native"
+              ? { ...input, message: { ...input.message, attachments: [image] } }
+              : input,
+          )
+          .pipe(Effect.result);
+        if (delivery === "native") {
+          assert.deepInclude(requests[0]?.params, { input: attachmentInput(attachmentsDir) });
+        }
+        assert.equal(started._tag, "Success");
+        yield* harness.until(() =>
+          harness.events.some((event) => event.type === "provider_turn.updated"),
+        );
+        const providerTurnId = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
+        )[0]!;
+        if (delivery === "steer") {
+          const result = yield* harness.runtime
+            .steerTurn({
+              ...input,
+              providerTurnId,
+              message: rejected,
+              modelSelection: {
+                ...input.modelSelection,
+                options: [{ id: "serviceTier", value: "fast" }],
+              },
+            })
+            .pipe(Effect.result);
+          assert.lengthOf(requests, 1, "a refused steer must not publish a turn/steer request");
+          assert.deepEqual(
+            settingsRequests,
+            ["thread/name/set"],
+            "a refused steer must retain the service tier",
+          );
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        yield* harness.runtime.steerTurn({
+          ...input,
+          providerTurnId,
+          message: { ...input.message, attachments: [image] },
+        });
+        assert.deepInclude(requests[1]?.params, { input: attachmentInput(attachmentsDir) });
+      }).pipe(
         Effect.provide(
           Layer.mergeAll(
             IdAllocator.layer,
@@ -12570,7 +12756,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             }),
           ],
         });
-        const harness = yield* makeCodexReplayHarness(transcript);
+        const renames: unknown[] = [];
+        const harness = yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/name/set") renames.push(params);
+          }),
+        );
         yield* (yield* McpProviderSessions.McpProviderSessions).set({
           environmentId: EnvironmentId.make("test"),
           threadId: harness.threadId,
@@ -12606,6 +12797,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
         // Inspecting the goal must not cancel its resume on the wake.
         yield* harness.runtime.startTurn(yield* goalTurnInput(harness, "/goal"));
+        const wake = yield* goalTurnInput(harness, "Child finished");
+        const rejected = yield* harness.runtime
+          .startTurn({
+            ...wake,
+            appThread: { ...wake.appThread, title: "Refused rename" },
+            message: {
+              ...wake.message,
+              attachments: [
+                {
+                  type: "image",
+                  id: ChatAttachmentId.make("goal-wake-svg"),
+                  name: "drawing.svg",
+                  mimeType: "image/svg+xml",
+                  sizeBytes: 3,
+                },
+              ],
+            },
+          })
+          .pipe(Effect.result);
+        assert.match(
+          knownProviderFailureMessage(rejected._tag === "Failure" ? rejected.failure : undefined) ??
+            "",
+          /image format/i,
+        );
+        assert.lengthOf(renames, 1, "a refused goal wake must keep the native name");
         yield* harness.runtime.startTurn(yield* goalTurnInput(harness, "Child finished"));
         yield* harness.until(() => providerGoals(harness.events).at(-1) === "active");
       }).pipe(

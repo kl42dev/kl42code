@@ -16,10 +16,10 @@ import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
+  ANTIGRAVITY_PROVIDER,
   antigravityAppendsSystemPrompt,
   antigravityPermissionDisposition,
   antigravityPermissionMode,
@@ -57,7 +57,6 @@ import {
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 
-const ANTIGRAVITY_PROVIDER = T3_INSTRUCTION_DRIVERS.antigravity;
 const ANTIGRAVITY_REPORTS_PER_TURN_USAGE = true;
 export const ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND = PULL_REQUEST_LINKING_INSTRUCTIONS;
 
@@ -248,12 +247,12 @@ export function makeAntigravityAcpAdapterFlavor(
     makeRuntime,
     buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
-        input: text,
+        input: text ?? "",
         attachments,
         resolveAttachmentPath,
         promptCapabilities,
       }).pipe(
-        Effect.map((blocks) => (text.trim() ? blocks.slice(1) : blocks)),
+        Effect.map((blocks) => (text?.trim() ? blocks.slice(1) : blocks)),
         Effect.provideService(FileSystem.FileSystem, options.fileSystem),
         Effect.provideService(Path.Path, options.path),
       ),

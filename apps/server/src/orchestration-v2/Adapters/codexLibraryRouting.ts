@@ -24,6 +24,7 @@ export type CodexSessionRuntime = ProviderAdapter.ProviderAdapterV2SessionRuntim
       | "hasPendingBackgroundWorkForThread"
       | "compactThread"
       | "injectHistory"
+      | "prepareStartTurn"
       | "resumeTurn"
       | "applyModelSelection"
       | "applyThreadTitle"
@@ -257,6 +258,10 @@ export const makeLibraryRoutedCodexRuntime = Effect.fn("CodexAdapterV2.makeLibra
       startTurn: (turnInput) =>
         routedForTurn(turnInput.providerThread, turnInput.runtimePolicy).pipe(
           Effect.flatMap((inner) => inner.startTurn(turnInput)),
+        ),
+      prepareStartTurn: (turnInput) =>
+        routedForTurn(turnInput.providerThread, turnInput.runtimePolicy).pipe(
+          Effect.flatMap((inner) => inner.prepareStartTurn(turnInput)),
         ),
       resumeTurn: (turnInput) =>
         routedForTurn(turnInput.providerThread, turnInput.runtimePolicy).pipe(

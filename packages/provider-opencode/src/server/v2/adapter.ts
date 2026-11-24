@@ -22,6 +22,7 @@ import {
   isOrchestrationV2WorkActive,
   parseGoalCommand,
   type ChatAttachment,
+  isProviderSendTurnSupportedImageMimeType,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -81,8 +82,9 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 
 import {
-  isProviderNativeImageAttachment,
+  isImageAttachment,
   providerMessageTextWithAttachmentPaths,
+  resolveProviderImageAttachmentPath,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -4406,15 +4408,34 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     const promptFiles = Effect.fnUntraced(function* (attachments: ReadonlyArray<ChatAttachment>) {
       const files: Array<{ uri: string; name: string }> = [];
-      // An external server may not share T3's attachment directory.
-      if (connection.external) return files;
       for (const attachment of attachments) {
-        if (!isProviderNativeImageAttachment(attachment)) continue;
-        const path = host.resolveAttachmentPath(attachment);
-        if (path === null) continue;
-        // OpenCode rejects the whole prompt if an attached file is missing.
-        const exists = yield* fileSystem.exists(path).pipe(Effect.orElseSucceed(() => false));
-        if (exists) files.push({ uri: NodeURL.pathToFileURL(path).href, name: attachment.name });
+        if (!isImageAttachment(attachment)) continue;
+        if (connection.external) {
+          return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+            driver,
+            "image_attachment_external_server",
+          );
+        }
+        if (!isProviderSendTurnSupportedImageMimeType(attachment.mimeType)) {
+          return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+            driver,
+            "image_attachment_unsupported_format",
+          );
+        }
+        const path = yield* resolveProviderImageAttachmentPath({
+          driver,
+          attachment,
+          resolveAttachmentPath: host.resolveAttachmentPath,
+        });
+        const unreadable = () =>
+          ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+            driver,
+            "image_attachment_unreadable",
+          );
+        const info = yield* fileSystem.stat(path).pipe(Effect.mapError(unreadable));
+        if (info.type !== "File") return yield* unreadable();
+        yield* fileSystem.access(path, { readable: true }).pipe(Effect.mapError(unreadable));
+        files.push({ uri: NodeURL.pathToFileURL(path).href, name: attachment.name });
       }
       return files;
     });
@@ -4743,6 +4764,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
       state: ThreadState,
       turn: ActiveTurn,
+      files: Effect.Success<ReturnType<typeof promptFiles>>,
     ) {
       const sessionID = Session.ID.make(sessionId);
       const sending = () => {
@@ -4797,7 +4819,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       const mentions = skillMentions(text);
       const skills = mentions.length === 0 ? [] : yield* skillsMentioned(location, mentions);
-      const files = yield* promptFiles(turnInput.message.attachments);
       const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
       if (!sending()) return;
       return yield* client.session
@@ -5006,6 +5027,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 });
               }
               if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
+              const files = yield* promptFiles(turnInput.message.attachments);
               const afterUnsettled = state.unsettled;
               let stillStopping = false;
               if (state.unsettled) {
@@ -5076,12 +5098,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               const turn = yield* begin;
               turn.unsent = true;
               yield* lock.withPermit(takeRunningWake(state));
-              return { state, sessionId, turn };
+              return { state, sessionId, turn, files };
             }),
           );
           if (started === undefined) return;
-          const { state, sessionId, turn } = started;
-          yield* submit(sessionId, turnInput, state, turn).pipe(
+          const { state, sessionId, turn, files } = started;
+          yield* submit(sessionId, turnInput, state, turn, files).pipe(
             // Forget externally deleted sessions so the next turn recreates them with handoff.
             Effect.catchTags({
               SessionNotFoundError: () =>
@@ -5156,7 +5178,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             })).trim();
             return { files, messageText };
           }).pipe(
-            Effect.onInterrupt(() =>
+            Effect.onError(() =>
               lock.withPermit(
                 Effect.gen(function* () {
                   turn.steers.delete(inboxID);

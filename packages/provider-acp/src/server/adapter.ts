@@ -141,8 +141,9 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
-  isProviderNativeImageAttachment,
+  isImageAttachment,
   providerMessageTextWithAttachmentPaths,
+  readProviderImageAttachments,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import {
   makeSubagentChildThread,
@@ -389,11 +390,15 @@ interface AcpPromptOutcomeFailure {
 
 export interface AcpAdapterV2Flavor {
   readonly buildAttachmentPrompt?: (input: {
-    readonly text: string;
+    /** Omitted when preparing an image-bearing turn before formatting its text. */
+    readonly text?: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
-  }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.ContentBlock>, EffectAcpErrors.AcpError>;
+  }) => Effect.Effect<
+    ReadonlyArray<EffectAcpSchema.ContentBlock>,
+    EffectAcpErrors.AcpError | ProviderAdapter.ProviderAdapterProtocolError
+  >;
   readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure;
   /** The flavor's runtime refuses a version the policy rates broken when it starts. */
   readonly checksVersionAtHandshake?: boolean;
@@ -2384,8 +2389,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               flavor.sessionCarriesPullRequestLinking?.(setup.initializeResult) === true,
           })),
         );
+        let sessionWorkResetPending = false;
+        const resetSessionWork = () => {
+          agentWork = null;
+          rootForegroundWork = undefined;
+          agentRequests.clear();
+          nativeChildren.clear();
+          sessionWorkResetPending = false;
+        };
         const setActiveSessionSetup = Effect.fnUntraced(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+          deferWorkReset = false,
         ) {
           followsAgentWorkState =
             flavor.followAgentWorkState === true &&
@@ -2398,10 +2412,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             flavor.deferFinalizeForBackgroundWork,
             setup.initializeResult,
           );
-          agentWork = null;
-          rootForegroundWork = undefined;
-          agentRequests.clear();
-          nativeChildren.clear();
+          if (deferWorkReset) sessionWorkResetPending = true;
+          else resetSessionWork();
           yield* Ref.set(activeSessionSetup, setup);
         });
         const activeSelection = yield* Ref.make<ModelSelection | null>(null);
@@ -8164,12 +8176,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
         const canResumeSession =
           started.initializeResult.agentCapabilities?.sessionCapabilities?.resume != null;
-        const supportsImagePrompts = acpSupportsImagePrompts({
-          flavorSupportsImagePrompts: flavor.supportsImagePrompts,
-          negotiatedImage:
-            started.initializeResult.agentCapabilities?.promptCapabilities?.image === true,
-        });
-
         const loadOrResumeSession = Effect.fn("AcpAdapterV2.loadOrResumeSession")(function* (
           sessionId: string,
           threadId: ThreadId | null,
@@ -9035,65 +9041,49 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
-        const imageAttachmentBlocks = Effect.fnUntraced(function* (
-          attachments: ReadonlyArray<ChatAttachment>,
-        ) {
-          const blocks: Array<EffectAcpSchema.ContentBlock> = [];
-          for (const attachment of attachments.filter(isProviderNativeImageAttachment)) {
-            const path = host.resolveAttachmentPath(attachment as ChatAttachment);
-            if (path === null) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver,
-                detail: `Invalid attachment id '${attachment.id}'`,
-              });
-            }
-            const bytes = yield* fileSystem.readFile(path).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: `Failed to read attachment '${attachment.id}'`,
-                    reason: "attachment_unreadable",
-                    payload: cause,
-                  }),
-              ),
-            );
-            blocks.push({
-              type: "image",
-              data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
-            });
-          }
-          return blocks;
-        });
-
         const promptAttachmentBlocks = Effect.fnUntraced(function* (
-          messageText: string,
           attachments: ReadonlyArray<ChatAttachment>,
+          messageText?: string,
         ) {
-          if (!supportsImagePrompts && attachments.some(isProviderNativeImageAttachment)) {
-            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-              driver,
-              detail: "ACP driver did not negotiate image prompt support",
-            });
-          }
-          if (!flavor.buildAttachmentPrompt) return yield* imageAttachmentBlocks(attachments);
           const setup = yield* Ref.get(activeSessionSetup);
-          return yield* flavor
-            .buildAttachmentPrompt({
-              text: messageText,
+          const promptCapabilities = setup?.initializeResult.agentCapabilities?.promptCapabilities;
+          if (
+            attachments.some(isImageAttachment) &&
+            !acpSupportsImagePrompts({
+              flavorSupportsImagePrompts: flavor.supportsImagePrompts,
+              negotiatedImage: promptCapabilities?.image,
+            })
+          ) {
+            return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+              driver,
+              "image_attachment_unsupported_mode",
+            );
+          }
+          if (!flavor.buildAttachmentPrompt) {
+            const images = yield* readProviderImageAttachments({
+              driver,
               attachments,
               resolveAttachmentPath: host.resolveAttachmentPath,
-              promptCapabilities: setup?.initializeResult.agentCapabilities?.promptCapabilities,
+              fileSystem,
+            });
+            return images.map((image) => ({ type: "image" as const, ...image }));
+          }
+          return yield* flavor
+            .buildAttachmentPrompt({
+              ...(messageText === undefined ? {} : { text: messageText }),
+              attachments,
+              resolveAttachmentPath: host.resolveAttachmentPath,
+              promptCapabilities,
             })
             .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: "Failed to build ACP attachment prompt",
-                    payload: cause,
-                  }),
+              Effect.mapError((cause) =>
+                cause._tag === "ProviderAdapterProtocolError"
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: "Failed to build ACP attachment prompt",
+                      payload: cause,
+                    }),
               ),
             );
         });
@@ -9101,6 +9091,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const resolvePromptParts = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
           sessionId: string,
+          preparedAttachments?: ReadonlyArray<EffectAcpSchema.ContentBlock>,
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId, options.instanceId);
           const instructionState = {
@@ -9131,10 +9122,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
           const isNativeSlashCommand = userText.trimStart().startsWith("/");
-          const attachmentBlocks = yield* promptAttachmentBlocks(
-            messageText,
-            turnInput.message.attachments,
-          );
+          const attachmentBlocks =
+            preparedAttachments ??
+            (yield* promptAttachmentBlocks(turnInput.message.attachments, messageText));
           // Read delivery state after the awaits above, so a compaction that lands
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
@@ -9454,47 +9444,70 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 reason: "previous_turn_active",
               });
             }
-            useProviderThreadIdentity(turnInput.providerThread);
-            // load/resume can invoke client methods; install the incoming policy before activation.
-            latestRuntimePolicy = turnInput.runtimePolicy;
+            const hasImages = turnInput.message.attachments.some(isImageAttachment);
+            const applyTurnPolicy = () => {
+              useProviderThreadIdentity(turnInput.providerThread);
+              latestRuntimePolicy = turnInput.runtimePolicy;
+            };
+            if (!hasImages) applyTurnPolicy();
             const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
             const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
             );
             const needsSessionActivation =
               (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
+            let activated: AcpSessionRuntime.AcpSessionRuntimeStartResult | undefined;
             if (needsSessionActivation) {
-              const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
+              const previousPolicy = latestRuntimePolicy;
+              const previousIdentityVersion = itemIdentityVersion;
+              // Load/resume can invoke client methods under the incoming policy.
+              activated = yield* Effect.sync(applyTurnPolicy).pipe(
+                Effect.andThen(activateSession(requestedSessionId, turnInput.threadId)),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    latestRuntimePolicy = previousPolicy;
+                    itemIdentityVersion = previousIdentityVersion;
+                  }),
+                ),
+              );
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
-              yield* setActiveSessionSetup(activated);
-              yield* configureSession(activated, turnInput.modelSelection, turnInput.runtimePolicy);
+              yield* setActiveSessionSetup(activated, hasImages);
+              if (hasImages) yield* Ref.set(activeSelection, null);
+            }
+            // Continuations consume existing wake traffic without re-prompting ACP.
+            const isContinuationTurn =
+              (postSettleContinuationEnabled || followsAgentWorkState) &&
+              acpIsProviderContinuationMessage(turnInput.message);
+            // Open the files once, before settings and wake changes. Prompt text still uses the latest compaction state.
+            const preparedAttachments =
+              hasImages && !isContinuationTurn
+                ? yield* promptAttachmentBlocks(turnInput.message.attachments)
+                : undefined;
+            if (sessionWorkResetPending) resetSessionWork();
+            if (hasImages) applyTurnPolicy();
+            const configuredSelection = yield* Ref.get(activeSelection);
+            if (
+              activated !== undefined ||
+              configuredSelection === null ||
+              !modelSelectionsEqual(configuredSelection, turnInput.modelSelection) ||
+              (yield* Ref.get(activeInteractionMode)) !== turnInput.runtimePolicy.interactionMode ||
+              (yield* Ref.get(configuredRuntimeMode)) !== turnInput.runtimePolicy.runtimeMode
+            ) {
+              const currentSessionSetup = activated ?? (yield* Ref.get(activeSessionSetup));
+              if (currentSessionSetup === null) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: `ACP session ${requestedSessionId} has no active setup metadata`,
+                });
+              }
+              yield* configureSession(
+                currentSessionSetup,
+                turnInput.modelSelection,
+                turnInput.runtimePolicy,
+              );
               yield* Ref.set(activeSelection, turnInput.modelSelection);
               yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
-            } else {
-              const configuredSelection = yield* Ref.get(activeSelection);
-              const configuredInteractionMode = yield* Ref.get(activeInteractionMode);
-              if (
-                configuredSelection === null ||
-                !modelSelectionsEqual(configuredSelection, turnInput.modelSelection) ||
-                configuredInteractionMode !== turnInput.runtimePolicy.interactionMode ||
-                (yield* Ref.get(configuredRuntimeMode)) !== turnInput.runtimePolicy.runtimeMode
-              ) {
-                const currentSessionSetup = yield* Ref.get(activeSessionSetup);
-                if (currentSessionSetup === null) {
-                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: `ACP session ${requestedSessionId} has no active setup metadata`,
-                  });
-                }
-                yield* configureSession(
-                  currentSessionSetup,
-                  turnInput.modelSelection,
-                  turnInput.runtimePolicy,
-                );
-                yield* Ref.set(activeSelection, turnInput.modelSelection);
-                yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
-              }
             }
             // Checked after activation: a loaded session advertises its own commands.
             const compactionSetup = yield* Ref.get(activeSessionSetup);
@@ -9528,10 +9541,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             });
             yield* Ref.set(suppressPostSettleMonitorPrompt, false);
             yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
-            // Continuations consume existing wake traffic without re-prompting ACP.
-            const isContinuationTurn =
-              (postSettleContinuationEnabled || followsAgentWorkState) &&
-              acpIsProviderContinuationMessage(turnInput.message);
             const isAppOwnedWakeTurn = acpIsAppOwnedWakeTurn(turnInput.message);
             if (!isAppOwnedWakeTurn) {
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
@@ -9556,7 +9565,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             const promptParts = isContinuationTurn
               ? null
-              : yield* resolvePromptParts(turnInput, requestedSessionId);
+              : yield* resolvePromptParts(turnInput, requestedSessionId, preparedAttachments);
             const startedAt = yield* DateTime.now;
             const nativeTurnId = `${requestedSessionId}:turn:${turnInput.providerTurnOrdinal}`;
             const providerTurnId = deriveProviderTurnId(nativeTurnId);
@@ -9852,8 +9861,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
           const attachmentBlocks = yield* promptAttachmentBlocks(
-            text,
             turnInput.message.attachments,
+            text,
           );
           const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
             Effect.gen(function* () {
@@ -10256,7 +10265,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 runtime,
                 context.nativeThreadId,
                 text,
-                yield* imageAttachmentBlocks(turnInput.message.attachments),
+                yield* promptAttachmentBlocks(turnInput.message.attachments, text),
               );
               if (steerId === undefined) return;
               const injected = steerInjection(steerId);

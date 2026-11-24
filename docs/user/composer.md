@@ -47,6 +47,11 @@ apply, including images already in the conversation. A video attachment gives
 the agent a file path; only [Antigravity](./providers-antigravity.md#skills-and-attachments)
 sends supported videos to Gemini models as video.
 
+If the provider refuses an image, the conversation shows why the message could
+not be sent. Convert an unsupported format to PNG or JPEG, reattach an
+unreadable image, or reduce the size or number of images before resending.
+OpenCode 2 requires a server started by T3 Code to receive image attachments.
+
 Uploads begin when you add an attachment. All uploads must finish before the
 message can send. Retry or remove a failed upload. On web and desktop, reloading
 before an upload finishes requires you to attach that file again.

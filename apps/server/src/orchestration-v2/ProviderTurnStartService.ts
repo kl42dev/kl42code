@@ -32,6 +32,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import { isImageAttachment } from "@t3tools/provider-core/server/attachmentPrompt";
 
 import * as ServerConfig from "../config.ts";
 import {
@@ -147,10 +148,8 @@ const isProviderAdapterOpenSessionError = Schema.is(
 );
 
 /**
- * Claude refuses these before it reads the prompt: replacing a process running background work,
- * launch arguments whose appended system prompt or settings cannot be read, or MCP registration
- * that never answers while the query opens. A query that ends before the turn attaches (such as a
- * rejected resume point) never received the prompt either.
+ * Attachment validation, Claude query setup failures and a query ending before the turn attaches
+ * all leave the prompt unsent.
  */
 const PROMPT_REFUSAL_TAGS = [
   "ClaudeBackgroundWorkBlocksQueryReplacementError",
@@ -163,8 +162,9 @@ const PROMPT_REFUSAL_TAGS = [
 const refusedBeforePrompt = (error: unknown): boolean =>
   PROMPT_REFUSAL_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
   (isProviderAdapterProtocolError(error) &&
-    error.driver === CLAUDE_PROVIDER &&
-    error.detail === CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL) ||
+    (ProviderAdapter.isImageAttachmentFailureReason(error.reason) ||
+      (error.driver === CLAUDE_PROVIDER &&
+        error.detail === CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL))) ||
   (Predicate.hasProperty(error, "cause") && refusedBeforePrompt(error.cause));
 
 /**
@@ -1213,12 +1213,42 @@ export const layer: Layer.Layer<
       const prepareRetryHandoff = Effect.fn("ProviderTurnStartService.prepareRetryHandoff")(
         function* (context: ReturnType<typeof handoffContextForThread>) {
           const { missedRunIds, coveredItemIds, missedRuns, acceptedAttempts } = context;
-          const missedHistory =
+          const history =
             missedRunIds.size === 0
               ? []
               : (yield* projectionStore.getTurnStartHistory(input.threadId, [
                   ...missedRunIds,
                 ])).filter((item) => item.runId !== null && missedRunIds.has(item.runId));
+          const runsById = new Map(projection.runs.map((source) => [source.id, source]));
+          const refusedRunIds = new Set(
+            history.flatMap((item) =>
+              item.type === "error" &&
+              item.runId !== null &&
+              ProviderAdapter.isImageAttachmentFailureReason(item.failure.code)
+                ? [item.runId]
+                : [],
+            ),
+          );
+          const lastRefusalOrdinal = missedRuns.findLast((source) =>
+            refusedRunIds.has(source.id),
+          )?.ordinal;
+          const supersededRetryRunIds = new Set(
+            lastRefusalOrdinal === undefined
+              ? []
+              : missedRuns
+                  .filter((source) => source.ordinal <= lastRefusalOrdinal)
+                  .map((source) => source.id),
+          );
+          // Refused prompts can contain images carried forward from earlier missed turns.
+          const missedHistory = history.filter(
+            (item) =>
+              item.type !== "user_message" ||
+              item.runId === null ||
+              (!refusedRunIds.has(item.runId) &&
+                !(
+                  supersededRetryRunIds.has(item.runId) && item.attachments.some(isImageAttachment)
+                )),
+          );
           const missedItems = missedHistory.filter(
             (item) => !coveredItemIds.has(item.id) && historicalMessage(item) !== null,
           );
@@ -1249,7 +1279,6 @@ export const layer: Layer.Layer<
           // History delivery (inline or injected) is text only, so missed images ride on prompts
           // until a later run's is accepted. Compaction and /goal starts carry none. A missed run's
           // own accepted attempt predates its unsent steering input, so it does not count.
-          const runsById = new Map(projection.runs.map((source) => [source.id, source]));
           const messagesById = new Map(projection.messages.map((message) => [message.id, message]));
           let lastPromptOrdinal = 0;
           for (const attempt of acceptedAttempts) {
@@ -1272,9 +1301,20 @@ export const layer: Layer.Layer<
               ? item.attachments
               : [],
           );
-          return { handoffs, attachments };
+          return { handoffs, attachments, supersededRetryRunIds };
         },
       );
+      const handoffsForPrompt = (
+        pending: ReadonlyArray<OrchestrationV2ContextHandoff>,
+        retry: Effect.Success<ReturnType<typeof prepareRetryHandoff>>,
+      ) => [
+        ...pending.filter(
+          (handoff) =>
+            handoff.strategy !== "delta_since_target_last_seen" ||
+            !retry.supersededRetryRunIds.has(handoff.targetRunId),
+        ),
+        ...retry.handoffs,
+      ];
       const prepareRecoveryHandoff = Effect.fn("ProviderTurnStartService.prepareRecoveryHandoff")(
         function* () {
           const transferId = yield* idAllocator.allocate.contextTransfer({
@@ -1664,7 +1704,7 @@ export const layer: Layer.Layer<
           resumedHandoffContext = context;
           resumedRetryHandoff = yield* prepareRetryHandoff(context);
           const fits = yield* deliverContextHandoffs({
-            handoffs: [...handoffs, ...resumedRetryHandoff.handoffs],
+            handoffs: handoffsForPrompt(handoffs, resumedRetryHandoff),
             providerThread: { ...resumed.success, id: providerThread.id },
             budget: context.budget,
             deferInline: isCompactionCommandMessage(providerMessage) || goalCommand,
@@ -2051,17 +2091,49 @@ export const layer: Layer.Layer<
       });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+          const handoffs = handoffsForPrompt(effectiveHandoffs, retryHandoff);
+          const missedAttachments =
+            compact || goalCommand
+              ? []
+              : retryHandoff.attachments.filter(
+                  (missed) =>
+                    !turnInput.message.attachments.some((current) => current.id === missed.id),
+                );
+          const inputWithAttachments =
+            missedAttachments.length === 0
+              ? turnInput
+              : {
+                  ...turnInput,
+                  message: {
+                    ...turnInput.message,
+                    attachments: [...missedAttachments, ...turnInput.message.attachments],
+                  },
+                };
+          const injectHistory = session.injectHistory;
+          const prepareStartTurn = session.prepareStartTurn;
+          const needsImagePreparation =
+            injectHistory !== undefined &&
+            handoffs.length > 0 &&
+            runningProviderThread.nativeThreadRef?.nativeId != null &&
+            inputWithAttachments.message.attachments.some(isImageAttachment);
+          let preparedInput = inputWithAttachments;
+          if (needsImagePreparation && prepareStartTurn !== undefined) {
+            preparedInput = yield* prepareStartTurn(inputWithAttachments);
+            if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          }
           const delivery = yield* deliverContextHandoffs({
-            handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
+            handoffs,
             deferInline: compact || goalCommand,
             providerThread: runningProviderThread,
             budget,
             alreadyDeliveredItemIds: deliveredItemIds,
-            ...(session.injectHistory === undefined
+            // Adapters without image preparation can refuse the complete inline prompt.
+            ...(injectHistory === undefined ||
+            (needsImagePreparation && prepareStartTurn === undefined)
               ? {}
               : {
                   inject: (history: ProviderAdapter.ProviderAdapterV2HistoricalContext) =>
-                    session.injectHistory!({
+                    injectHistory({
                       providerThread: runningProviderThread,
                       ...history,
                     }),
@@ -2078,17 +2150,10 @@ export const layer: Layer.Layer<
           const context = [delivery.context, sideChatContext, restartNote]
             .filter((part) => part !== "")
             .join("\n\n");
-          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
-          const startInput = noteContinuation ? promptedInput : turnInput;
+          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = preparedInput;
+          const startInput = noteContinuation ? promptedInput : preparedInput;
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
-          const missedAttachments =
-            compact || goalCommand
-              ? []
-              : retryHandoff.attachments.filter(
-                  (missed) =>
-                    !turnInput.message.attachments.some((current) => current.id === missed.id),
-                );
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
@@ -2100,13 +2165,7 @@ export const layer: Layer.Layer<
               ? session.resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })
               : start({
                   ...(prompted ? contextInput : startInput),
-                  message: {
-                    ...turnInput.message,
-                    text,
-                    ...(missedAttachments.length === 0
-                      ? {}
-                      : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
-                  },
+                  message: { ...preparedInput.message, text },
                   ...(text === userText
                     ? {}
                     : { inlineContextLength: text.length - userText.length }),

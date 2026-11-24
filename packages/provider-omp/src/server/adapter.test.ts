@@ -2,6 +2,8 @@ import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnT
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
+  MessageId,
   NodeId,
   OrchestrationV2UserInputQuestion,
   ProviderInstanceId,
@@ -281,6 +283,7 @@ const makeFakeOmp = Effect.gen(function* () {
       Effect.andThen(Deferred.succeed(startup, undefined)),
     ),
     getPlanMode: () => planModeEnabled,
+    clearRequests: Queue.clear(requests),
     useLegacyDialogs: () => {
       askDialogSupported = false;
     },
@@ -1488,6 +1491,136 @@ describe("OmpAdapterV2", () => {
       assert.include(String(snapshotFailure.cause), "does not host");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+  it.effect.each(["native", "unresolved", "missing", "unsupported", "compact"] as const)(
+    "prepares the whole Omp prompt and steer before sending (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const host = yield* ProviderHost.ProviderHost;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const file: ChatAttachment = {
+          id: ChatAttachmentId.make("notes"),
+          type: "file",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 3,
+        };
+        const image: ChatAttachment = {
+          id: ChatAttachmentId.make("diagram"),
+          type: "file",
+          name: "image.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const badImage: ChatAttachment = {
+          ...image,
+          type: "image",
+          id: ChatAttachmentId.make(`image-${scenario}`),
+          mimeType: scenario === "unsupported" ? "image/svg+xml" : "image/png",
+        };
+        const imagePath = host.resolveAttachmentPath(image)!;
+        const filePath = host.resolveAttachmentPath(file)!;
+        yield* fileSystem.writeFile(imagePath, Uint8Array.from([1, 2, 3]));
+        yield* fileSystem.writeFileString(filePath, "abc");
+        if (scenario === "unsupported") {
+          yield* fileSystem.writeFileString(host.resolveAttachmentPath(badImage)!, "<svg/>");
+        }
+        const fake = yield* makeFakeOmp;
+        fake.setCapabilities({ nativePlanReview: 1 });
+        const { runtime, takeEvent } = yield* openRuntime(fake).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            resolveAttachmentPath: (attachment) =>
+              scenario === "unresolved" && attachment.id === badImage.id
+                ? null
+                : host.resolveAttachmentPath(attachment),
+          }),
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const refused = [file, image, scenario === "compact" ? image : badImage];
+        const reason =
+          scenario === "unsupported"
+            ? /image format/i
+            : scenario === "compact"
+              ? /image attachments.*not supported/i
+              : /reattach/i;
+        const rejectedText = scenario === "compact" ? "/compact" : "Read all attachments.";
+        if (scenario !== "native") {
+          yield* fake.clearRequests;
+          const result = yield* startTurn(
+            runtime,
+            providerThread,
+            "openai/rejected",
+            refused,
+            rejectedText,
+            {
+              ...modelSelection("openai/rejected"),
+              options: [{ id: "thinking", value: "high" }],
+            },
+          ).pipe(Effect.result);
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            reason,
+          );
+          assert.isEmpty(
+            yield* fake.clearRequests,
+            "a refused turn must not send model, thinking, plan mode or session name changes",
+          );
+          assert.isTrue(fake.getPlanMode());
+        }
+        yield* startTurn(runtime, providerThread, "default", [file, image], "Read the image.");
+        const started = yield* fake.takeRequest("prompt");
+        assert.equal(
+          started["message"],
+          `Read the image.\n\n[Attached file "notes.txt" is saved at: ${filePath}]\n\n[Attached file "image.png" is saved at: ${imagePath}]`,
+        );
+        const expectedImages = [{ type: "image", data: "AQID", mimeType: "image/png" }];
+        assert.deepEqual(started["images"], expectedImages);
+
+        const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
+        if (running.type !== "provider_turn.updated")
+          return yield* Effect.die("Missing provider turn");
+        const steer = {
+          threadId: THREAD_ID,
+          runId: RunId.make(`run:${THREAD_ID}:1`),
+          providerThread,
+          providerTurnId: running.providerTurn.id,
+          message: {
+            messageId: MessageId.make("image-steer"),
+            text: "Focus on the image.",
+            attachments: [image],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        } as const;
+        if (scenario !== "native") {
+          const result = yield* runtime
+            .steerTurn({
+              ...steer,
+              message: { ...steer.message, text: rejectedText, attachments: refused },
+            })
+            .pipe(Effect.result);
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            reason,
+          );
+        }
+        yield* runtime.steerTurn(steer);
+        const steered = yield* fake.takeRequest("prompt");
+        assert.equal(steered["streamingBehavior"], "steer");
+        assert.equal(
+          steered["message"],
+          `Focus on the image.\n\n[Attached file "image.png" is saved at: ${imagePath}]`,
+        );
+        assert.deepEqual(steered["images"], expectedImages);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("translates only committed native todo snapshots and clears the same list", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
@@ -2068,6 +2201,24 @@ describe("OmpAdapterV2", () => {
         planContent: "Plan",
         options: [{ id: "save", label: "Save", disabled: false }],
       });
+      const image = {
+        type: "image",
+        id: ChatAttachmentId.make("plan-image"),
+        name: "plan.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+      } satisfies ChatAttachment;
+      const invalid = yield* startTurn(
+        runtime,
+        providerThread,
+        "default",
+        [image],
+        "/plan-review",
+      ).pipe(Effect.result);
+      assert.match(
+        knownProviderFailureMessage(invalid._tag === "Failure" ? invalid.failure : undefined) ?? "",
+        /image attachments.*not supported/i,
+      );
       yield* startTurn(runtime, providerThread, "default", [], "/plan-review");
       assert.isTrue(fake.getPlanMode());
       const command = yield* fake.takeCommand();
