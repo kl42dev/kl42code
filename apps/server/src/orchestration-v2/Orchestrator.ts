@@ -1806,18 +1806,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         sessionQualified = negotiation.canCompact;
         windowTokens = negotiation.basis.windowTokens;
       }
-      if (
-        windowTokens === undefined &&
-        binding?.basis.windowTokens !== undefined &&
-        matchesContextPolicyAttachment(binding.attachment, providerThread) &&
-        modelSelectionsEqual(binding.basis.modelSelection, modelSelection) &&
-        (yield* providerSessions.isLive(
-          binding.attachment.providerSessionId,
-          binding.attachment.generation,
-          providerThread.appThreadId ?? undefined,
-        ))
-      ) {
-        windowTokens = binding.basis.windowTokens;
+      for (const evidence of [binding, providerThread.contextUsage?.policyMeasurement]) {
+        if (windowTokens !== undefined) break;
+        if (
+          evidence?.basis.windowTokens !== undefined &&
+          matchesContextPolicyAttachment(evidence.attachment, providerThread) &&
+          modelSelectionsEqual(evidence.basis.modelSelection, modelSelection) &&
+          (yield* providerSessions.isLive(
+            evidence.attachment.providerSessionId,
+            evidence.attachment.generation,
+            providerThread.appThreadId ?? undefined,
+          ))
+        ) {
+          windowTokens = evidence.basis.windowTokens;
+        }
       }
     }
     return { capability, sessionQualified, windowTokens };
