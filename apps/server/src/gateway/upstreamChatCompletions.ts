@@ -4,7 +4,7 @@ import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 import type * as Sse from "effect/encoding/Sse";
 
-import { findGatewayRouteById, type GatewayRouteId } from "./catalog.ts";
+import { findGatewayRouteById, type GatewayRoute, type GatewayRouteId } from "./catalog.ts";
 import type {
   GatewayEvent,
   GatewayFailure,
@@ -13,12 +13,14 @@ import type {
   GatewayUpstream,
   GatewayUsage,
 } from "./exchange.ts";
+import { decodeGatewayToolArguments, encodeGatewayRequestBody } from "./gatewayRequestBody.ts";
 import {
   GatewayUpstreamLimitsRef,
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
   jsonValueContainsCredential,
+  makeUpstreamRequestBody,
   openUpstreamSseStream,
   parseToolArgumentsObject,
   type SseEventDecoder,
@@ -179,15 +181,8 @@ export function encodeUpstreamChatCompletionsBody(
       if (part.type === "text") {
         textParts.push(part.text);
       } else if (part.type === "tool-call") {
-        let parsedArgs: unknown;
-        try {
-          parsedArgs = decodeJsonValue(part.argumentsJson);
-        } catch {
-          return Result.fail({ code: "invalid-input" });
-        }
-        if (!isPlainObject(parsedArgs)) {
-          return Result.fail({ code: "invalid-input" });
-        }
+        const parsedArgs = decodeGatewayToolArguments(part.argumentsJson);
+        if (Result.isFailure(parsedArgs)) return Result.fail(parsedArgs.failure);
         toolCalls.push({
           id: part.callId,
           type: "function",
@@ -280,6 +275,7 @@ function classifyChatStreamError(payload: Readonly<Record<string, unknown>>): Ga
   if (errorType === "rate_limit_error" || errorCode === "rate_limit_exceeded") {
     return { code: "rate-limited" };
   }
+  if (errorCode === "overloaded_error") return { code: "upstream-overloaded" };
   return { code: "upstream-unavailable" };
 }
 
@@ -606,29 +602,39 @@ function createUpstreamChatCompletionsDecoder(
   };
 }
 
+export const openUpstreamChatCompletions = Effect.fn("GatewayUpstreamChatCompletions.open")(
+  function* (
+    route: Extract<GatewayRoute, { readonly wire: "chat-completions" }>,
+    apiKey: Redacted.Redacted<string>,
+    body: ReturnType<typeof makeUpstreamRequestBody>,
+  ) {
+    const limits = yield* GatewayUpstreamLimitsRef;
+    return yield* openUpstreamSseStream({
+      routeId: route.id,
+      wire: "chat-completions",
+      apiKey,
+      body,
+      decoder: createUpstreamChatCompletionsDecoder(
+        limits.maxOutputBytes,
+        Redacted.value(apiKey).trim(),
+      ),
+    });
+  },
+);
+
 export const callUpstreamChatCompletions: GatewayUpstream = Effect.fn(
   "GatewayUpstreamChatCompletions.call",
 )(function* (routeId, apiKey, request) {
-  const routeResult = findGatewayRouteById(routeId);
-  if (Result.isFailure(routeResult) || routeResult.success.wire !== "chat-completions") {
+  const route = yield* Effect.fromResult(findGatewayRouteById(routeId)).pipe(
+    Effect.mapError(() => ({ code: "route-unavailable" }) as const),
+  );
+  if (route.wire !== "chat-completions")
     return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
-  }
-  const route = routeResult.success;
-
-  const encodedBody = encodeUpstreamChatCompletionsBody(route.id, request);
-  if (Result.isFailure(encodedBody)) {
-    return yield* Effect.fail(encodedBody.failure);
-  }
-
   const limits = yield* GatewayUpstreamLimitsRef;
-  return yield* openUpstreamSseStream({
-    routeId: route.id,
-    wire: "chat-completions",
-    apiKey,
-    body: encodedBody.success,
-    decoder: createUpstreamChatCompletionsDecoder(
-      limits.maxOutputBytes,
-      Redacted.value(apiKey).trim(),
+  const encoded = yield* Effect.fromResult(
+    Result.flatMap(encodeUpstreamChatCompletionsBody(route.id, request), (body) =>
+      encodeGatewayRequestBody(body, limits.maxRequestBytes),
     ),
-  });
+  );
+  return yield* openUpstreamChatCompletions(route, apiKey, makeUpstreamRequestBody(encoded));
 });

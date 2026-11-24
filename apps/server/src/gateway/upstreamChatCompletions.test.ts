@@ -22,6 +22,7 @@ import {
   GatewayUpstreamLimitsRef,
   GatewayUpstreamTestLoopbackOrigin,
   decodeJsonValue,
+  makeUpstreamRequestBody,
   openUpstreamSseStream,
 } from "./upstreamHttp.ts";
 import {
@@ -633,7 +634,7 @@ describe("upstreamChatCompletions", () => {
             routeId: flashRoute.id,
             wire: "chat-completions",
             apiKey: FIXTURE_KEY,
-            body: {},
+            body: makeUpstreamRequestBody(Buffer.from("{}")),
             extraHeaders: { "anthropic-version": "2023-06-01" },
             decoder: { onEvent: () => ({ events: [], done: true }), onEof: () => [] },
           }),

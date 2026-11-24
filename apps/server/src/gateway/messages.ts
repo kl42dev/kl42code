@@ -23,7 +23,12 @@ import type {
   GatewayUpstream,
   GatewayUsage,
 } from "./exchange.ts";
-import { createGatewayImageValidator, type GatewayImage } from "./gatewayImage.ts";
+import {
+  containsTypedImagePart,
+  createGatewayImageValidator,
+  type GatewayImage,
+} from "./gatewayImage.ts";
+import { gatewayRequestErrors } from "./gatewayRequestBody.ts";
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
   encodeJsonValue,
@@ -47,6 +52,7 @@ interface MessagesErrorEnvelope {
       | "authentication_error"
       | "permission_error"
       | "rate_limit_error"
+      | "overloaded_error"
       | "api_error";
     readonly message: string;
   };
@@ -556,6 +562,9 @@ export function parseMessagesRequest(
               return Result.fail({ code: "invalid-input" });
             }
             if (nextPending.has(block.id)) return Result.fail({ code: "invalid-input" });
+            if (containsTypedImagePart(block.input)) {
+              return Result.fail({ code: "unsupported-image-placement" });
+            }
             nextPending.add(block.id);
             content.push({
               type: "tool-call",
@@ -617,6 +626,22 @@ export function formatMessagesError(failure: GatewayFailure): FormattedMessagesE
     "content-type": "application/json; charset=utf-8",
   };
   switch (failure.code) {
+    case "request-too-large":
+    case "unsupported-content-encoding":
+    case "request-body-timeout":
+    case "local-overload": {
+      const [status, , type, , message] = gatewayRequestErrors[failure.code];
+      return { status, headers: jsonHeaders, body: { type: "error", error: { type, message } } };
+    }
+    case "upstream-overloaded":
+      return {
+        status: 503,
+        headers: jsonHeaders,
+        body: {
+          type: "error",
+          error: { type: "overloaded_error", message: "The upstream is overloaded." },
+        },
+      };
     case "media-budget-exceeded":
     case "unsupported-image-placement":
     case "unsupported-image-detail":
@@ -1244,6 +1269,53 @@ export const encodeMessagesResponse = Effect.fn("GatewayMessages.encodeResponse"
   } satisfies MessagesJsonResponse;
 });
 
+export const encodeMessagesReply = Effect.fn("GatewayMessages.encodeReply")(function* (
+  upstream: Stream.Stream<GatewayEvent>,
+  options: {
+    readonly model: GatewayRoute["id"];
+    readonly stream: boolean;
+    readonly apiKey: Redacted.Redacted<string>;
+    readonly messageId?: string;
+  },
+) {
+  const encodeOptions = {
+    model: options.model,
+    ...(options.messageId !== undefined ? { messageId: options.messageId } : {}),
+  };
+
+  if (options.stream) {
+    return {
+      kind: "sse",
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8" },
+      stream: encodeMessagesStream(upstream, encodeOptions),
+    } satisfies MessagesExchangeResult;
+  }
+
+  const jsonResult = yield* encodeMessagesResponse(upstream, encodeOptions).pipe(Effect.result);
+  if (Result.isFailure(jsonResult)) {
+    return {
+      kind: "error",
+      ...formatMessagesError(jsonResult.failure),
+    } satisfies MessagesExchangeResult;
+  }
+
+  const trimmedSecret = Redacted.value(options.apiKey).trim();
+  if (jsonValueContainsCredential(jsonResult.success, trimmedSecret)) {
+    return {
+      kind: "error",
+      ...formatMessagesError({ code: "invalid-upstream-response" }),
+    } satisfies MessagesExchangeResult;
+  }
+
+  return {
+    kind: "json",
+    status: 200,
+    headers: { "content-type": "application/json; charset=utf-8" },
+    body: jsonResult.success,
+  } satisfies MessagesExchangeResult;
+});
+
 export const executeMessagesExchange = Effect.fn("GatewayMessages.executeExchange")(
   function* (options: {
     readonly vendor: GatewayVendor;
@@ -1279,43 +1351,11 @@ export const executeMessagesExchange = Effect.fn("GatewayMessages.executeExchang
       } satisfies MessagesExchangeResult;
     }
 
-    const encodeOptions = {
+    return yield* encodeMessagesReply(upstreamResult.success, {
       model: parsed.success.route.id,
-      ...(options.messageId !== undefined ? { messageId: options.messageId } : {}),
-    };
-
-    if (parsed.success.stream) {
-      return {
-        kind: "sse",
-        status: 200,
-        headers: { "content-type": "text/event-stream; charset=utf-8" },
-        stream: encodeMessagesStream(upstreamResult.success, encodeOptions),
-      } satisfies MessagesExchangeResult;
-    }
-
-    const jsonResult = yield* encodeMessagesResponse(upstreamResult.success, encodeOptions).pipe(
-      Effect.result,
-    );
-    if (Result.isFailure(jsonResult)) {
-      return {
-        kind: "error",
-        ...formatMessagesError(jsonResult.failure),
-      } satisfies MessagesExchangeResult;
-    }
-
-    const trimmedSecret = Redacted.value(options.apiKey).trim();
-    if (jsonValueContainsCredential(jsonResult.success, trimmedSecret)) {
-      return {
-        kind: "error",
-        ...formatMessagesError({ code: "invalid-upstream-response" }),
-      } satisfies MessagesExchangeResult;
-    }
-
-    return {
-      kind: "json",
-      status: 200,
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: jsonResult.success,
-    } satisfies MessagesExchangeResult;
+      stream: parsed.success.stream,
+      apiKey: options.apiKey,
+      ...(options.messageId === undefined ? {} : { messageId: options.messageId }),
+    });
   },
 );

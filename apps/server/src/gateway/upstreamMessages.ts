@@ -13,12 +13,14 @@ import type {
   GatewayUpstream,
   GatewayUsage,
 } from "./exchange.ts";
+import { decodeGatewayToolArguments, encodeGatewayRequestBody } from "./gatewayRequestBody.ts";
 import {
   GatewayUpstreamLimitsRef,
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
   jsonValueContainsCredential,
+  makeUpstreamRequestBody,
   openUpstreamSseStream,
   parseToolArgumentsObject,
   type SseEventDecoder,
@@ -200,20 +202,13 @@ export function encodeUpstreamMessagesBody(
       if (part.type === "text") {
         blocks.push({ type: "text", text: part.text });
       } else if (part.type === "tool-call") {
-        let parsedInput: unknown;
-        try {
-          parsedInput = decodeJsonValue(part.argumentsJson);
-        } catch {
-          return Result.fail({ code: "invalid-input" });
-        }
-        if (!isPlainObject(parsedInput)) {
-          return Result.fail({ code: "invalid-input" });
-        }
+        const parsedInput = decodeGatewayToolArguments(part.argumentsJson);
+        if (Result.isFailure(parsedInput)) return Result.fail(parsedInput.failure);
         blocks.push({
           type: "tool_use",
           id: part.callId,
           name: part.name,
-          input: parsedInput as Schema.JsonObject,
+          input: parsedInput.success,
         });
       } else {
         return Result.fail({ code: "unsupported-input" });
@@ -286,6 +281,8 @@ function classifyAnthropicStreamError(payload: Readonly<Record<string, unknown>>
       return { code: "entitlement" };
     case "rate_limit_error":
       return { code: "rate-limited" };
+    case "overloaded_error":
+      return { code: "upstream-overloaded" };
     case "invalid_request_error":
       return { code: "invalid-upstream-response" };
     default:
@@ -601,32 +598,39 @@ function createUpstreamMessagesDecoder(
   };
 }
 
+export const openUpstreamMessages = Effect.fn("GatewayUpstreamMessages.open")(function* (
+  route: Extract<GatewayRoute, { readonly wire: "messages" }>,
+  apiKey: Redacted.Redacted<string>,
+  body: ReturnType<typeof makeUpstreamRequestBody>,
+) {
+  const extraHeaders = {
+    "anthropic-version": route.anthropicVersion,
+    ...("observedClientHeaderNames" in route ? KIMI_CODING_CLIENT_HEADERS : {}),
+  };
+  const limits = yield* GatewayUpstreamLimitsRef;
+  return yield* openUpstreamSseStream({
+    routeId: route.id,
+    wire: "messages",
+    apiKey,
+    body,
+    extraHeaders,
+    decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes, Redacted.value(apiKey).trim()),
+  });
+});
+
 export const callUpstreamMessages: GatewayUpstream = Effect.fn("GatewayUpstreamMessages.call")(
   function* (routeId, apiKey, request) {
-    const routeResult = findGatewayRouteById(routeId);
-    if (Result.isFailure(routeResult) || routeResult.success.wire !== "messages") {
+    const route = yield* Effect.fromResult(findGatewayRouteById(routeId)).pipe(
+      Effect.mapError(() => ({ code: "route-unavailable" }) as const),
+    );
+    if (route.wire !== "messages")
       return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
-    }
-    const route = routeResult.success;
-
-    const encodedBody = encodeUpstreamMessagesBody(route.id, request);
-    if (Result.isFailure(encodedBody)) {
-      return yield* Effect.fail(encodedBody.failure);
-    }
-
-    const extraHeaders: Record<string, string> = {
-      "anthropic-version": route.anthropicVersion,
-      ...("observedClientHeaderNames" in route ? KIMI_CODING_CLIENT_HEADERS : {}),
-    };
-
     const limits = yield* GatewayUpstreamLimitsRef;
-    return yield* openUpstreamSseStream({
-      routeId: route.id,
-      wire: "messages",
-      apiKey,
-      body: encodedBody.success,
-      extraHeaders,
-      decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes, Redacted.value(apiKey).trim()),
-    });
+    const encoded = yield* Effect.fromResult(
+      Result.flatMap(encodeUpstreamMessagesBody(route.id, request), (body) =>
+        encodeGatewayRequestBody(body, limits.maxRequestBytes),
+      ),
+    );
+    return yield* openUpstreamMessages(route, apiKey, makeUpstreamRequestBody(encoded));
   },
 );

@@ -25,6 +25,7 @@ import type {
   GatewayUsage,
 } from "./exchange.ts";
 import { createGatewayImageValidator } from "./gatewayImage.ts";
+import { decodeGatewayToolArguments, gatewayRequestErrors } from "./gatewayRequestBody.ts";
 
 const ToolName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/));
 const ItemId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,256}$/));
@@ -188,13 +189,11 @@ function translateInput(
         ) {
           return Result.fail(unsupportedInput);
         }
-        if (
-          receivingResults ||
-          seenCalls.has(item.call_id) ||
-          Result.isFailure(decodeArguments(item.arguments))
-        ) {
+        if (receivingResults || seenCalls.has(item.call_id)) {
           return Result.fail(invalidInput);
         }
+        const args = decodeGatewayToolArguments(item.arguments);
+        if (Result.isFailure(args)) return Result.fail(args.failure);
         seenCalls.add(item.call_id);
         pendingCalls.add(item.call_id);
         const call = {
@@ -434,6 +433,12 @@ const responseErrors = {
     "upstream_unavailable",
     "The upstream is unavailable.",
   ],
+  "upstream-overloaded": [
+    503,
+    "server_error",
+    "upstream_overloaded",
+    "The upstream is overloaded.",
+  ],
   "invalid-upstream-response": [
     502,
     "server_error",
@@ -441,14 +446,22 @@ const responseErrors = {
     "The upstream returned an invalid response.",
   ],
   timeout: [504, "server_error", "upstream_timeout", "The upstream request timed out."],
-} as const satisfies Record<GatewayFailure["code"], readonly [number, string, string, string]>;
+} as const satisfies Record<
+  Exclude<GatewayFailure["code"], keyof typeof gatewayRequestErrors>,
+  readonly [number, string, string, string]
+>;
 
 function isCount(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
 
 function sanitizeFailure(failure: GatewayFailure): GatewayFailure {
-  if (!Object.hasOwn(responseErrors, failure.code)) return invalidUpstream;
+  if (
+    !Object.hasOwn(responseErrors, failure.code) &&
+    !Object.hasOwn(gatewayRequestErrors, failure.code)
+  ) {
+    return invalidUpstream;
+  }
   if (failure.code === "rate-limited" && isCount(failure.retryAfterSeconds)) {
     return { code: failure.code, retryAfterSeconds: failure.retryAfterSeconds };
   }
@@ -457,7 +470,12 @@ function sanitizeFailure(failure: GatewayFailure): GatewayFailure {
 
 export function encodeResponsesError(failure: GatewayFailure) {
   const safe = sanitizeFailure(failure);
-  const [status, type, code, message] = responseErrors[safe.code];
+  if (safe.code in gatewayRequestErrors) {
+    const [status, type, , code, message] =
+      gatewayRequestErrors[safe.code as keyof typeof gatewayRequestErrors];
+    return { status, headers: {}, body: { error: { type, code, message } } };
+  }
+  const [status, type, code, message] = responseErrors[safe.code as keyof typeof responseErrors];
   const seconds = safe.code === "rate-limited" ? safe.retryAfterSeconds : undefined;
   return {
     status,
@@ -601,17 +619,28 @@ const maxDeltaChars = 256 * 1_024;
 const maxOutputChars = 4 * 1_024 * 1_024;
 const isItemId = Schema.is(ItemId);
 
+export function responsesReplyPolicy(request: GatewayRequest, namespaces: ToolNamespaces) {
+  return {
+    toolNames: new Set(request.tools.map((tool) => tool.name)),
+    namespaces,
+    toolChoice: request.toolChoice,
+    parallelToolCalls: request.parallelToolCalls,
+  };
+}
+
 function translateFrames(
   upstream: Stream.Stream<GatewayEvent>,
   context: ResponseContext,
-  request: GatewayRequest,
-  namespaces: ToolNamespaces,
+  {
+    toolNames,
+    namespaces,
+    toolChoice: choice,
+    parallelToolCalls,
+  }: ReturnType<typeof responsesReplyPolicy>,
 ): Stream.Stream<ResponseFrame, GatewayFailure> {
   return Stream.suspend(() => {
     const blocks = new Map<number, OutputBlock>();
     const toolIds = new Set<string>();
-    const toolNames = new Set(request.tools.map((tool) => tool.name));
-    const choice = request.toolChoice;
     let outputChars = 0;
     let terminal: Extract<GatewayTerminalEvent, { type: "completed" }> | undefined;
 
@@ -631,7 +660,7 @@ function translateFrames(
           !toolNames.has(event.name) ||
           choice === "none" ||
           (typeof choice === "object" && choice.name !== event.name) ||
-          (request.parallelToolCalls === false && toolIds.size > 0)
+          (parallelToolCalls === false && toolIds.size > 0)
         ) {
           return Result.fail(invalidUpstream);
         }
@@ -794,28 +823,18 @@ function translateFrames(
   });
 }
 
-export const openResponses = Effect.fn("GatewayResponses.open")(function* (
-  body: unknown,
+export const encodeResponsesReply = Effect.fn("GatewayResponses.encodeReply")(function* (
+  upstream: Stream.Stream<GatewayEvent>,
   options: {
-    readonly vendor: GatewayVendor;
-    readonly apiKey: Redacted.Redacted<string>;
+    readonly model: GatewayRoute["id"];
     readonly metadata: ResponseMetadata;
-    readonly upstream: GatewayUpstream;
-    readonly imageSupport?: GatewayImageCapabilities;
+    readonly stream: boolean;
+    readonly toolPolicy: ReturnType<typeof responsesReplyPolicy>;
   },
 ) {
-  const { route, request, stream, namespaces } = yield* Effect.fromResult(
-    decodeResponsesRequest(body, options.vendor, options.imageSupport),
-  );
-  const upstream = yield* Effect.suspend(() =>
-    options.upstream(route.id, options.apiKey, request),
-  ).pipe(
-    Effect.mapError(sanitizeFailure),
-    Effect.catchDefect(() => Effect.fail(invalidUpstream)),
-  );
-  const context = { ...options.metadata, model: route.id };
-  const frames = translateFrames(upstream, context, request, namespaces);
-  if (stream) {
+  const context = { ...options.metadata, model: options.model };
+  const frames = translateFrames(upstream, context, options.toolPolicy);
+  if (options.stream) {
     const body = frames.pipe(
       Stream.catch((failure) =>
         Stream.succeed({
@@ -852,4 +871,31 @@ export const openResponses = Effect.fn("GatewayResponses.open")(function* (
     return yield* Effect.fail(invalidUpstream);
   }
   return { kind: "json", body: last.value.response } as const;
+});
+
+export const openResponses = Effect.fn("GatewayResponses.open")(function* (
+  body: unknown,
+  options: {
+    readonly vendor: GatewayVendor;
+    readonly apiKey: Redacted.Redacted<string>;
+    readonly metadata: ResponseMetadata;
+    readonly upstream: GatewayUpstream;
+    readonly imageSupport?: GatewayImageCapabilities;
+  },
+) {
+  const { route, request, stream, namespaces } = yield* Effect.fromResult(
+    decodeResponsesRequest(body, options.vendor, options.imageSupport),
+  );
+  const upstream = yield* Effect.suspend(() =>
+    options.upstream(route.id, options.apiKey, request),
+  ).pipe(
+    Effect.mapError(sanitizeFailure),
+    Effect.catchDefect(() => Effect.fail(invalidUpstream)),
+  );
+  return yield* encodeResponsesReply(upstream, {
+    model: route.id,
+    metadata: options.metadata,
+    stream,
+    toolPolicy: responsesReplyPolicy(request, namespaces),
+  });
 });

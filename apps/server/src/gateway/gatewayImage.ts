@@ -1,4 +1,3 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- PNG chunks require CRC validation without a pixel decoder.
 import * as NodeZlib from "node:zlib";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
@@ -195,6 +194,25 @@ function inspectJpeg(bytes: Buffer): Dimensions | undefined {
       if (componentCount < 1 || componentCount > 4 || length !== 6 + 2 * componentCount) {
         return undefined;
       }
+      const spectralStart = bytes.readUInt8(end - 3);
+      const spectralEnd = bytes.readUInt8(end - 2);
+      const approximation = bytes.readUInt8(end - 1);
+      if (progressive) {
+        const previousBit = approximation >>> 4;
+        const nextBit = approximation & 15;
+        if (
+          spectralStart > spectralEnd ||
+          spectralEnd > 63 ||
+          (spectralStart === 0 ? spectralEnd !== 0 : componentCount !== 1) ||
+          previousBit > 13 ||
+          nextBit > 13 ||
+          (previousBit !== 0 && previousBit !== nextBit + 1)
+        ) {
+          return undefined;
+        }
+      } else if (spectralStart !== 0 || spectralEnd !== 63 || approximation !== 0) {
+        return undefined;
+      }
       const selected = new Set<number>();
       for (let component = offset + 3; component < end - 3; component += 2) {
         const id = bytes.readUInt8(component);
@@ -292,4 +310,26 @@ export function createGatewayImageValidator() {
       return fromBase64(mime, url.slice(prefix[0].length), detail);
     },
   };
+}
+
+export function containsTypedImagePart(value: unknown): boolean {
+  const pending = [value];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (next === null || typeof next !== "object") continue;
+    if (Array.isArray(next)) {
+      for (const child of next) pending.push(child);
+      continue;
+    }
+    const part = next as Readonly<Record<string, unknown>>;
+    if (
+      (part.type === "input_image" && ("image_url" in part || "file_id" in part)) ||
+      (part.type === "image" && ("source" in part || "data" in part || "url" in part)) ||
+      (part.type === "image_url" && "image_url" in part)
+    ) {
+      return true;
+    }
+    for (const child of Object.values(part)) pending.push(child);
+  }
+  return false;
 }

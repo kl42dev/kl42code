@@ -7,6 +7,7 @@ import type * as Stream from "effect/Stream";
 
 import type { GatewayRouteId } from "./catalog.ts";
 import type { GatewayImage } from "./gatewayImage.ts";
+import type { gatewayRequestErrors } from "./gatewayRequestBody.ts";
 
 export interface GatewayCapabilities {
   readonly text: boolean;
@@ -90,11 +91,13 @@ export type GatewayFailure =
         | "unsupported-media-type"
         | "image-tool-error"
         | "media-budget-exceeded"
+        | keyof typeof gatewayRequestErrors
         | "route-unavailable"
         | "missing-credential"
         | "authentication"
         | "entitlement"
         | "upstream-unavailable"
+        | "upstream-overloaded"
         | "invalid-upstream-response"
         | "timeout";
     }

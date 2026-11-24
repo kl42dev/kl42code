@@ -233,6 +233,16 @@ describe("gateway image framing", () => {
     ["missing scan", "image/jpeg", () => jpeg(0xc0, Buffer.alloc(0))],
     ["restart out of scan", "image/jpeg", () => jpeg(0xc0, Buffer.from([255, 208]))],
     [
+      "invalid baseline scan parameters",
+      "image/jpeg",
+      () => jpeg(0xc0, Buffer.from([...jpegSegment(0xda, [1, 1, 0, 0, 0, 0]), 10])),
+    ],
+    [
+      "invalid progressive band",
+      "image/jpeg",
+      () => jpeg(0xc2, Buffer.from([...jpegSegment(0xda, [1, 1, 0, 4, 2, 0]), 10])),
+    ],
+    [
       "unescaped marker in scan",
       "image/jpeg",
       () => jpeg(0xc0, Buffer.from([...jpegSegment(0xda, [1, 1, 0, 0, 63, 0]), 255, 0x02])),

@@ -19,6 +19,7 @@ import codexCatalog from "./fixtures/codex-model-catalog.json" with { type: "jso
 import messages from "./fixtures/messages.json" with { type: "json" };
 import responses from "./fixtures/responses.json" with { type: "json" };
 
+import { decodeGatewayRequestJson, encodeGatewayRequestBody } from "./gatewayRequestBody.ts";
 import { parseMessagesRequest } from "./messages.ts";
 import { decodeResponsesRequest, openResponses } from "./responses.ts";
 import { encodeUpstreamChatCompletionsBody } from "./upstreamChatCompletions.ts";
@@ -384,7 +385,8 @@ it.each([
           model === flash
             ? Result.getOrThrow(encodeUpstreamChatCompletionsBody(flash, request))
             : Result.getOrThrow(encodeUpstreamMessagesBody(model, request));
-        return NodeCrypto.createHash("sha256").update(JSON.stringify(encoded)).digest("hex");
+        const bytes = Result.getOrThrow(encodeGatewayRequestBody(encoded, 4 * 1024 * 1024));
+        return NodeCrypto.createHash("sha256").update(bytes).digest("hex");
       }),
     ).toEqual(digests);
   },
@@ -760,4 +762,13 @@ it("keeps each image placement independently disabled and GLM-5.3 text-only", ()
   expect(parseMessagesRequest("glm", { ...claude, model: "glm-5.3" }, images)).toEqual(
     Result.fail({ code: "unsupported-input" }),
   );
+});
+
+it("admits the captured v1 native text, tool and resume JSON within the structural budget", () => {
+  for (const fixture of [responses, messages]) {
+    for (const body of Object.values(fixture.nativeRequests)) {
+      const text = JSON.stringify(body);
+      expect(decodeGatewayRequestJson(text)).toEqual(Result.succeed(body));
+    }
+  }
 });
