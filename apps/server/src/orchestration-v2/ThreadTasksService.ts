@@ -964,13 +964,36 @@ const make = Effect.gen(function* () {
         item.type !== "secret_request",
     );
 
-    // Precompute nativeItemId counts per owner to enforce unique matching (ambiguous joins stay separate).
-    const nativeIdCountsByOwner = new Map<string, number>();
+    // Precompute roster indexes by (owner, explicit T3 itemId) and (owner, runId, nativeItemId).
+    const rosterByOwnerAndItemId = new Map<string, OrchestrationV2PendingBackgroundTask>();
+    const rosterByOwnerRunNativeId = new Map<string, Array<OrchestrationV2PendingBackgroundTask>>();
+    for (const [ownerId, ownerRoster] of rosterEntriesByOwner) {
+      for (const task of ownerRoster) {
+        if (task.itemId !== undefined) {
+          const explicitKey = `${ownerId}:${task.itemId}`;
+          if (!rosterByOwnerAndItemId.has(explicitKey)) {
+            rosterByOwnerAndItemId.set(explicitKey, task);
+          }
+        } else if (task.runId !== undefined && task.nativeItemId !== undefined) {
+          const fallbackKey = `${ownerId}:${task.runId}:${task.nativeItemId}`;
+          const existing = rosterByOwnerRunNativeId.get(fallbackKey);
+          if (existing === undefined) rosterByOwnerRunNativeId.set(fallbackKey, [task]);
+          else existing.push(task);
+        }
+      }
+    }
+
+    // Precompute strong nativeItemId counts per (owner, runId) to keep ambiguous joins separate.
+    const strongNativeIdCountsByOwnerRun = new Map<string, number>();
     for (const item of openToolItems) {
-      const nativeId = item.nativeItemRef?.nativeId;
-      if (item.providerThreadId !== null && nativeId) {
-        const k = `${item.providerThreadId}:${nativeId}`;
-        nativeIdCountsByOwner.set(k, (nativeIdCountsByOwner.get(k) ?? 0) + 1);
+      if (
+        item.providerThreadId !== null &&
+        item.runId !== null &&
+        item.nativeItemRef?.strength === "strong" &&
+        item.nativeItemRef.nativeId
+      ) {
+        const k = `${item.providerThreadId}:${item.runId}:${item.nativeItemRef.nativeId}`;
+        strongNativeIdCountsByOwnerRun.set(k, (strongNativeIdCountsByOwnerRun.get(k) ?? 0) + 1);
       }
     }
 
@@ -986,28 +1009,38 @@ const make = Effect.gen(function* () {
 
       const ownerPt =
         item.providerThreadId == null ? undefined : providerThreadsById.get(item.providerThreadId);
-      const ownerRoster = ownerPt === undefined ? [] : (rosterEntriesByOwner.get(ownerPt.id) ?? []);
+      const ownerSessionId = ownerPt?.providerSessionId ?? null;
+      const sessionAlive =
+        ownerSessionId !== null &&
+        activeWork.boundProviderSessionIds.has(ownerSessionId) &&
+        liveRuntimes.has(ownerSessionId);
 
-      // Join roster entry by explicit T3 itemId first, then unique nativeItemId under the same owner.
+      // Join roster entry by explicit T3 itemId first; native fallback requires live owner,
+      // strong native identity, compatible stamped runId, and uniqueness on both sides.
       let matchedRoster: OrchestrationV2PendingBackgroundTask | undefined;
       if (ownerPt !== undefined) {
-        matchedRoster = ownerRoster.find(
-          (task) =>
-            task.itemId === item.id && !matchedRosterKeys.has(`${ownerPt.id}:${task.taskId}`),
-        );
+        const explicitCandidate = rosterByOwnerAndItemId.get(`${ownerPt.id}:${item.id}`);
+        if (
+          explicitCandidate !== undefined &&
+          !matchedRosterKeys.has(`${ownerPt.id}:${explicitCandidate.taskId}`)
+        ) {
+          matchedRoster = explicitCandidate;
+        }
         if (
           matchedRoster === undefined &&
-          item.nativeItemRef?.nativeId &&
-          nativeIdCountsByOwner.get(`${ownerPt.id}:${item.nativeItemRef.nativeId}`) === 1
+          sessionAlive &&
+          item.runId !== null &&
+          item.nativeItemRef?.strength === "strong" &&
+          item.nativeItemRef.nativeId
         ) {
-          const nativeMatches = ownerRoster.filter(
-            (task) =>
-              task.itemId === undefined &&
-              task.nativeItemId === item.nativeItemRef?.nativeId &&
-              !matchedRosterKeys.has(`${ownerPt.id}:${task.taskId}`),
-          );
-          if (nativeMatches.length === 1) {
-            matchedRoster = nativeMatches[0];
+          const fallbackKey = `${ownerPt.id}:${item.runId}:${item.nativeItemRef.nativeId}`;
+          if (strongNativeIdCountsByOwnerRun.get(fallbackKey) === 1) {
+            const nativeMatches = (rosterByOwnerRunNativeId.get(fallbackKey) ?? []).filter(
+              (task) => !matchedRosterKeys.has(`${ownerPt.id}:${task.taskId}`),
+            );
+            if (nativeMatches.length === 1) {
+              matchedRoster = nativeMatches[0];
+            }
           }
         }
         if (matchedRoster !== undefined) {
@@ -1023,12 +1056,6 @@ const make = Effect.gen(function* () {
         (item.providerTurnId === null || activeForegroundProviderTurnIds.has(item.providerTurnId));
       const isDetached =
         isMonitor || isPersistent || matchedRoster !== undefined || !isActiveForeground;
-
-      const ownerSessionId = ownerPt?.providerSessionId ?? null;
-      const sessionAlive =
-        ownerSessionId !== null &&
-        activeWork.boundProviderSessionIds.has(ownerSessionId) &&
-        liveRuntimes.has(ownerSessionId);
 
       // Keep command bodies out of Team Host projections; use safe generic titles there.
       const rawTitle =
@@ -1052,11 +1079,7 @@ const make = Effect.gen(function* () {
               ? "tool"
               : "task";
         const status: Extract<ThreadTasksRowV1, { readonly kind: "background" }>["status"] =
-          ownerPt !== undefined && !sessionAlive
-            ? "lastReported"
-            : item.status === "waiting"
-              ? "waiting"
-              : "running";
+          !sessionAlive ? "lastReported" : item.status === "waiting" ? "waiting" : "running";
 
         const bgRow: ThreadTasksRowV1 = {
           key,

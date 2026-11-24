@@ -1480,4 +1480,413 @@ describe("ThreadTasksService", () => {
         }).pipe(Effect.provide(makeHarness({ remoteChildObserver: observerLayer })));
       }),
   );
+
+  it.effect(
+    "preserves separate roster and foreground rows on stale or weak native matches and marks unowned detached items lastReported",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:roster-incarnation");
+        const run1Id = RunId.make("run:roster:1");
+        const run2Id = RunId.make("run:roster:2");
+        const attempt2Id = RunAttemptId.make("attempt:roster:2");
+        const ptId = ProviderThreadId.make("pt:roster:1");
+        const turn2Id = ProviderTurnId.make("pturn:roster:2");
+        const sessionId = ProviderSessionId.make("session:roster:1");
+        const liveSessions = yield* Ref.make<
+          ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>
+        >(new Map([[sessionId, {} as ProviderAdapterV2SessionRuntime]]));
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const owner = { environmentId: envId, threadId };
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:roster:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now, { activeProviderThreadId: ptId }),
+              },
+              {
+                id: EventId.make("e:roster:session"),
+                type: "provider-session.attached",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: sessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "running",
+                  cwd: "/repo",
+                  model: "gpt-5.4",
+                  capabilities: CodexProviderCapabilitiesV2,
+                  extensionStatuses: [],
+                  lastError: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:roster:run1"),
+                type: "run.created",
+                threadId,
+                runId: run1Id,
+                occurredAt: now,
+                payload: {
+                  id: run1Id,
+                  threadId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: ptId,
+                  userMessageId: MessageId.make("msg:roster:1"),
+                  rootNodeId: NodeId.make("node:roster:1"),
+                  activeAttemptId: null,
+                  status: "completed",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:roster:run2"),
+                type: "run.created",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: run2Id,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: ptId,
+                  userMessageId: MessageId.make("msg:roster:2"),
+                  rootNodeId: NodeId.make("node:roster:2"),
+                  activeAttemptId: attempt2Id,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:roster:attempt2"),
+                type: "run-attempt.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: attempt2Id,
+                  runId: run2Id,
+                  attemptOrdinal: 1,
+                  rootNodeId: NodeId.make("node:roster:2"),
+                  providerInstanceId: instanceId,
+                  providerThreadId: ptId,
+                  providerTurnId: turn2Id,
+                  reason: "initial",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make("e:roster:pt"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: ptId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: sessionId,
+                  nativeThreadRef: { driver, nativeId: "native-pt", strength: "strong" },
+                  nativeConversationHeadRef: null,
+                  status: "active",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 2,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  pendingBackgroundTasks: [
+                    // Earlier run roster entry reusing native ID "cmd-1"
+                    {
+                      taskId: "bg-earlier",
+                      kind: "command",
+                      nativeItemId: "cmd-1",
+                      runId: run1Id,
+                      description: "Earlier run background job",
+                    },
+                    // Same-run roster entry whose turn item only has a weak ref
+                    {
+                      taskId: "bg-weak",
+                      kind: "command",
+                      nativeItemId: "cmd-weak",
+                      runId: run2Id,
+                      description: "Weak-ref roster job",
+                    },
+                    // Unstamped roster entry with no run provenance
+                    {
+                      taskId: "bg-unstamped",
+                      kind: "command",
+                      nativeItemId: "cmd-unstamped",
+                      description: "Unstamped roster job",
+                    },
+                    // Same-run strong native fallback (should merge)
+                    {
+                      taskId: "bg-same-run",
+                      kind: "command",
+                      nativeItemId: "cmd-same",
+                      runId: run2Id,
+                      description: "Same-run background command",
+                    },
+                    // Explicit T3 itemId match (should merge)
+                    {
+                      taskId: "bg-explicit",
+                      kind: "command",
+                      itemId: TurnItemId.make("item:explicit-bg"),
+                      runId: run1Id,
+                      description: "Explicit itemId background job",
+                    },
+                  ],
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              // Current foreground command on run2 reusing native ID "cmd-1"
+              {
+                id: EventId.make("e:roster:item-fg-reuse"),
+                type: "turn-item.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:fg-reuse"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: run2Id,
+                  nodeId: NodeId.make("node:roster:2"),
+                  providerThreadId: ptId,
+                  providerTurnId: turn2Id,
+                  nativeItemRef: { driver, nativeId: "cmd-1", strength: "strong" },
+                  parentItemId: null,
+                  ordinal: 1,
+                  title: "Current foreground npm test",
+                  input: "npm test",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Current foreground command on run2 with weak nativeItemRef
+              {
+                id: EventId.make("e:roster:item-fg-weak"),
+                type: "turn-item.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:fg-weak"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: run2Id,
+                  nodeId: NodeId.make("node:roster:2"),
+                  providerThreadId: ptId,
+                  providerTurnId: turn2Id,
+                  nativeItemRef: { driver, nativeId: "cmd-weak", strength: "weak" },
+                  parentItemId: null,
+                  ordinal: 2,
+                  title: "Foreground weak-ref command",
+                  input: "echo weak",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Current foreground command on run2 colliding with unstamped roster entry
+              {
+                id: EventId.make("e:roster:item-fg-unstamped"),
+                type: "turn-item.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:fg-unstamped"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: run2Id,
+                  nodeId: NodeId.make("node:roster:2"),
+                  providerThreadId: ptId,
+                  providerTurnId: turn2Id,
+                  nativeItemRef: { driver, nativeId: "cmd-unstamped", strength: "strong" },
+                  parentItemId: null,
+                  ordinal: 3,
+                  title: "Foreground unstamped-collision command",
+                  input: "echo unstamped",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Same-run strong native fallback item (should merge with bg-same-run)
+              {
+                id: EventId.make("e:roster:item-same"),
+                type: "turn-item.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:same-bg"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: run2Id,
+                  nodeId: NodeId.make("node:roster:2"),
+                  providerThreadId: ptId,
+                  providerTurnId: turn2Id,
+                  nativeItemRef: { driver, nativeId: "cmd-same", strength: "strong" },
+                  parentItemId: null,
+                  ordinal: 4,
+                  title: "Same-run background command",
+                  input: "sleep 60",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Explicit itemId match item (should merge with bg-explicit)
+              {
+                id: EventId.make("e:roster:item-explicit"),
+                type: "turn-item.updated",
+                threadId,
+                runId: run1Id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:explicit-bg"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: run1Id,
+                  nodeId: NodeId.make("node:roster:1"),
+                  providerThreadId: ptId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  title: "Explicit itemId background job",
+                  input: "sleep 120",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Unbound detached item with no matching provider thread
+              {
+                id: EventId.make("e:roster:item-unowned"),
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:unowned-bg"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: null,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 5,
+                  title: "Unowned detached command",
+                  input: "sleep 300",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          const local = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+
+          // 1. Earlier run roster job and current run2 foreground tool must remain separate!
+          assert.isTrue(
+            local.rows.some(
+              (r) => r.kind === "background" && r.title === "Earlier run background job",
+            ),
+            "earlier roster job preserved as background row",
+          );
+          assert.isTrue(
+            local.rows.some((r) => r.kind === "tool" && r.title === "Current foreground npm test"),
+            "current foreground tool stays in tool group",
+          );
+
+          // 2. Weak native ref must NOT merge with roster
+          assert.isTrue(
+            local.rows.some((r) => r.kind === "background" && r.title === "Weak-ref roster job"),
+            "weak-ref roster preserved separately",
+          );
+          assert.isTrue(
+            local.rows.some((r) => r.kind === "tool" && r.title === "Foreground weak-ref command"),
+            "weak-ref foreground tool stays in tool group",
+          );
+
+          // 3. Unstamped roster entry must NOT merge with run2 foreground tool
+          assert.isTrue(
+            local.rows.some((r) => r.kind === "background" && r.title === "Unstamped roster job"),
+            "unstamped roster preserved separately",
+          );
+          assert.isTrue(
+            local.rows.some(
+              (r) => r.kind === "tool" && r.title === "Foreground unstamped-collision command",
+            ),
+            "foreground tool stays in tool group when roster lacks runId",
+          );
+
+          // 4. Same-run strong native fallback DOES merge into one background row
+          const sameRunRows = local.rows.filter((r) => r.title === "Same-run background command");
+          assert.lengthOf(sameRunRows, 1);
+          assert.equal(sameRunRows[0]?.kind, "background");
+
+          // 5. Explicit T3 itemId DOES merge into one background row
+          const explicitRows = local.rows.filter(
+            (r) => r.title === "Explicit itemId background job",
+          );
+          assert.lengthOf(explicitRows, 1);
+          assert.equal(explicitRows[0]?.kind, "background");
+
+          // 6. Unbound detached item with no matching provider thread must be lastReported / owner_unknown
+          const unownedRow = local.rows.find((r) => r.title === "Unowned detached command");
+          assert.isDefined(unownedRow);
+          assert.equal(unownedRow?.kind, "background");
+          assert.equal(
+            unownedRow?.kind === "background" ? unownedRow.status : undefined,
+            "lastReported",
+          );
+          assert.deepStrictEqual(unownedRow?.control, {
+            kind: "readOnly",
+            reason: "owner_unknown",
+          });
+        }).pipe(Effect.provide(makeHarness({ liveSessions })));
+      }),
+  );
 });
