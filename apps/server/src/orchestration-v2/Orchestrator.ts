@@ -1584,12 +1584,13 @@ function dispatchProviderThread(
 
 /** Threads with no started run (imported, or reserved by another queued run) never cross it. */
 function providerThreadPredatesBoundary(
-  providerThread: Pick<OrchestrationV2ProviderThread, "firstRunOrdinal">,
+  providerThread: Pick<OrchestrationV2ProviderThread, "firstRunOrdinal" | "contextRescueRetired">,
   boundary: number,
 ): boolean {
   return (
-    boundary > 0 &&
-    (providerThread.firstRunOrdinal === null || providerThread.firstRunOrdinal < boundary)
+    providerThread.contextRescueRetired === true ||
+    (boundary > 0 &&
+      (providerThread.firstRunOrdinal === null || providerThread.firstRunOrdinal < boundary))
   );
 }
 

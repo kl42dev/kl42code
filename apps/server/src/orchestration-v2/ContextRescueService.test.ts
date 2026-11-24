@@ -2503,3 +2503,140 @@ effectIt.effect(
       expect(retiredEntry?.status).toBe("closed");
     }),
 );
+
+effectIt.effect(
+  "successive rescues without an intervening run rebind queued runs off the retired provider thread",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const { threadId, events, now } = yield* makeThread("successive-rescue-boundary");
+      const created = events[0]!;
+      const initialPt = events[1]!;
+      if (created.type !== "thread.created" || initialPt.type !== "provider-thread.updated") {
+        throw new Error("expected initial events");
+      }
+      // Run 1 completes (ordinal 1) on PT_0.
+      const run1Id = RunId.make("run-successive-1");
+      const msg1Id = MessageId.make("msg-successive-1");
+      const node1Id = NodeId.make("node-successive-1");
+      const attempt1Id = RunAttemptId.make("attempt-successive-1");
+      yield* sink.write({
+        events: [
+          ...events,
+          {
+            id: EventId.make("evt-succ-msg-1"),
+            type: "message.updated",
+            threadId,
+            runId: run1Id,
+            occurredAt: now,
+            payload: {
+              id: msg1Id,
+              threadId,
+              runId: run1Id,
+              nodeId: node1Id,
+              role: "user",
+              text: "First completed run",
+              attachments: [],
+              streaming: false,
+              createdBy: "user",
+              creationSource: "web",
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("evt-succ-run-1"),
+            type: "run.created",
+            threadId,
+            runId: run1Id,
+            occurredAt: now,
+            payload: {
+              id: run1Id,
+              threadId,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection: selection,
+              providerThreadId: initialPt.payload.id,
+              userMessageId: msg1Id,
+              rootNodeId: node1Id,
+              activeAttemptId: attempt1Id,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+
+      // Rescue 1 commits PT_1 (firstRunOrdinal: 2, contextRescueBoundaryOrdinal: 2).
+      const cut1 = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      const r1 = yield* service.start(
+        { threadId, cut: cut1, requestId: CommandId.make("start-succ-1") },
+        human,
+      );
+      expect(yield* service.runOne()).toBe(true);
+      const afterR1 = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+      const pt1Id = afterR1.thread.activeProviderThreadId!;
+      expect(afterR1.thread.contextRescueBoundaryOrdinal).toBe(2);
+
+      // Discard Rescue 1 (keeps queueHeld: true), then queue Q1 on PT_1.
+      yield* service.discard(
+        { threadId, receiptId: r1.id, commandId: CommandId.make("discard-succ-1") },
+        human,
+      );
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queue-q1-on-pt1"),
+        threadId,
+        messageId: MessageId.make("msg-q1-on-pt1"),
+        text: "Queued on PT_1 before Rescue 2",
+        attachments: [],
+        modelSelection: selection,
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const queuedOnPt1 = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.status === "queued",
+      )!;
+      expect(queuedOnPt1.providerThreadId).toBe(pt1Id);
+
+      // Rescue 2 commits PT_2 (same firstRunOrdinal: 2, same boundary: 2, PT_1 retired).
+      const cut2 = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start(
+        { threadId, cut: cut2, requestId: CommandId.make("start-succ-2") },
+        human,
+      );
+      expect(yield* service.runOne()).toBe(true);
+      const afterR2 = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+      const pt2Id = afterR2.thread.activeProviderThreadId!;
+      expect(pt2Id).not.toBe(pt1Id);
+      expect(afterR2.thread.contextRescueBoundaryOrdinal).toBe(2);
+      expect(afterR2.providerThreads.find((pt) => pt.id === pt1Id)?.contextRescueRetired).toBe(
+        true,
+      );
+
+      // Resume queue: Q1 must rebind off retired PT_1 onto PT_2 and claim Rescue 2's seed.
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-succ-2"),
+        threadId,
+      });
+      const startedQ1 = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.id === queuedOnPt1.id,
+      )!;
+      expect(startedQ1.status).toBe("starting");
+      expect(startedQ1.providerThreadId).toBe(pt2Id);
+      expect(yield* service.status({ threadId }, human)).toMatchObject({
+        phase: "claimed",
+        runId: queuedOnPt1.id,
+      });
+    }).pipe(Effect.provide(layerOrchestratorFixture())),
+);
