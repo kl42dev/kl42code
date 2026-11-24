@@ -837,6 +837,9 @@ const continuationScenarios = [
 const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("claude-cancelled-continuation");
+    const serverSettingsLayer = ServerSettings.layerTest({ responseStreamingMode: "turn" }).pipe(
+      Layer.orDie,
+    );
     const sdkMessages = yield* Queue.unbounded<SDKMessage>();
     const processed = new WeakMap<SDKMessage, Deferred.Deferred<void>>();
     const offerAndWait = Effect.fnUntraced(function* (message: SDKMessage) {
@@ -1326,10 +1329,13 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
       }
     }).pipe(
       Effect.provide(
-        ProviderReplayHarness.layerWithRegistry(
-          { name: "claude-cancelled-continuation" },
-          registry,
-          { runEffectWorker: false, runContinuationWorker: true },
+        Layer.merge(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "claude-cancelled-continuation" },
+            registry,
+            { runEffectWorker: false, runContinuationWorker: true, serverSettingsLayer },
+          ),
+          serverSettingsLayer,
         ),
       ),
     );
