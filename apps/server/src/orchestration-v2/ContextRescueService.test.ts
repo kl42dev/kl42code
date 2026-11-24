@@ -479,6 +479,7 @@ effectIt.effect("a spent allowance crosses forks at commit even when the source 
     const sink = yield* EventSink.EventSinkV2;
     const store = yield* Store.ContextRescueStore;
     const service = yield* ContextRescue.ContextRescueService;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
     const a = yield* makeThread("root");
     yield* sink.write({ events: a.events });
     const fork = Effect.fn("test.commitRescueFork")(function* (source: typeof a, name: string) {
@@ -570,6 +571,23 @@ effectIt.effect("a spent allowance crosses forks at commit even when the source 
         (yield* service.preflight({ threadId: target.threadId, route: "fresh" }, agent)).blocked,
       ).toBe("agent-limit-reached");
     }
+    // A person's own Rescue press on a clean fork is never blocked by the spent agent allowance.
+    const humanForkPreflight = yield* service.preflight(
+      { threadId: c.threadId, route: "fresh" },
+      human,
+    );
+    expect(humanForkPreflight.agentAllowanceSpent).toBe(true);
+    const humanForkCut = requiredCut(humanForkPreflight);
+    const humanForkStarted = yield* service.start(
+      { threadId: c.threadId, cut: humanForkCut, requestId: CommandId.make("human-fork-rescue") },
+      human,
+    );
+    expect(humanForkStarted.phase).toBe("reserved");
+    yield* worker.drain();
+    expect((yield* service.status({ threadId: c.threadId }, human))?.phase).toBe("prepared");
+    expect(
+      (yield* service.preflight({ threadId: c.threadId, route: "fresh" }, agent)).blocked,
+    ).toBe("agent-limit-reached");
 
     const runId = RunId.make("fresh-human-run");
     const messageId = MessageId.make("fresh-human-message");
@@ -640,6 +658,27 @@ effectIt.effect("a spent allowance crosses forks at commit even when the source 
     expect(after.promptSequence).toBeGreaterThan(after.spentSequence);
     expect((yield* store.readThread(c.threadId)).promptSequence).toBe(0);
     expect((yield* store.readThread(a.threadId)).promptSequence).toBe(0);
+    // Complete the admitted human run so b is idle and verify agent preflight succeeds on the rearmed fork.
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("human-run-complete"),
+          type: "run.updated",
+          threadId: b.threadId,
+          occurredAt: b.now,
+          payload: { ...run, status: "completed", startedAt: b.now, completedAt: b.now },
+        },
+      ],
+    });
+    const rearmedPreflight = yield* service.preflight(
+      { threadId: b.threadId, route: "fresh" },
+      agent,
+    );
+    expect(rearmedPreflight.agentAllowanceSpent).toBe(false);
+    expect(requiredCut(rearmedPreflight)).toBeDefined();
+    expect(
+      (yield* service.preflight({ threadId: c.threadId, route: "fresh" }, agent)).blocked,
+    ).toBe("agent-limit-reached");
     const merged = yield* sink.commitCommand(plannedMerge);
     expect((yield* store.readThread(b.threadId)).spentSequence).toBe(merged.receipt.resultSequence);
     expect(yield* service.status({ threadId: b.threadId }, human)).toBeNull();
