@@ -460,6 +460,36 @@ it("reconciles an epoch reset without changing committed item identities or acce
   expect(committed.message.id).toBe(partial.message.id);
 });
 
+it("restores the model cause only for the exact terminal start", () => {
+  const { projector } = setup();
+  const receipt = { ...admitted, status: "unanswered" as const, reason: "model_error" };
+  projector.admit(receipt, at);
+  const modelCause = { version: 1 as const, attempt: 2, httpStatus: 429 as const };
+  const cursor = { epoch, sequence: 1 };
+  projector.reset(
+    binding,
+    cursor,
+    {
+      ...empty,
+      failure: { taskId: 11, first: receipt.entry + 1, reason: "model_error", modelCause },
+    },
+    at,
+    [receipt],
+  );
+  expect(projector.takeDurableAnchors(binding).anchors.modelCause).toBeUndefined();
+  projector.reset(
+    binding,
+    cursor,
+    { ...empty, failure: { taskId: 10, first: receipt.entry, reason: "model_error", modelCause } },
+    at,
+    [receipt],
+  );
+  expect(projector.takeDurableAnchors(binding).anchors.modelCause).toEqual({
+    taskId: 10,
+    ...modelCause,
+  });
+});
+
 it("settles a manual compaction without a summary and leaves the context unchanged", () => {
   const { projector, frame } = setup();
   projector.admitMaintenance(20, 5, at);

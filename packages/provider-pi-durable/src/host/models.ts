@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetch:off -- Pi's SDK takes a Node fetch implementation.
 import * as NodeCrypto from "node:crypto";
+import * as NativeLibrary from "@earendil-works/pi-durable";
 import type { HarnessOptions, ModelRef } from "@earendil-works/pi-durable";
 import type {
   PiDurableInstanceModelConfig,
@@ -95,6 +96,28 @@ function boundFetch(
   };
 }
 
+export function streamWithModelCause(
+  request: typeof fetch,
+  stream: (trackedFetch: typeof fetch) => ReturnType<Streams["streamSimple"]>,
+) {
+  let calls = 0;
+  let status: number | undefined;
+  const output = stream(async (input, init) => {
+    calls += 1;
+    const response = await request(input, init);
+    status = response.status;
+    return response;
+  });
+  const result = output.result.bind(output);
+  output.result = async () => {
+    const answer = await result();
+    const record = Reflect.get(NativeLibrary, "recordT3ModelHttpStatus");
+    if (calls === 1 && status !== undefined && typeof record === "function") record(answer, status);
+    return answer;
+  };
+  return output;
+}
+
 async function registerModelCatalog(
   registry: Awaited<ReturnType<typeof loadRegistry>>,
   config: PiDurableModelConfig,
@@ -146,9 +169,13 @@ async function registerModelCatalog(
       auth,
       api: {
         stream: (model, context, options) =>
-          adapter.stream(model, context, { ...options, fetch: request }),
+          streamWithModelCause(request, (fetch) =>
+            adapter.stream(model, context, { ...options, fetch }),
+          ),
         streamSimple: (model, context, options) =>
-          adapter.streamSimple(model, context, { ...options, fetch: request }),
+          streamWithModelCause(request, (fetch) =>
+            adapter.streamSimple(model, context, { ...options, fetch }),
+          ),
       },
     }),
   );

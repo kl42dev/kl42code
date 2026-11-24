@@ -297,6 +297,13 @@ const TaskView = Schema.Struct({
   truncated: Schema.Boolean,
 });
 export type PiDurableTaskView = typeof TaskView.Type;
+export const PiDurableModelCauseV1 = Schema.Struct({
+  version: Schema.Literal(1),
+  attempt: Positive,
+  httpStatus: Schema.Literals([401, 403, 404, 429]),
+});
+export type PiDurableModelCauseV1 = typeof PiDurableModelCauseV1.Type;
+
 const LiveView = Schema.Struct({
   run: Schema.optionalKey(
     Schema.Struct({
@@ -306,7 +313,14 @@ const LiveView = Schema.Struct({
       afterRun: Schema.Boolean,
     }),
   ),
-  failure: Schema.optionalKey(Schema.Struct({ taskId: Positive, reason: shortText(128) })),
+  failure: Schema.optionalKey(
+    Schema.Struct({
+      taskId: Positive,
+      reason: shortText(128),
+      first: Schema.optionalKey(Positive),
+      modelCause: Schema.optionalKey(PiDurableModelCauseV1),
+    }),
+  ),
   generation: Schema.optionalKey(
     Schema.Struct({
       attempt: Positive,
@@ -345,6 +359,7 @@ const TaskOutcome = Schema.Struct({
   status: shortText(40),
   entry: Schema.optionalKey(Positive),
   submission: Schema.optionalKey(Positive),
+  modelCause: Schema.optionalKey(PiDurableModelCauseV1),
   nestedTool: Schema.optionalKey(
     Schema.Struct({
       parentTaskId: Positive,

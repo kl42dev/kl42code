@@ -227,7 +227,7 @@ function stageFixtureInstructions(
 }
 const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
 
-it.live.skipIf(!hostSupported)(
+it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
   "refuses older native offers including coding v1.7 while retaining management v1",
   () =>
     Effect.promise(async () => {
@@ -303,7 +303,7 @@ it.live.skipIf(!hostSupported)(
     }),
 );
 
-it.live.skipIf(!hostSupported)(
+it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
   "pins each instance's transport during admitted work and refuses redirect, revoked and stale admission",
   () =>
     Effect.promise(async () => {
@@ -434,7 +434,7 @@ it.live.skipIf(!hostSupported)(
     }),
 );
 
-it.live.skipIf(!hostSupported)(
+it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
   "uses the pinned OpenAI Responses catalog and an explicit API key",
   () =>
     Effect.promise(async () => {

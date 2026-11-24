@@ -14,6 +14,6 @@
   "currentRunOnly": {
     "feature": "current-run-only-v1",
     "writer": "1.6.0-t3-current-run-only.1",
-    "patchSha256": "8490666fab6e2f59d9d3141131cb403ea0da602ab75e1591b2b36896eaf6e618"
+    "patchSha256": "06eb409c8a55225647a76e8fbde39b5a282110b9af4c1d3c18c52d5b3efc34d9"
   }
 }

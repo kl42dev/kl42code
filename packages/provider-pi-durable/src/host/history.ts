@@ -20,7 +20,9 @@ import type {
   PiDurableTaskOutcome,
   PiDurableUsageCounters,
 } from "@t3tools/contracts/piDurableHost";
+import { PiDurableModelCauseV1 } from "@t3tools/contracts/piDurableHost";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import { decodeStoredAdmission, NativeUserEntry, publicReceipt } from "./nativeBinding.ts";
 import type { NativeSession } from "./sessions.ts";
@@ -34,6 +36,7 @@ type Block = PiDurableHistoryEntry["blocks"][number];
 type HistoryRow = PiDurableHistoryPage["rows"][number];
 type ModelMessage = NonNullable<EntryRecord["model"]>[number];
 type Usage = UsageState["models"][string];
+const isModelCause = Schema.is(PiDurableModelCauseV1);
 
 export const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
@@ -321,12 +324,18 @@ export function taskOutcome(
   };
   const entry = field("entryId");
   const submission = field("submissionId");
+  const detail = outcome.status === "failed" ? outcome.error.detail : undefined;
+  const modelCause: unknown =
+    record.kind === "pi.generation" && typeof detail === "object" && detail !== null
+      ? Reflect.get(detail, "modelCause")
+      : undefined;
   return {
     id: record.id,
     kind: record.kind.slice(0, 128),
     status: outcome.status,
     ...(entry === undefined ? {} : { entry }),
     ...(submission === undefined ? {} : { submission }),
+    ...(isModelCause(modelCause) ? { modelCause } : {}),
   };
 }
 

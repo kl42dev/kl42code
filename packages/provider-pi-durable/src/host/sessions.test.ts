@@ -28,6 +28,7 @@ import {
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { acquireHostOwnership } from "./ownership.ts";
+import { streamWithModelCause } from "./models.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
@@ -780,13 +781,38 @@ for (const { boundary, reason, requests } of [
           }
           return answer.promise.then(() => {
             fault = boundary === "scheduler fault";
-            return boundary === "model error" || fault
-              ? { ...helpers.reply(""), stopReason: "error", errorMessage: "Fixture failure" }
-              : helpers.reply(helpers.call("unoffered_test_tool", {}));
+            if (boundary !== "model error" && !fault) {
+              return helpers.reply(helpers.call("unoffered_test_tool", {}));
+            }
+            const result = {
+              ...helpers.reply(""),
+              stopReason: "error" as const,
+              errorMessage: "Fixture failure",
+            };
+            return result;
           });
         },
         "Successor model response.",
       ]);
+      if (boundary === "model error") {
+        const { models } = runtime.options;
+        const streamSimple = models.streamSimple.bind(models);
+        vi.spyOn(models, "streamSimple").mockImplementation((...args) =>
+          streamWithModelCause(
+            async () => new Response(null, { status: 429 }),
+            (request) => {
+              const output = streamSimple(...args);
+              const response = request("https://fixture.invalid/model");
+              const result = output.result.bind(output);
+              output.result = async () => {
+                await response;
+                return result();
+              };
+              return output;
+            },
+          ),
+        );
+      }
       const sessions = makeNativeSessions(nativeStorageOwner(home.input), {
         ...runtime,
         options: {
@@ -873,6 +899,24 @@ for (const { boundary, reason, requests } of [
             ),
           ).toBe(0);
         });
+        if (boundary === "model error") {
+          await sessions.release(binding);
+          await sessions.open(binding);
+          const observed = await sessions.observe(binding);
+          try {
+            expect(observed.feed.subscribe()).toMatchObject({
+              status: "snapshot",
+              view: {
+                failure: {
+                  reason: "model_error",
+                  modelCause: { version: 1, attempt: 1, httpStatus: 429 },
+                },
+              },
+            });
+          } finally {
+            await observed.release();
+          }
+        }
         expect(runtime.calls()).toBe(requests);
       } finally {
         fault = false;

@@ -1,3 +1,18 @@
+diff --git a/dist/harness/generation.d.ts b/dist/harness/generation.d.ts
+--- a/dist/harness/generation.d.ts
++++ b/dist/harness/generation.d.ts
+@@ -1,9 +1,10 @@
+ import type { Draft } from "@earendil-works/chord/delta";
+-import type { DeferredHandle, ModelThinkingLevel } from "@earendil-works/pi-ai";
++import type { AssistantMessage, DeferredHandle, ModelThinkingLevel } from "@earendil-works/pi-ai";
+ import type { ConversationId, EntryId, SubmissionId, Task, TaskId, Tx } from "../types.ts";
+ import { type LiveState } from "./live.ts";
+ import { type ToolTaskResult } from "./tool.ts";
+ import type { CompactionResult, ConversationStreamOptions, GenerationHooks, ModelRef, RunSummary } from "./types.ts";
++export declare function recordT3ModelHttpStatus(message: AssistantMessage, status: number): void;
+ export type GenerationInput = Record<string, never>;
+ export type GenerationCheckpoint = {
+     phase: "prepare";
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
@@ -10,7 +25,19 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
  import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvageable, } from "./live.js";
  import { PartialChanges } from "./partial-changes.js";
  import { planSystemEntries, renderSections, replaySections } from "./prompt.js";
-@@ -315,6 +315,9 @@
+@@ -16,6 +16,11 @@
+ import { recordUsage } from "./usage.js";
+ import { optionalExtension } from "./util.js";
+ const DEFAULT_POLL_AFTER_MS = 5000;
++const t3ModelHttpStatuses = new WeakMap();
++export function recordT3ModelHttpStatus(message, status) {
++    if (message.stopReason === "error" && [401, 403, 404, 429].includes(status))
++        t3ModelHttpStatuses.set(message, status);
++}
+ /**
+  * Built-in generation task: prepares the positional system prompt and tool loadout, requests or polls the model,
+  * retries, and classifies the response. The run's inputs live in `pi.live.run`.
+@@ -315,6 +320,9 @@
              : [];
          await runtime.commit(async (tx) => {
              const live = await tx.doc(LiveDoc, conversationId);
@@ -20,7 +47,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
              await convertPartial(tx, live, conversationId);
              for (const call of unstarted) {
                  // A call its request did not offer could not have run either way.
-@@ -502,8 +505,9 @@
+@@ -502,8 +510,9 @@
      const settings = runtime.settings;
      const policy = settings.afterFailedRun;
      if (policy !== "continue")
@@ -32,7 +59,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
  }
  /**
   * End a failed run, settling its inputs with `settlement`, and do with the inputs queued behind it what
-@@ -511,6 +515,8 @@
+@@ -511,6 +520,8 @@
   */
  async function endFailedRun(tx, runtime, live, failure, end) {
      const conversationId = runtime.conversationId;
@@ -41,7 +68,22 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
      endRun(tx, live, runtime.taskId, end);
      if (failure.policy === "withdraw")
          await withdrawQueuedInputs(tx, conversationId, "run_failed");
-@@ -758,7 +764,7 @@
+@@ -691,10 +702,12 @@
+             return { status: "sleeping", checkpoint, until };
+         }
+         const text = message.errorMessage ?? `Model response ended with stop reason ${message.stopReason}`;
+-        await endFailedRun(tx, runtime, live, failure, { status: "unanswered", reason: "model_error", detail: text });
++        const httpStatus = t3ModelHttpStatuses.get(message);
++        const cause = httpStatus === undefined ? {} : { modelCause: { version: 1, attempt, httpStatus } };
++        await endFailedRun(tx, runtime, live, failure, { status: "unanswered", reason: "model_error", detail: text, ...cause });
+         return {
+             status: "terminal",
+-            outcome: { status: "failed", error: { message: text, detail: { reason: "model_error" } } },
++            outcome: { status: "failed", error: { message: text, detail: { reason: "model_error", ...cause } } },
+         };
+     }, context);
+ }
+@@ -758,7 +771,7 @@
          if (held !== undefined)
              return held;
      }
@@ -50,7 +92,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
      if (continues !== undefined) {
          const user = { role: "user", content: continues, timestamp: runtime.now() };
          await tx.appendEntry(UserEntry, conversationId, { model: [user] });
-@@ -884,7 +890,7 @@
+@@ -884,7 +897,7 @@
      await runtime.commit(async (tx) => {
          const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
          const live = await tx.doc(LiveDoc, conversationId);
@@ -59,7 +101,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
          endRun(tx, live, runtime.taskId, { status: "done", answer });
          if (users.length > 0)
              await startRun(tx, conversationId, live, { inputs: users, first });
-@@ -900,6 +906,9 @@
+@@ -900,6 +913,9 @@
      const text = `The generation was interrupted ${cutOffCount(task)} in its ${task.state.checkpoint.phase} phase`;
      await runtime.commit(async (tx) => {
          const live = await tx.doc(LiveDoc, runtime.conversationId);
@@ -69,7 +111,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
          endRun(tx, live, runtime.taskId, { status: "done", answer });
          const completed = { status: "terminal", outcome: { status: "completed", result: { entryId: answer } } };
          return endedByCrashes(completed, text);
-@@ -913,7 +922,7 @@
+@@ -913,7 +929,7 @@
  function takesContinuation(continuation, boundary) {
      const items = boundary.inbox.items;
      return (continuation !== undefined &&
@@ -78,7 +120,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
          !hasQueuedReset(items));
  }
  /**
-@@ -1016,6 +1025,7 @@
+@@ -1016,6 +1032,7 @@
              await addTools(tx, conversationId, added);
          const live = await tx.doc(LiveDoc, conversationId);
          const now = runtime.now();
@@ -86,7 +128,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
          // The run's last entry so far: the newest result, or the assistant when no result has an entry.
          let last = results.reduce((newest, id) => (id > newest ? id : newest), assistant);
          if (handoff !== undefined) {
-@@ -1024,13 +1034,14 @@
+@@ -1024,13 +1041,14 @@
              const entry = await tx.appendEntry(ResetEntry, conversationId, { head: "self", model: [message] });
              boundary.head = entry.id;
              last = entry.id;
@@ -102,7 +144,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
              endRun(tx, live, runtime.taskId, { status: "done", answer: assistant });
              if (users.length > 0)
                  await startRun(tx, conversationId, live, { inputs: users, first });
-@@ -1039,7 +1050,7 @@
+@@ -1039,7 +1057,7 @@
              // The turn limit ends the run like a failure: `afterFailedRun` decides the queued items, and a continue resumes
              // it on the round's results. The table was read for the boundary already, before any write.
              const policy = runtime.settings.afterFailedRun;
@@ -111,7 +153,7 @@ diff --git a/dist/harness/generation.js b/dist/harness/generation.js
              await endFailedRun(tx, runtime, live, failure, {
                  status: "unanswered",
                  reason: "turn_limit",
-@@ -1047,7 +1058,7 @@
+@@ -1047,7 +1065,7 @@
              });
          }
          else {
@@ -190,6 +232,27 @@ diff --git a/dist/harness/inbox.js b/dist/harness/inbox.js
      for (let index = items.length - 1; index >= 0; index--) {
          const item = items[index];
          if (item.mode === "write" || !withdraws(item))
+diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
+--- a/dist/harness/live.d.ts
++++ b/dist/harness/live.d.ts
+@@ -94,7 +94,9 @@
+  */
+ export type RunFailureReason = "model_error" | "no_model" | "aborted" | "reset" | "faulted" | "orphaned" | "interrupted" | "restart_limit" | "nothing_to_answer" | "turn_limit";
+ /** The newest run that ended without an answer (spec §8.2). */
++export type T3ModelCause = { readonly version: 1; readonly attempt: number; readonly httpStatus: 401 | 403 | 404 | 429 };
+ export type RunFailure = {
++    modelCause?: T3ModelCause;
+     /** The task that ended the run: the run's task at its end. */
+     taskId: TaskId;
+     /** The run's inputs, settled `unanswered`. */
+@@ -222,6 +224,7 @@
+ } | {
+     readonly status: "unanswered";
+     readonly reason: RunFailureReason;
++    readonly modelCause?: T3ModelCause;
+     readonly detail?: string;
+     /** The inputs' settlement; default `unanswered` with `reason` and `detail`. */
+     readonly settlement?: SubmissionSettlement;
 diff --git a/dist/harness/live.js b/dist/harness/live.js
 --- a/dist/harness/live.js
 +++ b/dist/harness/live.js
@@ -200,7 +263,15 @@ diff --git a/dist/harness/live.js b/dist/harness/live.js
  export const LiveDoc = defineDoc({
      kind: "pi.live",
      version: 3,
-@@ -227,6 +228,8 @@
+@@ -92,6 +93,7 @@
+                 inputs,
+                 reason,
+                 ...(detail === undefined ? {} : { detail }),
++                ...(end.modelCause === undefined ? {} : { modelCause: end.modelCause }),
+                 ...(first === undefined ? {} : { first }),
+             };
+         }
+@@ -227,6 +229,8 @@
      const live = await tx.doc(LiveDoc, record.conversationId);
      if (live.run?.taskId !== record.id)
          return;
@@ -254,9 +325,12 @@ diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
 diff --git a/dist/index.d.ts b/dist/index.d.ts
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
-@@ -7,7 +7,7 @@
+@@ -5,9 +5,9 @@
+ export { AgentDoc, configure, DEFAULT_COMPACTION_POLICY, DEFAULT_PROGRESS_POLICY, DEFAULT_RESTART_LIMIT, DEFAULT_RETRY_POLICY, } from "./harness/agent.ts";
+ export { type CompactionCheckpoint, type CompactionInput, CompactionTask, type SummaryRequest, } from "./harness/compaction.ts";
  export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.ts";
- export { type GenerationCheckpoint, type GenerationInput, type GenerationResult, GenerationTask, } from "./harness/generation.ts";
+-export { type GenerationCheckpoint, type GenerationInput, type GenerationResult, GenerationTask, } from "./harness/generation.ts";
++export { type GenerationCheckpoint, type GenerationInput, type GenerationResult, GenerationTask, recordT3ModelHttpStatus, } from "./harness/generation.ts";
  export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.ts";
 -export { InboxDoc, type InboxItem, type InboxState } from "./harness/inbox.ts";
 +export { InboxDoc, T3_CURRENT_RUN_ONLY, withdrawCurrentRunInputs, type InboxItem, type InboxState } from "./harness/inbox.ts";
@@ -266,9 +340,12 @@ diff --git a/dist/index.d.ts b/dist/index.d.ts
 diff --git a/dist/index.js b/dist/index.js
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -6,7 +6,7 @@
+@@ -4,9 +4,9 @@
+ export { AgentDoc, configure, DEFAULT_COMPACTION_POLICY, DEFAULT_PROGRESS_POLICY, DEFAULT_RESTART_LIMIT, DEFAULT_RETRY_POLICY, } from "./harness/agent.js";
+ export { CompactionTask, } from "./harness/compaction.js";
  export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.js";
- export { GenerationTask, } from "./harness/generation.js";
+-export { GenerationTask, } from "./harness/generation.js";
++export { GenerationTask, recordT3ModelHttpStatus, } from "./harness/generation.js";
  export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.js";
 -export { InboxDoc } from "./harness/inbox.js";
 +export { InboxDoc, T3_CURRENT_RUN_ONLY, withdrawCurrentRunInputs } from "./harness/inbox.js";

@@ -81,7 +81,14 @@ function viewOf(
     ...(live?.runFailure === undefined
       ? {}
       : {
-          failure: { taskId: live.runFailure.taskId, reason: live.runFailure.reason },
+          failure: {
+            taskId: live.runFailure.taskId,
+            reason: live.runFailure.reason,
+            ...(live.runFailure.first === undefined ? {} : { first: live.runFailure.first }),
+            ...(live.runFailure.modelCause === undefined
+              ? {}
+              : { modelCause: live.runFailure.modelCause }),
+          },
         }),
     ...(generation === undefined
       ? {}

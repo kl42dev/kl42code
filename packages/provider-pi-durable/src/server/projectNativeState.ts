@@ -251,7 +251,7 @@ export function makeNativeStateProjector(
   let retry:
     | { retry: OrchestrationV2ProviderRetry; at: DateTime.Utc; waiting: boolean }
     | undefined;
-  let failureReason: { taskId: number; reason: string } | undefined;
+  let failureReason: PiDurableLiveView["failure"];
   let lastRunTask: number | undefined;
 
   const key = (conversation: Conversation, ...parts: ReadonlyArray<string | number>) =>
@@ -756,7 +756,20 @@ export function makeNativeStateProjector(
       ) {
         lastRunTask = view.run.taskId;
       }
-      if (view.failure?.taskId === lastRunTask) failureReason = view.failure;
+      const failure = view.failure;
+      if (
+        failure !== undefined &&
+        (failure.taskId === lastRunTask ||
+          (view.run === undefined &&
+            lastRunTask === undefined &&
+            failure.first !== undefined &&
+            rootReceipt?.entry === failure.first &&
+            rootReceipt.status === "unanswered" &&
+            rootReceipt.reason === failure.reason))
+      ) {
+        lastRunTask = failure.taskId;
+        failureReason = failure;
+      }
       const retryAt = generation?.retryAt ?? generation?.pollAt;
       if (generation !== undefined && retryAt !== undefined) {
         const delay = Math.max(0, Math.trunc(retryAt - DateTime.toEpochMillis(now)));
@@ -1045,6 +1058,15 @@ export function makeNativeStateProjector(
     for (const child of body.children)
       events.push(...addChild(conversation, child.conversationId, child.taskId, now));
     for (const task of body.tasks) {
+      if (
+        conversation === root &&
+        task.kind === "pi.generation" &&
+        task.id === lastRunTask &&
+        task.status === "failed" &&
+        task.modelCause !== undefined
+      ) {
+        failureReason = { taskId: task.id, reason: "model_error", modelCause: task.modelCause };
+      }
       if (task.kind === "pi.compaction") {
         if (task.status !== "completed")
           events.push(...compaction(conversation, task.id, workStatus(task.status), now));
@@ -1202,6 +1224,11 @@ export function makeNativeStateProjector(
           usageKnown,
           reasoningKnown,
           nativeTaskId: lastRunTask ?? null,
+          ...(failureReason?.modelCause === undefined || failureReason.taskId !== lastRunTask
+            ? {}
+            : {
+                modelCause: { taskId: failureReason.taskId, ...failureReason.modelCause },
+              }),
           maintenanceTaskId: manualTask ?? null,
           pendingChildren,
         },
