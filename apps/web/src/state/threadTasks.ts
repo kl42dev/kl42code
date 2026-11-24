@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
   createEnvironmentRpcCommand,
@@ -21,7 +21,7 @@ import {
   type ThreadTaskStopSummaryV1,
   type ThreadTasksRowV1,
 } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
 import { createContext, useContext } from "react";
 import type { MessageResolver } from "~/i18n/messages";
@@ -77,9 +77,9 @@ const EMPTY_READ_ACCESS_ATOM = Atom.make<ThreadTasksReadAccess>(EMPTY_READ_ACCES
 
 /**
  * Per-key pending atoms so clicking Stop on one row/thread never wakes unrelated rows or threads.
- * Still backed by a registry set so tests can clear all pending keys cleanly.
+ * Tracks owning registries so isolated test registries and the app registry both clear cleanly.
  */
-const activePendingKeys = new Set<ThreadTaskPendingKey>();
+const activePendingRegistries = new Map<ThreadTaskPendingKey, AtomRegistry.AtomRegistry>();
 const dispatchTracker = createThreadTaskDispatchTracker(randomUUID);
 
 const pendingActionAtomByKey = Atom.family((key: ThreadTaskPendingKey) =>
@@ -95,6 +95,8 @@ export interface ThreadTaskDispatchOutcome {
 }
 
 export interface ThreadTasksOverride {
+  readonly transport?: ReturnType<typeof createThreadTasksTransport>;
+  readonly actionCommand?: ReturnType<typeof createThreadTaskActionCommand>;
   readonly getDirectState?: (environmentId: EnvironmentId, threadId: ThreadId) => ThreadTasksState;
   readonly getLinkedState?: (
     viaEnvironmentId: EnvironmentId,
@@ -134,23 +136,27 @@ const ThreadTasksContext = createContext<ThreadTasksOverride | null>(null);
 
 export const ThreadTasksOverrideProvider = ThreadTasksContext.Provider;
 
-function setPendingAction(key: ThreadTaskPendingKey, pending: boolean) {
+function setPendingAction(
+  registry: AtomRegistry.AtomRegistry,
+  key: ThreadTaskPendingKey,
+  pending: boolean,
+) {
   if (pending) {
-    activePendingKeys.add(key);
+    activePendingRegistries.set(key, registry);
   } else {
-    activePendingKeys.delete(key);
+    activePendingRegistries.delete(key);
   }
   const atom = pendingActionAtomByKey(key);
-  if (appAtomRegistry.get(atom) !== pending) {
-    appAtomRegistry.set(atom, pending);
+  if (registry.get(atom) !== pending) {
+    registry.set(atom, pending);
   }
 }
 
 export function clearPendingThreadTaskActionsForTests() {
-  for (const key of activePendingKeys) {
-    appAtomRegistry.set(pendingActionAtomByKey(key), false);
+  for (const [key, registry] of activePendingRegistries) {
+    registry.set(pendingActionAtomByKey(key), false);
   }
-  activePendingKeys.clear();
+  activePendingRegistries.clear();
   dispatchTracker.clear();
 }
 
@@ -192,17 +198,18 @@ const NULL_SERVER_CONFIG_ATOM = Atom.make<unknown>(null).pipe(
 
 export function useThreadTasksReadAccess(environmentId: EnvironmentId): ThreadTasksReadAccess {
   const override = useContext(ThreadTasksContext);
-  const hasOverride =
+  const transport = override?.transport ?? threadTasksTransport;
+  const hasMockState =
     override?.getReadAccess !== undefined ||
     override?.getDirectState !== undefined ||
     override?.fetchStopPage !== undefined;
   const live = useAtomValue(
-    hasOverride ? EMPTY_READ_ACCESS_ATOM : threadTasksTransport.readAccessAtom(environmentId),
+    hasMockState ? EMPTY_READ_ACCESS_ATOM : transport.readAccessAtom(environmentId),
   );
   if (override?.getReadAccess !== undefined) {
     return override.getReadAccess(environmentId);
   }
-  if (hasOverride) {
+  if (hasMockState) {
     return {
       readable: true,
       accessKey: `override:${environmentId}`,
@@ -221,12 +228,18 @@ export function useSupportsThreadTaskActions(environmentId: EnvironmentId): bool
           (override.dispatchAction !== undefined || override.isActionAllowed !== undefined)
         ? true
         : null;
+  const liveReadAccess = useAtomValue(
+    override?.transport !== undefined && explicitOverride === null
+      ? override.transport.readAccessAtom(environmentId)
+      : EMPTY_READ_ACCESS_ATOM,
+  );
   const liveConfig = useAtomValue(
-    explicitOverride !== null
+    explicitOverride !== null || override?.transport !== undefined
       ? NULL_SERVER_CONFIG_ATOM
       : serverEnvironment.configValueAtom(environmentId),
   );
   if (explicitOverride !== null) return explicitOverride;
+  if (override?.transport !== undefined) return liveReadAccess.actionsSupported;
   return (
     typeof liveConfig === "object" &&
     liveConfig !== null &&
@@ -246,10 +259,11 @@ export function useDirectThreadTasks(
   threadId: ThreadId,
 ): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
+  const transport = override?.transport ?? threadTasksTransport;
   const liveAtom =
     override?.getDirectState !== undefined
       ? EMPTY_TASKS_ATOM
-      : threadTasksTransport.directTasksAtom({ environmentId, threadId });
+      : transport.directTasksAtom({ environmentId, threadId });
   const live = useAtomValue(liveAtom);
   return override?.getDirectState !== undefined
     ? override.getDirectState(environmentId, threadId)
@@ -265,11 +279,12 @@ export function useLinkedThreadTasks(input: {
   readonly enabled?: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
+  const transport = override?.transport ?? threadTasksTransport;
   const enabled = input.enabled !== false;
   const liveAtom =
     !enabled || override?.getLinkedState !== undefined
       ? EMPTY_TASKS_ATOM
-      : threadTasksTransport.linkedTasksAtom(input);
+      : transport.linkedTasksAtom(input);
   const live = useAtomValue(liveAtom);
   if (!enabled) return initialThreadTasksState;
   return override?.getLinkedState !== undefined
@@ -286,6 +301,7 @@ export function useTargetedThreadTasks(input: {
   readonly enabled: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
+  const transport = override?.transport ?? threadTasksTransport;
   const boundedTargets =
     input.enabled && input.threadId !== null && input.targets.length > 0
       ? canonicalThreadTaskTargets(input.targets)
@@ -294,7 +310,7 @@ export function useTargetedThreadTasks(input: {
   const liveAtom =
     hasOverride || boundedTargets.length === 0 || input.threadId === null
       ? EMPTY_TASKS_ATOM
-      : threadTasksTransport.targetedTasksAtom({
+      : transport.targetedTasksAtom({
           environmentId: input.environmentId,
           threadId: input.threadId,
           targets: boundedTargets,
@@ -312,10 +328,11 @@ export function useThreadTaskActionPermission(
   selection: ThreadTaskSelectionV1 | null,
 ): boolean {
   const override = useContext(ThreadTasksContext);
+  const actionCmd = override?.actionCommand ?? threadTaskActionCommand;
   const liveAtom =
     override?.isActionAllowed !== undefined || selection === null
       ? FALSE_PERMISSION_ATOM
-      : threadTaskActionCommand.permissionAtom(environmentId, { selection });
+      : actionCmd.permissionAtom(environmentId, { selection });
   const live = useAtomValue(liveAtom);
   if (selection === null) return false;
   return override?.isActionAllowed !== undefined
@@ -331,7 +348,9 @@ function formatThreadTaskError(error: unknown): string | undefined {
 
 export function useDispatchThreadTaskAction() {
   const override = useContext(ThreadTasksContext);
-  const runCommand = useAtomCommand(threadTaskActionCommand, { reportFailure: false });
+  const registry = useContext(RegistryContext) ?? appAtomRegistry;
+  const actionCmd = override?.actionCommand ?? threadTaskActionCommand;
+  const runCommand = useAtomCommand(actionCmd, { reportFailure: false });
   return async (input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
@@ -340,7 +359,7 @@ export function useDispatchThreadTaskAction() {
     readonly freshRequestId?: boolean;
   }): Promise<ThreadTaskDispatchOutcome | null> => {
     const pendingKey = threadTaskPendingKey(input.environmentId, input.selection);
-    if (activePendingKeys.has(pendingKey)) {
+    if (activePendingRegistries.has(pendingKey)) {
       return null;
     }
     const requestId = dispatchTracker.resolveRequestId({
@@ -351,7 +370,7 @@ export function useDispatchThreadTaskAction() {
       ...(input.requestId === undefined ? {} : { explicitRequestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
     });
-    setPendingAction(pendingKey, true);
+    setPendingAction(registry, pendingKey, true);
     if (override?.dispatchAction !== undefined) {
       const result = await override.dispatchAction({
         environmentId: input.environmentId,
@@ -359,7 +378,7 @@ export function useDispatchThreadTaskAction() {
         requestId,
         selection: input.selection,
       });
-      setPendingAction(pendingKey, false);
+      setPendingAction(registry, pendingKey, false);
       if (result._tag === "Success") {
         dispatchTracker.recordSuccess(pendingKey);
         return { status: "receipt", requestId, receipt: result.value.receipt };
@@ -387,7 +406,7 @@ export function useDispatchThreadTaskAction() {
         selection: input.selection,
       },
     });
-    setPendingAction(pendingKey, false);
+    setPendingAction(registry, pendingKey, false);
     if (result._tag === "Success") {
       dispatchTracker.recordSuccess(pendingKey);
       return { status: "receipt", requestId, receipt: result.value.receipt };
@@ -413,6 +432,8 @@ export function useDispatchThreadTaskAction() {
 
 export function useFetchThreadTaskStopPage() {
   const override = useContext(ThreadTasksContext);
+  const registry = useContext(RegistryContext) ?? appAtomRegistry;
+  const transport = override?.transport ?? threadTasksTransport;
   const runCommand = useAtomCommand(threadTaskStopCommand, { reportFailure: false });
   return async (input: {
     readonly environmentId: EnvironmentId;
@@ -431,7 +452,7 @@ export function useFetchThreadTaskStopPage() {
               accessKey: `override:${input.environmentId}`,
               actionsSupported: override.supportsActions ?? true,
             }
-          : appAtomRegistry.get(threadTasksTransport.readAccessAtom(input.environmentId));
+          : registry.get(transport.readAccessAtom(input.environmentId));
     if (
       !readAccess.readable ||
       (input.expectedAccessKey !== undefined && readAccess.accessKey !== input.expectedAccessKey)

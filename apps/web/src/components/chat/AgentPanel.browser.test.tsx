@@ -1,6 +1,14 @@
 import "~/index.css";
+import { RegistryContext } from "@effect/atom-react";
+import {
+  BearerConnectionTarget,
+  EnvironmentRegistry,
+  EnvironmentSupervisor,
+  type PreparedConnection,
+} from "@t3tools/client-runtime/connection";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import * as threadTasksModule from "@t3tools/client-runtime/state/thread-tasks";
+import type { RpcSession } from "@t3tools/client-runtime/rpc";
+import { createThreadTaskActionCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   initialThreadTasksState,
   reduceThreadTasks,
@@ -12,22 +20,38 @@ import {
   threadTasksFixtures,
 } from "@t3tools/client-runtime/state/thread-tasks-fixtures";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   EnvironmentId,
   NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
   ScheduledTaskId,
   ThreadId,
+  type ApplyThreadTaskActionInputV1,
+  type AuthSessionState,
+  type ServerConfig,
   type ThreadTaskSelectionV1,
   type ThreadTaskStopPageV1,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import * as DateTime from "effect/DateTime";
-import { useState } from "react";
+import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { Profiler, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 const testState = vi.hoisted(() => ({
   panelData: null as unknown,
   canEditSchedules: true,
+  selectThreadTasksCalls: 0,
   nativeChildWorkData: {
     children: [
       {
@@ -41,6 +65,17 @@ const testState = vi.hoisted(() => ({
     ],
   },
 }));
+
+vi.mock(import("@t3tools/client-runtime/state/thread-tasks"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    selectThreadTasks: ((state: ThreadTasksState) => {
+      testState.selectThreadTasksCalls += 1;
+      return actual.selectThreadTasks(state);
+    }) as typeof actual.selectThreadTasks,
+  };
+});
 
 vi.mock(import("./agentPanel.logic"), async (importOriginal) => {
   const actual = await importOriginal();
@@ -95,6 +130,7 @@ import {
   ThreadTasksOverrideProvider,
   type ThreadTasksOverride,
 } from "../../state/threadTasks";
+import { createThreadTasksTransport } from "../../state/threadTasksStream";
 import { AgentPanel, LinkedAgentPanel } from "./AgentPanel";
 import { openAgentTasks } from "./agentPanel.logic";
 import { ChatHeader } from "./ChatHeader";
@@ -125,6 +161,191 @@ function setup() {
   clearPendingThreadTaskActionsForTests();
   testState.panelData = null;
   testState.canEditSchedules = true;
+  testState.selectThreadTasksCalls = 0;
+}
+
+function makeInMemoryTasksBackend(input: {
+  readonly environmentId: EnvironmentId;
+  readonly initialCapabilities: {
+    readonly threadTasksV1?: boolean;
+    readonly threadTaskActionsV1?: boolean;
+  };
+  readonly initialSession: AuthSessionState;
+  readonly initialFrames: ReadonlyArray<ThreadTasksFrameV1>;
+}) {
+  const registry = AtomRegistry.make();
+  let currentSession = input.initialSession;
+  let currentFrames = input.initialFrames;
+  let activeQueue: Queue.Queue<ThreadTasksFrameV1> | null = null;
+  const rpcActionCalls: Array<ApplyThreadTaskActionInputV1> = [];
+
+  const makeSocket = (capabilities: {
+    readonly threadTasksV1?: boolean;
+    readonly threadTaskActionsV1?: boolean;
+  }): RpcSession =>
+    ({
+      initialConfig: Effect.succeed({
+        environment: { capabilities },
+      } as unknown as ServerConfig),
+      client: {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: () =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const queue = yield* Queue.unbounded<ThreadTasksFrameV1>();
+              activeQueue = queue;
+              for (const frame of currentFrames) {
+                yield* Queue.offer(queue, frame);
+              }
+              return Stream.fromQueue(queue);
+            }),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (
+          payload: ApplyThreadTaskActionInputV1,
+        ) => {
+          rpcActionCalls.push(payload);
+          return Effect.succeed({
+            version: 1 as const,
+            receipt: {
+              operationId: payload.requestId,
+              revision: 1,
+              requestedAt: DateTime.makeUnsafe("2026-01-01T10:05:00Z"),
+              selectionKind: payload.selection.kind,
+              settled: true,
+              totals: {
+                accepted: 0,
+                outstanding: 0,
+                confirmed: 1,
+                ended: 0,
+                refused: 0,
+                unsupported: 0,
+                failed: 0,
+              },
+            },
+          });
+        },
+      },
+    }) as unknown as RpcSession;
+
+  const makePrepared = (connectionId: string): PreparedConnection => ({
+    environmentId: input.environmentId,
+    label: "In-memory test host",
+    httpBaseUrl: `https://${connectionId}.example.test`,
+    socketUrl: `wss://${connectionId}.example.test/ws`,
+    httpAuthorization: null,
+    target: new BearerConnectionTarget({
+      environmentId: input.environmentId,
+      label: "In-memory test host",
+      connectionId,
+    }),
+  });
+
+  const initialSocket = makeSocket(input.initialCapabilities);
+  const initialPrepared = makePrepared("conn-1");
+  let sessionRef: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession>> | null = null;
+  let preparedRef: SubscriptionRef.SubscriptionRef<Option.Option<PreparedConnection>> | null = null;
+
+  const httpClient = HttpClient.make((request) =>
+    Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        new Response(JSON.stringify(currentSession), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    ),
+  );
+
+  const registryLayer = Layer.effect(
+    EnvironmentRegistry.EnvironmentRegistry,
+    Effect.gen(function* () {
+      sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
+      preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
+      const supervisor = {
+        target: initialPrepared.target,
+        session: sessionRef,
+        prepared: preparedRef,
+      } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+      return {
+        followStream: (
+          _id: EnvironmentId,
+          stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor.EnvironmentSupervisor>,
+        ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        runStream: (
+          _id: EnvironmentId,
+          stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor.EnvironmentSupervisor>,
+        ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        run: <A, E>(
+          _id: EnvironmentId,
+          effect: Effect.Effect<A, E, EnvironmentSupervisor.EnvironmentSupervisor>,
+        ) => Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"];
+    }),
+  );
+
+  const runtime = Atom.runtime(
+    Layer.mergeAll(Layer.succeed(HttpClient.HttpClient, httpClient), registryLayer),
+  );
+
+  const transport = createThreadTasksTransport(runtime);
+  const actionCommand = createThreadTaskActionCommand(runtime);
+
+  const pushFramesFn = runtime.fn((frames: ReadonlyArray<ThreadTasksFrameV1>) =>
+    Effect.gen(function* () {
+      if (activeQueue === null) return;
+      for (const frame of frames) {
+        yield* Queue.offer(activeQueue, frame);
+      }
+    }),
+  );
+
+  const reconnectFn = runtime.fn(
+    (next: {
+      readonly connectionId: string;
+      readonly session: AuthSessionState;
+      readonly capabilities: {
+        readonly threadTasksV1?: boolean;
+        readonly threadTaskActionsV1?: boolean;
+      };
+      readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
+    }) =>
+      Effect.gen(function* () {
+        currentSession = next.session;
+        currentFrames = next.frames;
+        const nextPrepared = makePrepared(next.connectionId);
+        const nextSocket = makeSocket(next.capabilities);
+        if (preparedRef !== null) {
+          yield* SubscriptionRef.set(preparedRef, Option.some(nextPrepared));
+        }
+        if (sessionRef !== null) {
+          yield* SubscriptionRef.set(sessionRef, Option.some(nextSocket));
+        }
+      }),
+  );
+
+  return {
+    registry,
+    transport,
+    actionCommand,
+    rpcActionCalls,
+    pushFrames(frames: ReadonlyArray<ThreadTasksFrameV1>) {
+      registry.set(pushFramesFn, frames);
+    },
+    reconnect(next: {
+      readonly connectionId: string;
+      readonly session: AuthSessionState;
+      readonly capabilities: {
+        readonly threadTasksV1?: boolean;
+        readonly threadTaskActionsV1?: boolean;
+      };
+      readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
+    }) {
+      registry.set(reconnectFn, next);
+    },
+    [Symbol.dispose]() {
+      registry.dispose();
+    },
+  };
 }
 
 it("opens Tasks from the real header opener, focuses the heading, restores focus on close, and recovers focus on row removal", async () => {
@@ -432,48 +653,218 @@ it("renders Team Host trusted operator Stop all with withheld schedules, viewer 
   expect(onConnect).toHaveBeenCalledOnce();
 });
 
-it("keeps the mounted Tasks leaf cached with zero new derivations during transcript text delta updates", async () => {
+it("keeps the mounted Tasks leaf cached with zero new derivations during transcript text delta updates and updates on semantic Tasks frames", async () => {
   setup();
-  const localState = buildStateFromFixture(threadTasksFixtures.local);
+  using backend = makeInMemoryTasksBackend({
+    environmentId,
+    initialCapabilities: { threadTasksV1: true, threadTaskActionsV1: true },
+    initialSession: {
+      authenticated: true,
+      auth: {
+        policy: "remote-reachable",
+        bootstrapMethods: [],
+        sessionMethods: ["bearer-access-token"],
+        sessionCookieName: "t3",
+      },
+      sessionMethod: "bearer-access-token",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    },
+    initialFrames: threadTasksFixtures.local.frames,
+  });
   const override: ThreadTasksOverride = {
-    getDirectState: () => localState,
-    isActionAllowed: () => true,
+    transport: backend.transport,
+    actionCommand: backend.actionCommand,
   };
-  const selectSpy = vi.spyOn(threadTasksModule, "selectThreadTasks");
-  using _spy = { [Symbol.dispose]: () => selectSpy.mockRestore() };
+  let parentRenders = 0;
+  let panelRenders = 0;
+  const noopCompact = () => undefined;
 
   function StreamingParent() {
     const [streamedText, setStreamedText] = useState("chunk-0");
+    const [compactDisabled, setCompactDisabled] = useState(true);
     return (
-      <ThreadTasksOverrideProvider value={override}>
-        <button type="button" onClick={() => setStreamedText((value) => `${value}+delta`)}>
-          Emit delta
-        </button>
-        <p data-testid="stream">{streamedText}</p>
-        <AgentPanel
-          threadRef={threadRef}
-          config={null}
-          projectPath={null}
-          environmentLabel="Local"
-          compactDisabled
-          compactTarget={null}
-          onCompact={() => undefined}
-        />
-      </ThreadTasksOverrideProvider>
+      <RegistryContext.Provider value={backend.registry}>
+        <ThreadTasksOverrideProvider value={override}>
+          <button
+            type="button"
+            onClick={() => {
+              setStreamedText((value) => `${value}+delta`);
+              setCompactDisabled((value) => !value);
+            }}
+          >
+            Emit delta
+          </button>
+          <p data-testid="stream">{streamedText}</p>
+          <Profiler
+            id="agent-panel"
+            onRender={() => {
+              panelRenders += 1;
+            }}
+          >
+            <AgentPanel
+              threadRef={threadRef}
+              config={null}
+              projectPath={null}
+              environmentLabel="Local"
+              compactDisabled={compactDisabled}
+              compactTarget={null}
+              onCompact={noopCompact}
+            />
+          </Profiler>
+        </ThreadTasksOverrideProvider>
+      </RegistryContext.Provider>
     );
   }
 
-  await using screen = await render(<StreamingParent />);
+  await using screen = await render(
+    <Profiler
+      id="streaming-parent"
+      onRender={() => {
+        parentRenders += 1;
+      }}
+    >
+      <StreamingParent />
+    </Profiler>,
+  );
   await expect.element(screen.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
-  const initialCalls = selectSpy.mock.calls.length;
-  expect(initialCalls).toBeGreaterThan(0);
+  await expect.element(screen.getByRole("button", { name: "Stop all", exact: true })).toBeVisible();
+
+  const rowNodeBefore = screen.container.querySelector<HTMLElement>(
+    `[data-task-row-key="${threadTasksFixtureKeys.held}"]`,
+  );
+  expect(rowNodeBefore).not.toBeNull();
+
+  const parentRendersBefore = parentRenders;
+  const panelRendersBefore = panelRenders;
+  const derivationsBefore = testState.selectThreadTasksCalls;
+  expect(derivationsBefore).toBeGreaterThan(0);
 
   const emitButton = screen.getByRole("button", { name: "Emit delta", exact: true });
   await emitButton.click();
   await emitButton.click();
   await emitButton.click();
   await expect.element(screen.getByTestId("stream")).toHaveTextContent("chunk-0+delta+delta+delta");
-  expect(selectSpy.mock.calls.length).toBe(initialCalls);
+
+  // Parent and AgentPanel re-rendered for each delta, while the memoized Tasks leaf had zero new derivations and kept row DOM identity.
+  expect(parentRenders).toBeGreaterThanOrEqual(parentRendersBefore + 3);
+  expect(panelRenders).toBeGreaterThanOrEqual(panelRendersBefore + 3);
+  expect(testState.selectThreadTasksCalls).toBe(derivationsBefore);
+  expect(
+    screen.container.querySelector(`[data-task-row-key="${threadTasksFixtureKeys.held}"]`),
+  ).toBe(rowNodeBefore);
+
+  // A semantic Tasks update frame DOES trigger derivation and updates the rendered row.
+  const epoch = threadTasksFixtures.local.frames[0]!.epoch;
+  const localCut = buildStateFromFixture(threadTasksFixtures.local).cut!;
+  const heldRow = localCut.rows.get(threadTasksFixtureKeys.held)!;
+  backend.pushFrames([
+    {
+      version: 1,
+      epoch,
+      revision: 2,
+      kind: "patch",
+      baseRevision: 1,
+      index: 0,
+      upserts: [
+        {
+          kind: "row",
+          row: { ...heldRow, title: "Updated queued prompt" },
+        },
+      ],
+      removes: [],
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 2,
+      kind: "ready",
+      totalCount: localCut.rows.size,
+      finalChunkIndex: 0,
+    },
+  ]);
+
+  await expect.element(screen.getByText("Updated queued prompt")).toBeVisible();
+  expect(testState.selectThreadTasksCalls).toBeGreaterThan(derivationsBefore);
+});
+
+it("drives real command permissions and live availability transitions through an in-memory Tasks subscription (P2-5)", async () => {
+  setup();
+  const makeTeamHostSession = (profile: "trusted-operator" | "viewer"): AuthSessionState => ({
+    authenticated: true,
+    auth: {
+      policy: "remote-reachable",
+      bootstrapMethods: [],
+      sessionMethods: ["bearer-access-token"],
+      sessionCookieName: "t3",
+    },
+    sessionMethod: "bearer-access-token",
+    scopes: [...TEAM_HOST_PERMISSIONS[profile]],
+    permissions: [...TEAM_HOST_PERMISSIONS[profile]],
+    teamHost: {
+      enrollmentId: TeamHostEnrollmentId.make("enroll-1"),
+      profile,
+    },
+  });
+
+  using backend = makeInMemoryTasksBackend({
+    environmentId,
+    initialCapabilities: { threadTasksV1: true, threadTaskActionsV1: true },
+    initialSession: makeTeamHostSession("trusted-operator"),
+    initialFrames: threadTasksFixtures.teamHost.frames,
+  });
+
+  await using screen = await render(
+    <RegistryContext.Provider value={backend.registry}>
+      <ThreadTasksOverrideProvider
+        value={{ transport: backend.transport, actionCommand: backend.actionCommand }}
+      >
+        <AgentPanel
+          threadRef={threadRef}
+          config={null}
+          projectPath={null}
+          environmentLabel="Team Host"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </RegistryContext.Provider>,
+  );
+
+  // Trusted operator on Team Host gets Stop all via real createThreadTaskActionCommand.permissionAtom.
+  const stopAllButton = screen.getByRole("button", { name: "Stop all", exact: true });
+  await expect.element(stopAllButton).toBeVisible();
+  await expect.element(screen.getByText("Schedules are hidden on this connection.")).toBeVisible();
+
+  await stopAllButton.click();
+  await vi.waitFor(() => expect(backend.rpcActionCalls).toHaveLength(1));
+  expect(backend.rpcActionCalls[0]).toMatchObject({
+    threadId,
+    selection: { kind: "all" },
+  });
+
+  // Downgrading the live session to Team Host viewer removes Stop all and action controls automatically.
+  backend.reconnect({
+    connectionId: "conn-viewer",
+    session: makeTeamHostSession("viewer"),
+    capabilities: { threadTasksV1: true, threadTaskActionsV1: true },
+    frames: threadTasksFixtures.teamHostViewer.frames,
+  });
+  await vi.waitFor(() => {
+    expect(screen.getByRole("button", { name: "Stop all" }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop native child" }).query()).toBeNull();
+  });
+
+  // Dropping read capability switches live Tasks to unavailable and clears previous rows.
+  backend.reconnect({
+    connectionId: "conn-unsupported",
+    session: makeTeamHostSession("viewer"),
+    capabilities: { threadTasksV1: false, threadTaskActionsV1: false },
+    frames: [],
+  });
+  await expect.element(screen.getByText("Tasks is unavailable on this server.")).toBeVisible();
+  expect(screen.container.querySelectorAll("[data-task-row-key]")).toHaveLength(0);
 });
 
 it("resets Recent stops history, target details, and Stop all feedback on access loss and discards late responses from an old identity (P2-1)", async () => {

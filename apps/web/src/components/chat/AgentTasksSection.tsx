@@ -1010,7 +1010,7 @@ function AgentTasksSectionBody(props: {
 }
 
 /** Mounted inside AgentPanel with stable thread identity only so transcript streaming leaves it cached. */
-export function DirectAgentTasksSection({
+export const DirectAgentTasksSection = memo(function DirectAgentTasksSection({
   environmentId,
   threadId,
   onOpenThread,
@@ -1039,7 +1039,7 @@ export function DirectAgentTasksSection({
       onFocusRequest={onFocusRequest}
     />
   );
-}
+});
 
 /** Mounted inside LinkedAgentPanel with stable linked identities only. */
 export function LinkedAgentTasksSection({

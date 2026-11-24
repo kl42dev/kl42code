@@ -29,6 +29,7 @@ const state = vi.hoisted(() => ({
   commandSucceeds: false,
   commandImpl: null as ((input: unknown, command?: unknown) => Promise<unknown>) | null,
   commandCalls: [] as Array<{ readonly command: unknown; readonly input: unknown }>,
+  confirmDialogSpy: vi.fn((..._args: unknown[]) => Promise.resolve(true)),
   relatedShells: [] as unknown[],
   threadTitles: {} as Record<string, string>,
   archivedThreads: [] as unknown[],
@@ -37,6 +38,13 @@ const state = vi.hoisted(() => ({
   atomValue: false as unknown,
   atomResolver: null as ((atom: unknown) => unknown) | null,
   useRealAtomValue: false,
+}));
+
+vi.mock(import("../../confirmDialog"), async (original) => ({
+  ...(await original()),
+  requestConfirmDialog: ((
+    ...args: Parameters<typeof import("../../confirmDialog").requestConfirmDialog>
+  ) => state.confirmDialogSpy(...args)) as never,
 }));
 
 vi.mock(import("../../state/query"), async (original) => ({
@@ -59,12 +67,13 @@ vi.mock(import("@effect/atom-react"), async (original) => {
   const actual = await original();
   return {
     ...actual,
-    useAtomValue: ((atom: unknown) =>
-      state.atomResolver !== null
-        ? state.atomResolver(atom)
-        : state.useRealAtomValue
-          ? actual.useAtomValue(atom as never)
-          : state.atomValue) as never,
+    useAtomValue: ((atom: unknown) => {
+      if (state.atomResolver !== null) {
+        const resolved = state.atomResolver(atom);
+        if (resolved !== undefined) return resolved;
+      }
+      return state.useRealAtomValue ? actual.useAtomValue(atom as never) : state.atomValue;
+    }) as never,
   };
 });
 
@@ -110,7 +119,6 @@ vi.mock(import("../../state/use-atom-command"), () => ({
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 
 import { render } from "../../../test/render";
-import * as confirmDialog from "../../confirmDialog";
 import { isMacPlatform } from "../../lib/utils";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { orchestrationEnvironment } from "../../state/orchestration";
@@ -136,6 +144,7 @@ function setup() {
   state.commandSucceeds = false;
   state.commandImpl = null;
   state.commandCalls = [];
+  state.confirmDialogSpy.mockClear();
   state.relatedShells = [];
   state.threadTitles = { source: "Source" };
   state.archivedThreads = [];
@@ -581,13 +590,14 @@ function buildTasksFixtureState(fixture: {
 
 it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stays usable while steering, and handles stale receipts", async () => {
   setup();
-  using confirmSpy = vi.spyOn(confirmDialog, "requestConfirmDialog");
   const subagentId = NodeId.make("omp-native-child");
   const localEnv = EnvironmentId.make("local-owner");
   const localThread = ThreadId.make("thread");
   const tasksState = buildTasksFixtureState(threadTasksFixtures.local);
 
+  const steerPermAtom = orchestrationEnvironment.steerNativeChild.permissionAtom(localEnv);
   state.useRealAtomValue = true;
+  state.atomResolver = (atom) => (atom === steerPermAtom ? true : undefined);
   state.nativeChildWork = {
     children: [
       {
@@ -620,6 +630,7 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
           version: 1,
           receipt: {
             ...threadTaskStopReceiptFixtures.history.receipts[0],
+            operationId: input.requestId,
             selectionKind: "row",
             totals: {
               accepted: 0,
@@ -633,6 +644,29 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
           },
         },
       };
+    },
+    fetchStopPage: async ({ request }) => {
+      if (request.page.kind === "targets") {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: request.page.operationId,
+            revision: 2,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: `${"0".repeat(63)}e`,
+                action: "stopNativeChild",
+                expectedGeneration: (103).toString(16).padStart(64, "0"),
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        };
+      }
+      return { _tag: "Success", value: threadTaskStopReceiptFixtures.history };
     },
   };
 
@@ -662,7 +696,8 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
     </ThreadTasksOverrideProvider>,
   );
 
-  // OMP nested-work scope note appears and targeted Tasks mounted once open.
+  // Dialog is open, OMP nested-work scope note appears, and targeted Tasks mounted.
+  await expect.element(page.getByRole("dialog")).toBeVisible();
   await expect
     .element(page.getByText("Stopping this subagent also disposes nested subagents it started."))
     .toBeVisible();
@@ -676,14 +711,20 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
   await expect.element(stopButton).toBeEnabled();
   await stopButton.click();
 
-  expect(confirmSpy).not.toHaveBeenCalled();
-  expect(dispatched).toHaveLength(1);
-  expect(dispatched[0]).toMatchObject({
-    kind: "row",
-    action: "stopNativeChild",
-    locator: { kind: "subagent", taskId: subagentId },
-  });
-  await expect.element(page.getByRole("status")).toBeVisible();
+  // Dispatches immediately with zero confirmation dialog or alertdialog and exact captured generation.
+  expect(state.confirmDialogSpy).not.toHaveBeenCalled();
+  expect(page.getByRole("alertdialog").query()).toBeNull();
+  expect(dispatched).toEqual([
+    {
+      kind: "row",
+      action: "stopNativeChild",
+      locator: { kind: "subagent", taskId: subagentId },
+      expectedGeneration: (103).toString(16).padStart(64, "0"),
+    },
+  ]);
+  await expect
+    .element(page.getByText("Task changed before stopping. Refresh and try again."))
+    .toBeVisible();
   expect(state.refreshNativeChildWork).toHaveBeenCalledTimes(1);
 
   finishSteer(AsyncResult.success(undefined));
@@ -722,10 +763,12 @@ it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop
         },
         prompt: "Run oMLX workflow",
         title: "oMLX workflow",
-        workflowName: "oMLX workflow",
-        workflowPhaseIndex: 0,
-        workflowPhaseTitle: "Build",
-        workflowRole: "coordinator",
+        workflow: {
+          name: "oMLX workflow",
+          phases: [{ index: 0, title: "Build", state: "running" }],
+          agents: [],
+          runHandles: null,
+        },
         model: null,
         status: "running",
         result: null,
@@ -859,12 +902,17 @@ it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop
     </ToastProvider>,
   );
 
+  // Both rows render in Lineage before asserting action availability.
+  await expect.element(screen.getByText("oMLX workflow")).toBeVisible();
+  await expect.element(screen.getByText("Missing run child")).toBeVisible();
+
   // Missing runId denies Stop on the provider-native child row.
   expect(
     screen.getByRole("button", { name: "Stop subagent Missing run child" }).query(),
   ).toBeNull();
 
   // oMLX workflow Stop dispatches exact stopWorkflow with captured expectedGeneration.
+  await screen.getByText("oMLX workflow").hover();
   await screen.getByRole("button", { name: "Stop workflow oMLX workflow" }).click();
   expect(dispatched).toEqual([
     {
@@ -1132,7 +1180,9 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
   const localThread = ThreadId.make("thread");
   const tasksState = buildTasksFixtureState(threadTasksFixtures.local);
 
+  const steerPermAtom = orchestrationEnvironment.steerNativeChild.permissionAtom(localEnv);
   state.useRealAtomValue = true;
+  state.atomResolver = (atom) => (atom === steerPermAtom ? true : undefined);
   state.nativeChildWork = {
     children: [
       {

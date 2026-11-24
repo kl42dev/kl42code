@@ -1,13 +1,35 @@
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  initialThreadTasksState,
+  reduceThreadTasks,
+  type ThreadTasksState,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  threadTaskStopReceiptFixtures,
+  threadTasksFixtures,
+} from "@t3tools/client-runtime/state/thread-tasks-fixtures";
+import {
+  EnvironmentId,
+  RunId,
+  ThreadId,
+  type ServerConfig,
+  type ThreadTaskSelectionV1,
+  type ThreadTasksFrameV1,
+} from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 const state = vi.hoisted(() => ({
   childThreadInputs: [] as EnvironmentThreadShell[],
   switchRef: (async () => undefined) as (input: unknown) => Promise<unknown>,
+  runStop: null as RunStopPresentation | null,
+  legacyForceStopPermitted: false,
+  serverConfigs: new Map<EnvironmentId, ServerConfig>(),
 }));
 
 vi.mock(import("../../state/session"), async (importOriginal) => ({
@@ -35,16 +57,52 @@ vi.mock(import("../../hooks/useThreadActions"), async (importOriginal) => ({
 vi.mock(import("../../state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
   useChildThreadInputs: (() => state.childThreadInputs) as never,
+  useServerConfigs: (() => state.serverConfigs) as never,
 }));
 
+vi.mock(import("../../state/threads"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    environmentThreadDetails: {
+      ...actual.environmentThreadDetails,
+      runStopAtom: (() => Atom.make(state.runStop)) as never,
+    },
+  };
+});
+
+vi.mock(import("../../state/orchestration"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    orchestrationEnvironment: {
+      ...actual.orchestrationEnvironment,
+      forceStopThread: {
+        ...actual.orchestrationEnvironment.forceStopThread,
+        permissionAtom: (() => Atom.make(state.legacyForceStopPermitted)) as never,
+      },
+    },
+  };
+});
+
 import { render } from "../../../test/render";
+import {
+  clearPendingThreadTaskActionsForTests,
+  ThreadTasksOverrideProvider,
+  type ThreadTasksOverride,
+} from "../../state/threadTasks";
+import { ToastProvider } from "../ui/toast";
 import { useThreadLifecycle } from "./useThreadLifecycle";
 
 const environmentId = EnvironmentId.make("environment:test");
 
 function setup() {
+  clearPendingThreadTaskActionsForTests();
   state.childThreadInputs = [];
   state.switchRef = async () => undefined;
+  state.runStop = null;
+  state.legacyForceStopPermitted = false;
+  state.serverConfigs = new Map();
 }
 
 function threadInput(threadId: string, branch: string) {
@@ -103,6 +161,7 @@ function RestoreBranchHarness(props: {
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
   readonly refreshGitStatus: () => void;
   readonly focusComposer: () => void;
+  readonly serverConfig?: ServerConfig | null;
 }) {
   const lifecycle = useThreadLifecycle({
     ...props.thread,
@@ -114,7 +173,7 @@ function RestoreBranchHarness(props: {
     limitRecoveryHoldsSnooze: false,
     activeLatestRun: null as never,
     activeProjectCwd: "/repo",
-    serverConfig: null,
+    serverConfig: (props.serverConfig ?? null) as never,
     runtimeMode: "full-access" as never,
     isWorking: false,
     runIsLive: false,
@@ -140,6 +199,13 @@ function RestoreBranchHarness(props: {
     <>
       {lifecycle.childInputNow?.description}
       {lifecycle.childInputNow?.actions}
+      {lifecycle.attentionNow && lifecycle.attentionNow !== lifecycle.childInputNow ? (
+        <section aria-label="Run stop banner">
+          <div>{lifecycle.attentionNow.title}</div>
+          <div>{lifecycle.attentionNow.description}</div>
+          <div>{lifecycle.attentionNow.actions}</div>
+        </section>
+      ) : null}
       {lifecycle.workNow?.actions}
       <button
         type="button"
@@ -269,3 +335,208 @@ it.each(["Success", "Failure"] as const)(
     completions[1]!({ _tag: "Success", value: undefined });
   },
 );
+
+function buildTasksState(input: {
+  readonly threadId: ThreadId;
+  readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
+}): ThreadTasksState {
+  let acc = reduceThreadTasks(initialThreadTasksState, {
+    kind: "connect",
+    connectionId: "force-conn",
+    owner: { environmentId, threadId: input.threadId },
+    mode: "targeted",
+  });
+  for (const frame of input.frames) {
+    acc = reduceThreadTasks(acc, { kind: "frame", connectionId: "force-conn", frame });
+  }
+  return acc;
+}
+
+it("dispatches exact Force stop from the unresponsive run banner, surfaces stale refusal reasons, hides Force stop without an exact handle, and preserves legacy Force stop without threadTaskActionsV1 (P2-5)", async () => {
+  setup();
+  const thread = threadInput("force-thread", "main");
+  const stuckRunId = RunId.make("stuck-run-1");
+  const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+  const key = (n: number) => n.toString(16).padStart(64, "0");
+
+  state.runStop = {
+    state: "unresponsive",
+    runId: stuckRunId,
+    requestedAt: "2026-01-01T10:00:00Z",
+    background: false,
+  };
+  state.legacyForceStopPermitted = true;
+
+  const exactConfig = {
+    environment: {
+      capabilities: {
+        threadTasksV1: true,
+        threadTaskActionsV1: true,
+        threadForceStop: true,
+      },
+    },
+  } as unknown as ServerConfig;
+  const legacyConfig = {
+    environment: {
+      capabilities: {
+        threadForceStop: true,
+      },
+    },
+  } as unknown as ServerConfig;
+  state.serverConfigs = new Map([[environmentId, exactConfig]]);
+
+  const forceTasksState = buildTasksState({
+    threadId: thread.activeThreadId,
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: 1,
+      },
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: [
+          {
+            kind: "row",
+            row: {
+              key: key(1),
+              kind: "run",
+              status: "unresponsive",
+              title: "Stuck turn",
+              control: {
+                kind: "row",
+                action: "forceStop",
+                locator: { kind: "run", runId: stuckRunId },
+                expectedGeneration: key(901),
+              },
+            },
+          },
+        ],
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 1, finalChunkIndex: 0 },
+    ],
+  });
+  const idleTasksState = buildTasksState({
+    threadId: thread.activeThreadId,
+    frames: threadTasksFixtures.idle.frames,
+  });
+
+  const dispatchedExact: Array<ThreadTaskSelectionV1> = [];
+  const legacyCalls: Array<unknown> = [];
+  state.switchRef = vi.fn(async (input) => {
+    legacyCalls.push(input);
+    return {
+      _tag: "Success",
+      value: { outcome: "stopped", sharedWithThreadIds: [] },
+    };
+  });
+
+  const makeOverride = (tasksState: ThreadTasksState): ThreadTasksOverride => ({
+    getTargetedState: () => tasksState,
+    isActionAllowed: () => true,
+    dispatchAction: async (input) => {
+      dispatchedExact.push(input.selection);
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          receipt: {
+            operationId: input.requestId,
+            revision: 1,
+            requestedAt: DateTime.makeUnsafe("2026-01-01T10:05:00Z"),
+            selectionKind: "row",
+            settled: true,
+            totals: {
+              accepted: 0,
+              outstanding: 0,
+              confirmed: 0,
+              ended: 0,
+              refused: 1,
+              unsupported: 0,
+              failed: 0,
+            },
+          },
+        },
+      };
+    },
+    fetchStopPage: async ({ request }) =>
+      request.page.kind === "targets"
+        ? {
+            _tag: "Success",
+            value: {
+              version: 1,
+              kind: "targets",
+              operationId: request.page.operationId,
+              revision: 2,
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: key(1),
+                  action: "forceStop",
+                  expectedGeneration: key(901),
+                  outcome: { state: "refused", reason: "stale_generation" },
+                },
+              ],
+            },
+          }
+        : { _tag: "Success", value: threadTaskStopReceiptFixtures.history },
+  });
+
+  const renderBanner = (serverConfig: ServerConfig, tasksState: ThreadTasksState) => (
+    <ToastProvider timeout={0}>
+      <ThreadTasksOverrideProvider value={makeOverride(tasksState)}>
+        <RestoreBranchHarness
+          thread={thread}
+          currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+          refreshGitStatus={() => undefined}
+          focusComposer={() => undefined}
+          serverConfig={serverConfig}
+        />
+      </ThreadTasksOverrideProvider>
+    </ToastProvider>
+  );
+
+  await using screen = await render(renderBanner(exactConfig, forceTasksState));
+  await expect.element(screen.getByText("Agent not responding to Stop")).toBeVisible();
+  const forceButton = screen.getByRole("button", { name: "Force stop", exact: true });
+  await expect.element(forceButton).toBeVisible();
+  await forceButton.click();
+
+  expect(page.getByRole("alertdialog").query()).toBeNull();
+  expect(dispatchedExact).toEqual([
+    {
+      kind: "row",
+      action: "forceStop",
+      locator: { kind: "run", runId: stuckRunId },
+      expectedGeneration: key(901),
+    },
+  ]);
+  expect(legacyCalls).toHaveLength(0);
+  await expect
+    .element(page.getByText("Task changed before stopping. Refresh and try again."))
+    .toBeVisible();
+
+  // Enabled server with no matching exact forceStop handle MUST hide Force stop (no legacy fallback).
+  await screen.rerender(renderBanner(exactConfig, idleTasksState));
+  expect(screen.getByRole("button", { name: "Force stop", exact: true }).query()).toBeNull();
+
+  // Absent threadTaskActionsV1 preserves the legacy run-bound forceStopThread path.
+  state.serverConfigs = new Map([[environmentId, legacyConfig]]);
+  await screen.rerender(renderBanner(legacyConfig, idleTasksState));
+  const legacyForceButton = screen.getByRole("button", { name: "Force stop", exact: true });
+  await expect.element(legacyForceButton).toBeVisible();
+  await legacyForceButton.click();
+  expect(legacyCalls).toEqual([
+    {
+      environmentId,
+      input: { threadId: thread.activeThreadId, runId: stuckRunId },
+    },
+  ]);
+});
