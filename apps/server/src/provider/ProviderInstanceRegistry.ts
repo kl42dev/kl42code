@@ -210,7 +210,12 @@ function assessedCapabilities(
   const context = capabilities.context;
   const autoCompaction = context?.autoCompaction;
   const declaration = autoCompaction?.threadPolicy;
-  if (autoCompaction === undefined || declaration?.mode !== "native" || assess === undefined)
+  if (
+    autoCompaction === undefined ||
+    declaration === undefined ||
+    declaration.mode === "none" ||
+    assess === undefined
+  )
     return capabilities;
 
   const { threadPolicy: _, ...baseline } = autoCompaction;
@@ -244,7 +249,8 @@ function withStaticCapabilities(
   const getSnapshot = snapshot.getSnapshot.pipe(Effect.map(attach));
   return {
     ...instance,
-    ...(capabilities.context?.autoCompaction?.threadPolicy === undefined
+    ...(capabilities.context?.autoCompaction?.threadPolicy === undefined ||
+    instance.orchestrationAdapter.threadContextPolicy !== undefined
       ? {}
       : {
           orchestrationAdapter: {

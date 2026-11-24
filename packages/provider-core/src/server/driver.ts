@@ -186,7 +186,7 @@ export interface ProviderDriver<Config, R = never, UsageR = never> {
   readonly defaultConfig: () => Config;
   /** Static declarations only. Config is absent when the registry cannot resolve it. */
   readonly getStaticCapabilities?: (config: Config | undefined) => ServerProviderCapabilities;
-  /** Qualifies or narrows a version-gated native claim using cached instance evidence. */
+  /** Qualifies or narrows a version-gated thread policy using cached instance evidence. */
   readonly assessNativeThreadContextPolicy?: (input: {
     readonly snapshot: ServerProvider;
     readonly declaration: Exclude<ContextPolicyCapability, { mode: "none" }>;

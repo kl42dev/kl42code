@@ -394,22 +394,34 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
   );
 
   it.effect.each([
-    ["2.0.0", true],
-    ["1.0.0", false],
-    [null, false],
+    ["native", "2.0.0", true, false],
+    ["native", "1.0.0", false, false],
+    ["native", null, false, false],
+    ["t3", "2.0.0", true, false],
+    ["t3", "1.0.0", false, false],
+    ["t3", "2.0.0", true, true],
   ] as const)(
-    "gates native thread policy independently of baseline capabilities for version %s",
-    ([version, verified]) =>
+    "gates %s thread policy for version %s (verified %s, adapter-owned %s)",
+    ([mode, version, verified, adapterOwnsPolicy]) =>
       Effect.gen(function* () {
         const instanceId = ProviderInstanceId.make("policy-fixture");
         const driverKind = ProviderDriverKind.make("policy-fixture");
-        const declared = {
-          mode: "native",
-          scope: "request",
-          applies: "nextRequest",
-          thresholds: 2,
-          canDisableRoutine: true,
-        } as const satisfies ContextPolicyCapability;
+        const declared: ContextPolicyCapability =
+          mode === "native"
+            ? {
+                mode,
+                scope: "request",
+                applies: "nextRequest",
+                thresholds: 2,
+                canDisableRoutine: true,
+              }
+            : {
+                mode,
+                scope: "thread",
+                applies: "turnBoundary",
+                thresholds: 1,
+                canDisableRoutine: false,
+              };
         const raw = {
           instanceId,
           driver: driverKind,
@@ -441,7 +453,11 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
               enabled: true,
               snapshot: { getSnapshot: read, refresh: read, streamChanges: Stream.make(raw) },
               snapshotForCwd: () => read,
-              orchestrationAdapter: { instanceId, driver: driverKind },
+              orchestrationAdapter: {
+                instanceId,
+                driver: driverKind,
+                ...(adapterOwnsPolicy ? { threadContextPolicy: Effect.undefined } : {}),
+              },
             } as unknown as ProviderInstance),
         };
         const { registry } = yield* makeProviderInstanceRegistry({
@@ -463,7 +479,9 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           });
           expect(snapshot.capabilities?.context?.autoCompaction?.threadPolicy).toEqual(policy);
         }
-        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toEqual(policy);
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toEqual(
+          adapterOwnsPolicy ? undefined : policy,
+        );
       }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({}))),
   );
 
