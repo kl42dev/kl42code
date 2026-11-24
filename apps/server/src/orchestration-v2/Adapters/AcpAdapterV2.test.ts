@@ -29,7 +29,6 @@ import {
   ProviderThreadId,
   ThreadId,
   type OrchestrationV2ProviderThread,
-  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
   type OrchestrationV2UserInputQuestion,
   type ProviderOptionDescriptor,
@@ -10805,6 +10804,10 @@ describe("AcpAdapterV2", () => {
       readonly onPermissionHandler: (handler: StubPermissionHandler) => void;
       readonly onElicitationHandler?: (handler: StubElicitationHandler) => void;
       readonly onUpdateHandler?: (handler: StubSessionUpdateHandler) => void;
+      readonly onCreateTerminalHandler?: (
+        handler: Parameters<StubRuntimeService["handleCreateTerminal"]>[0],
+      ) => void;
+      readonly handleExtRequest?: StubRuntimeService["handleExtRequest"];
     }): StubRuntimeService => {
       const startResult = (sessionId: string) =>
         makeStubStartResult(sessionId, {
@@ -10821,7 +10824,8 @@ describe("AcpAdapterV2", () => {
         handleMcpNotification: () => Effect.void,
         handleReadTextFile: () => Effect.void,
         handleWriteTextFile: () => Effect.void,
-        handleCreateTerminal: () => Effect.void,
+        handleCreateTerminal: (handler) =>
+          Effect.sync(() => opts.onCreateTerminalHandler?.(handler)),
         handleTerminalOutput: () => Effect.void,
         handleTerminalWaitForExit: () => Effect.void,
         handleTerminalKill: () => Effect.void,
@@ -10830,7 +10834,7 @@ describe("AcpAdapterV2", () => {
         handleElicitationComplete: () => Effect.void,
         handleUnknownExtRequest: () => Effect.void,
         handleUnknownExtNotification: () => Effect.void,
-        handleExtRequest: () => Effect.void,
+        handleExtRequest: opts.handleExtRequest ?? (() => Effect.void),
         handleExtNotification: () => Effect.void,
         initialize: () => Effect.succeed(startResult(opts.sessionId ?? "sess-1").initializeResult),
         start: () => Effect.succeed(startResult(opts.sessionId ?? "sess-1")),
@@ -12761,7 +12765,7 @@ describe("AcpAdapterV2", () => {
     );
 
     it.effect(
-      "scopes MCP approval elicitation auto-accept by session route and requires a single verified owner when id-less (P1-3)",
+      "scopes named MCP approval elicitations by session route and keeps id-less forms on active turn policy (item 2)",
       () =>
         Effect.gen(function* () {
           const selfInvocation = yield* resolveSelfInvocation();
@@ -12785,7 +12789,13 @@ describe("AcpAdapterV2", () => {
           let holdNextPrompt = false;
           const promptEntered = yield* Deferred.make<void>();
           const releasePrompt = yield* Deferred.make<void>();
-          const pendingUserInput = yield* Deferred.make<OrchestrationV2RuntimeRequest>();
+          const idlessOutcome = yield* Deferred.make<
+            | {
+                readonly _tag: "replied";
+                readonly reply: EffectAcpSchema.CreateElicitationResponse;
+              }
+            | { readonly _tag: "published"; readonly threadId: ThreadId | undefined }
+          >();
 
           const adapter = yield* makeAcpAdapterV2({
             instanceId,
@@ -12854,7 +12864,15 @@ describe("AcpAdapterV2", () => {
               event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
                 ? Effect.sync(() => {
                     publishedEvents.push(event.threadId);
-                  }).pipe(Effect.andThen(Deferred.succeed(pendingUserInput, event.runtimeRequest)))
+                  }).pipe(
+                    Effect.andThen(
+                      Deferred.succeed(idlessOutcome, {
+                        _tag: "published" as const,
+                        threadId: event.threadId,
+                      }),
+                    ),
+                    Effect.asVoid,
+                  )
                 : Effect.void,
             ),
             Effect.forkScoped,
@@ -12881,7 +12899,7 @@ describe("AcpAdapterV2", () => {
             },
           };
 
-          // 1. MCP approval form naming unmatched sess-2 must NOT auto-accept and must NOT publish on threadA.
+          // 1. Named MCP approval form for unmatched sess-2 still cancels and publishes nothing on threadA.
           const crossSessionResponse = yield* elicitHandler!(
             {
               mode: "form",
@@ -12903,88 +12921,32 @@ describe("AcpAdapterV2", () => {
             "MCP approval elicitation naming sess-2 must not publish on threadA",
           );
 
-          // 2. MCP approval form WITHOUT a native sessionId when multiple owners exist (sess-1 & sess-2)
-          //    must NOT auto-accept; it must ask the person.
+          // 2. Id-less MCP approval form with two known owners under a full-access active turn
+          //    is accepted using the active turn's policy, matching the base adapter.
           const idlessFiber = yield* elicitHandler!(
             {
               mode: "form",
-              requestId: "req-ambiguous-mcp",
-              message: "Approve ambiguous MCP tool?",
-              requestedSchema: approvalSchema,
+              requestId: "req-idless-mcp",
+              message: "Approve MCP tool?",
+              requestedSchema: { type: "object" as const, properties: {} },
               _meta: { codex_approval_kind: "mcp_tool_call" },
             } as unknown as EffectAcpSchema.CreateElicitationRequest,
             { requestId: "mcp_tool_call_approval_idless", method: "elicitation/create" },
-          ).pipe(Effect.forkScoped);
-
-          const askedRequest = yield* Deferred.await(pendingUserInput);
-          assert.equal(askedRequest.kind, "user_input");
+          ).pipe(
+            Effect.tap((reply) =>
+              Deferred.succeed(idlessOutcome, { _tag: "replied" as const, reply }),
+            ),
+            Effect.forkScoped,
+          );
+          const observedIdless = yield* Deferred.await(idlessOutcome);
           yield* Fiber.interrupt(idlessFiber);
+          assert.deepEqual(
+            observedIdless,
+            { _tag: "replied", reply: { action: "accept", content: {} } },
+            "id-less MCP approval form under a full-access active turn must auto-accept even with two known owners",
+          );
+          assert.deepEqual(publishedEvents, []);
           yield* Deferred.succeed(releasePrompt, undefined);
-
-          // 3. Single verified owner without native sessionId under full-access still auto-accepts.
-          let singleElicitHandler: StubElicitationHandler | undefined;
-          const singlePromptEntered = yield* Deferred.make<void>();
-          const releaseSinglePrompt = yield* Deferred.make<void>();
-          const singleInstanceId = ProviderInstanceId.make("acp-p1-3-single-owner");
-          const singleThreadId = ThreadId.make("thread-acp-p1-3-single");
-          const singleModel = { instanceId: singleInstanceId, model: "default" } as const;
-          const singleAdapter = yield* makeAcpAdapterV2({
-            instanceId: singleInstanceId,
-            selfInvocation,
-            continuationRequests: { offer: () => Effect.void },
-            flavor: {
-              driver: ACP_TEST_DRIVER,
-              capabilities: AcpProviderCapabilitiesV2,
-              makeRuntime: () =>
-                Effect.succeed(
-                  makeStubRuntime({
-                    onPermissionHandler: () => {},
-                    onElicitationHandler: (handler) => {
-                      singleElicitHandler = handler;
-                    },
-                    prompt: () =>
-                      Deferred.succeed(singlePromptEntered, undefined).pipe(
-                        Effect.andThen(Deferred.await(releaseSinglePrompt)),
-                        Effect.as({ stopReason: "end_turn" as const }),
-                      ),
-                  }),
-                ),
-            },
-          });
-          const singleRuntime = yield* singleAdapter.openSession({
-            threadId: singleThreadId,
-            providerSessionId: ProviderSessionId.make("ps-p1-3-single"),
-            modelSelection: singleModel,
-            runtimePolicy: fullPolicy,
-          });
-          const singleThread = yield* singleRuntime.ensureThread({
-            threadId: singleThreadId,
-            modelSelection: singleModel,
-            runtimePolicy: fullPolicy,
-          });
-          yield* singleRuntime.startTurn(
-            makeTurnInput({
-              threadId: singleThreadId,
-              providerThread: singleThread,
-              instanceId: singleInstanceId,
-              runtimePolicy: fullPolicy,
-              now,
-              ordinal: 1,
-            }),
-          );
-          yield* Deferred.await(singlePromptEntered);
-          const singleOwnerResponse = yield* singleElicitHandler!(
-            {
-              mode: "form",
-              requestId: "req-single-owner-mcp",
-              message: "Approve single-owner MCP tool?",
-              requestedSchema: approvalSchema,
-              _meta: { codex_approval_kind: "mcp_tool_call" },
-            } as unknown as EffectAcpSchema.CreateElicitationRequest,
-            { requestId: "mcp_tool_call_approval_single", method: "elicitation/create" },
-          );
-          assert.deepEqual(singleOwnerResponse, { action: "accept", content: {} });
-          yield* Deferred.succeed(releaseSinglePrompt, undefined);
         }).pipe(Effect.provide(layerTest)),
     );
 
@@ -13174,6 +13136,482 @@ describe("AcpAdapterV2", () => {
             turnEvent.providerTurn.id,
             expectedLegacyId,
             "legacy providerThread without nativeMetadata must derive legacy providerTurnId",
+          );
+        }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "does not enrich a child session permission request from parent tools sharing the same local toolCallId (item 1)",
+      () =>
+        Effect.gen(function* () {
+          const selfInvocation = yield* resolveSelfInvocation();
+          const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+          const instanceId = ProviderInstanceId.make("acp-r3-item1-child-meta");
+          const threadId = ThreadId.make("thread-acp-r3-item1");
+          const modelSelection = { instanceId, model: "default" } as const;
+          const askPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: null,
+          });
+          let permHandler: StubPermissionHandler | undefined;
+          let updateHandler: StubSessionUpdateHandler | undefined;
+          let createTerminalHandler:
+            | Parameters<StubRuntimeService["handleCreateTerminal"]>[0]
+            | undefined;
+          let acknowledgeResponse: AcpAdapterV2RuntimeInput["onOutgoingResponse"];
+
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            selfInvocation,
+            continuationRequests: { offer: () => Effect.void },
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              followAgentWorkState: true,
+              extractSubagentSessionEvent: (notification) =>
+                notification.update.sessionUpdate === "_t3_unknown" &&
+                notification.update.originalSessionUpdate === "r3-child-linked"
+                  ? {
+                      type: "state",
+                      childSessionId: "sess-child",
+                      parentSessionId: notification.sessionId,
+                      status: "running",
+                      result: null,
+                    }
+                  : undefined,
+              makeRuntime: (runtimeInput) =>
+                Effect.sync(() => {
+                  acknowledgeResponse = runtimeInput.onOutgoingResponse;
+                  return makeStubRuntime({
+                    onPermissionHandler: (handler) => {
+                      permHandler = handler;
+                    },
+                    onUpdateHandler: (handler) => {
+                      updateHandler = handler;
+                    },
+                    onCreateTerminalHandler: (handler) => {
+                      createTerminalHandler = handler;
+                    },
+                    prompt: () => Effect.never,
+                  });
+                }),
+            },
+          });
+
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r3-item1"),
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          const t1 = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread: t1,
+              instanceId,
+              runtimePolicy: askPolicy,
+              now,
+              ordinal: 1,
+            }),
+          );
+          yield* updateHandler!({
+            sessionId: "sess-1",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "shared-local-id",
+              title: "Parent tool description",
+              kind: "execute",
+              status: "pending",
+              rawInput: { command: ["parent-tool-fixture"] },
+            },
+          });
+          yield* updateHandler!({
+            sessionId: "sess-1",
+            update: {
+              sessionUpdate: "_t3_unknown",
+              originalSessionUpdate: "r3-child-linked",
+              raw: {},
+            },
+          });
+
+          const permFiber = yield* permHandler!(
+            {
+              sessionId: "sess-child",
+              toolCall: { toolCallId: "shared-local-id" },
+              options: [
+                { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+                { optionId: "allow-always", name: "Allow always", kind: "allow_always" },
+                { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+              ],
+            },
+            { requestId: "req-r3-item1", method: "session/request_permission" },
+          ).pipe(Effect.forkScoped);
+
+          const approvalItem = Option.getOrThrow(
+            yield* runtime.events.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+              ),
+              Stream.runHead,
+            ),
+          );
+          if (
+            approvalItem.type !== "turn_item.updated" ||
+            approvalItem.turnItem.type !== "approval_request"
+          ) {
+            return yield* Effect.die("Expected an approval_request turn item");
+          }
+          assert.equal(
+            approvalItem.turnItem.prompt,
+            "Session sess-child",
+            "child approval must not inherit parent tool metadata for the same local toolCallId",
+          );
+
+          // Approving the child's ID-only request must also not inherit the parent's execute kind into grants.
+          const respondFiber = yield* runtime
+            .respondToRuntimeRequest({
+              requestId: approvalItem.turnItem.requestId,
+              decision: "acceptForSession",
+            })
+            .pipe(Effect.forkScoped);
+          yield* Fiber.join(permFiber);
+          yield* acknowledgeResponse!("req-r3-item1");
+          yield* Fiber.join(respondFiber);
+
+          const terminalExit = yield* Effect.exit(
+            createTerminalHandler!({
+              sessionId: "sess-1",
+              command: "echo",
+              args: ["should-deny"],
+            }),
+          );
+          assert.isTrue(
+            Exit.isFailure(terminalExit),
+            "approving an ID-only child request must not grant execute permission from a parent tool",
+          );
+        }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "cancels an approval request during loadSession when no continuation can attach (item 4)",
+      () =>
+        Effect.gen(function* () {
+          const selfInvocation = yield* resolveSelfInvocation();
+          const instanceId = ProviderInstanceId.make("acp-r3-item4-load-cancel");
+          const threadA = ThreadId.make("thread-acp-r3-item4-a");
+          const threadB = ThreadId.make("thread-acp-r3-item4-b");
+          const modelSelection = { instanceId, model: "default" } as const;
+          const askPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: null,
+          });
+          let permHandler: StubPermissionHandler | undefined;
+          const observed = yield* Deferred.make<"pending" | "failed" | "cancelled" | "selected">();
+          const offered: Array<ThreadId> = [];
+
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            selfInvocation,
+            continuationRequests: {
+              offer: (request) =>
+                Effect.sync(() => {
+                  offered.push(request.threadId);
+                }),
+            },
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              followAgentWorkState: true,
+              makeRuntime: () =>
+                Effect.succeed(
+                  makeStubRuntime({
+                    onPermissionHandler: (handler) => {
+                      permHandler = handler;
+                    },
+                    loadSession: (sessionId) =>
+                      Effect.gen(function* () {
+                        const callback = yield* permHandler!(
+                          {
+                            sessionId,
+                            toolCall: {
+                              toolCallId: "tc-r3-item4",
+                              kind: "execute",
+                              title: "Load approval",
+                            },
+                            options: [
+                              { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+                              { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+                            ],
+                          },
+                          { requestId: "req-r3-item4", method: "session/request_permission" },
+                        ).pipe(Effect.forkChild({ startImmediately: true }));
+                        const exit = callback.pollUnsafe();
+                        yield* Deferred.succeed(
+                          observed,
+                          exit === undefined
+                            ? "pending"
+                            : Exit.isFailure(exit)
+                              ? "failed"
+                              : exit.value.outcome.outcome,
+                        );
+                        yield* Fiber.join(callback);
+                        return makeStubStartResult(sessionId);
+                      }),
+                  }),
+                ),
+            },
+          });
+
+          const runtime = yield* adapter.openSession({
+            threadId: threadA,
+            providerSessionId: ProviderSessionId.make("ps-r3-item4"),
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          const tA = yield* runtime.ensureThread({
+            threadId: threadA,
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          const loadFiber = yield* runtime
+            .resumeThread({
+              providerThread: {
+                ...tA,
+                appThreadId: threadB,
+                nativeThreadRef: { ...tA.nativeThreadRef!, nativeId: "sess-2" },
+              },
+              modelSelection,
+              runtimePolicy: askPolicy,
+            })
+            .pipe(Effect.forkScoped);
+
+          const disposition = yield* Deferred.await(observed);
+          yield* Fiber.interrupt(loadFiber);
+          assert.deepEqual(
+            { disposition, offered },
+            { disposition: "cancelled", offered: [] },
+            "approval during loadSession with no attachable turn or continuation must cancel immediately",
+          );
+        }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect.each(["snapshot", "resume"] as const)(
+      "keeps active session id and snapshot history consistent when activation setup throws a defect during %s (item 5)",
+      (caller) =>
+        Effect.gen(function* () {
+          const selfInvocation = yield* resolveSelfInvocation();
+          const instanceId = ProviderInstanceId.make(`acp-r3-item5-${caller}`);
+          const threadId = ThreadId.make(`thread-acp-r3-item5-${caller}`);
+          const modelSelection = { instanceId, model: "default" } as const;
+          const askPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: null,
+          });
+          let updateHandler: StubSessionUpdateHandler | undefined;
+          let failSetup = false;
+
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            selfInvocation,
+            continuationRequests: { offer: () => Effect.void },
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              enablePostSettleContinuation: () => {
+                if (failSetup) {
+                  failSetup = false;
+                  throw new Error("mock setup defect");
+                }
+                return false;
+              },
+              makeRuntime: () =>
+                Effect.succeed(
+                  makeStubRuntime({
+                    onPermissionHandler: () => {},
+                    onUpdateHandler: (handler) => {
+                      updateHandler = handler;
+                    },
+                    loadSession: (sessionId) =>
+                      updateHandler!({
+                        sessionId,
+                        _meta: { isReplay: true },
+                        update: {
+                          sessionUpdate: "user_message_chunk",
+                          content: { type: "text", text: `history:${sessionId}` },
+                        },
+                      }).pipe(Effect.as(makeStubStartResult(sessionId))),
+                  }),
+                ),
+            },
+          });
+
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(`ps-r3-item5-${caller}`),
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          const t1 = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          yield* updateHandler!({
+            sessionId: "sess-1",
+            _meta: { isReplay: true },
+            update: {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: "history:sess-1" },
+            },
+          });
+
+          const t2 = { ...t1, nativeThreadRef: { ...t1.nativeThreadRef!, nativeId: "sess-2" } };
+          failSetup = true;
+          const attempt =
+            caller === "snapshot"
+              ? runtime.readThreadSnapshot!({ providerThread: t2 }).pipe(Effect.asVoid)
+              : runtime.resumeThread({ providerThread: t2, modelSelection }).pipe(Effect.asVoid);
+          const exit = yield* Effect.exit(attempt);
+          assert.isTrue(Exit.isFailure(exit) && Cause.hasDies(exit.cause));
+
+          const active = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          const snap = yield* runtime.readThreadSnapshot!({ providerThread: active });
+          assert.equal(active.nativeThreadRef?.nativeId, "sess-1");
+          assert.deepEqual(
+            snap.messages.map((message) => message.text),
+            [`history:${active.nativeThreadRef?.nativeId}`],
+            "active session id and snapshot history must remain consistent after a setup defect",
+          );
+        }).pipe(Effect.provide(layerTest)),
+    );
+
+    it.effect(
+      "cancels a named Grok x.ai/ask_user_question when its session does not match the active route (item 6)",
+      () =>
+        Effect.gen(function* () {
+          const selfInvocation = yield* resolveSelfInvocation();
+          const now = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+          const instanceId = ProviderInstanceId.make("acp-r3-item6-grok-question");
+          const threadA = ThreadId.make("thread-acp-r3-item6-a");
+          const modelSelection = { instanceId, model: "default" } as const;
+          const askPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: null,
+          });
+          let grokQuestion:
+            | ((
+                value: unknown,
+                context: { readonly requestId: string; readonly method: string },
+              ) => Effect.Effect<unknown, EffectAcpErrors.AcpError>)
+            | undefined;
+
+          const { registerExtensions } = makeGrokAcpAdapterFlavor(
+            {
+              instanceId,
+              environment: {},
+              hostPlatform: "darwin",
+              selfInvocation,
+              settings: DEFAULT_GROK_SETTINGS,
+            },
+            "/tmp",
+          );
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            selfInvocation,
+            continuationRequests: { offer: () => Effect.void },
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              followAgentWorkState: true,
+              ...(registerExtensions === undefined ? {} : { registerExtensions }),
+              makeRuntime: () =>
+                Effect.succeed(
+                  makeStubRuntime({
+                    onPermissionHandler: () => {},
+                    prompt: () => Effect.never,
+                    handleExtRequest: (method, codec, handler) =>
+                      Effect.sync(() => {
+                        if (method === "x.ai/ask_user_question") {
+                          grokQuestion = (value, context) =>
+                            Schema.decodeUnknownEffect(codec)(value).pipe(
+                              Effect.orDie,
+                              Effect.flatMap((params) => handler(params, context)),
+                            );
+                        }
+                      }),
+                  }),
+                ),
+            },
+          });
+
+          const runtime = yield* adapter.openSession({
+            threadId: threadA,
+            providerSessionId: ProviderSessionId.make("ps-r3-item6"),
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          const tA = yield* runtime.ensureThread({
+            threadId: threadA,
+            modelSelection,
+            runtimePolicy: askPolicy,
+          });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId: threadA,
+              providerThread: tA,
+              instanceId,
+              runtimePolicy: askPolicy,
+              now,
+              ordinal: 1,
+            }),
+          );
+
+          const questionReply = grokQuestion!(
+            {
+              sessionId: "sess-2",
+              toolCallId: "r3-grok-question",
+              mode: "default",
+              questions: [
+                {
+                  question: "Which option?",
+                  options: [{ label: "one", description: "First option" }],
+                },
+              ],
+            },
+            { requestId: "req-r3-grok-question", method: "x.ai/ask_user_question" },
+          );
+          const observed = yield* Effect.raceFirst(
+            questionReply.pipe(Effect.map((reply) => ({ _tag: "replied" as const, reply }))),
+            runtime.events.pipe(
+              Stream.filter((event) => event.type === "runtime_request.updated"),
+              Stream.runHead,
+              Effect.map((event) => ({
+                _tag: "published" as const,
+                threadId:
+                  event._tag === "Some" && event.value.type === "runtime_request.updated"
+                    ? event.value.threadId
+                    : null,
+              })),
+            ),
+          );
+          assert.deepEqual(
+            observed,
+            { _tag: "replied", reply: { outcome: "cancelled" } },
+            "named Grok question for unmatched sess-2 must cancel without publishing on threadA",
           );
         }).pipe(Effect.provide(layerTest)),
     );
