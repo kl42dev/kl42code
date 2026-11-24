@@ -1,8 +1,10 @@
 import {
   AuthOrchestrationReadScope,
+  isProviderNativeSubagentThread,
   ThreadToolsReadCapabilities,
   ToolkitPolicySummary,
   type EnvironmentId,
+  type OrchestrationV2AppThread,
   type ThreadId,
   type ThreadToolsGroupId,
   type ThreadToolsReadError,
@@ -418,6 +420,55 @@ export function selectDirectToolkitPolicySummary(input: {
     return { summary: shellSummary, present: true, source: "shell" };
   }
   return { summary: detailSummary, present: detailSummary !== undefined, source: "detail" };
+}
+
+export type NativeChildAttributionThread = Pick<
+  OrchestrationV2AppThread,
+  "id" | "lineage" | "creationSource"
+>;
+
+export type ResolvedThreadToolsTarget =
+  | {
+      readonly kind: "direct";
+      readonly threadId: ThreadId;
+      readonly isNativeChild: boolean;
+    }
+  | {
+      readonly kind: "attribution_unavailable";
+      readonly isNativeChild: true;
+    };
+
+/**
+ * Resolves the direct thread whose tool attachment and policy govern this view.
+ * Provider-native subagents follow their owning thread's gate rather than their own
+ * unattached row; missing or cyclic parent attribution resolves to an explicit unknown state.
+ */
+export function resolveThreadToolsTarget(input: {
+  readonly threadId: ThreadId;
+  readonly thread: NativeChildAttributionThread | null | undefined;
+  readonly lookupThread?: (threadId: ThreadId) => NativeChildAttributionThread | null | undefined;
+}): ResolvedThreadToolsTarget {
+  const { threadId, thread, lookupThread } = input;
+  if (thread === null || thread === undefined || !isProviderNativeSubagentThread(thread)) {
+    return { kind: "direct", threadId, isNativeChild: false };
+  }
+  const visited = new Set<ThreadId>([threadId, thread.id]);
+  let parentId = thread.lineage.parentThreadId;
+  while (parentId !== null) {
+    if (visited.has(parentId)) {
+      return { kind: "attribution_unavailable", isNativeChild: true };
+    }
+    visited.add(parentId);
+    const parent = lookupThread?.(parentId);
+    if (parent === undefined || parent === null) {
+      return { kind: "direct", threadId: parentId, isNativeChild: true };
+    }
+    if (!isProviderNativeSubagentThread(parent)) {
+      return { kind: "direct", threadId: parent.id, isNativeChild: true };
+    }
+    parentId = parent.lineage.parentThreadId;
+  }
+  return { kind: "attribution_unavailable", isNativeChild: true };
 }
 
 export function resolveDirectToolsReadiness(input: {
@@ -881,17 +932,45 @@ function snapshotBadgeLabel(snapshot: ThreadToolsSnapshot, resolve: MessageResol
   return resolve(THREAD_TOOLS_COPY.read_only);
 }
 
+const NATIVE_CHILD_ATTRIBUTION_UNAVAILABLE = msg(
+  "Owning thread attribution is unavailable for this provider subagent. Tool status is unknown.",
+);
+
 export function presentThreadToolsState(
   state: ThreadToolsReadState,
   options: {
     readonly locale: string;
     readonly resolve: MessageResolver;
+    readonly expanded?: boolean | undefined;
     readonly collapsedSummary?: ToolkitPolicySummary | undefined;
     readonly environmentLabel?: string | undefined;
     readonly isNativeChild?: boolean | undefined;
+    readonly attributionUnavailable?: boolean | undefined;
   },
 ): PresentedToolsSectionState {
   const { locale, resolve } = options;
+  if (options.attributionUnavailable === true) {
+    if (options.expanded !== true) {
+      return {
+        badgeLabel: null,
+        banner: null,
+        snapshotView: null,
+        linkedView: null,
+        isLoading: false,
+        canRefresh: false,
+        canRetry: false,
+      };
+    }
+    return {
+      badgeLabel: resolve(msg("Unknown")),
+      banner: { tone: "muted", text: resolve(NATIVE_CHILD_ATTRIBUTION_UNAVAILABLE) },
+      snapshotView: null,
+      linkedView: null,
+      isLoading: false,
+      canRefresh: false,
+      canRetry: false,
+    };
+  }
   const snapshotOptions =
     options.isNativeChild === undefined ? undefined : { isNativeChild: options.isNativeChild };
   switch (state.status) {
@@ -1012,7 +1091,11 @@ export function presentThreadToolsState(
 export function describeToolsReadAnnouncement(
   state: ThreadToolsReadState,
   resolve: MessageResolver,
+  options?: { readonly attributionUnavailable?: boolean | undefined },
 ): string | null {
+  if (options?.attributionUnavailable === true) {
+    return resolve(NATIVE_CHILD_ATTRIBUTION_UNAVAILABLE);
+  }
   switch (state.status) {
     case "ready":
       return resolve(

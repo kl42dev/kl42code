@@ -26,6 +26,7 @@ export interface AgentToolsSectionProps {
   readonly collapsedSummary?: ToolkitPolicySummary | undefined;
   readonly environmentLabel?: string | undefined;
   readonly isNativeChild?: boolean | undefined;
+  readonly attributionUnavailable?: boolean | undefined;
 }
 
 const LIVE_REGION_HIDDEN_STYLE = {
@@ -497,12 +498,18 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
   const presented = presentThreadToolsState(props.state, {
     locale,
     resolve,
+    expanded: props.expanded,
     collapsedSummary: props.collapsedSummary,
     environmentLabel: props.environmentLabel,
     isNativeChild: props.isNativeChild,
+    attributionUnavailable: props.attributionUnavailable,
   });
 
-  const announcement = props.expanded ? describeToolsReadAnnouncement(props.state, resolve) : null;
+  const announcement = props.expanded
+    ? describeToolsReadAnnouncement(props.state, resolve, {
+        attributionUnavailable: props.attributionUnavailable,
+      })
+    : null;
   const announcementKey =
     announcement === null
       ? null

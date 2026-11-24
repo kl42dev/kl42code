@@ -176,15 +176,19 @@ export function AgentInspector({
   readonly directToolsPort?: UseDirectThreadToolsPort;
 }) {
   const gt = useGT();
-  const { panel, compactTarget, environmentLabel, collapsedToolsSummary, isNativeChild } =
+  const { panel, compactTarget, environmentLabel, collapsedToolsSummary, toolsTarget } =
     useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
-  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const attributionUnavailable = toolsTarget.kind === "attribution_unavailable";
+  const targetThreadId = toolsTarget.kind === "direct" ? toolsTarget.threadId : threadRef.threadId;
+  const toolsTargetKey = `${threadRef.environmentId}:${threadRef.threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
+  const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null);
+  const toolsExpanded = expandedTargetKey === toolsTargetKey;
   const effectiveToolsExpanded = active && toolsExpanded;
   const toolsRequest: ThreadToolsDirectReadRequest = {
     environmentId: threadRef.environmentId,
-    threadId: threadRef.threadId,
-    expanded: effectiveToolsExpanded,
+    threadId: targetThreadId,
+    expanded: !attributionUnavailable && effectiveToolsExpanded,
   };
   const defaultTools = useDirectThreadTools(
     directToolsPort === undefined ? toolsRequest : { ...toolsRequest, expanded: false },
@@ -224,14 +228,19 @@ export function AgentInspector({
         }
         toolsSection={
           <AgentToolsSection
-            key={`${threadRef.environmentId}:${threadRef.threadId}`}
+            key={toolsTargetKey}
             state={tools.state}
             expanded={effectiveToolsExpanded}
-            onToggleExpanded={() => setToolsExpanded((open) => !open)}
-            onRefresh={tools.refresh}
+            onToggleExpanded={() =>
+              setExpandedTargetKey((current) =>
+                current === toolsTargetKey ? null : toolsTargetKey,
+              )
+            }
+            onRefresh={attributionUnavailable ? undefined : tools.refresh}
             collapsedSummary={collapsedToolsSummary}
             environmentLabel={environmentLabel}
-            isNativeChild={isNativeChild}
+            isNativeChild={toolsTarget.isNativeChild}
+            attributionUnavailable={attributionUnavailable}
           />
         }
       />
@@ -242,7 +251,9 @@ export function AgentInspector({
 export function LinkedAgentInspector({ target }: { readonly target: LinkedThreadTarget }) {
   const resolve = useMessages();
   const { panel, toolkitPolicySummary } = useLinkedAgentPanel(target);
-  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const linkedKey = `${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`;
+  const [expandedLinkedKey, setExpandedLinkedKey] = useState<string | null>(null);
+  const toolsExpanded = expandedLinkedKey === linkedKey;
   const toolsState = selectLinkedThreadToolsState({
     expanded: toolsExpanded,
     summary: toolkitPolicySummary,
@@ -253,10 +264,12 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
       connectionNote={linkedAgentPanelNote(target.label, resolve)}
       toolsSection={
         <AgentToolsSection
-          key={`${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`}
+          key={linkedKey}
           state={toolsState}
           expanded={toolsExpanded}
-          onToggleExpanded={() => setToolsExpanded((open) => !open)}
+          onToggleExpanded={() =>
+            setExpandedLinkedKey((current) => (current === linkedKey ? null : linkedKey))
+          }
           collapsedSummary={toolkitPolicySummary}
           environmentLabel={target.label}
         />

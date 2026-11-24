@@ -7,6 +7,7 @@ import {
 import type { AgentPanel } from "@t3tools/client-runtime/state/threads";
 import {
   threadToolsReadFixtures,
+  threadToolsRevisionFixture,
   type ThreadToolsReadFixture,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import { act, type ReactNode } from "react";
@@ -16,6 +17,7 @@ import { expect, it, vi } from "vite-plus/test";
 import {
   isAgentInspectorReadActive,
   resolveDirectFixtureState,
+  type ResolvedThreadToolsTarget,
   type ThreadToolsDirectReadRequest,
 } from "./agentTools.logic";
 
@@ -23,7 +25,7 @@ const { mocks } = vi.hoisted(() => ({
   mocks: {
     directPanel: null as AgentPanel | null,
     directCollapsedSummary: undefined as ToolkitPolicySummary | undefined,
-    directIsNativeChild: false,
+    directToolsTarget: null as ResolvedThreadToolsTarget | null,
     linkedPanel: null as AgentPanel | null,
     linkedSummary: undefined as ToolkitPolicySummary | undefined,
     directPortCalls: [] as Array<ThreadToolsDirectReadRequest>,
@@ -104,12 +106,16 @@ vi.mock("../../components/ui/ScreenScrollView", () => ({
 vi.mock("../../lib/clock", () => ({ useDeadlinePassed: () => false }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: async () => true }));
 vi.mock("./agentPanel.logic", () => ({
-  useMobileAgentPanel: () => ({
+  useMobileAgentPanel: (threadRef: { readonly threadId: ThreadId }) => ({
     panel: mocks.directPanel,
     compactTarget: null,
     environmentLabel: "Mac Studio",
     collapsedToolsSummary: mocks.directCollapsedSummary,
-    isNativeChild: mocks.directIsNativeChild,
+    toolsTarget: mocks.directToolsTarget ?? {
+      kind: "direct",
+      threadId: threadRef.threadId,
+      isNativeChild: false,
+    },
   }),
   useLinkedAgentPanel: () => ({
     panel: mocks.linkedPanel,
@@ -170,7 +176,7 @@ function setupMocks() {
   actEnv.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.directPanel = samplePanel;
   mocks.directCollapsedSummary = undefined;
-  mocks.directIsNativeChild = false;
+  mocks.directToolsTarget = null;
   mocks.linkedPanel = samplePanel;
   mocks.linkedSummary = undefined;
   mocks.directPortCalls = [];
@@ -388,4 +394,84 @@ it("keeps folded sheet presentation mounted during dismissal while releasing an 
   renderInFoldedSheet(false);
   expect(screen.container.textContent).not.toContain("@scope/name:connector");
   expect(screen.container.textContent).not.toContain("Active T3 tool connection");
+});
+
+it("queries the owning thread for a provider-native child and shows unknown when attribution is unavailable", () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("tools-owner");
+  const ownerThreadId = ThreadId.make("owner-thread-with-policy");
+  const childThreadId = ThreadId.make("native-child-no-attachment");
+
+  // Port returns unattached/default for child, and live connection + Browser Off for owner.
+  const calls: Array<ThreadToolsDirectReadRequest> = [];
+  const port = (request: ThreadToolsDirectReadRequest) => {
+    calls.push(request);
+    if (!request.expanded) return { state: { status: "collapsed" as const } };
+    if (request.threadId === ownerThreadId) {
+      return {
+        state: {
+          status: "ready" as const,
+          snapshot: { ...threadToolsRevisionFixture.current.snapshot, threadId: ownerThreadId },
+        },
+      };
+    }
+    return {
+      state: {
+        status: "ready" as const,
+        snapshot: { ...threadToolsReadFixtures.stopped.state.snapshot, threadId: childThreadId },
+      },
+    };
+  };
+
+  mocks.directToolsTarget = { kind: "direct", threadId: ownerThreadId, isNativeChild: true };
+  mocks.directCollapsedSummary = threadToolsReadFixtures.linked.state.summary;
+  screen.render(
+    <AgentInspector
+      threadRef={{ environmentId, threadId: childThreadId }}
+      projectPath="/repo"
+      compactDisabled
+      onSendCommand={async () => null}
+      directToolsPort={port}
+    />,
+  );
+
+  // Collapsed badge reflects the owning thread's restriction, with no read yet.
+  const disclosure = screen.container.querySelector(
+    'button[aria-expanded="false"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
+  expect(calls.at(-1)).toEqual({ environmentId, threadId: ownerThreadId, expanded: false });
+
+  // Expanding queries the owning thread (live attachment + Browser Off), never the unattached child.
+  act(() => disclosure!.click());
+  expect(calls.at(-1)).toEqual({ environmentId, threadId: ownerThreadId, expanded: true });
+  expect(screen.container.textContent).toContain("Active T3 tool connection");
+  expect(screen.container.textContent).toContain("Restricted work active");
+  expect(screen.container.textContent).toContain(
+    "Follows the owning thread's read-only tool gate.",
+  );
+  expect(screen.container.textContent).not.toContain("No active T3 tool connection");
+
+  // When attribution is unavailable, zero expanded reads occur and an explicit unknown state renders.
+  const callsBeforeOrphan = calls.length;
+  mocks.directToolsTarget = { kind: "attribution_unavailable", isNativeChild: true };
+  mocks.directCollapsedSummary = undefined;
+  screen.render(
+    <AgentInspector
+      threadRef={{ environmentId, threadId: ThreadId.make("native-orphan") }}
+      projectPath="/repo"
+      compactDisabled
+      onSendCommand={async () => null}
+      directToolsPort={port}
+    />,
+  );
+  const orphanDisclosure = screen.container.querySelector(
+    'button[aria-expanded="false"]',
+  ) as HTMLButtonElement | null;
+  expect(orphanDisclosure).not.toBeNull();
+  act(() => orphanDisclosure!.click());
+  expect(calls.slice(callsBeforeOrphan).every((call) => call.expanded === false)).toBe(true);
+  expect(screen.container.textContent).toContain("attribution is unavailable");
+  expect(screen.container.textContent).not.toContain("No active T3 tool connection");
+  expect(screen.container.textContent).not.toContain("Default");
 });

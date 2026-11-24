@@ -4,11 +4,7 @@ import {
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
 } from "@t3tools/client-runtime/state/threads";
-import {
-  AuthOrchestrationReadScope,
-  isProviderNativeSubagentThread,
-  type ScopedThreadRef,
-} from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, type ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { useState } from "react";
 
@@ -17,7 +13,7 @@ import { useEnvironmentServerConfig, useQuietThreadShell } from "../../state/ent
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
 import { environmentShell } from "../../state/shell";
-import { environmentThreadDetails } from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import {
   useRemoteEnvironmentRuntime,
   useSavedRemoteConnection,
@@ -28,6 +24,7 @@ import {
   resolveDirectToolsReadiness,
   resolveThreadToolsCapability,
   resolveThreadToolsGrant,
+  resolveThreadToolsTarget,
   selectDirectToolkitPolicySummary,
   type ThreadToolsDirectReadRequest,
   type ThreadToolsReadBinding,
@@ -66,6 +63,20 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     environmentLabel,
   });
   const thread = projection?.thread ?? shell?.source ?? null;
+  const threadIndex = appAtomRegistry.get(
+    environmentThreadShells.environmentThreadIndexAtom(threadRef.environmentId),
+  );
+  const toolsTarget = resolveThreadToolsTarget({
+    threadId: threadRef.threadId,
+    thread,
+    lookupThread: (id) => threadIndex.get(id),
+  });
+  // Native children read collapsed summary from the already-warm owner shell without opening a new detail subscription.
+  const ownerShell = useQuietThreadShell(
+    toolsTarget.kind === "direct" && toolsTarget.isNativeChild
+      ? { environmentId: threadRef.environmentId, threadId: toolsTarget.threadId }
+      : null,
+  );
   const detailSequence =
     projection === null
       ? undefined
@@ -76,16 +87,22 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
       : Option.getOrNull(
           appAtomRegistry.get(environmentShell.stateValueAtom(threadRef.environmentId)).snapshot,
         )?.snapshotSequence;
-  const collapsedToolsSummary = selectDirectToolkitPolicySummary({
-    detail: projection === null ? null : { thread: projection.thread, sequence: detailSequence },
-    shell: shell === null ? null : { source: shell.source, sequence: shellSequence },
-  }).summary;
+  const collapsedToolsSummary =
+    toolsTarget.kind === "attribution_unavailable"
+      ? undefined
+      : toolsTarget.isNativeChild
+        ? readOptionalToolkitPolicySummary(ownerShell?.source)
+        : selectDirectToolkitPolicySummary({
+            detail:
+              projection === null ? null : { thread: projection.thread, sequence: detailSequence },
+            shell: shell === null ? null : { source: shell.source, sequence: shellSequence },
+          }).summary;
   return {
     panel,
     compactTarget: shell?.modelSelection ?? null,
     environmentLabel,
     collapsedToolsSummary,
-    isNativeChild: thread !== null && isProviderNativeSubagentThread(thread),
+    toolsTarget,
   };
 }
 

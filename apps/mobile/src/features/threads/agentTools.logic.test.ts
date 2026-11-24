@@ -1,6 +1,7 @@
 import {
   AuthDiagnosticsReadScope,
   AuthOrchestrationReadScope,
+  ThreadId,
   ThreadToolsSnapshot,
   type ThreadToolsGroupId,
 } from "@t3tools/contracts";
@@ -25,10 +26,12 @@ import {
   resolveDirectToolsReadiness,
   resolveThreadToolsCapability,
   resolveThreadToolsGrant,
+  resolveThreadToolsTarget,
   selectDirectToolkitPolicySummary,
   selectLinkedThreadToolsState,
   shouldStackToolsRow,
   THREAD_TOOLS_COPY,
+  type NativeChildAttributionThread,
 } from "./agentTools.logic";
 
 const decodeSnapshot = Schema.decodeUnknownSync(ThreadToolsSnapshot);
@@ -601,5 +604,95 @@ describe("agentTools.logic", () => {
         shell: { source: { id: "t1" }, sequence: 12 },
       }),
     ).toEqual({ summary: undefined, present: false, source: "shell" });
+  });
+
+  it("resolves provider-native children to their owning thread target and flags unavailable attribution", () => {
+    const ownerId = ThreadId.make("owner-thread");
+    const childId = ThreadId.make("native-child-thread");
+    const grandChildId = ThreadId.make("native-grandchild-thread");
+    const orphanId = ThreadId.make("native-orphan-thread");
+
+    const ownerThread: NativeChildAttributionThread = {
+      id: ownerId,
+      creationSource: "mobile",
+      lineage: { rootThreadId: ownerId, parentThreadId: null, relationshipToParent: null },
+    };
+    const childThread: NativeChildAttributionThread = {
+      id: childId,
+      creationSource: "provider",
+      lineage: {
+        rootThreadId: ownerId,
+        parentThreadId: ownerId,
+        relationshipToParent: "subagent",
+      },
+    };
+    const grandChildThread: NativeChildAttributionThread = {
+      id: grandChildId,
+      creationSource: "provider",
+      lineage: {
+        rootThreadId: ownerId,
+        parentThreadId: childId,
+        relationshipToParent: "subagent",
+      },
+    };
+    const orphanThread: NativeChildAttributionThread = {
+      id: orphanId,
+      creationSource: "provider",
+      lineage: {
+        rootThreadId: orphanId,
+        parentThreadId: null,
+        relationshipToParent: "subagent",
+      },
+    };
+    const index = new Map<ThreadId, NativeChildAttributionThread>([
+      [ownerId, ownerThread],
+      [childId, childThread],
+      [grandChildId, grandChildThread],
+      [orphanId, orphanThread],
+    ]);
+
+    expect(
+      resolveThreadToolsTarget({
+        threadId: ownerId,
+        thread: ownerThread,
+        lookupThread: (id) => index.get(id),
+      }),
+    ).toEqual({ kind: "direct", threadId: ownerId, isNativeChild: false });
+
+    // Direct native child queries owner thread, NOT child thread.
+    expect(
+      resolveThreadToolsTarget({
+        threadId: childId,
+        thread: childThread,
+        lookupThread: (id) => index.get(id),
+      }),
+    ).toEqual({ kind: "direct", threadId: ownerId, isNativeChild: true });
+
+    // Nested native child walks up to the owning non-native thread.
+    expect(
+      resolveThreadToolsTarget({
+        threadId: grandChildId,
+        thread: grandChildThread,
+        lookupThread: (id) => index.get(id),
+      }),
+    ).toEqual({ kind: "direct", threadId: ownerId, isNativeChild: true });
+
+    // Native child without parent attribution yields explicit unknown state and never queries child.
+    expect(
+      resolveThreadToolsTarget({
+        threadId: orphanId,
+        thread: orphanThread,
+        lookupThread: (id) => index.get(id),
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+
+    const unavailablePresented = presentThreadToolsState(
+      { status: "collapsed" },
+      { locale: "en", resolve: m, expanded: true, attributionUnavailable: true },
+    );
+    expect(unavailablePresented.badgeLabel).toBe("Unknown");
+    expect(unavailablePresented.banner?.text).toContain("attribution is unavailable");
+    expect(unavailablePresented.snapshotView).toBeNull();
+    expect(unavailablePresented.canRefresh).toBe(false);
   });
 });
