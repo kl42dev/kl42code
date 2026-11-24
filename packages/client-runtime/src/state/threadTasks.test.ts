@@ -923,4 +923,101 @@ describe("Thread Tasks environment atoms", () => {
         expect(finalizedAttempts.length).toBe(boundedAttempts);
       }),
   );
+
+  it.effect(
+    "releases full-cut registration on final unmount, returns retained readers to narrow cuts, and keeps reuse active in both orders",
+    () =>
+      Effect.gen(function* () {
+        const started: string[] = [];
+        const finalized = yield* Queue.unbounded<string>();
+        const { registry, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directStream: (input) => {
+              const kind =
+                typeof input === "object" && input !== null && "targets" in input
+                  ? "narrow"
+                  : "full";
+              started.push(kind);
+              const frames = kind === "full" ? local.frames : fixtures.targeted.frames;
+              return Stream.fromIterable(frames).pipe(
+                Stream.concat(Stream.never),
+                Stream.ensuring(Queue.offer(finalized, kind)),
+              );
+            },
+          },
+        );
+
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const targetedAtom = atoms.targetedTasksAtom({
+          ...local.owner,
+          targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+        });
+
+        // Order A: narrow opens first, then full opens (narrow reuses full), then full closes (returns to narrow).
+        const unmountTargeted = registry.mount(targetedAtom);
+        yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "targeted",
+        );
+        expect(started).toEqual(["narrow"]);
+
+        const unmountFull1 = registry.mount(directAtom);
+        const unmountFull2 = registry.mount(directAtom);
+        yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "direct",
+        );
+        expect(started).toEqual(["narrow", "full"]);
+        expect(yield* Queue.take(finalized)).toBe("narrow");
+
+        // Releasing one of two full readers keeps the full cut open and reused.
+        unmountFull1();
+        expect(selectThreadTasks(registry.get(targetedAtom)).rowCount).toBe(14);
+
+        // Releasing the last full reader closes the full RPC and reopens the narrow RPC.
+        unmountFull2();
+        const returnedToNarrow = yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "targeted",
+        );
+        expect(selectThreadTasks(returnedToNarrow).rowCount).toBe(2);
+        expect(started).toEqual(["narrow", "full", "narrow"]);
+        expect(yield* Queue.take(finalized)).toBe("full");
+        unmountTargeted();
+        expect(yield* Queue.take(finalized)).toBe("narrow");
+
+        // Order B: full opens first and reaches ready with no narrow reader; mounting narrow reuses full without a second RPC.
+        started.length = 0;
+        const unmountFullB = registry.mount(directAtom);
+        yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && selectThreadTasks(state).rowCount === 14,
+        );
+        expect(started).toEqual(["full"]);
+
+        const unmountTargetedB = registry.mount(targetedAtom);
+        expect(registry.get(targetedAtom).mode).toBe("direct");
+        expect(selectThreadTasks(registry.get(targetedAtom)).rowCount).toBe(14);
+        expect(started).toEqual(["full"]);
+
+        // Closing full while narrow remains open returns narrow to its own stream and finalizes full.
+        unmountFullB();
+        const narrowAfterFullB = yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "targeted",
+        );
+        expect(selectThreadTasks(narrowAfterFullB).rowCount).toBe(2);
+        expect(started).toEqual(["full", "narrow"]);
+        expect(yield* Queue.take(finalized)).toBe("full");
+
+        unmountTargetedB();
+        expect(yield* Queue.take(finalized)).toBe("narrow");
+      }),
+  );
 });

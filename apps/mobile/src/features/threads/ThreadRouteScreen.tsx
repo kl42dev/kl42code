@@ -57,6 +57,7 @@ import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vc
 import { vcsEnvironment } from "../../state/vcs";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { LoadingScreen } from "../../components/LoadingScreen";
+import { useAppActive } from "../../lib/appState";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { isModelSelectionUnavailable } from "../../lib/modelOptions";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
@@ -1161,6 +1162,7 @@ function ThreadRouteContent({
           environmentId={selectedThread.environmentId}
           threadId={selectedThread.id}
           routeThreadIdentity={routeThreadIdentity}
+          routeFocused={routeFocused}
           cwd={selectedThreadCwd}
           projectName={selectedThreadProject?.title ?? null}
           projectPath={selectedThreadProject?.workspaceRoot ?? null}
@@ -1181,6 +1183,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   environmentId,
   threadId,
   routeThreadIdentity,
+  routeFocused,
   cwd,
   projectName,
   projectPath,
@@ -1193,6 +1196,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly routeThreadIdentity: string | null;
+  readonly routeFocused: boolean;
   readonly cwd: string | null;
   readonly projectName: string | null;
   readonly projectPath: string | null;
@@ -1252,6 +1256,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   const renderAgent = () => (
     <ThreadAgentInspectorWhileVisible
       key={scopedThreadKey(environmentId, threadId)}
+      routeFocused={routeFocused}
       threadRef={scopeThreadRef(environmentId, threadId)}
       projectPath={projectPath}
       compactDisabled={compactDisabled}
@@ -1305,9 +1310,15 @@ function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspe
   return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
 }
 
-/** Keeps the Agent inspector and its Tasks stream unmounted while closed in column layouts. */
-function ThreadAgentInspectorWhileVisible(props: Parameters<typeof AgentInspector>[0]) {
+/** Keeps the Agent inspector and its Tasks stream unmounted while hidden, blurred, or backgrounded. */
+function ThreadAgentInspectorWhileVisible({
+  routeFocused,
+  ...props
+}: Parameters<typeof AgentInspector>[0] & { readonly routeFocused: boolean }) {
   const inSheet = use(InspectorSheetContext) !== null;
+  const appActive = useAppActive();
   const { panes } = useWorkspacePaneState();
-  return inSheet || panes.auxiliaryPaneVisible ? <AgentInspector {...props} /> : null;
+  return routeFocused && appActive && (inSheet || panes.auxiliaryPaneVisible) ? (
+    <AgentInspector {...props} />
+  ) : null;
 }

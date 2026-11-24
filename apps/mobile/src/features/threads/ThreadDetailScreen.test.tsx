@@ -597,4 +597,19 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
       threadId: ThreadId.make("thread"),
     });
   });
+
+  it("does not mount a targeted Force reader when connection status hides the Force banner", () => {
+    mocks.runStop = { state: "unresponsive", runId: RunId.make("run-live") };
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps()}
+          connectionStateLabel="offline"
+          connectionError="Lost connection"
+        />,
+      ),
+    );
+    expect(mocks.capturedFloatingStatus?.kind).toBe("connection");
+    expect(mocks.targetedCalls).toEqual([null]);
+  });
 });

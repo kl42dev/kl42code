@@ -601,8 +601,21 @@ function ThreadDetailBody(
   const supportsTaskActions =
     props.serverConfig?.environment.capabilities.threadTaskActionsV1 === true;
   const supportsThreadStop = props.serverConfig?.environment.capabilities.threadStop === true;
+  const connectionStatus = connectionFloatingStatus(
+    {
+      connectionError: props.connectionError,
+      connectionState: props.connectionStateLabel,
+      environmentLabel: props.environmentLabel,
+      onReconnect: props.onReconnectEnvironment,
+    },
+    messages,
+  );
+  const connectionOverridesBanner = connectionStatus !== null && !props.draftMode;
   const forceBannerVisible =
-    runStop !== null && runStop.state === "unresponsive" && contentPresentationKind === "ready";
+    !connectionOverridesBanner &&
+    runStop !== null &&
+    runStop.state === "unresponsive" &&
+    contentPresentationKind === "ready";
   const forceRunId = runStop?.runId;
   // Mount a narrow targeted Force subscription only while the unresponsive banner is shown.
   const forceTasks = useTargetedThreadTasks(
@@ -906,16 +919,7 @@ function ThreadDetailBody(
   })();
   const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
   const floatingStatus = ((): FloatingWorkingStatus | null => {
-    const connectionStatus = connectionFloatingStatus(
-      {
-        connectionError: props.connectionError,
-        connectionState: props.connectionStateLabel,
-        environmentLabel: props.environmentLabel,
-        onReconnect: props.onReconnectEnvironment,
-      },
-      messages,
-    );
-    if (connectionStatus !== null && !props.draftMode) {
+    if (connectionOverridesBanner) {
       return connectionStatus;
     }
     // Before the request check: an agent stuck on an approval may also ignore Stop.

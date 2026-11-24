@@ -315,7 +315,8 @@ export function LinkedThreadView(props: {
       navigation.dispatch(StackActions.replace("ConnectionsNew", { linked: target.environmentId }));
     }
   };
-  const agentPanel = showAgent ? <LinkedAgentInspector target={target} /> : null;
+  const agentVisible = showAgent && focused && appActive;
+  const agentPanel = agentVisible ? <LinkedAgentInspector target={target} /> : null;
   return (
     <View collapsable={false} className={inInspector ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
       <ThreadInspectorHeader
@@ -333,8 +334,8 @@ export function LinkedThreadView(props: {
             onPress={() => setShowAgent((open) => !open)}
           />
         </View>
-        {agentPanel ? (
-          agentPanel
+        {showAgent ? (
+          (agentPanel ?? <View className="flex-1 bg-screen" />)
         ) : (
           <ScrollView
             ref={scroll}

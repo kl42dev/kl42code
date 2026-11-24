@@ -921,6 +921,23 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   const directOpenAtom = Atom.family((key: string) =>
     Atom.make(false).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-open:${key}`)),
   );
+  const directRegistrationAtom = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const registry = get.registry;
+      const openAtom = directOpenAtom(key);
+      // Mount openAtom first so reverse finalizer order flips it false before releasing its mount.
+      get.mount(openAtom);
+      registry.set(openAtom, true);
+      get.addFinalizer(() => {
+        try {
+          registry.set(openAtom, false);
+        } catch {
+          // Registry disposal tears down every node at once; no reader remains to notify.
+        }
+      });
+      return true;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-registration:${key}`)),
+  );
   const directStreamAtom = Atom.family((key: string) => {
     const [environmentId, threadId] = JSON.parse(key) as [EnvironmentId, ThreadId];
     const rpcInput = { threadId: ThreadId.make(threadId) };
@@ -943,11 +960,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   });
   const directAtom = Atom.family((key: string) =>
     Atom.make((get) => {
-      if (Option.isNone(get.self())) {
-        get.mount(directOpenAtom(key));
-        get.set(directOpenAtom(key), true);
-        get.addFinalizer(() => get.set(directOpenAtom(key), false));
-      }
+      get(directRegistrationAtom(key));
       return AsyncResult.getOrElse(get(directStreamAtom(key)), () => initialThreadTasksState);
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct:${key}`)),
   );
