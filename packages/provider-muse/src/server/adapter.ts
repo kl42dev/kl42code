@@ -272,7 +272,6 @@ interface ActiveTurn {
         readonly streamId: string;
         readonly lastSequence: number;
         readonly factKey: string;
-        quality: "exact" | "lowerBound";
       }
     | undefined;
   pendingContextUsage?:
@@ -282,7 +281,6 @@ interface ActiveTurn {
         readonly streamId: string;
         readonly lastSequence: number;
         readonly factKey: string;
-        quality: "exact" | "lowerBound";
       }
     | undefined;
   readonly expectedModelId: string | undefined;
@@ -574,7 +572,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let lastCompletedBoundary:
         | {
             readonly turn: ActiveTurn;
-            readonly nativeIds: ReadonlySet<string>;
+            readonly nativeId: string;
             readonly attachment: ContextPolicyAttachment;
             readonly expectedModelId: string | undefined;
             readonly tokenUsageModelByFact: Map<string, string | null | "ambiguous">;
@@ -1207,7 +1205,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         ) {
           lastCompletedBoundary = {
             turn,
-            nativeIds: new Set([turn.nativeId, ...turn.joined]),
+            nativeId: turn.nativeId,
             attachment,
             expectedModelId: turn.expectedModelId,
             tokenUsageModelByFact: new Map(turn.tokenUsageModelByFact),
@@ -1231,7 +1229,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   modelSelection: turn.input.modelSelection,
                   windowTokens: qualified.windowTokens,
                 },
-                quality: qualified.quality,
+                quality: "lowerBound",
                 source: "session",
                 nativeHeadId: turn.nativeId,
                 sampleOrdinal: nextPolicySampleOrdinal,
@@ -1637,8 +1635,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           const usage = yield* decode(MuseTokenUsageEvent, params);
           if (
             lastCompletedBoundary !== undefined &&
+            usage.turnId === lastCompletedBoundary.nativeId &&
             usage.sourceRange?.stream.kind === "run" &&
-            lastCompletedBoundary.nativeIds.has(usage.sourceRange.stream.id)
+            usage.sourceRange.stream.id === lastCompletedBoundary.nativeId
           ) {
             const normalizedModelId =
               typeof usage.modelId === "string" && usage.modelId.trim().length > 0
@@ -1667,7 +1666,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               !active.modelChangedAway &&
               active.expectedModelId !== undefined &&
               usage.sourceRange?.stream.kind === "run" &&
-              owns(active, usage.sourceRange.stream.id) &&
+              usage.sourceRange.stream.id === active.nativeId &&
               usage.windowTokens !== undefined &&
               usage.windowTokens > 0
             ) {
@@ -1686,7 +1685,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   streamId: usage.sourceRange.stream.id,
                   lastSequence: usage.sourceRange.last.sequence,
                   factKey: key,
-                  quality: "exact" as const,
                 };
                 const recordedModel = active.tokenUsageModelByFact.get(key);
                 if (recordedModel === active.expectedModelId) {
@@ -1705,7 +1703,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             lastCompletedBoundary !== undefined &&
             lastCompletedBoundary.expectedModelId !== undefined &&
             usage.sourceRange?.stream.kind === "run" &&
-            lastCompletedBoundary.nativeIds.has(usage.sourceRange.stream.id) &&
+            usage.sourceRange.stream.id === lastCompletedBoundary.nativeId &&
             usage.windowTokens !== undefined &&
             usage.windowTokens > 0
           ) {
@@ -1733,7 +1731,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   modelSelection: lastCompletedBoundary.turn.input.modelSelection,
                   windowTokens: usage.windowTokens,
                 },
-                quality: "exact",
+                quality: "lowerBound",
                 source: "session",
                 nativeHeadId: lastCompletedBoundary.turn.nativeId,
                 sampleOrdinal: nextPolicySampleOrdinal,
@@ -1842,13 +1840,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               yield* settleRetries(turn, "completed");
             turn.items.set(item.itemId, item);
             turn.dirty.delete(item.itemId);
-            if (
-              (item.kind === "toolCall" || item.kind === "userShell") &&
-              item.status !== "inProgress" &&
-              turn.qualifiedContextUsage?.quality === "exact"
-            ) {
-              turn.qualifiedContextUsage.quality = "lowerBound";
-            }
             yield* publishItem(turn, item);
             if (item.kind === "compaction" && item.status !== "inProgress") {
               const compactionStatus = itemStatus(item);
@@ -1969,8 +1960,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             const usage = yield* decode(MuseTokenUsageEvent, params);
             if (
               !turn.compact &&
+              usage.turnId === turn.nativeId &&
               usage.sourceRange?.stream.kind === "run" &&
-              owns(turn, usage.sourceRange.stream.id)
+              usage.sourceRange.stream.id === turn.nativeId
             ) {
               const key = museDurableFactKey(usage.sourceRange);
               const normalizedModelId =

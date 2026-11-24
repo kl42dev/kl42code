@@ -2352,7 +2352,7 @@ describe("MuseAdapterV2", () => {
           },
           attachment,
           basis: { modelSelection: turn1.input.modelSelection, windowTokens: 200_000 },
-          quality: "exact",
+          quality: "lowerBound",
           source: "session",
           nativeHeadId: turn1.nativeId,
           sampleOrdinal: 1,
@@ -2362,7 +2362,7 @@ describe("MuseAdapterV2", () => {
           turn1Completed.providerTurn.tokenUsage?.policyMeasurement,
         );
 
-        // 2. Late session/contextUsage matching completed root turn with advancing sequence qualifies at sampleOrdinal 2.
+        // 2. Late session/contextUsage matching completed root turn with advancing sequence qualifies as lowerBound at sampleOrdinal 2.
         yield* fake.emit("session/tokenUsage", {
           turnId: turn1.nativeId,
           modelId: turn1.input.modelSelection.model,
@@ -2385,6 +2385,10 @@ describe("MuseAdapterV2", () => {
           (e) => e.providerTurn.tokenUsage?.usedTokens === 95_000,
         );
         providerThread = lateQualifiedThread.providerThread;
+        assert.strictEqual(
+          lateQualifiedThread.providerThread.contextUsage?.policyMeasurement?.quality,
+          "lowerBound",
+        );
         assert.strictEqual(
           lateQualifiedThread.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal,
           2,
@@ -2620,5 +2624,139 @@ describe("MuseAdapterV2", () => {
         );
         assert.isUndefined(lateAfterChange.providerThread.contextUsage?.policyMeasurement);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("excludes joined Muse runs from root policy qualification and sequence tracking", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      let providerThread = harness.providerThread;
+      const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+      const attachment = {
+        providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+        providerThreadId: providerThread.id,
+        nativeThreadId: nativeSessionId,
+        generation: "gen-muse-joined",
+      };
+      const sourceRange = (streamId: string, sequence: number) => ({
+        first: { id: `evt-${streamId}-${sequence}`, sequence },
+        last: { id: `evt-${streamId}-${sequence}`, sequence },
+        stream: { kind: "run", id: streamId },
+      });
+      const startAttached = Effect.fnUntraced(function* (ordinal: number) {
+        const base = yield* turnInput(providerThread, ordinal, harness.policy);
+        const input = { ...base, contextPolicyAttachment: attachment };
+        yield* harness.runtime.startTurn(input);
+        const call = yield* fake.takeCall("turn/start");
+        return { nativeId: call.commandId!, input };
+      });
+
+      // 1. Joined native run B supplies only B's run-stream usage while root run A has none.
+      //    Root run A must NOT qualify using B's stream.
+      const turnA = yield* startAttached(1);
+      const joinedRunId = "native-joined-run-b";
+      yield* fake.emit("turn/started", { turnId: joinedRunId });
+      yield* fake.emit("session/tokenUsage", {
+        turnId: joinedRunId,
+        modelId: turnA.input.modelSelection.model,
+        promptTokens: 70_000,
+        usage: { inputTokens: 70_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+        sourceRange: sourceRange(joinedRunId, 50),
+      });
+      yield* fake.emit("session/contextUsage", {
+        usedTokens: 72_000,
+        windowTokens: 200_000,
+        sourceRange: sourceRange(joinedRunId, 50),
+      });
+      yield* fake.emit("turn/completed", { turnId: turnA.nativeId, terminal: "completed" });
+      const turnADone = yield* harness.takeEvent(
+        "provider_turn.updated",
+        (e) => e.providerTurn.completedAt !== null,
+      );
+      const threadADone = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (e) => e.providerThread.status === "idle",
+      );
+      yield* harness.takeEvent("turn.terminal");
+      providerThread = threadADone.providerThread;
+      assert.isUndefined(turnADone.providerTurn.tokenUsage?.policyMeasurement);
+      assert.isUndefined(threadADone.providerThread.contextUsage?.policyMeasurement);
+
+      // Late usage on joined run B must also never qualify for completed root run A.
+      yield* fake.emit("session/tokenUsage", {
+        turnId: joinedRunId,
+        modelId: turnA.input.modelSelection.model,
+        promptTokens: 74_000,
+        usage: { inputTokens: 74_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+        sourceRange: sourceRange(joinedRunId, 51),
+      });
+      yield* fake.emit("session/contextUsage", {
+        usedTokens: 76_000,
+        windowTokens: 200_000,
+        sourceRange: sourceRange(joinedRunId, 51),
+      });
+      const lateJoined = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (e) => e.providerThread.contextUsage?.usedTokens === 76_000,
+      );
+      const lateJoinedTurn = yield* harness.takeEvent(
+        "provider_turn.updated",
+        (e) => e.providerTurn.tokenUsage?.usedTokens === 76_000,
+      );
+      assert.isUndefined(lateJoined.providerThread.contextUsage?.policyMeasurement);
+      assert.isUndefined(lateJoinedTurn.providerTurn.tokenUsage?.policyMeasurement);
+
+      // 2. Joined run B sequence 50 must not suppress root run C sequence 5.
+      const turnC = yield* startAttached(2);
+      const joinedRunC = "native-joined-run-c2";
+      yield* fake.emit("turn/started", { turnId: joinedRunC });
+      yield* fake.emit("session/tokenUsage", {
+        turnId: joinedRunC,
+        modelId: turnC.input.modelSelection.model,
+        promptTokens: 50_000,
+        usage: { inputTokens: 50_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+        sourceRange: sourceRange(joinedRunC, 50),
+      });
+      yield* fake.emit("session/contextUsage", {
+        usedTokens: 51_000,
+        windowTokens: 200_000,
+        sourceRange: sourceRange(joinedRunC, 50),
+      });
+      yield* fake.emit("session/tokenUsage", {
+        turnId: turnC.nativeId,
+        modelId: turnC.input.modelSelection.model,
+        promptTokens: 60_000,
+        usage: { inputTokens: 60_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+        sourceRange: sourceRange(turnC.nativeId, 5),
+      });
+      yield* fake.emit("session/contextUsage", {
+        usedTokens: 62_000,
+        windowTokens: 200_000,
+        sourceRange: sourceRange(turnC.nativeId, 5),
+      });
+      yield* fake.emit("turn/completed", { turnId: turnC.nativeId, terminal: "completed" });
+      const turnCDone = yield* harness.takeEvent(
+        "provider_turn.updated",
+        (e) => e.providerTurn.completedAt !== null,
+      );
+      const threadCDone = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (e) => e.providerThread.status === "idle",
+      );
+      yield* harness.takeEvent("turn.terminal");
+      assert.strictEqual(turnCDone.providerTurn.tokenUsage?.usedTokens, 62_000);
+      assert.strictEqual(
+        turnCDone.providerTurn.tokenUsage?.policyMeasurement?.quality,
+        "lowerBound",
+      );
+      assert.strictEqual(
+        turnCDone.providerTurn.tokenUsage?.policyMeasurement?.nativeHeadId,
+        turnC.nativeId,
+      );
+      assert.deepStrictEqual(
+        threadCDone.providerThread.contextUsage?.policyMeasurement,
+        turnCDone.providerTurn.tokenUsage?.policyMeasurement,
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
