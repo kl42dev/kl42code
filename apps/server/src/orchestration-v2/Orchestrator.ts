@@ -179,6 +179,7 @@ import {
   matchesProviderContinuationSession,
   matchesProviderContinuationThread,
   providerContinuationNotice,
+  planProtectedMailboxSettlement,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2, type EventSinkV2Shape, type ProviderHostQueueResume } from "./EventSink.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
@@ -13829,7 +13830,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     );
     const queuedRun = projection.runs.find((candidate) => candidate.id === command.runId);
-    if (queuedRun === undefined || queuedRun.status !== "queued") {
+    const linked =
+      queuedRun?.activeAttemptId == null
+        ? undefined
+        : yield* eventSink
+            .getPiDurableLinkedSteerSeal(queuedRun.id, queuedRun.activeAttemptId)
+            .pipe(mapDispatchError(command));
+    if (
+      queuedRun === undefined ||
+      (queuedRun.status !== "queued" && (linked === undefined || queuedRun.status !== "starting"))
+    ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -13840,7 +13850,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
     const now = yield* DateTime.now;
-    if (queuedMessage?.delegatedCompletion !== undefined) {
+    if (linked !== undefined && queuedMessage?.delegatedCompletion !== undefined) {
+      const ownership = queuedMessage.delegatedCompletion;
+      for (const event of planProtectedMailboxSettlement({
+        projection,
+        message: queuedMessage,
+        disposition: "disposed",
+        now,
+        nextMessageId: (generation) =>
+          MessageId.make(`message:mailbox:${ownership.parentRunId}:${generation}`),
+      }))
+        yield* emit(events, command)(event);
+    } else if (queuedMessage?.delegatedCompletion !== undefined) {
       yield* disposeDelegatedCompletionCohort({
         command,
         events,
@@ -13869,6 +13890,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
+    return linked === undefined || queuedRun.activeAttemptId === null
+      ? undefined
+      : {
+          runId: queuedRun.id,
+          attemptId: queuedRun.activeAttemptId,
+        };
   });
 
   const dispatchRunOutputSubmit = Effect.fn("Orchestrator.dispatchRunOutputSubmit")(function* (
@@ -17331,6 +17358,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
       readonly providerHostQueueResume?: ProviderHostQueueResume;
       readonly piDurableQueueRecheckSource?: string;
+      readonly piDurableCancelLinkedStart?: Parameters<
+        EventSinkV2Shape["commitCommand"]
+      >[0]["piDurableCancelLinkedStart"];
     },
     OrchestratorV2Error
   > {
@@ -17351,6 +17381,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
     let providerHostQueueResume: ProviderHostQueueResume | undefined;
     let piDurableQueueRecheckSource: string | undefined;
+    let piDurableCancelLinkedStart: Parameters<
+      EventSinkV2Shape["commitCommand"]
+    >[0]["piDurableCancelLinkedStart"];
     const recordHostQueueResume = (resume: ProviderHostQueueResume) => {
       providerHostQueueResume = resume;
     };
@@ -17806,7 +17839,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchQueuedRunReorder(command, events);
         break;
       case "queued-run.cancel":
-        yield* dispatchQueuedRunCancel(command, events);
+        piDurableCancelLinkedStart = yield* dispatchQueuedRunCancel(command, events);
         break;
       case "queued-run.edit":
         yield* dispatchQueuedRunEdit(command, events, effects);
@@ -17879,6 +17912,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { updateDelegatedCompletionOnlyRunId }),
       ...(providerHostQueueResume === undefined ? {} : { providerHostQueueResume }),
       ...(piDurableQueueRecheckSource === undefined ? {} : { piDurableQueueRecheckSource }),
+      ...(piDurableCancelLinkedStart === undefined ? {} : { piDurableCancelLinkedStart }),
     };
   });
 
@@ -18147,6 +18181,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.providerHostQueueResume === undefined
           ? {}
           : { providerHostQueueResume: plan.providerHostQueueResume }),
+        ...(plan.piDurableCancelLinkedStart === undefined
+          ? {}
+          : { piDurableCancelLinkedStart: plan.piDurableCancelLinkedStart }),
         ...(plan.piDurableQueueRecheckSource === undefined
           ? {}
           : { piDurableQueueRecheckSource: plan.piDurableQueueRecheckSource }),
@@ -18209,6 +18246,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(reconcileRuntimeModeChange(command.threadId));
     if (
       command.type === "notification.delivery.accept" ||
+      (command.type === "queued-run.cancel" && plan.piDurableCancelLinkedStart !== undefined) ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
       ((command.type === "message.dispatch" ||
         command.type === "queued-message.promote-to-steer") &&

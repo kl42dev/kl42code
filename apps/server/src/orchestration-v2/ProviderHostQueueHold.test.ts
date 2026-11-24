@@ -1206,6 +1206,65 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each([false, true])(
+  "keeps linked Cancel scoped after the start claim (authorized: %s)",
+  (authorized) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "cancel-claim-target");
+      yield* orchestrator.dispatch(original);
+      const parent = yield* runFor(original);
+      const { finish } = yield* useFixtureReceipt(parent, yield* claimStart(parent.id), null, true);
+      assert.equal(yield* finish, "committed");
+      const steer = {
+        ...message(stoppedThread, "cancel-claimed-start"),
+        dispatchMode: { type: "steer_active", targetRunId: parent.id },
+      } as const;
+      yield* orchestrator.dispatch(steer);
+      yield* orchestrator.resumeQueuedRuns;
+      const queued = yield* runFor(steer);
+      const effect = yield* claimStart(queued.id);
+      if (authorized) {
+        const { grant, attempt } = yield* prepareFixtureStart(queued, effect, true);
+        assert.isTrue(
+          (yield* sink.writeIfRunCurrent({
+            threadId: stoppedThread,
+            runId: queued.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "starting",
+            piDurableSend: grant,
+            events: [],
+          })).committed,
+        );
+      }
+      const commandId = CommandId.make("cancel-protected-start-claim");
+      const cancel = orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId,
+        threadId: stoppedThread,
+        runId: queued.id,
+      });
+      if (authorized) {
+        assert.match(String(yield* Effect.flip(cancel)), /Failed to dispatch|cannot be cancelled/);
+        assert.equal((yield* runFor(steer)).status, "starting");
+        assert.equal((yield* sink.getPiDurableDelivery(effect.id))?.phase, "may-have-sent");
+      } else {
+        yield* cancel;
+        assert.equal((yield* runFor(steer)).status, "cancelled");
+        assert.equal(Option.getOrThrow(yield* outbox.get(effect.id)).status, "cancelled");
+        assert.include(
+          yield* sink.getPiDurableLinkedSteerSeal(queued.id, queued.activeAttemptId!),
+          { kind: "steer-seal" },
+        );
+      }
+      assert.equal((yield* runFor(original)).status, "completed");
+      assert.isEmpty(yield* outbox.listByCommandId(commandId));
+    }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect("reserves a protected chat steer without a live provider session", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

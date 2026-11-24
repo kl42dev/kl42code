@@ -527,6 +527,45 @@ export const cancelUnsentStart = Effect.fn("PiDurableDeliveryStore.cancelUnsentS
   },
 );
 
+export const cancelLinkedStart = Effect.fn("PiDurableDeliveryStore.cancelLinkedStart")(
+  function* (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly attemptId: RunAttemptId;
+  }) {
+    const { threadId, runId, attemptId } = input;
+    const seal = yield* getLinkedSteerSeal(runId, attemptId);
+    const conflict = new PiDurableDeliveryConflict({
+      effectId: seal?.identity.deliveryId ?? runId,
+    });
+    if (seal === undefined) return yield* conflict;
+    const sql = yield* SqlClient.SqlClient;
+    const [current] = yield* sql<{
+      readonly status: "queued" | "starting";
+      readonly effect_id: string | null;
+    }>`
+    SELECT run.status, delivery.effect_id FROM orchestration_v2_projection_runs AS run
+    LEFT JOIN orchestration_v2_pi_durable_deliveries AS delivery
+      ON delivery.run_id = run.run_id AND delivery.attempt_id = ${attemptId}
+      AND delivery.operation = 'start' AND delivery.phase IN ('reserved', 'may-have-sent', 'admitted')
+    WHERE run.run_id = ${runId} AND run.thread_id = ${threadId} AND run.status IN ('queued', 'starting')
+      AND json_extract(run.payload_json, '$.activeAttemptId') = ${attemptId}
+  `.pipe(NodeSqliteClient.readOnly);
+    if (current === undefined) return yield* conflict;
+    const cancelled = yield* cancelUnsentStart({
+      ...input,
+      reason: "The linked queue entry was cancelled.",
+    });
+    if (cancelled.length === 0 && (current.effect_id !== null || current.status !== "queued"))
+      return yield* conflict;
+    yield* sql`
+    UPDATE orchestration_v2_pi_durable_queue_selections SET pending = 0
+    WHERE run_id = ${runId} AND attempt_id = ${attemptId} AND thread_id = ${threadId} AND pending = 1
+  `;
+    return { cancelled, steerEffectId: seal.identity.deliveryId };
+  },
+);
+
 function matchesOwner(row: DeliveryRow, owner: PiDurableRecoveryOwner) {
   return (
     row.owner_epoch === owner.epoch && row.controller_generation === owner.controllerGeneration

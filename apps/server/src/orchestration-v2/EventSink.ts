@@ -364,6 +364,10 @@ export interface EventSinkV2Shape {
     readonly piDurableQueueRecheckSource?: string;
     readonly resetPiDurableAllowance?: true;
     readonly selectedPiDurableRunId?: RunId;
+    readonly piDurableCancelLinkedStart?: Pick<
+      Parameters<typeof PiDurableDeliveryStore.cancelLinkedStart>[0],
+      "runId" | "attemptId"
+    >;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -1059,6 +1063,13 @@ const layerBase: Layer.Layer<
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
+          const linkedCancel =
+            input.piDurableCancelLinkedStart === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.cancelLinkedStart({
+                  threadId: input.threadId,
+                  ...input.piDurableCancelLinkedStart,
+                }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
 
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
@@ -1169,7 +1180,8 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
-          const recheckSource = input.piDurableQueueRecheckSource ?? selectedStartWake;
+          const recheckSource =
+            input.piDurableQueueRecheckSource ?? selectedStartWake ?? linkedCancel?.steerEffectId;
           const recheck =
             recheckSource === undefined
               ? undefined
@@ -1197,7 +1209,7 @@ const layerBase: Layer.Layer<
                   threadId: input.threadId,
                   ...cancellation,
                 });
-          const cancelled = [...cancelledEffectIds];
+          const cancelled = [...cancelledEffectIds, ...(linkedCancel?.cancelled ?? [])];
           if (cancellation?.effectTypes.includes("provider-turn.start")) {
             for (const { event } of storedEvents) {
               if (
