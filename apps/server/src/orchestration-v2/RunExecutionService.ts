@@ -31,6 +31,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -641,6 +642,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly startRescueTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
+  readonly pendingRescueBinding?: boolean;
   readonly run: OrchestrationV2Run;
   readonly rootNode: OrchestrationV2ExecutionNode;
   readonly checkpointScope: OrchestrationV2CheckpointScope;
@@ -1023,6 +1025,7 @@ export const layer: Layer.Layer<
             threadId: input.run.threadId,
             runId: input.run.id,
             activeAttemptId: input.writeIfRunCurrent.activeAttemptId,
+            pendingRescueBinding: { providerThreadId: input.providerThread.id, kind: "finalize" },
             expectedStatus: input.writeIfRunCurrent.expectedStatus,
             ...(input.writeIfRunCurrent.unlessInterruptRequested === true
               ? {
@@ -1985,9 +1988,16 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           yield* scheduleIdleFlush;
         });
+        // Early snapshots and terminal events are usable only after the native binding commits.
+        const rescueProof =
+          input.pendingRescueBinding === true ? yield* Deferred.make<void>() : undefined;
+        const providerEvents =
+          rescueProof === undefined
+            ? eventSubscription.events
+            : Stream.unwrap(Deferred.await(rescueProof).pipe(Effect.as(eventSubscription.events)));
         const providerEventFiber = yield* eventSink
           .consumeProviderEvents(
-            eventSubscription.events.pipe(
+            providerEvents.pipe(
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
@@ -2319,6 +2329,9 @@ export const layer: Layer.Layer<
             ? startTurn
             : Effect.suspend(() => startRescueTurn(turnInput)),
         ).pipe(
+          Effect.tap(() =>
+            rescueProof === undefined ? Effect.void : Deferred.succeed(rescueProof, undefined),
+          ),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>

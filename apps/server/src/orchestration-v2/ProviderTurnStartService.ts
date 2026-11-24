@@ -1521,6 +1521,7 @@ export const layer: Layer.Layer<
                     providerSessionId,
                     existingProviderThread: { ...providerThread, nativeThreadRef: null },
                     forceNewNativeThread: true,
+                    rescueSeedBinding: true,
                   }),
           );
           const bindingConflict =
@@ -1762,6 +1763,10 @@ export const layer: Layer.Layer<
               ...contextPolicy,
               providerSessionId,
               existingProviderThread: providerThread,
+              ...(projection.thread.contextRescueBoundaryOrdinal !== undefined &&
+              projection.thread.activeProviderThreadId === providerThread.id
+                ? { forceNewNativeThread: true }
+                : {}),
             }),
           );
         }
@@ -2074,7 +2079,11 @@ export const layer: Layer.Layer<
         return;
       }
       const now = yield* DateTime.now;
-      const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
+      const pendingRescueBinding = seedClaim?.binding.kind === "pending";
+      const boundProviderThread = pendingRescueBinding
+        ? { ...providerThread, nativeThreadRef: null }
+        : loadedProviderThread;
+      const handoffContext = resumedHandoffContext ?? handoffContextForThread(boundProviderThread);
       const {
         sameNativeThread,
         handoffUsage,
@@ -2100,7 +2109,7 @@ export const layer: Layer.Layer<
           ? { handoffs: [], attachments: [], supersededRetryRunIds: new Set<RunId>() }
           : (resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext)));
       const loadedThread: OrchestrationV2ProviderThread = {
-        ...loadedProviderThread,
+        ...boundProviderThread,
         contextUsage: handoffUsage,
         id: providerThread.id,
         driver: session.driver,
@@ -2127,16 +2136,17 @@ export const layer: Layer.Layer<
           matchesContextPolicyAttachment(evidence.attachment, loadedThread) &&
           modelSelectionsEqual(evidence.basis.modelSelection, run.modelSelection) &&
           (evidence.basis.windowTokens === undefined ||
-            loadedProviderThread.contextUsage?.maxTokens === undefined ||
-            evidence.basis.windowTokens === loadedProviderThread.contextUsage.maxTokens),
+            boundProviderThread.contextUsage?.maxTokens === undefined ||
+            evidence.basis.windowTokens === boundProviderThread.contextUsage.maxTokens),
       );
       const runningRun: OrchestrationV2Run = {
         ...run,
         status: "running",
         startedAt: run.startedAt ?? now,
       };
+      const { nativeThreadId: _pendingNativeId, ...unboundAttempt } = attempt;
       const runningAttempt: OrchestrationV2RunAttempt = {
-        ...attempt,
+        ...(pendingRescueBinding ? unboundAttempt : attempt),
         ...(runningProviderThread.nativeThreadRef?.nativeId == null
           ? {}
           : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
@@ -2248,6 +2258,7 @@ export const layer: Layer.Layer<
         runId: run.id,
         activeAttemptId: attempt.id,
         expectedStatus: "starting",
+        pendingRescueBinding: { providerThreadId: providerThread.id, kind: "bind" },
         events,
       });
       if (!runningWrite.committed) {
@@ -2430,16 +2441,30 @@ export const layer: Layer.Layer<
         ...(seedClaim === undefined || rescue === undefined
           ? {}
           : {
+              pendingRescueBinding,
               startRescueTurn: (turn) =>
-                rescue.deliver(turn, session).pipe(
-                  Effect.mapError(
-                    (failure) =>
-                      new ProviderAdapter.ProviderAdapterProtocolError({
-                        driver: session.driver,
-                        detail: failure.message,
-                      }),
+                rescue
+                  .deliver(
+                    pendingRescueBinding
+                      ? {
+                          ...turn,
+                          providerThread: {
+                            ...turn.providerThread,
+                            nativeThreadRef: loadedProviderThread.nativeThreadRef,
+                          },
+                        }
+                      : turn,
+                    session,
+                  )
+                  .pipe(
+                    Effect.mapError(
+                      (failure) =>
+                        new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver: session.driver,
+                          detail: failure.message,
+                        }),
+                    ),
                   ),
-                ),
             }),
         run: runningRun,
         rootNode: runningRootNode,

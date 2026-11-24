@@ -677,6 +677,8 @@ export interface ProviderAdapterV2EnsureThreadInput extends ProviderAdapterV2Con
   readonly providerSessionId?: ProviderSessionId;
   readonly existingProviderThread?: OrchestrationV2ProviderThread;
   readonly forceNewNativeThread?: boolean;
+  /** A pending rescue attachment is provisional and must stay out of the loaded-thread cache. */
+  readonly rescueSeedBinding?: true;
 }
 
 export interface ProviderAdapterV2TurnInput extends ProviderAdapterV2ContextPolicyInput {

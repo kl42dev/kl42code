@@ -14,6 +14,7 @@ import {
   ModelSelection,
   ProviderThreadId,
   ProviderSessionId,
+  RunAttemptId,
 } from "@t3tools/contracts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Schema from "effect/Schema";
@@ -74,6 +75,12 @@ export const ContextRescueRecord = Schema.Struct({
       providerThreadId: ProviderThreadId,
       binding: ContextRescueTargetBinding,
       confirmedNativeThreadId: Schema.optionalKey(Schema.String),
+      pendingDelivery: Schema.optionalKey(
+        Schema.Struct({
+          attemptId: RunAttemptId,
+          nativeThreadId: Schema.optionalKey(Schema.String),
+        }),
+      ),
       selection: ModelSelection,
     }),
   ),

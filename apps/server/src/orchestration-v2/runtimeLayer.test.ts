@@ -395,26 +395,100 @@ const layerProjectionReplayTest = ProjectionReplay.layer.pipe(
   ),
 );
 
-const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer,
-  layerProjectionReplayTest,
-  RuntimeLayer.layerEventSink,
-  ProjectStore.layer,
-  ProjectionStore.layer,
-  EffectOutbox.layer,
-  ThreadCommandExecutor.layer,
-).pipe(
-  Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(McpProviderSessions.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(layerCheckpointStoreTest),
-  Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
-  Layer.provide(layerTestProviderInstanceRegistry),
-  Layer.provide(layerGitWorkflowTest),
-  Layer.provide(layerProjectServiceTest),
-  Layer.provide(layerPlatformTest),
-);
+const makeRuntimeTestLayer = (
+  registry = layerTestProviderInstanceRegistry,
+  database = SqlitePersistence.layerMemory,
+) =>
+  Layer.mergeAll(
+    RuntimeLayer.layer,
+    layerProjectionReplayTest,
+    RuntimeLayer.layerEventSink,
+    ProjectStore.layer,
+    ProjectionStore.layer,
+    EffectOutbox.layer,
+    ThreadCommandExecutor.layer,
+  ).pipe(
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(database),
+    Layer.provide(layerCheckpointStoreTest),
+    Layer.provide(layerServerConfig),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(registry),
+    Layer.provide(layerGitWorkflowTest),
+    Layer.provide(layerProjectServiceTest),
+    Layer.provide(layerPlatformTest),
+  );
+
+const layerTest = makeRuntimeTestLayer();
+
+const layerRescueMethodsFixture = Layer.succeed(ContextRescueService.ContextRescueMethods, {
+  plan: () => Effect.succeed([{ candidate: { method: "shake", disposition: "available" } }]),
+  prepare: () =>
+    Effect.succeed({
+      type: "accepted",
+      value: {
+        method: "shake",
+        format: "text",
+        payload: "seed",
+        digest: contextRescueJsonDigest("seed"),
+      },
+    }),
+});
+
+const seedRescueSource = Effect.fn("test.seedRescueSource")(function* (
+  threadId: ThreadId,
+  nativeId: string,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSink.EventSinkV2;
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create-${threadId}`),
+    createdBy: "user",
+    creationSource: "web",
+    threadId,
+    projectId: ProjectId.make("production-force-stop-project"),
+    title: "Force Stop rescue fixture",
+    modelSelection,
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: process.cwd(),
+  });
+  const now = yield* DateTime.now;
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make(`source-${threadId}`),
+        type: "provider-thread.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: ProviderThreadId.make(`source-${threadId}`),
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver,
+            nativeId,
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+    ],
+  });
+});
 
 it.effect.each(["reserved", "prepared", "successor"] as const)(
   "production Force Stop acts on the idle rescue it sees (%s)",
@@ -423,75 +497,15 @@ it.effect.each(["reserved", "prepared", "successor"] as const)(
       const agentScope = yield* AgentScope;
       const killEntered = yield* Deferred.make<void>();
       const finishKill = yield* Deferred.make<void>();
-      const methods = Layer.succeed(ContextRescueService.ContextRescueMethods, {
-        plan: () => Effect.succeed([{ candidate: { method: "shake", disposition: "available" } }]),
-        prepare: () =>
-          Effect.succeed({
-            type: "accepted",
-            value: {
-              method: "shake",
-              format: "text",
-              payload: "seed",
-              digest: contextRescueJsonDigest("seed"),
-            },
-          }),
-      });
       yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
         const rescue = yield* ContextRescueService.ContextRescueService;
         const threads = yield* ThreadManagementService.ThreadManagementService;
-        const sink = yield* EventSink.EventSinkV2;
         const threadId = ThreadId.make("production-force-stop-rescue");
         const access = {
           principal: { kind: "human", key: "force-stop-test" },
           authorize: () => Effect.succeed(true),
         } satisfies ContextRescueService.ContextRescueAccess;
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("create-rescue-thread"),
-          createdBy: "user",
-          creationSource: "web",
-          threadId,
-          projectId: ProjectId.make("production-force-stop-project"),
-          title: "Force Stop rescue fixture",
-          modelSelection,
-          runtimeMode: "approval-required",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: process.cwd(),
-        });
-        const now = yield* DateTime.now;
-        yield* sink.write({
-          events: [
-            {
-              id: EventId.make("force-stop-source-binding"),
-              type: "provider-thread.updated",
-              threadId,
-              occurredAt: now,
-              payload: {
-                id: ProviderThreadId.make("force-stop-source-binding"),
-                driver,
-                providerInstanceId: modelSelection.instanceId,
-                providerSessionId: null,
-                appThreadId: threadId,
-                ownerNodeId: null,
-                nativeThreadRef: {
-                  driver,
-                  nativeId: "force-stop-source-native",
-                  strength: "strong",
-                },
-                nativeConversationHeadRef: null,
-                status: "idle",
-                firstRunOrdinal: null,
-                lastRunOrdinal: null,
-                handoffIds: [],
-                forkedFrom: null,
-                createdAt: now,
-                updatedAt: now,
-              },
-            },
-          ],
-        });
+        yield* seedRescueSource(threadId, "force-stop-source-native");
         const preflight = yield* rescue.preflight({ threadId, route: "fresh" }, access);
         assert.isDefined(preflight.cut);
         const original = yield* rescue.start(
@@ -537,7 +551,7 @@ it.effect.each(["reserved", "prepared", "successor"] as const)(
         assert.equal(current?.id, replacement.id);
         assert.equal(current?.phase, "reserved");
       }).pipe(
-        Effect.provide(layerTest.pipe(Layer.provide(methods))),
+        Effect.provide(layerTest.pipe(Layer.provide(layerRescueMethodsFixture))),
         Effect.provideService(AgentScope, {
           ...agentScope,
           kill:
@@ -549,6 +563,431 @@ it.effect.each(["reserved", "prepared", "successor"] as const)(
                     Effect.as(false),
                   ),
         }),
+      );
+    }),
+);
+
+it.effect.each(["duplicate", "refused", "process-loss", "competing", "rejected-proof"] as const)(
+  "pending rescue keeps provider identity private through first send (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      type Turn = ProviderAdapter.ProviderAdapterV2TurnInput;
+      const beforeProof = yield* Queue.unbounded<Turn>();
+      const finish = yield* Deferred.make<void>();
+      const racingReads = yield* Deferred.make<void>();
+      const sessionsById = new Map<
+        ProviderSessionId,
+        {
+          readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>;
+          readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime["providerSession"];
+        }
+      >();
+      const proofId = "allocated-by-first-send";
+      const earlyId = scenario === "duplicate" ? "already-owned" : "allocated-by-attach";
+      let outsideChecks = 0;
+      const database = Layer.effect(
+        SqlClient.SqlClient,
+        Effect.map(
+          SqlClient.SqlClient,
+          (sql) =>
+            new Proxy(sql, {
+              apply(target, receiver, args) {
+                const chunks = args[0];
+                const query = Reflect.apply(target, receiver, args);
+                if (
+                  scenario !== "competing" ||
+                  !Array.isArray(chunks) ||
+                  !chunks
+                    .join("?")
+                    .includes("SELECT 1 FROM orchestration_v2_projection_provider_threads")
+                )
+                  return query;
+                const checked: Effect.Effect<unknown> = query;
+                return Effect.serviceOption(sql.transactionService).pipe(
+                  Effect.flatMap((transaction) =>
+                    Option.isSome(transaction)
+                      ? checked
+                      : checked.pipe(
+                          Effect.tap(() =>
+                            Effect.gen(function* () {
+                              outsideChecks += 1;
+                              if (outsideChecks === 2)
+                                yield* Deferred.succeed(racingReads, undefined);
+                              yield* Deferred.await(racingReads);
+                            }),
+                          ),
+                        ),
+                  ),
+                );
+              },
+            }),
+        ),
+      ).pipe(Layer.provide(SqlitePersistence.layerMemory));
+
+      const fakeAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+        ...orchestrationAdapter,
+        contextRescue: {
+          ...orchestrationAdapter.contextRescue!,
+          fresh: {
+            prepare: ({ source, reservationId }) =>
+              Effect.succeed({
+                type: "accepted",
+                value: {
+                  kind: "pending",
+                  reservationKey: reservationId,
+                  providerSessionId: ProviderSessionId.make(`session-${source.thread.id}`),
+                },
+              }),
+            checkReplayBudget: ({ turn }) =>
+              scenario !== "process-loss"
+                ? Effect.succeed(true)
+                : Queue.offer(beforeProof, turn).pipe(
+                    Effect.andThen(Deferred.await(finish)),
+                    Effect.as(true),
+                  ),
+          },
+        },
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+            const session = {
+              id: input.providerSessionId,
+              driver,
+              providerInstanceId: modelSelection.instanceId,
+              status: "ready",
+              cwd: process.cwd(),
+              model: modelSelection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime["providerSession"];
+            sessionsById.set(input.providerSessionId, { events, session });
+            return {
+              instanceId: modelSelection.instanceId,
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerSession: session,
+              events: Stream.fromQueue(events),
+              attachRescueThread: ({ providerThread }) =>
+                Effect.succeed({
+                  ...providerThread,
+                  nativeThreadRef:
+                    scenario === "competing"
+                      ? null
+                      : { driver, nativeId: earlyId, strength: "strong" },
+                }),
+              deliverRescueSeed: ({ turn, binding }) =>
+                Effect.gen(function* () {
+                  yield* Queue.offer(beforeProof, turn);
+                  if (scenario === "duplicate" || scenario === "process-loss") {
+                    return yield* Effect.die("Unexpected rescue send");
+                  }
+                  yield* Deferred.await(finish);
+                  if (scenario === "refused") {
+                    return { type: "refused", transfer: "not-sent", reason: "pre-issue-refused" };
+                  }
+                  return {
+                    type: "accepted",
+                    value: {
+                      nativeThreadId: scenario === "competing" ? proofId : earlyId,
+                      reservationKey:
+                        binding.kind === "pending" && scenario !== "rejected-proof"
+                          ? binding.reservationKey
+                          : "wrong-reservation",
+                    },
+                  };
+                }),
+              ensureThread: ({ existingProviderThread, forceNewNativeThread }) =>
+                Effect.succeed({
+                  ...existingProviderThread!,
+                  providerSessionId: input.providerSessionId,
+                  nativeThreadRef: {
+                    driver,
+                    nativeId: forceNewNativeThread ? "fresh-ordinary-after-discard" : earlyId,
+                    strength: "strong",
+                  },
+                }),
+              resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+              startTurn: () => Effect.void,
+              steerTurn: () => Effect.void,
+              interruptTurn: () => Effect.void,
+              forkThread: () => Effect.die("No native fork in rescue fixture"),
+              rollbackThread: () => Effect.die("No rollback in rescue fixture"),
+              readThreadSnapshot: () => Effect.die("No native snapshot in rescue fixture"),
+              respondToRuntimeRequest: () => Effect.void,
+            } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          }),
+      };
+      const fakeInstance = { ...providerInstance, orchestrationAdapter: fakeAdapter };
+      const registry = Layer.merge(
+        ModelManifest.layerTest,
+        Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+          getInstance: (id) =>
+            Effect.succeed(id === fakeInstance.instanceId ? fakeInstance : undefined),
+          listInstances: Effect.succeed([fakeInstance]),
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.never,
+        }),
+      );
+
+      yield* Effect.gen(function* () {
+        const rescue = yield* ContextRescueService.ContextRescueService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const access = {
+          principal: { kind: "human", key: "pending-rescue-fixture" },
+          authorize: () => Effect.succeed(true),
+        } satisfies ContextRescueService.ContextRescueAccess;
+        const a = ThreadId.make("pending-a");
+        const b = ThreadId.make("pending-b");
+        yield* seedRescueSource(a, "source-a");
+        if (scenario === "duplicate" || scenario === "competing")
+          yield* seedRescueSource(b, "already-owned");
+        const prepare = Effect.fn("test.preparePendingRescue")(function* (threadId: ThreadId) {
+          const disclosure = yield* rescue.preflight({ threadId, route: "fresh" }, access);
+          assert.isDefined(disclosure.cut);
+          const receipt = yield* rescue.start(
+            {
+              threadId,
+              cut: disclosure.cut!,
+              requestId: CommandId.make(`rescue-${threadId}`),
+            },
+            access,
+          );
+          assert.isTrue(yield* rescue.runOne());
+          assert.equal((yield* rescue.status({ threadId }, access))?.phase, "prepared");
+          const prepared = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+          const replacement = prepared.providerThreads.find(
+            ({ id }) => id === prepared.thread.activeProviderThreadId,
+          );
+          assert.isNull(replacement?.nativeThreadRef);
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`resume-${threadId}`),
+            threadId,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId,
+            commandId: CommandId.make(`first-${threadId}`),
+            messageId: MessageId.make(`first-${threadId}`),
+            text: "First prompt after rescue",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "start_immediately" },
+          });
+          assert.equal((yield* rescue.status({ threadId }, access))?.phase, "claimed");
+          return receipt;
+        });
+        const aReceipt = yield* prepare(a);
+        const bReceipt = scenario === "competing" ? yield* prepare(b) : undefined;
+        const aWorker = yield* worker.drain().pipe(Effect.forkScoped);
+        const readIdentity = Effect.fn("test.readRescueIdentity")(function* (threadId: ThreadId) {
+          const { thread, attempts, providerThreads } = yield* projections.getThreadRecords(
+            threadId,
+            ["providerThreads", "attempts"],
+          );
+          const providerThread = providerThreads.find(
+            ({ id }) => id === thread.activeProviderThreadId,
+          );
+          return {
+            native: providerThread?.nativeThreadRef?.nativeId ?? null,
+            attempts: attempts.map((attempt) => attempt.nativeThreadId ?? null),
+          };
+        });
+        const identityBeforeProof: Array<Effect.Success<ReturnType<typeof readIdentity>>> = [];
+        const awaitOffer = (fiber: typeof aWorker) =>
+          Effect.raceFirst(
+            Queue.take(beforeProof),
+            Fiber.await(fiber).pipe(
+              Effect.andThen(rescue.status({ threadId: a }, access)),
+              Effect.flatMap((receipt) =>
+                Effect.die(
+                  new Error(`Start settled before proof: ${receipt?.phase} ${receipt?.reason}`),
+                ),
+              ),
+            ),
+          );
+        const firstTurn = scenario === "duplicate" ? undefined : yield* awaitOffer(aWorker);
+        if (firstTurn !== undefined) {
+          const turn = firstTurn;
+          if (scenario !== "competing") {
+            assert.equal(turn.providerThread.nativeThreadRef?.nativeId, earlyId);
+          }
+          if (scenario === "refused") {
+            const privateDelivery = yield* rescue.getDelivery(a, turn.runId);
+            assert.equal(privateDelivery?.record.target?.pendingDelivery?.nativeThreadId, earlyId);
+            const session = sessionsById.get(turn.providerThread.providerSessionId!)!;
+            const observed = yield* sink
+              .stream({ threadId: a, eventType: "provider-session.updated" })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "provider-session.updated" && event.payload.status === "waiting",
+                ),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped,
+              );
+            yield* Queue.offer(session.events, {
+              type: "provider_thread.updated",
+              driver,
+              providerThread: turn.providerThread,
+              sessionScoped: true,
+            });
+            yield* Queue.offer(session.events, {
+              type: "provider_session.updated",
+              driver,
+              providerSession: { ...session.session, status: "waiting" },
+            });
+            yield* Fiber.join(observed);
+          }
+          identityBeforeProof.push(yield* readIdentity(turn.threadId));
+          if (scenario === "process-loss") {
+            assert.isTrue((yield* rescue.recover()).has(turn.runId));
+            assert.equal((yield* rescue.status({ threadId: a }, access))?.phase, "prepared");
+            identityBeforeProof.push(yield* readIdentity(a));
+          }
+          if (scenario === "competing") {
+            const bWorker = yield* worker.drain().pipe(Effect.forkScoped);
+            const second = yield* awaitOffer(bWorker);
+            identityBeforeProof.push(yield* readIdentity(second.threadId));
+            yield* Deferred.succeed(finish, undefined);
+            yield* Fiber.join(bWorker);
+          } else {
+            yield* Deferred.succeed(finish, undefined);
+          }
+        }
+        yield* Fiber.join(aWorker);
+
+        if (bReceipt !== undefined) {
+          const bindings = yield* Effect.forEach([a, b], readIdentity);
+          const phases = yield* Effect.forEach([a, b], (threadId) =>
+            rescue.status({ threadId }, access).pipe(Effect.map((receipt) => receipt?.phase)),
+          );
+          assert.deepEqual(
+            {
+              before: identityBeforeProof,
+              bindings: bindings.filter((identity) => identity.native === proofId),
+              phases: [...phases].sort(),
+              outsideChecks,
+            },
+            {
+              before: [
+                { native: null, attempts: [null] },
+                { native: null, attempts: [null] },
+              ],
+              bindings: [{ native: proofId, attempts: [proofId] }],
+              phases: ["delivered", "delivery-unconfirmed"],
+              outsideChecks: 0,
+            },
+          );
+          return;
+        }
+
+        const settled = yield* rescue.status({ threadId: a, receiptId: aReceipt.id }, access);
+        const identity = yield* readIdentity(a);
+        const records = Array.from(
+          yield* Stream.runCollect(
+            sink
+              .stream({ threadId: a })
+              .pipe(
+                Stream.takeUntil(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    (event.payload.status === "failed" || event.payload.status === "interrupted"),
+                ),
+              ),
+          ),
+        );
+        const offeredIds = records
+          .flatMap(({ event }) =>
+            event.type === "provider-thread.updated" &&
+            event.payload.id !== ProviderThreadId.make(`source-${a}`)
+              ? [event.payload.nativeThreadRef?.nativeId ?? null]
+              : [],
+          )
+          .filter((id) => id !== null);
+        const blockedBeforeProof = identityBeforeProof.every(
+          (id) => id.native === null && id.attempts.every((attempt) => attempt === null),
+        );
+        assert.deepEqual(
+          {
+            identity,
+            offeredIds,
+            blockedBeforeProof,
+            phase: settled?.phase,
+            sent: yield* Queue.size(beforeProof),
+          },
+          {
+            identity: { native: null, attempts: [null] },
+            offeredIds: [],
+            blockedBeforeProof: true,
+            phase: scenario === "rejected-proof" ? "delivery-unconfirmed" : "prepared",
+            sent: 0,
+          },
+        );
+        if (scenario === "rejected-proof") {
+          yield* TestClock.adjust("30 minutes");
+          assert.isFalse(yield* sessions.isLive(ProviderSessionId.make(`session-${a}`)));
+          const turn = firstTurn!;
+          const acknowledgement = {
+            receiptId: aReceipt.id,
+            reservationKey: aReceipt.id,
+            threadId: a,
+            runId: turn.runId,
+            messageId: turn.message.messageId,
+            providerThreadId: turn.providerThread.id,
+            nativeThreadId: earlyId,
+          };
+          assert.isFalse(
+            yield* rescue.acknowledgeDelivery({ ...acknowledgement, nativeThreadId: "source-a" }),
+          );
+          assert.isTrue(yield* rescue.acknowledgeDelivery(acknowledgement));
+          assert.isTrue(yield* rescue.acknowledgeDelivery(acknowledgement));
+          assert.isFalse(
+            yield* rescue.acknowledgeDelivery({
+              ...acknowledgement,
+              reservationKey: "wrong-reservation",
+            }),
+          );
+          assert.deepEqual(yield* readIdentity(a), { native: earlyId, attempts: [earlyId] });
+        }
+        if (scenario === "duplicate" || scenario === "refused") {
+          yield* rescue.discard(
+            { threadId: a, receiptId: aReceipt.id, commandId: CommandId.make("discard-pending") },
+            access,
+          );
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            threadId: a,
+            commandId: CommandId.make("resume-ordinary"),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId: a,
+            commandId: CommandId.make("send-ordinary"),
+            messageId: MessageId.make("message-ordinary"),
+            text: "Continue without the seed",
+            createdBy: "user",
+            creationSource: "web",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          assert.equal((yield* readIdentity(a)).native, "fresh-ordinary-after-discard");
+        }
+      }).pipe(
+        Effect.provide(
+          makeRuntimeTestLayer(registry, database).pipe(Layer.provide(layerRescueMethodsFixture)),
+        ),
       );
     }),
 );

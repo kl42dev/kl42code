@@ -2721,7 +2721,7 @@ export const layerWithOptions = (
                   return attachForNative(input.threadId).pipe(
                     Effect.andThen(loadNatively(attachRescue(input))),
                     Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
-                      providerThread.nativeThreadRef === null
+                      input.binding.kind === "pending" || providerThread.nativeThreadRef === null
                         ? Effect.void
                         : markProviderThreadLoaded({
                             providerSessionId,
@@ -2765,11 +2765,13 @@ export const layerWithOptions = (
                         }),
                     ),
                     Effect.andThen(
-                      holdThreadLoaded({
-                        providerSessionId,
-                        threadId: input.turn.threadId,
-                        providerThread: input.turn.providerThread,
-                      }),
+                      input.binding.kind === "pending"
+                        ? Effect.void
+                        : holdThreadLoaded({
+                            providerSessionId,
+                            threadId: input.turn.threadId,
+                            providerThread: input.turn.providerThread,
+                          }),
                     ),
                     Effect.andThen(
                       Effect.acquireUseRelease(
@@ -2814,17 +2816,19 @@ export const layerWithOptions = (
             attachForNative(input.threadId).pipe(
               Effect.andThen(loadNatively(runtime.ensureThread(input))),
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
-                markProviderThreadLoaded({
-                  providerSessionId,
-                  threadId: input.threadId,
-                  providerThreadKey: providerThreadLoadKey({
-                    runtime,
-                    providerThread,
-                    modelSelection: input.modelSelection,
-                    runtimePolicy: input.runtimePolicy,
-                  }),
-                  linkedEnvironments,
-                }),
+                input.rescueSeedBinding === true
+                  ? Effect.void
+                  : markProviderThreadLoaded({
+                      providerSessionId,
+                      threadId: input.threadId,
+                      providerThreadKey: providerThreadLoadKey({
+                        runtime,
+                        providerThread,
+                        modelSelection: input.modelSelection,
+                        runtimePolicy: input.runtimePolicy,
+                      }),
+                      linkedEnvironments,
+                    }),
               ),
               Effect.map(({ loaded }) => loaded),
             ),

@@ -49,6 +49,7 @@ const EMPTY_THREAD_STATE = {
 interface RescueStoreState {
   readonly trackedThreads: Set<ThreadId>;
   readonly stampedThreads: Set<ThreadId>;
+  readonly pendingBindings: Map<ProviderThreadId, ThreadId>;
   pendingReservation: object | undefined;
 }
 
@@ -58,22 +59,35 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   let state = storeStates.get(sql);
   if (state === undefined) {
-    const [initialThreads, initialPromptThreads, initialReserved] = yield* Effect.all([
-      sql<{ readonly threadId: ThreadId }>`
+    const [initialThreads, initialPromptThreads, initialReserved, initialPendingBindings] =
+      yield* Effect.all([
+        sql<{ readonly threadId: ThreadId }>`
         SELECT thread_id AS threadId FROM orchestration_v2_context_rescue_threads
         WHERE spent_sequence <> 0 OR prompt_sequence <> 0 OR queue_held <> 0 OR receipt_id IS NOT NULL
       `,
-      sql<{ readonly threadId: ThreadId }>`
+        sql<{ readonly threadId: ThreadId }>`
         SELECT DISTINCT thread_id AS threadId FROM orchestration_v2_context_rescue_prompts
       `,
-      sql`
+        sql`
         SELECT 1 FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved' LIMIT 1
       `,
-    ]).pipe(Effect.orDie);
+        sql<{ readonly providerThreadId: ProviderThreadId; readonly threadId: ThreadId }>`
+        SELECT json_extract(payload_json, '$.target.providerThreadId') AS providerThreadId,
+          thread_id AS threadId
+        FROM orchestration_v2_context_rescue_attempts
+        WHERE json_extract(payload_json, '$.target.binding.kind') = 'pending'
+      `,
+      ]).pipe(Effect.orDie);
     state = {
       trackedThreads: new Set(initialThreads.map((row) => row.threadId)),
       stampedThreads: new Set(initialPromptThreads.map((row) => row.threadId)),
       pendingReservation: initialReserved.length > 0 ? {} : undefined,
+      pendingBindings: new Map(
+        initialPendingBindings.map(({ providerThreadId, threadId }) => [
+          providerThreadId,
+          threadId,
+        ]),
+      ),
     };
     storeStates.set(sql, state);
   }
@@ -261,6 +275,9 @@ const make = Effect.gen(function* () {
     `;
     if (rows.length === 0) return false;
     hints.trackedThreads.add(receipt.threadId);
+    if (next.target?.binding.kind === "pending") {
+      hints.pendingBindings.set(next.target.providerThreadId, receipt.threadId);
+    }
     yield* sql`
       UPDATE orchestration_v2_context_rescue_threads SET queue_held = ${receipt.queueHeld ? 1 : 0}
       WHERE thread_id = ${receipt.threadId} AND receipt_id = ${receipt.id}
@@ -331,6 +348,13 @@ const make = Effect.gen(function* () {
       DELETE FROM orchestration_v2_context_rescue_attempts
       WHERE thread_id = ${threadId}
     `;
+    yield* sql.afterCommit(
+      Effect.sync(() => {
+        for (const [providerThreadId, owner] of hints.pendingBindings) {
+          if (owner === threadId) hints.pendingBindings.delete(providerThreadId);
+        }
+      }),
+    );
   });
 
   return {
@@ -351,6 +375,9 @@ const make = Effect.gen(function* () {
     reserve,
     update,
     hasNativeBinding,
+    hasPendingBindings: () => hints.pendingBindings.size > 0,
+    isPendingBinding: (providerThreadId: ProviderThreadId) =>
+      hints.pendingBindings.has(providerThreadId),
     stop,
     resume,
     listUnsettled,
