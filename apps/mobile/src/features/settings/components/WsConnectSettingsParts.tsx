@@ -44,11 +44,13 @@ export function WsConnectSheet({
   onClose,
   children,
   coverContents = false,
+  footer,
 }: {
   readonly title: string;
   readonly onClose: () => void;
   readonly children: ReactNode;
   readonly coverContents?: boolean;
+  readonly footer?: ReactNode;
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
@@ -83,6 +85,14 @@ export function WsConnectSheet({
               children
             )}
           </ScreenScrollView>
+          {!coverContents && footer ? (
+            <View
+              className="border-t border-border-subtle px-5 pt-3"
+              style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+            >
+              {footer}
+            </View>
+          ) : null}
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -299,42 +309,41 @@ export function WsConnectTextAction({
         onPress={() => setOpen(true)}
       />
       {open ? (
-        <WsConnectTextForm
-          label={submitLabel}
-          allowEmpty={allowEmpty}
-          title={title}
-          field={field}
-          initialValue={initialValue}
-          maxLength={maxLength}
-          description={description}
-          onSubmit={onSubmit}
-          onClose={() => setOpen(false)}
-        />
+        <WsConnectSheet title={title} onClose={() => setOpen(false)}>
+          <WsConnectTextForm
+            label={submitLabel}
+            allowEmpty={allowEmpty}
+            field={field}
+            initialValue={initialValue}
+            maxLength={maxLength}
+            description={description}
+            onSubmit={onSubmit}
+            onDone={() => setOpen(false)}
+          />
+        </WsConnectSheet>
       ) : null}
     </>
   );
 }
 
-function WsConnectTextForm({
+export function WsConnectTextForm({
   label,
-  allowEmpty,
-  title,
+  allowEmpty = false,
   field,
-  initialValue,
+  initialValue = "",
   maxLength,
   description,
   onSubmit,
-  onClose,
+  onDone,
 }: {
   readonly label: string;
-  readonly allowEmpty: boolean;
-  readonly title: string;
+  readonly allowEmpty?: boolean;
   readonly field: string;
-  readonly initialValue: string;
+  readonly initialValue?: string;
   readonly maxLength: number;
-  readonly description: string | undefined;
+  readonly description?: string | undefined;
   readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
-  readonly onClose: () => void;
+  readonly onDone: () => void;
 }) {
   const [value, setValue] = useState(initialValue);
   const { busy, issue, run } = useWsConnectRequest();
@@ -342,10 +351,10 @@ function WsConnectTextForm({
     const submittedValue = allowEmpty ? value : value.trim();
     if (!allowEmpty && !submittedValue) return;
     const result = await run(() => onSubmit(submittedValue));
-    if (result.status === "ok") onClose();
+    if (result.status === "ok") onDone();
   }
   return (
-    <WsConnectSheet title={title} onClose={onClose}>
+    <>
       <WsConnectField
         label={field}
         value={value}
@@ -366,7 +375,7 @@ function WsConnectTextForm({
         loading={busy}
         onPress={() => void submit()}
       />
-    </WsConnectSheet>
+    </>
   );
 }
 

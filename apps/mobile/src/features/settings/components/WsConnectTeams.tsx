@@ -19,6 +19,7 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { WsConnectAudit } from "./WsConnectAudit";
+import { WsConnectTeamMemberAction } from "./WsConnectTeamMemberAction";
 import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
   useWsConnectRequest,
@@ -35,12 +36,14 @@ export function WsConnectTeams({
   settings,
   installationAdmin,
   addMembersAvailable,
+  teamAccountsAvailable,
   auditAvailable,
   userId,
 }: {
   readonly settings: WsConnectSettingsSession;
   readonly installationAdmin: boolean;
   readonly addMembersAvailable: boolean;
+  readonly teamAccountsAvailable: boolean;
   readonly auditAvailable: boolean;
   readonly userId: string;
 }) {
@@ -145,6 +148,7 @@ export function WsConnectTeams({
             label={labelFor(selected.id)}
             settings={settings}
             addMembersAvailable={addMembersAvailable}
+            teamAccountsAvailable={teamAccountsAvailable}
             userId={userId}
             onAccessLost={() => handleAccessLost(selected.id)}
             onSelfMembershipChanged={() => {
@@ -301,6 +305,7 @@ function TeamRoster({
   label,
   settings,
   addMembersAvailable,
+  teamAccountsAvailable,
   userId,
   onSelfMembershipChanged,
   onAccessLost,
@@ -309,6 +314,7 @@ function TeamRoster({
   readonly label: WsConnectTeamLabel;
   readonly settings: WsConnectSettingsSession;
   readonly addMembersAvailable: boolean;
+  readonly teamAccountsAvailable: boolean;
   readonly userId: string;
   readonly onSelfMembershipChanged: () => void;
   readonly onAccessLost: () => void;
@@ -378,15 +384,14 @@ function TeamRoster({
           onPress={() => void load()}
         />
         {members && addMembersAvailable ? (
-          <WsConnectTextAction
-            label={gt("Add member")}
+          <WsConnectTeamMemberAction
             title={gt("Add a member to {team}", { team: teamText })}
-            field={gt("Account ID")}
-            maxLength={36}
+            settings={settings}
+            teamId={team.id}
+            roster={members}
+            teamAccountsAvailable={teamAccountsAvailable}
             disabled={busy}
-            description={gt(
-              "Ask the person for the account ID shown with their WS Connect sessions.",
-            )}
+            onAccessLost={onAccessLost}
             onSubmit={add}
           />
         ) : null}

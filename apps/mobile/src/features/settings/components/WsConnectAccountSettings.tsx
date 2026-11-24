@@ -295,6 +295,7 @@ function AccountPanel({
               userId={account.userId}
               installationAdmin={isInstallationAdmin}
               addMembersAvailable={capabilities.teamMemberAddOnlyV1 === true}
+              teamAccountsAvailable={capabilities.teamAccountsV1 === true}
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
