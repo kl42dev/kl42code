@@ -37,10 +37,20 @@ const { Slot, mocks } = vi.hoisted(() => ({
     interrupt: vi.fn(),
     refresh: vi.fn(),
     children: [] as OrchestrationV2GetNativeChildWorkResult["children"],
+    platformOS: "ios" as "ios" | "android",
+    announceForAccessibility: vi.fn(),
   },
 }));
 
 vi.mock("react-native", () => ({
+  Platform: {
+    get OS() {
+      return mocks.platformOS;
+    },
+  },
+  AccessibilityInfo: {
+    announceForAccessibility: (message: string) => mocks.announceForAccessibility(message),
+  },
   ScrollView: Slot,
   View: Slot,
   TextInput: ({
@@ -148,6 +158,8 @@ beforeEach(() => {
   mocks.steer.mockReset();
   mocks.interrupt.mockReset();
   mocks.refresh.mockReset();
+  mocks.platformOS = "ios";
+  mocks.announceForAccessibility.mockReset();
   mocks.children = [
     {
       conversationId: "conv-1",
@@ -439,5 +451,49 @@ describe("NativeChildWorkSheet", () => {
       input: { threadId: ThreadId.make("thread"), subagentId: NodeId.make("omp-native-child") },
     });
     expect(mocks.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("announces user-submitted Stop feedback to iOS VoiceOver without announcing pre-existing outcomes on open", async () => {
+    // Pre-existing row outcome before user submits anything should stay silent on mount.
+    const baseRow = selectThreadTasks(
+      reduceThreadTasksFixture(threadTasksFixtures.local),
+    ).rows.find((row) => row.kind === "native" && row.work === "subagent")!;
+    mocks.tasksState = makeSheetTasksState([
+      {
+        ...baseRow,
+        stop: {
+          operationId: "84b1a75a-b872-4f90-ad16-88773835ae6e",
+          outcome: { state: "ended", terminalStatus: "completed" },
+        },
+      },
+    ]);
+    act(() =>
+      root.render(
+        <NativeChildWorkSheet
+          environmentId={EnvironmentId.make("local-owner")}
+          threadId={ThreadId.make("thread")}
+          subagentId={NodeId.make("omp-native-child")}
+          provenGeneration={OMP_GEN}
+          onClose={() => {}}
+        />,
+      ),
+    );
+    expect(mocks.announceForAccessibility).not.toHaveBeenCalled();
+
+    // Pressing legacy Stop error announces on iOS VoiceOver.
+    mocks.capabilities = {};
+    mocks.interrupt.mockResolvedValue({ _tag: "Failure" });
+    act(() =>
+      root.render(
+        <NativeChildWorkSheet
+          environmentId={EnvironmentId.make("local-owner")}
+          threadId={ThreadId.make("thread")}
+          subagentId={NodeId.make("omp-native-child")}
+          onClose={() => {}}
+        />,
+      ),
+    );
+    await act(async () => button("Stop subagent")!.click());
+    expect(mocks.announceForAccessibility).toHaveBeenCalledWith("Could not stop the subagent.");
   });
 });

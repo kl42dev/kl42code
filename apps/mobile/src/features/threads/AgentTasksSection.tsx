@@ -25,13 +25,20 @@ import type {
 import type * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import { T, useGT, useMessages } from "gt-react-native";
-import { use, useEffect, useRef, useState } from "react";
-import { Pressable, useWindowDimensions, View } from "react-native";
+import { type ComponentRef, use, useEffect, useRef, useState } from "react";
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  Pressable,
+  useWindowDimensions,
+  View,
+} from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
+import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
@@ -96,6 +103,34 @@ interface FlatTaskListItem {
   readonly row: ThreadTasksRowV1;
   readonly nested: boolean;
   readonly selection: ThreadTaskRowSelectionV1 | null;
+}
+
+function resolveTasksFocusFallback(input: {
+  readonly previousKeys: ReadonlyArray<ThreadTaskKey>;
+  readonly nextKeys: ReadonlyArray<ThreadTaskKey>;
+  readonly focusedKey: ThreadTaskKey | null;
+}):
+  | { readonly kind: "none" }
+  | { readonly kind: "heading" }
+  | { readonly kind: "row"; readonly key: ThreadTaskKey } {
+  if (input.focusedKey === null) return { kind: "none" };
+  if (input.nextKeys.includes(input.focusedKey)) return { kind: "none" };
+  const previousIndex = input.previousKeys.indexOf(input.focusedKey);
+  if (previousIndex === -1) return { kind: "none" };
+  if (input.nextKeys.length === 0) return { kind: "heading" };
+  const nextIndex = Math.min(previousIndex, input.nextKeys.length - 1);
+  return { kind: "row", key: input.nextKeys[nextIndex]! };
+}
+
+function focusNativeElement(target: unknown): void {
+  if (target === null || target === undefined) return;
+  if (typeof (target as { focus?: unknown }).focus === "function") {
+    (target as { focus: () => void }).focus();
+  }
+  const tag = findNodeHandle(target as Parameters<typeof findNodeHandle>[0]);
+  if (typeof tag === "number" && typeof AccessibilityInfo.setAccessibilityFocus === "function") {
+    AccessibilityInfo.setAccessibilityFocus(tag);
+  }
 }
 
 export function AgentTasksSection(props: AgentTasksSectionProps) {
@@ -192,12 +227,13 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
           receipt: resolveLatestThreadTaskReceipt(view.receipts, rawStopAllFeedback.receipt),
         }
       : rawStopAllFeedback;
-  const [lastRowReceipt, setLastRowReceipt] = useState<{
+  const [lastRowAction, setLastRowAction] = useState<{
     readonly authorityKey: string;
     readonly rowKey: ThreadTaskKey;
     readonly title: string;
-    readonly receipt: ThreadTaskStopSummaryV1;
+    readonly pendingKey: string;
     readonly selection: ThreadTaskRowSelectionV1;
+    readonly receipt: ThreadTaskStopSummaryV1 | null;
   } | null>(null);
   const stopAllRetry = resolveThreadTaskRetryAction({
     capturedSelection: lastStopAllMatchesAuthority
@@ -308,21 +344,34 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   })();
   const inspectSubagent =
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
-  const activeLastRowReceipt =
-    readAuthorityKey !== null && lastRowReceipt?.authorityKey === readAuthorityKey
+  const activeLastRowAction =
+    readAuthorityKey !== null && lastRowAction?.authorityKey === readAuthorityKey
       ? {
-          ...lastRowReceipt,
-          receipt: resolveLatestThreadTaskReceipt(view.receipts, lastRowReceipt.receipt),
+          ...lastRowAction,
+          receipt:
+            lastRowAction.receipt === null
+              ? null
+              : resolveLatestThreadTaskReceipt(view.receipts, lastRowAction.receipt),
         }
       : null;
-  const lastRowVanished =
-    activeLastRowReceipt !== null &&
-    !taskListItems.some((item) => item.row.key === activeLastRowReceipt.rowKey);
+  const lastRowFeedback = useThreadTaskActionFeedback(
+    activeLastRowAction === null ? null : activeLastRowAction.pendingKey,
+  );
+  const matchingSubmittedItem =
+    activeLastRowAction === null
+      ? undefined
+      : taskListItems.find((item) => item.row.key === activeLastRowAction.rowKey);
+  const lastRowVanished = activeLastRowAction !== null && matchingSubmittedItem === undefined;
+  const vanishedRowReceipt =
+    activeLastRowAction?.receipt ??
+    (lastRowFeedback?.kind === "receipt"
+      ? resolveLatestThreadTaskReceipt(view.receipts, lastRowFeedback.receipt)
+      : null);
   const immediateReceiptForTargets =
     stopAllFeedback?.kind === "receipt"
       ? stopAllFeedback.receipt
       : lastRowVanished
-        ? activeLastRowReceipt.receipt
+        ? vanishedRowReceipt
         : null;
   const immediateTargetsPage = useEnvironmentQuery(
     props.mode === "direct" &&
@@ -347,25 +396,98 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     immediateTargetsPage.data.revision >= immediateReceiptForTargets.revision
       ? immediateTargetsPage.data.targets
       : undefined;
-  const vanishedRowFeedbackText =
-    lastRowVanished && activeLastRowReceipt !== null
-      ? `${activeLastRowReceipt.title}: ${threadTaskReceiptSummaryLabel(
-          activeLastRowReceipt.receipt,
+  const stopAllFeedbackText =
+    stopAllFeedback === null
+      ? null
+      : threadTaskFeedbackMessage(
+          stopAllFeedback,
           messages,
-          {
-            action: activeLastRowReceipt.selection.action,
-            ...(immediateTargets !== undefined ? { targets: immediateTargets } : {}),
-          },
-        )}`
+          stopAllFeedback.kind === "receipt" &&
+            immediateReceiptForTargets?.operationId === stopAllFeedback.receipt.operationId &&
+            immediateTargets !== undefined
+            ? { targets: immediateTargets }
+            : undefined,
+        );
+  const vanishedRowFeedbackText =
+    lastRowVanished && activeLastRowAction !== null
+      ? vanishedRowReceipt !== null
+        ? `${activeLastRowAction.title}: ${threadTaskReceiptSummaryLabel(
+            vanishedRowReceipt,
+            messages,
+            {
+              action: activeLastRowAction.selection.action,
+              ...(immediateTargets !== undefined ? { targets: immediateTargets } : {}),
+            },
+          )}`
+        : lastRowFeedback !== null
+          ? `${activeLastRowAction.title}: ${threadTaskFeedbackMessage(lastRowFeedback, messages)}`
+          : null
       : null;
+  const submittedRowAnnouncementText = (() => {
+    if (activeLastRowAction === null) return null;
+    if (vanishedRowFeedbackText !== null) return vanishedRowFeedbackText;
+    const outcome = matchingSubmittedItem?.row.stop?.outcome ?? null;
+    if (outcome !== null) {
+      return `${activeLastRowAction.title}: ${threadTaskOutcomeLabel(outcome, messages)}`;
+    }
+    if (activeLastRowAction.receipt !== null) {
+      return `${activeLastRowAction.title}: ${threadTaskReceiptSummaryLabel(
+        activeLastRowAction.receipt,
+        messages,
+        { action: activeLastRowAction.selection.action },
+      )}`;
+    }
+    if (lastRowFeedback !== null) {
+      return `${activeLastRowAction.title}: ${threadTaskFeedbackMessage(lastRowFeedback, messages)}`;
+    }
+    return null;
+  })();
+  useAccessibilityAnnouncement(stopAllFeedbackText);
+  useAccessibilityAnnouncement(submittedRowAnnouncementText);
+
+  const headingRef = useRef<ComponentRef<typeof View> | null>(null);
+  const rowFocusRefs = useRef(new Map<ThreadTaskKey, unknown>());
+  const focusedRowKeyRef = useRef<ThreadTaskKey | null>(null);
+  const previousRowKeysRef = useRef<ReadonlyArray<ThreadTaskKey>>([]);
+  const taskRowKeysKey = taskListItems.map((item) => item.row.key).join("\n");
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores keyboard and screen-reader focus to the nearest remaining row or Tasks heading only when the focused row disappears
+  useEffect(() => {
+    const nextKeys =
+      taskRowKeysKey.length === 0 ? [] : (taskRowKeysKey.split("\n") as Array<ThreadTaskKey>);
+    const previousKeys = previousRowKeysRef.current;
+    previousRowKeysRef.current = nextKeys;
+    const fallback = resolveTasksFocusFallback({
+      previousKeys,
+      nextKeys,
+      focusedKey: focusedRowKeyRef.current,
+    });
+    if (fallback.kind === "row") {
+      focusedRowKeyRef.current = fallback.key;
+      focusNativeElement(rowFocusRefs.current.get(fallback.key));
+    } else if (fallback.kind === "heading") {
+      focusedRowKeyRef.current = null;
+      focusNativeElement(headingRef.current);
+    }
+  }, [taskRowKeysKey]);
+
+  const registerRowFocusTarget = (key: ThreadTaskKey, target: unknown) => {
+    if (target === null) rowFocusRefs.current.delete(key);
+    else rowFocusRefs.current.set(key, target);
+  };
+  const handleRowFocus = (key: ThreadTaskKey) => {
+    focusedRowKeyRef.current = key;
+  };
+  const handleRowBlur = (key: ThreadTaskKey) => {
+    if (focusedRowKeyRef.current === key) focusedRowKeyRef.current = null;
+  };
 
   return (
     <View className="gap-3 border-b border-border py-4">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
         <View className="flex-row items-center gap-2">
-          <Text accessibilityRole="header" className="font-t3-semibold text-base text-foreground">
-            {gt("Tasks")}
-          </Text>
+          <View ref={headingRef} accessible accessibilityRole="header">
+            <Text className="font-t3-semibold text-base text-foreground">{gt("Tasks")}</Text>
+          </View>
           {view.rowCount > 0 ? (
             <View
               accessibilityLabel={gt("{count, plural, one {1 task} other {{count} tasks}}", {
@@ -443,22 +565,12 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         </Text>
       ) : null}
 
-      {stopAllFeedback !== null ? (
+      {stopAllFeedbackText !== null ? (
         <View
           accessibilityLiveRegion="polite"
           className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl bg-subtle px-3 py-2"
         >
-          <Text className="min-w-0 flex-1 text-xs text-foreground">
-            {threadTaskFeedbackMessage(
-              stopAllFeedback,
-              messages,
-              stopAllFeedback.kind === "receipt" &&
-                immediateReceiptForTargets?.operationId === stopAllFeedback.receipt.operationId &&
-                immediateTargets !== undefined
-                ? { targets: immediateTargets }
-                : undefined,
-            )}
-          </Text>
+          <Text className="min-w-0 flex-1 text-xs text-foreground">{stopAllFeedbackText}</Text>
           {stopAllRetry !== null &&
           props.mode === "direct" &&
           canRetryStopAll &&
@@ -574,21 +686,37 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   selection={item.selection}
                   nested={item.nested}
                   liveReceipt={
-                    activeLastRowReceipt?.rowKey === item.row.key
-                      ? activeLastRowReceipt.receipt
+                    activeLastRowAction?.rowKey === item.row.key
+                      ? activeLastRowAction.receipt
                       : null
                   }
-                  onRowReceipt={(submitted) => {
+                  onRowActionSubmitted={(submitted) => {
                     if (readAuthorityKey !== null) {
-                      setLastRowReceipt({
+                      setLastRowAction({
                         authorityKey: readAuthorityKey,
                         rowKey: item.row.key,
                         title: submitted.title,
-                        receipt: submitted.receipt,
+                        pendingKey: submitted.pendingKey,
                         selection: submitted.selection,
+                        receipt: null,
                       });
                     }
                   }}
+                  onRowReceipt={(submitted) => {
+                    if (readAuthorityKey !== null) {
+                      setLastRowAction({
+                        authorityKey: readAuthorityKey,
+                        rowKey: item.row.key,
+                        title: submitted.title,
+                        pendingKey: submitted.pendingKey,
+                        selection: submitted.selection,
+                        receipt: submitted.receipt,
+                      });
+                    }
+                  }}
+                  registerFocusTarget={registerRowFocusTarget}
+                  onRowFocus={handleRowFocus}
+                  onRowBlur={handleRowBlur}
                   closeInspectorSheet={closeInspectorSheet}
                   onInspectSubagent={inspectSubagent}
                 />
@@ -717,11 +845,20 @@ function TaskRow(props: {
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly nested: boolean;
   readonly liveReceipt?: ThreadTaskStopSummaryV1 | null;
+  readonly onRowActionSubmitted?: (submitted: {
+    readonly title: string;
+    readonly pendingKey: string;
+    readonly selection: ThreadTaskRowSelectionV1;
+  }) => void;
   readonly onRowReceipt?: (submitted: {
     readonly title: string;
+    readonly pendingKey: string;
     readonly receipt: ThreadTaskStopSummaryV1;
     readonly selection: ThreadTaskRowSelectionV1;
   }) => void;
+  readonly registerFocusTarget?: (key: ThreadTaskKey, target: unknown) => void;
+  readonly onRowFocus?: (key: ThreadTaskKey) => void;
+  readonly onRowBlur?: (key: ThreadTaskKey) => void;
   readonly closeInspectorSheet: ((then?: () => void) => void) | null;
   readonly onInspectSubagent?: ((taskId: NodeId) => void) | undefined;
 }) {
@@ -822,18 +959,26 @@ function TaskRow(props: {
       pending
     )
       return;
+    const submittedKey = threadTaskSelectionPendingKey(props.environmentId, selection);
+    props.onRowFocus?.(row.key);
     setLastSubmitted({
       authorityKey: props.authorityKey,
-      pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+      pendingKey: submittedKey,
       selection,
     });
+    props.onRowActionSubmitted?.({ title, pendingKey: submittedKey, selection });
     const result = await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
     });
     if (result.kind === "receipt") {
-      props.onRowReceipt?.({ title, receipt: result.receipt, selection });
+      props.onRowReceipt?.({
+        title,
+        pendingKey: submittedKey,
+        receipt: result.receipt,
+        selection,
+      });
     }
   };
 
@@ -847,9 +992,16 @@ function TaskRow(props: {
       pending
     )
       return;
+    const submittedKey = threadTaskSelectionPendingKey(props.environmentId, retryAction.selection);
+    props.onRowFocus?.(row.key);
     setLastSubmitted({
       authorityKey: props.authorityKey,
-      pendingKey: threadTaskSelectionPendingKey(props.environmentId, retryAction.selection),
+      pendingKey: submittedKey,
+      selection: retryAction.selection,
+    });
+    props.onRowActionSubmitted?.({
+      title,
+      pendingKey: submittedKey,
       selection: retryAction.selection,
     });
     const result = await applyTaskAction({
@@ -859,7 +1011,12 @@ function TaskRow(props: {
       ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
     });
     if (result.kind === "receipt") {
-      props.onRowReceipt?.({ title, receipt: result.receipt, selection: retryAction.selection });
+      props.onRowReceipt?.({
+        title,
+        pendingKey: submittedKey,
+        receipt: result.receipt,
+        selection: retryAction.selection,
+      });
     }
   };
 
@@ -1027,9 +1184,23 @@ function TaskRow(props: {
       ? "secondary"
       : "danger";
   const showAction = props.mode === "direct" && selection !== null && canAct;
+  const primaryFocusControl = showAction
+    ? "action"
+    : canRetry
+      ? "retry"
+      : navigationAction !== null
+        ? "navigation"
+        : "container";
+  const bindPrimaryFocusRef = (node: unknown) => {
+    props.registerFocusTarget?.(row.key, node);
+  };
+  const handleFocus = () => props.onRowFocus?.(row.key);
+  const handleBlur = () => props.onRowBlur?.(row.key);
 
   return (
     <View
+      ref={primaryFocusControl === "container" ? bindPrimaryFocusRef : undefined}
+      accessible={primaryFocusControl === "container" ? true : undefined}
       className={
         props.nested
           ? "gap-1.5 rounded-xl bg-subtle/60 p-2.5"
@@ -1073,8 +1244,11 @@ function TaskRow(props: {
         <View className="mt-1 flex-row flex-wrap items-center gap-2">
           {navigationAction !== null ? (
             <Pressable
+              ref={primaryFocusControl === "navigation" ? bindPrimaryFocusRef : undefined}
               accessibilityRole="button"
               accessibilityLabel={navigationAction.accessibilityLabel}
+              onFocus={handleFocus}
+              onBlur={handleBlur}
               onPress={navigationAction.onPress}
               className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
             >
@@ -1090,6 +1264,7 @@ function TaskRow(props: {
           ) : null}
           {showAction ? (
             <Pressable
+              ref={primaryFocusControl === "action" ? bindPrimaryFocusRef : undefined}
               accessibilityRole="button"
               accessibilityLabel={
                 pending
@@ -1098,6 +1273,8 @@ function TaskRow(props: {
               }
               accessibilityState={{ disabled: pending, busy: pending }}
               disabled={pending}
+              onFocus={handleFocus}
+              onBlur={handleBlur}
               onPress={() => void runAction()}
               className={`min-h-[44px] items-center justify-center rounded-full px-3.5 active:opacity-70 ${
                 pending
@@ -1124,8 +1301,11 @@ function TaskRow(props: {
           ) : null}
           {canRetry ? (
             <Pressable
+              ref={primaryFocusControl === "retry" ? bindPrimaryFocusRef : undefined}
               accessibilityRole="button"
               accessibilityLabel={gt("Try again for {title}", { title })}
+              onFocus={handleFocus}
+              onBlur={handleBlur}
               onPress={() => void runRetry()}
               className="min-h-[44px] items-center justify-center rounded-full bg-secondary px-3.5 active:opacity-70"
             >

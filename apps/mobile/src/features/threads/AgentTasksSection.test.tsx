@@ -4,6 +4,7 @@ import {
   reduceThreadTasks,
   reduceThreadTasksFixture,
   selectThreadTasks,
+  threadTaskSelectionPendingKey,
   type ThreadTaskActionFeedback,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -16,11 +17,15 @@ import {
   EnvironmentId,
   NodeId,
   ProviderInstanceId,
+  RunId,
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  type ThreadTasksFrameV1,
+  type ThreadTasksRowV1,
   type ThreadTaskStopPageV1,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -53,6 +58,11 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     legendListMountCount: 0,
     clockSubCount: 0,
     capabilities: { repositoryIdentity: false, threadStop: true } as Record<string, boolean>,
+    platformOS: "ios" as "ios" | "android",
+    announceForAccessibility: vi.fn(),
+    setAccessibilityFocus: vi.fn(),
+    nextNodeHandle: 100,
+    nodeHandles: new WeakMap<object, number>(),
   },
 }));
 
@@ -67,21 +77,67 @@ const canEditScheduleAtom = Atom.make(true).pipe(Atom.keepAlive);
 const clockNowAtom = Atom.make<number>(Date.UTC(2026, 0, 1, 10, 5, 0)).pipe(Atom.keepAlive);
 
 vi.mock("react-native", () => ({
-  View: renderSlot,
+  Platform: {
+    get OS() {
+      return mocks.platformOS;
+    },
+  },
+  AccessibilityInfo: {
+    announceForAccessibility: (message: string) => mocks.announceForAccessibility(message),
+    setAccessibilityFocus: (tag: number) => mocks.setAccessibilityFocus(tag),
+  },
+  findNodeHandle: (node: unknown) => {
+    if (node === null || typeof node !== "object") return null;
+    let handle = mocks.nodeHandles.get(node);
+    if (handle === undefined) {
+      handle = ++mocks.nextNodeHandle;
+      mocks.nodeHandles.set(node, handle);
+    }
+    return handle;
+  },
+  View: ({
+    children,
+    ref,
+    accessibilityRole,
+  }: {
+    children?: ReactNode;
+    ref?: React.Ref<HTMLDivElement>;
+    accessibilityRole?: string;
+  }) =>
+    ref !== undefined || accessibilityRole === "header" ? (
+      <div ref={ref} tabIndex={-1} data-a11y-role={accessibilityRole}>
+        {children}
+      </div>
+    ) : (
+      children
+    ),
   ScrollView: renderSlot,
   useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
   Pressable: ({
     children,
+    ref,
     onPress,
+    onFocus,
+    onBlur,
     disabled,
     accessibilityLabel,
   }: {
     children?: ReactNode;
+    ref?: React.Ref<HTMLButtonElement>;
     onPress?: () => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
     disabled?: boolean;
     accessibilityLabel?: string;
   }) => (
-    <button aria-label={accessibilityLabel} disabled={disabled} onClick={onPress}>
+    <button
+      ref={ref}
+      aria-label={accessibilityLabel}
+      disabled={disabled}
+      onClick={onPress}
+      onFocus={onFocus}
+      onBlur={onBlur}
+    >
       {children}
     </button>
   ),
@@ -283,6 +339,7 @@ function buttonByLabel(pattern: string | RegExp) {
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   container = document.createElement("div");
+  document.body.appendChild(container);
   root = createRoot(container);
   registry = AtomRegistry.make();
   registry.set(directStateAtom, reduceThreadTasksFixture(threadTasksFixtures.local));
@@ -321,10 +378,14 @@ beforeEach(() => {
     threadStop: true,
     scheduledTaskThreadModes: true,
   };
+  mocks.platformOS = "ios";
+  mocks.announceForAccessibility.mockReset();
+  mocks.setAccessibilityFocus.mockReset();
 });
 
 afterEach(() => {
   act(() => root.unmount());
+  container.remove();
   registry.dispose();
 });
 
@@ -1227,6 +1288,192 @@ describe("AgentTasksSection fixtures and interactions", () => {
       `${owner.environmentId}:${owner.threadId}`,
       reqId,
     );
+  });
+
+  it("announces submitted Stop all, row, and vanished-row outcomes to VoiceOver on iOS and moves focus only when a focused row disappears", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+    const keyA = "a".repeat(64);
+    const keyB = "b".repeat(64);
+    const keyC = "c".repeat(64);
+    const makeRow = (key: string, title: string, ordinal: number): ThreadTasksRowV1 => ({
+      key,
+      kind: "queue",
+      status: "waiting",
+      origin: "human",
+      ordinal,
+      requestedAt: DateTime.makeUnsafe("2026-10-22T00:00:01.000Z"),
+      title,
+      control: {
+        kind: "row",
+        action: "removeQueued",
+        locator: { kind: "run", runId: RunId.make(`run-${ordinal}`) },
+        expectedGeneration: key,
+      },
+    });
+    const makeCut = (rows: ReadonlyArray<ThreadTasksRowV1>, revision: number) => {
+      const frames: Array<ThreadTasksFrameV1> = [
+        {
+          version: 1,
+          epoch,
+          revision,
+          kind: "reset",
+          ownerAvailability: "complete",
+          totalCount: rows.length,
+        },
+      ];
+      if (rows.length > 0) {
+        frames.push({
+          version: 1,
+          epoch,
+          revision,
+          kind: "rows",
+          index: 0,
+          entries: rows.map((row) => ({ kind: "row" as const, row })),
+        });
+        frames.push({
+          version: 1,
+          epoch,
+          revision,
+          kind: "ready",
+          totalCount: rows.length,
+          finalChunkIndex: 0,
+        });
+      } else {
+        frames.push({
+          version: 1,
+          epoch,
+          revision,
+          kind: "ready",
+          totalCount: 0,
+          finalChunkIndex: null,
+        });
+      }
+      return reduceThreadTasksFixture({
+        owner,
+        mode: "direct",
+        frames,
+      });
+    };
+
+    // 1. Stop all announces its submitted outcome on iOS VoiceOver.
+    const stopAllReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+    mocks.applyTaskAction.mockImplementationOnce(async (input) => {
+      const pendingKey = threadTaskSelectionPendingKey(input.environmentId, input.selection);
+      registry.set(
+        feedbackByKeyAtom,
+        new Map([[pendingKey, { kind: "receipt", receipt: stopAllReceipt }]]),
+      );
+      return { kind: "receipt", receipt: stopAllReceipt };
+    });
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(mocks.announceForAccessibility).not.toHaveBeenCalled();
+
+    await act(async () => buttonByLabel("Stop all")!.click());
+    expect(mocks.announceForAccessibility).toHaveBeenCalledWith(expect.stringContaining("stopped"));
+
+    // 2. Row action announces on iOS and keeps announcing when the row vanishes with typed disposition.
+    mocks.announceForAccessibility.mockClear();
+    const rowReceipt = {
+      ...stopAllReceipt,
+      operationId: "54b1a75a-b872-4f90-ad16-88773835ae6e",
+      selectionKind: "row" as const,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 1,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    mocks.applyTaskAction.mockImplementationOnce(async () => ({
+      kind: "receipt",
+      receipt: rowReceipt,
+    }));
+    act(() => {
+      registry.set(
+        directStateAtom,
+        makeCut(
+          [
+            makeRow(keyA, "First task", 1),
+            makeRow(keyB, "Second task", 2),
+            makeRow(keyC, "Third task", 3),
+          ],
+          1,
+        ),
+      );
+    });
+
+    // Unfocused row removal MUST NOT steal focus.
+    act(() => {
+      registry.set(
+        directStateAtom,
+        makeCut([makeRow(keyA, "First task", 1), makeRow(keyC, "Third task", 3)], 2),
+      );
+    });
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
+
+    // Restore 3 rows, focus First task, then remove Third task -> focus stays untouched.
+    act(() => {
+      registry.set(
+        directStateAtom,
+        makeCut(
+          [
+            makeRow(keyA, "First task", 1),
+            makeRow(keyB, "Second task", 2),
+            makeRow(keyC, "Third task", 3),
+          ],
+          3,
+        ),
+      );
+    });
+    const firstBtn = buttonByLabel("Remove First task")!;
+    act(() => firstBtn.focus());
+    expect(document.activeElement).toBe(firstBtn);
+    act(() => {
+      registry.set(
+        directStateAtom,
+        makeCut([makeRow(keyA, "First task", 1), makeRow(keyB, "Second task", 2)], 4),
+      );
+    });
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(firstBtn);
+
+    // Focus Second task, press Remove (submits action), then remove Second task -> announces vanished outcome AND moves focus to nearest remaining row (First task).
+    const secondBtn = buttonByLabel("Remove Second task")!;
+    act(() => secondBtn.focus());
+    await act(async () => secondBtn.click());
+    act(() => {
+      registry.set(directStateAtom, makeCut([makeRow(keyA, "First task", 1)], 5));
+    });
+    expect(mocks.announceForAccessibility).toHaveBeenCalledWith(
+      expect.stringContaining("Second task"),
+    );
+    expect(mocks.setAccessibilityFocus).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(buttonByLabel("Remove First task"));
+
+    // Focus last remaining row (First task) and remove it -> empty list falls back to Tasks heading.
+    mocks.setAccessibilityFocus.mockClear();
+    act(() => buttonByLabel("Remove First task")!.focus());
+    act(() => {
+      registry.set(directStateAtom, makeCut([], 6));
+    });
+    expect(mocks.setAccessibilityFocus).toHaveBeenCalledTimes(1);
+    const heading = container.querySelector('[data-a11y-role="header"]');
+    expect(heading).not.toBeNull();
+    expect(document.activeElement).toBe(heading);
   });
 });
 

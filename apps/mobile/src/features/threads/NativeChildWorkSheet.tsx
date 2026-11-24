@@ -28,6 +28,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
+import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
@@ -381,6 +382,9 @@ function NativeChildStopControl(props: {
         : legacyError !== null
           ? { text: legacyError, danger: true }
           : null;
+  const userSubmittedStop =
+    lastSubmittedMatchesAuthority || taskFeedback !== null || legacyError !== null;
+  useAccessibilityAnnouncement(userSubmittedStop ? (feedbackNotice?.text ?? null) : null);
 
   if (!showTaskStopButton && !showLegacyStopButton && !showRetryButton && feedbackNotice === null) {
     return null;
