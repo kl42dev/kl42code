@@ -141,6 +141,12 @@ export interface EventSinkV2Shape {
     PiDurableDeliveryStore.PiDurableProtectedSteerState | undefined,
     EventSinkV2Error
   >;
+  readonly pendingPiDurableProtectedSteerSlots: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.pendingProtectedSteerSlots>>,
+    EventSinkV2Error
+  >;
   readonly authorizePiDurableProtectedSteer: (
     ...args: Parameters<typeof PiDurableDeliveryStore.authorizeProtectedSteer>
   ) => Effect.Effect<boolean, EventSinkV2Error>;
@@ -1713,6 +1719,11 @@ const layerBase: Layer.Layer<
       sealPiDurableUnsentProtectedSteer,
       getPiDurableProtectedSteer: (effectId) =>
         PiDurableDeliveryStore.getProtectedSteer(effectId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      pendingPiDurableProtectedSteerSlots: (threadId) =>
+        PiDurableDeliveryStore.pendingProtectedSteerSlots(threadId).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),

@@ -1206,6 +1206,48 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect("reserves a protected chat steer without a live provider session", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    yield* orchestrator.dispatch(create(stoppedThread));
+    const original = message(stoppedThread, "reconnecting-original");
+    yield* orchestrator.dispatch(original);
+    const parent = yield* runFor(original);
+    const start = yield* claimStart(parent.id);
+    yield* useFixtureReceipt(parent, start, null, true);
+    const steer = {
+      ...message(stoppedThread, "reconnecting-steer"),
+      dispatchMode: { type: "steer_active", targetRunId: parent.id },
+    } as const;
+    yield* orchestrator.dispatch(steer);
+    const waiting = {
+      ...message(stoppedThread, "reconnecting-queued"),
+      dispatchMode: { type: "queue_after_active" },
+    } as const;
+    yield* orchestrator.dispatch(waiting);
+    const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+    const state = yield* sink.getPiDurableProtectedSteer(claim.id);
+    assert.equal(state?.source.effectId, start.id);
+    assert.equal(state?.request.identity.messageId, steer.messageId);
+    assert.equal(state?.disposition, null);
+    assert.equal(state?.followUp.queueOrdinal, 1);
+    assert.equal((yield* runFor(waiting)).queuePosition, 2);
+    const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+    assert.isFalse(projection.runs.some((run) => run.userMessageId === steer.messageId));
+    assert.include(
+      projection.messages.find(({ id }) => id === steer.messageId),
+      { runId: parent.id },
+    );
+    yield* orchestrator.dispatch({
+      ...steer,
+      commandId: CommandId.make("reconnecting-steer-replay"),
+    });
+    assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+  }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect.each(["placed", "withdrawn", "follow-up"] as const)(
   "records a %s disposition after native queue admission while the original run is still active",
   (disposition) =>

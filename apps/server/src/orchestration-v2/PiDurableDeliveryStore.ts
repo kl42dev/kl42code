@@ -74,6 +74,17 @@ interface ProtectedSteerRow {
   readonly disposition: ProtectedSteerDisposition | null;
 }
 
+export const pendingProtectedSteerSlots = Effect.fn(
+  "PiDurableDeliveryStore.pendingProtectedSteerSlots",
+)(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  return yield* sql<{ readonly runId: RunId; readonly queueOrdinal: number }>`
+      SELECT follow_run_id AS runId, queue_ordinal AS queueOrdinal
+      FROM orchestration_v2_pi_durable_protected_steers WHERE thread_id = ${threadId}
+        AND (disposition IS NULL OR disposition = 'queued')
+    `.pipe(NodeSqliteClient.readOnly);
+});
+
 export type PiDurableLinkedReadinessReason =
   | "workspace-unavailable"
   | "provider-disabled"
