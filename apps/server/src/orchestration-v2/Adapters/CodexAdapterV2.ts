@@ -2672,7 +2672,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const withContextPolicyEvidence = (
           thread: OrchestrationV2ProviderThread,
           plan: CodexContextPolicyPlan | undefined,
-          failure?: "bindingFailed",
+          options?: {
+            readonly failure?: "bindingFailed";
+            readonly invalidatedBasis?: boolean;
+          },
         ): OrchestrationV2ProviderThread => {
           const nativeThreadId = thread.nativeThreadRef?.nativeId;
           if (
@@ -2704,8 +2707,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 : undefined;
             const desiredBinding = codexDesiredNativeBinding(plan);
             let result: ContextPolicyBinding["result"];
-            if (failure !== undefined) {
-              result = { status: "failed", reason: failure };
+            if (options?.failure !== undefined) {
+              result = { status: "failed", reason: options.failure };
             } else if (resolution.status !== "ready") {
               result = resolution;
             } else if (
@@ -2731,6 +2734,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ? { previousApplied: previous }
                 : {}),
             };
+          } else if (
+            options?.failure === undefined &&
+            options?.invalidatedBasis !== true &&
+            state?.loaded === true &&
+            state.nativeBinding !== "unknown" &&
+            thread.contextPolicyBinding !== undefined &&
+            Equal.equals(thread.contextPolicyBinding.attachment, attachment) &&
+            (state.window === undefined ||
+              Equal.equals(thread.contextPolicyBinding.basis, state.window) ||
+              (thread.contextPolicyBinding.result.status === "applied" &&
+                thread.contextPolicyBinding.result.target.mode === "defaults" &&
+                thread.contextPolicyBinding.basis.windowTokens === undefined &&
+                modelSelectionsEqual(
+                  thread.contextPolicyBinding.basis.modelSelection,
+                  state.window.modelSelection,
+                )))
+          ) {
+            binding = thread.contextPolicyBinding;
           }
           const window =
             state?.loaded &&
@@ -2835,9 +2856,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         )(function* (
           thread: OrchestrationV2ProviderThread,
           plan: CodexContextPolicyPlan | undefined,
-          failure?: "bindingFailed",
+          options?: {
+            readonly failure?: "bindingFailed";
+            readonly invalidatedBasis?: boolean;
+          },
         ) {
-          const next = withContextPolicyEvidence(thread, plan, failure);
+          const next = withContextPolicyEvidence(thread, plan, options);
           if (
             Equal.equals(thread.contextPolicyBinding, next.contextPolicyBinding) &&
             Equal.equals(thread.contextPolicyNegotiation, next.contextPolicyNegotiation)
@@ -2912,6 +2936,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const providerThread = yield* publishContextPolicyEvidence(
               rootProviderThreads.get(nativeThreadId) ?? context.providerThread,
               planCodexContextPolicy(contextPolicy, modelSelection, window),
+              changedModel ? { invalidatedBasis: true } : undefined,
             );
             rootProviderThreads.set(nativeThreadId, providerThread);
           },
@@ -8316,7 +8341,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     current.nativeBinding = "unknown";
                     delete current.applied;
                   }
-                  return publishContextPolicyEvidence(providerThread, plan, "bindingFailed");
+                  return publishContextPolicyEvidence(providerThread, plan, {
+                    failure: "bindingFailed",
+                  });
                 }),
               );
               yield* rebind;

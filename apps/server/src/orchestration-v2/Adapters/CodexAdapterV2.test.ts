@@ -1897,6 +1897,63 @@ describe("CodexAdapterV2 native thread context policy", () => {
         if (event.type === "turn.terminal") return updates;
       }
     });
+    const compact = Effect.fn("CodexContextPolicyTest.compact")(function* (
+      thread: OrchestrationV2ProviderThread,
+      windowTokens?: number,
+      reroutedModel?: string,
+    ) {
+      const turnId = `policy-compact-${++nextTurn}`;
+      yield* runtime.compactThread!(yield* turnInput(thread, undefined));
+      yield* emit({
+        method: "turn/started",
+        params: {
+          threadId: nativeId(thread),
+          turn: makeCodexReplayTurn({ id: turnId, status: "inProgress" }),
+        },
+      });
+      if (reroutedModel !== undefined) {
+        yield* emit({
+          method: "model/rerouted",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            fromModel: CODEX_TEST_MODEL_SELECTION.model,
+            toModel: reroutedModel,
+            reason: "highRiskCyberActivity",
+          },
+        });
+      }
+      if (windowTokens !== undefined) {
+        const tokens = {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        };
+        yield* emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            tokenUsage: { total: tokens, last: tokens, modelContextWindow: windowTokens },
+          },
+        });
+      }
+      yield* emit({
+        method: "turn/completed",
+        params: {
+          threadId: nativeId(thread),
+          turn: makeCodexReplayTurn({ id: turnId, status: "completed" }),
+        },
+      });
+      const updates: Array<OrchestrationV2ProviderThread> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        if (event.type === "provider_thread.updated") updates.push(event.providerThread);
+        if (event.type === "turn.terminal") return updates;
+      }
+    });
     return {
       runtime,
       openThread,
@@ -1905,6 +1962,7 @@ describe("CodexAdapterV2 native thread context policy", () => {
       nativeLimit,
       requests,
       send,
+      compact,
       turnInput,
       setBusy: (value: boolean) => {
         busy = value;
@@ -2268,6 +2326,30 @@ describe("CodexAdapterV2 native thread context policy", () => {
           status: "applied",
           target: { mode: "defaults" },
         });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "preserves an active context policy binding across manual compact when the window still matches and clears it when invalidated",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const thread = yield* fixture.openThread(admitted("start", threshold(30_000), 200_000));
+        assert.deepEqual(thread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        const sameWindow = yield* fixture.compact(thread, 200_000);
+        const afterSameWindow = sameWindow.at(-1);
+        assert.isDefined(afterSameWindow);
+        assert.deepEqual(afterSameWindow?.contextPolicyBinding, thread.contextPolicyBinding);
+        assert.equal(afterSameWindow?.contextPolicyNegotiation?.basis.windowTokens, 200_000);
+        assert.equal(fixture.nativeLimit(thread), 30_000);
+
+        const changedWindow = yield* fixture.compact(afterSameWindow!, 80_000);
+        assert.isUndefined(changedWindow.at(-1)?.contextPolicyBinding);
+        assert.equal(changedWindow.at(-1)?.contextPolicyNegotiation?.basis.windowTokens, 80_000);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
