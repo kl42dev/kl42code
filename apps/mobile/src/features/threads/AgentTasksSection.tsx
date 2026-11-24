@@ -1,3 +1,4 @@
+import { LegendList } from "@legendapp/list/react-native";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import {
   canPageThreadTaskReceipts,
@@ -6,8 +7,6 @@ import {
   selectThreadTaskAction,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
-  type ThreadTasksState,
-  type ThreadTasksView,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   EnvironmentId,
@@ -20,9 +19,10 @@ import type {
   ThreadTaskStopSummaryV1,
   ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
+import type * as DateTime from "effect/DateTime";
 import { T, useGT, useMessages } from "gt-react-native";
 import { use, useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, useWindowDimensions, View } from "react-native";
+import { Pressable, useWindowDimensions, View } from "react-native";
 
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -80,12 +80,10 @@ export type AgentTasksSectionProps =
       readonly environmentLabel: string;
     };
 
-function hasAnyStartedRow(view: ThreadTasksView): boolean {
-  if (view.rows.some((row) => row.startedAt !== undefined)) return true;
-  for (const children of view.childrenByParent.values()) {
-    if (children.some((child) => child.startedAt !== undefined)) return true;
-  }
-  return false;
+interface FlatTaskListItem {
+  readonly row: ThreadTasksRowV1;
+  readonly nested: boolean;
+  readonly selection: ThreadTaskRowSelectionV1 | null;
 }
 
 export function AgentTasksSection(props: AgentTasksSectionProps) {
@@ -127,7 +125,6 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const [recentStopsOpenAuthority, setRecentStopsOpenAuthority] = useState<string | null>(null);
   const recentStopsOpen = hasReadAccess && recentStopsOpenAuthority === readAuthorityKey;
   const [inspectSubagentId, setInspectSubagentId] = useState<NodeId | null>(null);
-  const nowMs = useVisibleSecondClock(hasAnyStartedRow(view));
 
   const stopAllAction = props.mode === "direct" ? view.stopAllAction : null;
   const canStopAll = useThreadTaskActionPermission(
@@ -232,6 +229,35 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     stopAllAction !== null &&
     canStopAll &&
     view.status === "ready";
+  const taskListItems = (() => {
+    const items: Array<FlatTaskListItem> = [];
+    for (const row of view.rows) {
+      items.push({
+        row,
+        nested: false,
+        selection:
+          props.mode === "direct"
+            ? (selectThreadTaskAction(state, row.key)?.selection ?? null)
+            : null,
+      });
+      const nested = view.childrenByParent.get(row.key);
+      if (nested !== undefined) {
+        for (const child of nested) {
+          items.push({
+            row: child,
+            nested: true,
+            selection:
+              props.mode === "direct"
+                ? (selectThreadTaskAction(state, child.key)?.selection ?? null)
+                : null,
+          });
+        }
+      }
+    }
+    return items;
+  })();
+  const inspectSubagent =
+    props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
 
   return (
     <View className="gap-3 border-b border-border py-4">
@@ -406,59 +432,35 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         </Text>
       ) : null}
 
-      {view.rows.length > 0 ? (
+      {taskListItems.length > 0 ? (
         <View style={{ maxHeight: listMaxHeight }}>
-          <ScrollView
+          {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Nested section inside Agent inspector scroll surface; keeps its own bounded window. */}
+          <LegendList
+            data={taskListItems}
+            keyExtractor={(item) => item.row.key}
+            estimatedItemSize={96}
             nestedScrollEnabled
             showsVerticalScrollIndicator
-            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-            contentContainerClassName="gap-2.5"
-          >
-            {view.rows.map((row) => {
-              const nested = view.childrenByParent.get(row.key) ?? [];
-              return (
-                <View key={row.key} className="gap-2">
-                  <TaskRow
-                    mode={props.mode}
-                    environmentId={props.environmentId}
-                    threadId={props.threadId}
-                    environmentLabel={environmentLabel}
-                    authorityKey={readAuthorityKey}
-                    state={state}
-                    row={row}
-                    nowMs={nowMs}
-                    nested={false}
-                    closeInspectorSheet={closeInspectorSheet}
-                    onInspectSubagent={
-                      props.mode === "direct" ? (id) => setInspectSubagentId(id) : undefined
-                    }
-                  />
-                  {nested.length > 0 ? (
-                    <View className="gap-2 border-l border-border pl-3">
-                      {nested.map((child) => (
-                        <TaskRow
-                          key={child.key}
-                          mode={props.mode}
-                          environmentId={props.environmentId}
-                          threadId={props.threadId}
-                          environmentLabel={environmentLabel}
-                          authorityKey={readAuthorityKey}
-                          state={state}
-                          row={child}
-                          nowMs={nowMs}
-                          nested
-                          closeInspectorSheet={closeInspectorSheet}
-                          onInspectSubagent={
-                            props.mode === "direct" ? (id) => setInspectSubagentId(id) : undefined
-                          }
-                        />
-                      ))}
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })}
-          </ScrollView>
+            maintainVisibleContentPosition
+            style={{ maxHeight: listMaxHeight }}
+            contentContainerStyle={{ gap: 8 }}
+            renderItem={({ item }) => (
+              <View className={item.nested ? "border-l border-border pl-3" : undefined}>
+                <TaskRow
+                  mode={props.mode}
+                  environmentId={props.environmentId}
+                  threadId={props.threadId}
+                  environmentLabel={environmentLabel}
+                  authorityKey={readAuthorityKey}
+                  row={item.row}
+                  selection={item.selection}
+                  nested={item.nested}
+                  closeInspectorSheet={closeInspectorSheet}
+                  onInspectSubagent={inspectSubagent}
+                />
+              </View>
+            )}
+          />
         </View>
       ) : null}
 
@@ -555,28 +557,33 @@ function LinkedTasksConnectNotice(props: {
   );
 }
 
+function TaskRowElapsed(props: { readonly startedAt: DateTime.Utc }) {
+  const nowMs = useVisibleSecondClock(true);
+  const messages = useMessages();
+  const elapsed = formatThreadTaskElapsed(props.startedAt, nowMs, messages);
+  return elapsed === null ? null : (
+    <Text className="text-xs tabular-nums text-foreground-muted">{elapsed}</Text>
+  );
+}
+
 function TaskRow(props: {
   readonly mode: "direct" | "linked";
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly environmentLabel: string;
   readonly authorityKey: string | null;
-  readonly state: ThreadTasksState;
   readonly row: ThreadTasksRowV1;
-  readonly nowMs: number;
+  readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly nested: boolean;
   readonly closeInspectorSheet: ((then?: () => void) => void) | null;
   readonly onInspectSubagent?: ((taskId: NodeId) => void) | undefined;
 }) {
-  const { row } = props;
+  const { row, selection } = props;
   const gt = useGT();
   const messages = useMessages();
   const navigation = useNavigation();
   const openThread = useOpenLinkedThread();
 
-  const resolvedAction =
-    props.mode === "direct" ? selectThreadTaskAction(props.state, row.key) : null;
-  const selection: ThreadTaskRowSelectionV1 | null = resolvedAction?.selection ?? null;
   const canAct = useThreadTaskActionPermission(
     props.mode === "direct" ? props.environmentId : null,
     selection,
@@ -604,7 +611,6 @@ function TaskRow(props: {
 
   const title = threadTaskRowTitle(row, messages);
   const status = threadTaskRowStatusLabel(row, messages);
-  const elapsed = formatThreadTaskElapsed(row.startedAt, props.nowMs, messages);
   const triggerLabel =
     row.kind === "schedule" ? threadTaskRowScheduleTriggerLabel(row.trigger, messages) : null;
   const disposesNote =
@@ -807,9 +813,7 @@ function TaskRow(props: {
         </Text>
         <View className="flex-row items-center gap-1.5">
           {status !== null ? <Text className="text-xs text-foreground-muted">{status}</Text> : null}
-          {elapsed !== null ? (
-            <Text className="text-xs tabular-nums text-foreground-muted">{elapsed}</Text>
-          ) : null}
+          {row.startedAt !== undefined ? <TaskRowElapsed startedAt={row.startedAt} /> : null}
         </View>
       </View>
 
@@ -976,23 +980,32 @@ function RecentStopsPanel(props: {
           {historyPage.isPending ? gt("Loading recent stops…") : gt("No recent stops.")}
         </Text>
       ) : (
-        mergedReceipts.map((receipt) => (
-          <ReceiptRow
-            key={receipt.operationId}
-            mode={props.mode}
-            environmentId={props.environmentId}
-            threadId={props.threadId}
-            authorityKey={props.authorityKey}
-            canPageTargets={props.canPageHistory}
-            receipt={receipt}
-            expanded={expandedOperationId === receipt.operationId}
-            onToggle={() =>
-              setExpandedOperationId((current) =>
-                current === receipt.operationId ? null : receipt.operationId,
-              )
-            }
+        <View style={{ maxHeight: 280 }}>
+          {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Windowed receipt history inside the inspector Tasks disclosure. */}
+          <LegendList
+            data={mergedReceipts}
+            keyExtractor={(receipt) => receipt.operationId}
+            estimatedItemSize={64}
+            nestedScrollEnabled
+            style={{ maxHeight: 280 }}
+            renderItem={({ item: receipt }) => (
+              <ReceiptRow
+                mode={props.mode}
+                environmentId={props.environmentId}
+                threadId={props.threadId}
+                authorityKey={props.authorityKey}
+                canPageTargets={props.canPageHistory}
+                receipt={receipt}
+                expanded={expandedOperationId === receipt.operationId}
+                onToggle={() =>
+                  setExpandedOperationId((current) =>
+                    current === receipt.operationId ? null : receipt.operationId,
+                  )
+                }
+              />
+            )}
           />
-        ))
+        </View>
       )}
       {historyPage.error !== null ? (
         <Text className="text-xs text-danger-foreground">{historyPage.error}</Text>
@@ -1089,18 +1102,29 @@ function ReceiptRow(props: {
             <Text className="text-xs text-danger-foreground">{targetsPage.error}</Text>
           ) : targets.length === 0 && targetsPage.isPending ? (
             <Text className="text-xs text-foreground-muted">{gt("Loading targets…")}</Text>
-          ) : (
-            targets.map((target) => (
-              <View key={`${target.ordinal}:${target.rowKey}`} className="gap-0.5">
-                <Text className="font-t3-medium text-xs text-foreground">
-                  {threadTaskActionLabel(target.action, messages)}
-                </Text>
-                <Text className="text-xs text-foreground-muted">
-                  {threadTaskOutcomeLabel(target.outcome, messages)}
-                </Text>
-              </View>
-            ))
-          )}
+          ) : targets.length > 0 ? (
+            <View style={{ maxHeight: 200 }}>
+              {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Windowed per-target receipt detail inside the expanded receipt row. */}
+              <LegendList
+                data={targets}
+                keyExtractor={(target) => `${target.ordinal}:${target.rowKey}`}
+                estimatedItemSize={44}
+                nestedScrollEnabled
+                style={{ maxHeight: 200 }}
+                contentContainerStyle={{ gap: 6 }}
+                renderItem={({ item: target }) => (
+                  <View className="gap-0.5">
+                    <Text className="font-t3-medium text-xs text-foreground">
+                      {threadTaskActionLabel(target.action, messages)}
+                    </Text>
+                    <Text className="text-xs text-foreground-muted">
+                      {threadTaskOutcomeLabel(target.outcome, messages)}
+                    </Text>
+                  </View>
+                )}
+              />
+            </View>
+          ) : null}
           {pageData?.cursor !== undefined ? (
             <Pressable
               accessibilityRole="button"

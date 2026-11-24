@@ -957,6 +957,26 @@ export function canonicalThreadTaskTargets(
     .map(([, target]) => target);
 }
 
+/** @public Batches up to 16 canonical live locators from visible retained rows into one targeted subscription. */
+export function selectVisibleThreadTaskLocators<T>(
+  items: ReadonlyArray<T>,
+  visibleIds: ReadonlySet<string> | null,
+  getId: (item: T) => string,
+  toLocator: (item: T) => ThreadTaskLocator | null,
+  limit = 16,
+): ReadonlyArray<ThreadTaskLocator> {
+  const cap = Math.max(0, Math.min(16, limit));
+  if (cap === 0) return [];
+  const locators: Array<ThreadTaskLocator> = [];
+  for (const item of items) {
+    if (visibleIds !== null && !visibleIds.has(getId(item))) continue;
+    const locator = toLocator(item);
+    if (locator !== null) locators.push(locator);
+    if (visibleIds === null && locators.length >= cap) break;
+  }
+  return canonicalThreadTaskTargets(locators).slice(0, cap);
+}
+
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const isThreadTasksError = Schema.is(ThreadTasksError);
 const isPeerLinkThreadReadError = Schema.is(PeerLinkThreadReadError);

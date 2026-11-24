@@ -51,6 +51,7 @@ import {
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTasks,
+  selectVisibleThreadTaskLocators,
   threadTaskRowPendingKey,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
@@ -1665,4 +1666,31 @@ describe("Thread Tasks environment atoms", () => {
         unmount();
       }),
   );
+
+  it("batches at most 16 canonical live locators from visible retained rows", () => {
+    const items = Array.from({ length: 40 }, (_, i) => ({
+      id: `sub-${String(i).padStart(2, "0")}`,
+      active: i % 2 === 0,
+    }));
+    const toLocator = (item: (typeof items)[number]) =>
+      item.active ? ({ kind: "subagent" as const, taskId: NodeId.make(item.id) } as const) : null;
+
+    // Initial window (visibleIds === null) caps to 16 active locators.
+    const initial = selectVisibleThreadTaskLocators(items, null, (item) => item.id, toLocator);
+    expect(initial).toHaveLength(16);
+
+    // Explicit visible window of 25 items (many active) still caps to 16 and includes only visible rows.
+    const visibleIds = new Set(items.slice(10, 35).map((item) => item.id));
+    const visible = selectVisibleThreadTaskLocators(
+      items,
+      visibleIds,
+      (item) => item.id,
+      toLocator,
+    );
+    expect(visible.length).toBeLessThanOrEqual(16);
+    expect(visible.length).toBe(13); // even indices in [10..34]: 10,12,...,34 -> 13 items
+    expect(
+      visible.every((locator) => locator.kind === "subagent" && visibleIds.has(locator.taskId)),
+    ).toBe(true);
+  });
 });

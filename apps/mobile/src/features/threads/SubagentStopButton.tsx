@@ -4,6 +4,7 @@ import {
   classifyThreadTaskStopSummary,
   resolveExactSubagentTaskAction,
   threadTaskSelectionPendingKey,
+  type ThreadTasksState,
   type ThreadTaskSubagentTargetSubtype,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -83,6 +84,8 @@ export function SubagentStopButton(props: {
   readonly subagent: OrchestrationV2Subagent;
   /** Same-observation generation proved by the subagent projection; absent until WP1b/WP2b. */
   readonly provenGeneration?: ThreadTaskGeneration | null;
+  /** Batched Tasks state provided by a windowed list owner so rows do not fan out per-agent RPCs. */
+  readonly batchedTasksState?: ThreadTasksState;
   readonly className?: string;
 }) {
   const gt = useGT();
@@ -93,8 +96,8 @@ export function SubagentStopButton(props: {
   // Exact Stop requires generation proof from the same observation as the rendered row.
   const useExactStop = supportsTaskActions && props.provenGeneration != null;
 
-  const tasks = useTargetedThreadTasks(
-    useExactStop && active
+  const ownTasks = useTargetedThreadTasks(
+    props.batchedTasksState === undefined && useExactStop && active
       ? {
           environmentId: props.environmentId,
           threadId: props.subagent.threadId,
@@ -102,9 +105,10 @@ export function SubagentStopButton(props: {
         }
       : null,
   );
+  const tasksState = props.batchedTasksState ?? ownTasks.state;
   const taskAction =
     useExactStop && active
-      ? resolveExactSubagentTaskAction(tasks.state, {
+      ? resolveExactSubagentTaskAction(tasksState, {
           environmentId: props.environmentId,
           threadId: props.subagent.threadId,
           taskId: props.subagent.id,

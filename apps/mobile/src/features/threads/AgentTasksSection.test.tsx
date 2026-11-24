@@ -42,6 +42,9 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     inspectedSubagentIds: [] as Array<string>,
     directTasksRenderCount: 0,
     linkedTasksRenderCount: 0,
+    legendListWindowSize: Infinity,
+    legendListMountCount: 0,
+    clockSubCount: 0,
     capabilities: { repositoryIdentity: false, threadStop: true } as Record<string, boolean>,
   },
 }));
@@ -53,6 +56,7 @@ const linkedPanelAtom = Atom.make<AgentPanel | null>(null).pipe(Atom.keepAlive);
 const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskActionFeedback>>(new Map()).pipe(
   Atom.keepAlive,
 );
+const clockNowAtom = Atom.make<number>(Date.UTC(2026, 0, 1, 10, 5, 0)).pipe(Atom.keepAlive);
 
 vi.mock("react-native", () => ({
   View: renderSlot,
@@ -114,8 +118,36 @@ vi.mock("../../components/ui/Button", () => ({
 }));
 vi.mock("../../lib/clock", () => ({ useDeadlinePassed: () => false }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: async () => true }));
+vi.mock("@legendapp/list/react-native", () => ({
+  LegendList: <T,>(props: {
+    readonly data: ReadonlyArray<T>;
+    readonly keyExtractor: (item: T, index: number) => string;
+    readonly renderItem: (input: { item: T; index: number }) => ReactNode;
+    readonly ListEmptyComponent?: ReactNode;
+    readonly ListFooterComponent?: ReactNode;
+  }) => {
+    mocks.legendListMountCount += 1;
+    const windowed = props.data.slice(0, mocks.legendListWindowSize);
+    return (
+      <div data-testid="legend-list" data-total={props.data.length} data-mounted={windowed.length}>
+        {props.data.length === 0
+          ? props.ListEmptyComponent
+          : windowed.map((item, index) => (
+              <div key={props.keyExtractor(item, index)} data-testid="legend-list-item">
+                {props.renderItem({ item, index })}
+              </div>
+            ))}
+        {props.ListFooterComponent}
+      </div>
+    );
+  },
+}));
 vi.mock("./use-visible-second-clock", () => ({
-  useVisibleSecondClock: () => Date.UTC(2026, 0, 1, 10, 5, 0),
+  useVisibleSecondClock: (enabled: boolean) => {
+    if (enabled) mocks.clockSubCount += 1;
+    const now = useAtomValue(clockNowAtom);
+    return enabled ? now : Date.UTC(2026, 0, 1, 10, 5, 0);
+  },
 }));
 vi.mock("./useOpenLinkedThread", () => ({ useOpenLinkedThread: () => mocks.openThread }));
 vi.mock("./threadMessageJump", () => ({ requestThreadMessageJump: vi.fn() }));
@@ -224,6 +256,7 @@ beforeEach(() => {
   registry.set(directPanelAtom, null);
   registry.set(linkedPanelAtom, null);
   registry.set(feedbackByKeyAtom, new Map());
+  registry.set(clockNowAtom, Date.UTC(2026, 0, 1, 10, 5, 0));
   mocks.navigate.mockReset();
   mocks.dispatch.mockReset();
   mocks.openThread.mockReset();
@@ -240,6 +273,9 @@ beforeEach(() => {
   mocks.inspectedSubagentIds.length = 0;
   mocks.directTasksRenderCount = 0;
   mocks.linkedTasksRenderCount = 0;
+  mocks.legendListWindowSize = Infinity;
+  mocks.legendListMountCount = 0;
+  mocks.clockSubCount = 0;
   mocks.capabilities = { repositoryIdentity: false, threadStop: true };
 });
 
@@ -646,6 +682,112 @@ describe("AgentTasksSection fixtures and interactions", () => {
       threadId: owner.threadId,
       selection: selectionB,
     });
+  });
+
+  it("windows a large mixed cut and receipt list and ticks only visible timestamp leaves", () => {
+    const owner = threadTasksFixtures.local.owner;
+    const epoch = "c3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+    // Build 50 mixed rows: first 5 have startedAt, remaining 45 do not; plus 25 receipts.
+    const entries: Array<
+      | { readonly kind: "row"; readonly row: any }
+      | { readonly kind: "receipt"; readonly receipt: any }
+    > = [];
+    const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+    for (let i = 0; i < 50; i += 1) {
+      const hex = i.toString(16).padStart(64, "0");
+      entries.push({
+        kind: "row",
+        row: {
+          key: hex,
+          kind: "tool",
+          tool: "tool",
+          status: "running",
+          title: `Large task ${i}`,
+          ...(i < 4 ? { startedAt: baseReceipt.requestedAt } : {}),
+          control: { kind: "readOnly", reason: "provider_unsupported" },
+        },
+      });
+    }
+    for (let i = 0; i < 25; i += 1) {
+      entries.push({
+        kind: "receipt",
+        receipt: {
+          ...baseReceipt,
+          operationId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+        },
+      });
+    }
+    const largeState = reduceThreadTasksFixture({
+      owner,
+      mode: "direct",
+      frames: [
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "reset",
+          ownerAvailability: "complete",
+          totalCount: 50,
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "rows",
+          index: 0,
+          entries: entries as never,
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "ready",
+          totalCount: 50,
+          finalChunkIndex: 0,
+        },
+      ],
+    });
+
+    mocks.legendListWindowSize = 10;
+    registry.set(directStateAtom, largeState);
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    // Inventory list is windowed via LegendList: only 10 of 50 rows mounted.
+    const lists = Array.from(container.querySelectorAll('[data-testid="legend-list"]'));
+    expect(lists.length).toBeGreaterThanOrEqual(1);
+    expect(lists[0]!.getAttribute("data-total")).toBe("50");
+    expect(lists[0]!.getAttribute("data-mounted")).toBe("10");
+
+    // Only the 4 mounted rows with startedAt subscribe to the second clock (not all 10, not AgentTasksSection).
+    expect(mocks.clockSubCount).toBe(4);
+    const sectionRendersBeforeTick = mocks.directTasksRenderCount;
+    mocks.clockSubCount = 0;
+
+    // A second tick updates ONLY the 4 visible timestamp leaves, with 0 AgentTasksSection re-renders.
+    act(() => registry.set(clockNowAtom, Date.UTC(2026, 0, 1, 10, 5, 1)));
+    expect(mocks.directTasksRenderCount).toBe(sectionRendersBeforeTick);
+    expect(mocks.clockSubCount).toBe(4);
+
+    // Recent stops receipt list is also windowed via LegendList: only 10 of 25 receipts mounted.
+    act(() => buttonByLabel("Recent stops")!.click());
+    const listsAfterReceipts = Array.from(
+      container.querySelectorAll('[data-testid="legend-list"]'),
+    );
+    expect(
+      listsAfterReceipts.some(
+        (el) => el.getAttribute("data-total") === "25" && el.getAttribute("data-mounted") === "10",
+      ),
+    ).toBe(true);
   });
 });
 
