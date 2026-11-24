@@ -22,6 +22,7 @@ import {
 import {
   boundProviderWebSnippet,
   stripProviderMediaText,
+  stripProviderWebDisplay,
 } from "@t3tools/provider-core/server/providerMediaText";
 import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
@@ -541,8 +542,47 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "<html><p>Use <svg when drawing.</p><svg><rect/></svg><p>Keep</p></html>",
       "<html><p>Use <svg when drawing.</p>[image omitted]<p>Keep</p></html>",
     ],
+    ['data:image/svg+xml,<svg aria-label="What\'s new"><rect/></svg>', "[image omitted]"],
+    [
+      "data:image/svg+xml,<svg style=\"font-family: 'Inter', sans-serif\"><text>hello</text></svg>",
+      "[image omitted]",
+    ],
+    [
+      "See (data:image/svg+xml,<svg><text>(2026)</text></svg>) for details.",
+      "See ([image omitted]) for details.",
+    ],
+    [
+      "Image (data:image/svg+xml,<svg><rect transform='rotate(45)'/></svg>)",
+      "Image ([image omitted])",
+    ],
+    [
+      "<p>Don't miss <img src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><rect width='10'/></svg>\"></p>",
+      '<p>Don\'t miss <img src="[image omitted]"></p>',
+    ],
+    [
+      'data:image/svg+xml,<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>',
+      "[image omitted]",
+    ],
+    ["data:image/svg+xml,<!-- icon --><svg><rect/></svg>", "[image omitted]"],
+    ["data:image/svg+xml,<SVG><RECT/></SVG>", "[image omitted]"],
+    ["data:image/svg+xml,<svg><rect/>", "data:image/svg+xml,<svg><rect/>"],
   ])("strips inline SVG from a fetched page: %s", (input, expected) => {
     expect(boundProviderWebSnippet(input)).toBe(expected);
+  });
+
+  it("strips unencoded SVG in web display titles and omits tainted web URLs", () => {
+    const svgUrl = 'data:image/svg+xml,<svg aria-label="What\'s new"><rect/></svg>';
+    expect(
+      stripProviderWebDisplay({
+        title: `Fetch ${svgUrl}`,
+        patterns: [`find ${svgUrl}`],
+        results: [{ url: svgUrl, title: `Hit ${svgUrl}`, snippet: `Body ${svgUrl}` }],
+      }),
+    ).toEqual({
+      title: "Fetch [image omitted]",
+      patterns: ["find [image omitted]"],
+      results: [{ title: "Hit [image omitted]", snippet: "Body [image omitted]" }],
+    });
   });
 
   it.each([
@@ -616,6 +656,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
   it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
     const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+    const quotedSvg = '<svg aria-label="What\'s new"><rect transform="rotate(45)"/></svg>';
     const doctypeSvg =
       '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>';
     const commentSvg = "<!-- icon --><svg><rect/></svg>";
@@ -623,6 +664,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
       vector: { mimeType: "image/svg+xml", data: svg },
       vectorWithoutMime: { type: "image", data: " \n" + svg },
+      quotedVectorWithoutMime: { type: "image", data: quotedSvg },
       doctypeVectorWithoutMime: { type: "image", data: doctypeSvg },
       commentVectorWithoutMime: { type: "image", data: commentSvg },
       markupExample: { type: "image", data: "<example><svg/></example>" },
@@ -633,6 +675,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       bitmap: { type: "image", mimeType: "image/png" },
       vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
       vectorWithoutMime: { type: "image", sizeBytes: svg.length + 2 },
+      quotedVectorWithoutMime: { type: "image", sizeBytes: quotedSvg.length },
       doctypeVectorWithoutMime: { type: "image", sizeBytes: doctypeSvg.length },
       commentVectorWithoutMime: { type: "image", sizeBytes: commentSvg.length },
       markupExample: { type: "image", data: "<example><svg/></example>" },

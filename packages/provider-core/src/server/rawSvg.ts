@@ -1,62 +1,25 @@
-const XML_SPACE = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*/iy;
+const XML_SPACE = /[\t\r\n \ufeff]*/y;
 const DOCTYPE_SVG = /<!doctype\s+svg(?=[\t\r\n >])/iy;
-const TAG_NAME = /<(\\?\/)?([a-z_][\w:.-]*)(?=[\t\r\n /\\>])/iy;
+const TAG_NAME = /<(\/)?([a-z_][\w:.-]*)(?=[\t\r\n />])/iy;
 const MAX_OPEN_TAGS = 512;
-
-function crossesSourceBoundary(value: string, index: number, quote: string | undefined): boolean {
-  return (
-    value[index] === quote || ((quote === "`" || quote === "") && value.startsWith("${", index))
-  );
-}
 
 function sectionEnd(
   value: string,
   start: number,
   limit: number,
   token: string,
-  quote: string | undefined,
 ): number | undefined {
-  for (let index = start; index < limit; index += 1) {
-    const char = value[index];
-    if (crossesSourceBoundary(value, index, quote)) return undefined;
-    if (char === "\\" && quote !== undefined && quote !== "") {
-      const next = value[index + 1];
-      if (next === quote || next === "\\" || (quote === "`" && next === "$")) {
-        index += 1;
-        continue;
-      }
-    }
-    if (index + token.length <= limit && value.startsWith(token, index)) {
-      return index + token.length;
-    }
-  }
-  return undefined;
+  const found = value.indexOf(token, start);
+  return found === -1 || found + token.length > limit ? undefined : found + token.length;
 }
 
-function tagEnd(
-  value: string,
-  start: number,
-  limit: number,
-  quote: string | undefined,
-): number | undefined {
+function tagEnd(value: string, start: number, limit: number): number | undefined {
   let attributeQuote: string | undefined;
   for (let index = start; index < limit; index += 1) {
     const char = value[index];
-    if (crossesSourceBoundary(value, index, quote) || char === "<") return undefined;
-    if (char === "\\" && quote !== undefined && quote !== "") {
-      const next = value[index + 1];
-      if (next === quote || next === "\\" || (quote === "`" && next === "$")) {
-        if (next === quote && (quote === '"' || quote === "'")) {
-          if (attributeQuote === quote) attributeQuote = undefined;
-          else if (attributeQuote === undefined) attributeQuote = quote;
-        }
-        index += 1;
-        continue;
-      }
-    }
+    if (char === "<") return undefined;
     if (attributeQuote !== undefined) {
       if (char === attributeQuote) attributeQuote = undefined;
-      else if ((quote === "" || quote === ")") && (char === '"' || char === "'")) return undefined;
     } else if (char === '"' || char === "'") {
       attributeQuote = char;
     } else if (char === ">") {
@@ -70,7 +33,6 @@ export function rawSvgEnd(
   value: string,
   start: number,
   limit = value.length,
-  quote?: string,
   nestedSvgEnds?: Map<number, number | undefined>,
 ): number | undefined {
   const svgStarts = nestedSvgEnds === undefined ? undefined : new Map<number, number>();
@@ -82,7 +44,7 @@ export function rawSvgEnd(
       XML_SPACE.exec(value);
       index = XML_SPACE.lastIndex;
     } else if (value[index] !== "<") {
-      const markup = sectionEnd(value, index, limit, "<", quote);
+      const markup = sectionEnd(value, index, limit, "<");
       if (markup === undefined) return undefined;
       index = markup - 1;
     }
@@ -95,7 +57,7 @@ export function rawSvgEnd(
           ? ["<?", "?>"]
           : undefined;
     if (section !== undefined) {
-      const end = sectionEnd(value, index + section[0]!.length, limit, section[1]!, quote);
+      const end = sectionEnd(value, index + section[0]!.length, limit, section[1]!);
       if (end === undefined) return undefined;
       index = end;
       continue;
@@ -103,7 +65,7 @@ export function rawSvgEnd(
     if (tags.length === 0) {
       DOCTYPE_SVG.lastIndex = index;
       if (DOCTYPE_SVG.test(value)) {
-        const end = tagEnd(value, DOCTYPE_SVG.lastIndex, limit, quote);
+        const end = tagEnd(value, DOCTYPE_SVG.lastIndex, limit);
         if (end === undefined) return undefined;
         index = end;
         continue;
@@ -128,7 +90,7 @@ export function rawSvgEnd(
         svgStarts?.delete(tags.length);
       }
     } else {
-      const end = tagEnd(value, TAG_NAME.lastIndex, limit, quote);
+      const end = tagEnd(value, TAG_NAME.lastIndex, limit);
       if (end === undefined) return undefined;
       if (nestedSvg && nestedSvgEnds !== undefined) {
         const selfClosing = value[end - 2] === "/";

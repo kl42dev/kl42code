@@ -35,8 +35,7 @@ function isPageMarkup(value: string): boolean {
   return PAGE_MARKUP.test(value);
 }
 const RAW_SVG_HEADER = /^data:image\\?\/svg\+xml[;,]/i;
-const SVG_START =
-  /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*(?=<(?:svg\b|\?xml\b|!--|!doctype\s+svg\b))/iy;
+const SVG_START = /[\t\r\n \ufeff]*(?=<(?:svg\b|\?xml\b|!--|!doctype\s+svg\b))/iy;
 const NEXT_RAW_SVG_URL = new RegExp(
   /data:image\\?\/svg\+xml/.source + IMAGE_URL_PARAMETERS + SVG_START.source,
   "gi",
@@ -58,17 +57,11 @@ function extraUtf8Bytes(codePoint: number): number {
   return 2;
 }
 
-function rawSvgUrlDelimiter(value: string, urlStart: number): string {
-  const before = urlStart > 0 ? value[urlStart - 1] : undefined;
-  if (before === '"' || before === "'" || before === "`") return before;
-  return before === "(" ? ")" : "";
-}
-
-function rawSvgUrlEnd(value: string, start: number, quote: string): number | undefined {
+function rawSvgUrlEnd(value: string, start: number): number | undefined {
   // A newer raw URL can start after a truncated one. Keep the lookaheads disjoint.
   NEXT_RAW_SVG_URL.lastIndex = start;
   const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
-  return rawSvgEnd(value, start, limit, quote);
+  return rawSvgEnd(value, start, limit);
 }
 
 export function rawProviderSvgSize(value: string): number | undefined {
@@ -109,14 +102,14 @@ export function scanProviderMediaText(
             nestedSvgEnds.delete(match.index);
           } else {
             nestedSvgEnds.clear();
-            end = rawSvgEnd(value, match.index, value.length, undefined, nestedSvgEnds);
+            end = rawSvgEnd(value, match.index, value.length, nestedSvgEnds);
           }
         }
       } else {
         if (webSnippet && RAW_SVG_HEADER.test(match[0])) {
           SVG_START.lastIndex = bodyStart;
           if (SVG_START.test(value)) {
-            end = rawSvgUrlEnd(value, SVG_START.lastIndex, rawSvgUrlDelimiter(value, match.index));
+            end = rawSvgUrlEnd(value, SVG_START.lastIndex);
           }
         }
         if (end === undefined) {
@@ -206,12 +199,13 @@ export function stripProviderWebDisplay(
   display: WebDisplay,
   budget = providerMediaTextBudget(),
 ): WebDisplay {
-  const cleanText = (value: string) => stripProviderMediaText(value, budget);
+  const cleanText = (value: string) =>
+    scanProviderMediaText(value, budget, 0, true) ?? PROVIDER_DATA_OMITTED;
   const title = display.title === null ? null : cleanText(display.title);
   const patterns = display.patterns?.map(cleanText);
   const results = display.results?.flatMap((result) => {
     const url =
-      result.url === undefined || scanProviderMediaText(result.url, budget) !== result.url
+      result.url === undefined || scanProviderMediaText(result.url, budget, 0, true) !== result.url
         ? undefined
         : result.url;
     const title = result.title === undefined ? undefined : cleanText(result.title);
