@@ -2316,6 +2316,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const activeSessionId = yield* Ref.make<string | null>(null);
         // session/load replays history before activeSessionId names the loaded session.
         const loadingSessionId = yield* Ref.make<string | null>(null);
+        // Tracks only the in-flight native load/resume call so post-reply work can admit same-owner wakes.
+        const nativeLoadInFlightSessionId = yield* Ref.make<string | null>(null);
         const contextUsageBySessionId = yield* Ref.make(
           new Map<string, ThreadTokenUsageSnapshot>(),
         );
@@ -2681,7 +2683,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             offered,
           }));
         });
-        const continuationRequested = yield* Ref.make(false);
+        const continuationRequestedSessionId = yield* Ref.make<string | null>(null);
         const continuationGeneration = yield* Ref.make(0);
         const continuationPermit = yield* Semaphore.make(1);
         const continuationClosed = yield* Ref.make(false);
@@ -2877,7 +2879,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               agentRequests.clear();
               yield* Ref.set(wakeBuffer, []);
-              yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(continuationRequestedSessionId, null);
               yield* cancelPendingRuntimeRequests();
               const context = yield* Ref.get(activeTurn);
               if (context !== null) {
@@ -5372,8 +5374,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             Effect.gen(function* () {
               if (yield* Ref.get(continuationClosed)) return Option.none();
               if (yield* Ref.get(stoppedRunQuarantine)) return Option.none();
-              if (yield* Ref.get(continuationRequested)) return Option.none();
-              yield* Ref.set(continuationRequested, true);
+              if ((yield* Ref.get(continuationRequestedSessionId)) !== null) return Option.none();
+              yield* Ref.set(continuationRequestedSessionId, resolved.rootSessionId);
               const generation = yield* Ref.updateAndGet(
                 continuationGeneration,
                 (value) => value + 1,
@@ -5404,7 +5406,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               continuationPermit.withPermit(
                 Effect.gen(function* () {
                   if ((yield* Ref.get(continuationGeneration)) === generation) {
-                    yield* Ref.set(continuationRequested, false);
+                    yield* Ref.set(continuationRequestedSessionId, null);
                   }
                 }),
               ),
@@ -5413,7 +5415,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 Effect.gen(function* () {
                   const clearIfOwner = Effect.gen(function* () {
                     if ((yield* Ref.get(continuationGeneration)) === generation) {
-                      yield* Ref.set(continuationRequested, false);
+                      yield* Ref.set(continuationRequestedSessionId, null);
                     }
                   });
                   if (yield* Ref.get(stoppedRunQuarantine)) {
@@ -5423,7 +5425,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if ((yield* Ref.get(continuationGeneration)) !== generation) {
                     return Option.none();
                   }
-                  if (!(yield* Ref.get(continuationRequested))) return Option.none();
+                  if ((yield* Ref.get(continuationRequestedSessionId)) === null)
+                    return Option.none();
                   // Retain the dispatch flag until continuation starts so late frames cannot enqueue duplicates.
                   const exit = yield* Effect.exit(effect);
                   if (Exit.isFailure(exit)) {
@@ -5627,7 +5630,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
           }
           if (alreadyHandledToolUpdate) {
-            if (!(yield* Ref.get(continuationRequested))) {
+            if ((yield* Ref.get(continuationRequestedSessionId)) === null) {
               yield* Ref.set(wakeBuffer, []);
             }
             return {
@@ -5787,7 +5790,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (
                     route._tag === "Unmatched" ||
                     route.continuationRoute === null ||
-                    route.rootSessionId === (yield* Ref.get(loadingSessionId))
+                    route.rootSessionId === (yield* Ref.get(nativeLoadInFlightSessionId))
                   ) {
                     return false;
                   }
@@ -5795,7 +5798,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   if (
                     !offered &&
                     ((yield* Ref.get(continuationClosed)) ||
-                      !(yield* Ref.get(continuationRequested)))
+                      (yield* Ref.get(continuationRequestedSessionId)) !== route.rootSessionId)
                   ) {
                     return false;
                   }
@@ -6163,7 +6166,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   wakeBufferLength: (yield* Ref.get(wakeBuffer)).length,
                 })
               ) {
-                yield* Ref.set(continuationRequested, false);
+                yield* Ref.set(continuationRequestedSessionId, null);
               }
               return;
             }
@@ -7525,7 +7528,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 postSettleContinuationEnabled &&
                 flavor.wakeOnDetachedRequest &&
                 initialRoute._tag !== "ActiveTurn" &&
-                initialRoute.rootSessionId !== (yield* Ref.get(activeSessionId))
+                initialRoute.rootSessionId !== (yield* Ref.get(activeSessionId)) &&
+                initialRoute.rootSessionId !== (yield* Ref.get(continuationRequestedSessionId))
               ) {
                 return { outcome: { outcome: "cancelled" } } as const;
               }
@@ -8219,6 +8223,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
             yield* Ref.set(loadingSessionId, null);
+            yield* Ref.set(nativeLoadInFlightSessionId, null);
             yield* setActiveSessionSetup(candidate);
             yield* Ref.set(activeSelection, null);
             yield* Ref.set(activeInteractionMode, null);
@@ -8235,7 +8240,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* Ref.set(stoppedRunQuarantine, false);
                 yield* Ref.set(wakeBuffer, []);
                 yield* Ref.set(wakeReports, noWakeReports);
-                yield* Ref.set(continuationRequested, false);
+                yield* Ref.set(continuationRequestedSessionId, null);
                 yield* Ref.set(runningBackgroundTaskIds, new Set());
                 yield* Ref.set(detachedBackgroundCommands, new Map());
                 yield* Ref.set(endedBackgroundTaskIds, new Set());
@@ -8381,16 +8386,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const activationOptions = acpMcpActivation(mcpContext);
                   prepareTerminalEnvironment(mcpContext, activation.sessionId);
                   yield* Ref.set(loadingSessionId, activation.sessionId);
-                  const loaded = activation.loadOnly
-                    ? yield* runtime.loadSession(activation.sessionId, activationOptions)
-                    : canLoadSession
-                      ? yield* runtime.loadSession(activation.sessionId, activationOptions)
-                      : canResumeSession
-                        ? yield* runtime.resumeSession(activation.sessionId, activationOptions)
-                        : yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                            driver,
-                            detail: `ACP driver cannot load or resume session ${activation.sessionId}`,
-                          });
+                  const loaded = yield* Ref.set(
+                    nativeLoadInFlightSessionId,
+                    activation.sessionId,
+                  ).pipe(
+                    Effect.andThen(
+                      activation.loadOnly
+                        ? runtime.loadSession(activation.sessionId, activationOptions)
+                        : canLoadSession
+                          ? runtime.loadSession(activation.sessionId, activationOptions)
+                          : canResumeSession
+                            ? runtime.resumeSession(activation.sessionId, activationOptions)
+                            : Effect.fail(
+                                new ProviderAdapter.ProviderAdapterProtocolError({
+                                  driver,
+                                  detail: `ACP driver cannot load or resume session ${activation.sessionId}`,
+                                }),
+                              ),
+                    ),
+                    Effect.ensuring(Ref.set(nativeLoadInFlightSessionId, null)),
+                  );
                   rememberTerminalEnvironment(
                     loaded.sessionId,
                     yield* readMcpContext(activation.threadId),
@@ -8904,7 +8919,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* Ref.set(stoppedRunQuarantine, true);
               yield* Ref.set(wakeBuffer, []);
               yield* Ref.set(wakeReports, noWakeReports);
-              yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(continuationRequestedSessionId, null);
               yield* Ref.set(runningBackgroundTaskIds, new Set());
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
@@ -9738,7 +9753,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             const continuationWasRequested = yield* continuationPermit.withPermit(
               Effect.gen(function* () {
-                const wasRequested = yield* Ref.get(continuationRequested);
+                const wasRequested = (yield* Ref.get(continuationRequestedSessionId)) !== null;
                 const preserveBufferedContinuation = acpTurnStartShouldPreserveContinuation({
                   continuationRequested: wasRequested,
                   isContinuationTurn,
@@ -9750,7 +9765,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 }
                 if (preserveBufferedContinuation) return wasRequested;
                 yield* Ref.update(continuationGeneration, (value) => value + 1);
-                yield* Ref.set(continuationRequested, false);
+                yield* Ref.set(continuationRequestedSessionId, null);
                 return wasRequested;
               }),
             );
@@ -9920,7 +9935,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* projectDeferredCarryoverTerminals(rehydratedCarryoverSubagents);
             // Retain projected terminals during wake drain so monotonic guards reject replayed spawns.
             if (isContinuationTurn) {
-              yield* Ref.set(continuationRequested, false);
+              yield* Ref.set(continuationRequestedSessionId, null);
               yield* Ref.update(wakeReports, ({ reports, offered }) => ({
                 reports: new Map([...reports].filter(([key]) => !offered.has(key))),
                 offered: noWakeReports.offered,
@@ -10254,7 +10269,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     return true;
                   if ((yield* Ref.get(wakeBuffer)).length > 0) return true;
                   if ((yield* Ref.get(midTurnUnreportedCompletedTaskIds)).size > 0) return true;
-                  if (yield* Ref.get(continuationRequested)) return true;
+                  if ((yield* Ref.get(continuationRequestedSessionId)) !== null) return true;
                   if ((yield* Ref.get(runningBackgroundTaskIds)).size > 0) return true;
                   const active = yield* Ref.get(activeTurn);
                   if (

@@ -9,7 +9,11 @@ import {
   ThreadId,
   type OrchestrationV2ProviderThread,
 } from "@t3tools/contracts";
-import { AcpProviderCapabilitiesV2, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import {
+  AcpProviderCapabilitiesV2,
+  makeAcpAdapterV2,
+  type AcpAdapterV2RuntimeInput,
+} from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -18,6 +22,7 @@ import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -66,10 +71,12 @@ function setup(sessionId: string): AcpSessionRuntime.AcpSessionRuntimeStartResul
 const open = Effect.fnUntraced(function* (options?: {
   readonly refusePrompt?: () => boolean;
   readonly onLoad?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly onReadContext?: () => Effect.Effect<void>;
   readonly onSetMode?: () => Effect.Effect<void, EffectAcpErrors.AcpError>;
 }) {
   let permission!: Permission;
   let update!: Update;
+  let acknowledge!: NonNullable<AcpAdapterV2RuntimeInput["onOutgoingResponse"]>;
   const offers: ProviderContinuationRequest[] = [];
   const service: Service = {
     handleRequestPermission: (handler) =>
@@ -123,6 +130,7 @@ const open = Effect.fnUntraced(function* (options?: {
     request: () => Effect.succeed({}),
     notify: () => Effect.void,
   };
+  const mcp = yield* McpProviderSessions.McpProviderSessions;
   const adapter = yield* makeAcpAdapterV2({
     instanceId,
     selfInvocation: yield* resolveSelfInvocation(),
@@ -140,9 +148,22 @@ const open = Effect.fnUntraced(function* (options?: {
         options?.refusePrompt?.()
           ? Effect.die("Fixture prompt preparation refused")
           : Effect.succeed(text),
-      makeRuntime: () => Effect.succeed(service),
+      makeRuntime: (runtimeInput) =>
+        Effect.sync(() => {
+          assert.ok(runtimeInput.onOutgoingResponse);
+          acknowledge = runtimeInput.onOutgoingResponse;
+          return service;
+        }),
     },
-  });
+  }).pipe(
+    Effect.provideService(McpProviderSessions.McpProviderSessions, {
+      ...mcp,
+      read: (id) =>
+        Effect.suspend(() => options?.onReadContext?.() ?? Effect.void).pipe(
+          Effect.andThen(mcp.read(id)),
+        ),
+    }),
+  );
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId: ProviderSessionId.make("route-acp"),
@@ -189,7 +210,17 @@ const open = Effect.fnUntraced(function* (options?: {
       },
       { requestId: "route-permission", method: "session/request_permission" },
     );
-  return { runtime, thread, otherThread, turnInput, settle, offers, requestApproval };
+  return {
+    runtime,
+    thread,
+    otherThread,
+    turnInput,
+    settle,
+    offers,
+    requestApproval,
+    update,
+    acknowledge,
+  };
 });
 
 it.effect("retains an established session's wake route after another session runs", () =>
@@ -361,5 +392,141 @@ it.effect(
         [{ threadId: resumedThreadId, providerThreadId: resumedProviderThread.id }],
       );
       yield* Fiber.interrupt(resumedProbe);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "admits a same-owner request after reload reply to an accepted continuation while cancelling before reload reply (case 1)",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let holdPhase: "before-reply" | "after-reply" | null = "after-reply";
+      let holdPostLoadRead = false;
+      const hold = Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Deferred.await(release)),
+      );
+      const fixture = yield* open({
+        onLoad: (sid) => {
+          if (sid !== "sess-a") return Effect.void;
+          if (holdPhase === "before-reply") return hold;
+          return Effect.sync(() => {
+            holdPostLoadRead = holdPhase === "after-reply";
+          });
+        },
+        onReadContext: () => {
+          if (!holdPostLoadRead) return Effect.void;
+          holdPostLoadRead = false;
+          return hold;
+        },
+      });
+
+      // 1. After reload reply: native loadSession has returned and adapter is in post-load readMcpContext.
+      yield* fixture.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      assert.equal(fixture.offers.length, 1);
+      const accepted = yield* fixture.offers[0]!.dispatchIfCurrent!(Effect.void);
+      assert.ok(Option.isSome(accepted));
+
+      yield* fixture.runtime.resumeThread({
+        providerThread: fixture.otherThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      const wakeFiber = yield* fixture.runtime
+        .startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: fixture.thread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          }),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(entered);
+
+      const permission = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(wakeFiber);
+
+      const observed = yield* Effect.raceFirst(
+        Fiber.join(permission).pipe(Effect.map(({ outcome }) => ({ outcome }))),
+        fixture.runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+          Effect.map((event) => ({ event })),
+        ),
+      );
+      assert.ok("event" in observed, "request after reload reply must attach to accepted wake");
+      const event = Option.getOrThrow(observed.event);
+      assert.equal(event.type, "runtime_request.updated");
+      assert.equal(event.threadId, threadId);
+
+      const respond = yield* fixture.runtime
+        .respondToRuntimeRequest({
+          requestId: event.runtimeRequest.id,
+          decision: "accept",
+        })
+        .pipe(Effect.forkScoped);
+      const reply = yield* Fiber.join(permission);
+      assert.deepEqual(reply.outcome, { outcome: "selected", optionId: "allow-once" });
+      yield* fixture.acknowledge("route-permission");
+      yield* Fiber.join(respond);
+      assert.equal(fixture.offers.length, 1);
+      yield* fixture.settle("sess-a");
+
+      // 2. Before reload reply: a request arriving while native loadSession is still in flight cancels cleanly.
+      const beforeEntered = yield* Deferred.make<void>();
+      const beforeRelease = yield* Deferred.make<void>();
+      const fixture2 = yield* open({
+        onLoad: (sid) =>
+          sid === "sess-a"
+            ? Deferred.succeed(beforeEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(beforeRelease)),
+              )
+            : Effect.void,
+      });
+      yield* fixture2.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      assert.equal(fixture2.offers.length, 1);
+      assert.ok(Option.isSome(yield* fixture2.offers[0]!.dispatchIfCurrent!(Effect.void)));
+      yield* fixture2.runtime.resumeThread({
+        providerThread: fixture2.otherThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      const beforeWake = yield* fixture2.runtime
+        .startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: fixture2.thread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          }),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(beforeEntered);
+      const beforePerm = yield* fixture2.requestApproval("sess-a");
+      assert.deepEqual(beforePerm.outcome, { outcome: "cancelled" });
+      yield* Deferred.succeed(beforeRelease, undefined);
+      yield* Fiber.join(beforeWake);
+      yield* fixture2.settle("sess-a");
     }).pipe(Effect.provide(layer)),
 );
