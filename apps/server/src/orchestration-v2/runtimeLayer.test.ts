@@ -13272,6 +13272,31 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         },
         policy: { mode: "threshold", at: { unit: "tokens", value: 10_000 } },
       });
+      for (const policy of [
+        { mode: "threshold", at: { unit: "tokens", value: 20_000 } },
+        { mode: "providerDefaults" },
+      ] as const) {
+        const threadId = ThreadId.make(`runtime-layer-adopt-${policy.mode}`);
+        const revision = CommandId.make(`${threadId}-context-policy`);
+        yield* createThread(threadId);
+        yield* orchestrator.dispatch({
+          type: "thread.context-policy.set",
+          commandId: revision,
+          threadId,
+          contextPolicy: policy,
+        });
+        yield* adopt(threadId, folderProjectId, "folder");
+
+        const { projection } = yield* threads.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
+        assert.equal(projection.thread.projectId, folderProjectId);
+        assert.deepEqual(projection.thread.contextPolicy, policy);
+        assert.equal(projection.thread.contextPolicyRevision, revision);
+        assert.deepEqual(projection.effectiveContextPolicy, {
+          key: { source: "thread", revision },
+          policy,
+          threadRevision: revision,
+        });
+      }
       const shell = yield* orchestrator.getShellSnapshot();
       const moved = shell.threads.find((thread) => thread.id === idleThreadId);
       assert.equal(moved?.projectId, folderProjectId);
