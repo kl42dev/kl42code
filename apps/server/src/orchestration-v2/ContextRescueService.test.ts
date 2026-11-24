@@ -164,6 +164,7 @@ const layerFixture = (
       SqlClient.SqlClient | ServerSettings.ServerSettingsService
     >;
     readonly authority?: ContextRescue.ContextRescueAuthority["Service"];
+    readonly settings?: Parameters<typeof ServerSettings.ServerSettingsService.layerTest>[0];
   } = {},
 ) => {
   const port = {
@@ -243,7 +244,7 @@ const layerFixture = (
         ThreadCommandExecutor.layer,
       ),
     ),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(ServerSettings.layerTest(options.settings)),
   );
   return EffectWorker.layer.pipe(
     Layer.provide(Layer.mock(EffectWorker.OrchestrationEffectExecutorV2)({})),
@@ -1261,6 +1262,7 @@ effectIt.effect.each([
   let bindings = 0;
   let generatorRouteKey = "summary-fixture";
   const seedCanary = "fixture-private-generated-summary";
+  const configuredCredential = "synthetic-sensitive-provider-variable";
   const summary = TextGeneration.RescueSummary.of({
     resolve: () =>
       Effect.succeed(
@@ -1310,7 +1312,11 @@ effectIt.effect.each([
                               text: "Fix the date export without changing UTC.",
                             },
                             facts: [
-                              { kind: "fact", sourceIds: ["accepted-item"], text: seedCanary },
+                              {
+                                kind: "fact",
+                                sourceIds: ["accepted-item"],
+                                text: `${seedCanary} ${configuredCredential}`,
+                              },
                             ],
                           }),
                         } as const;
@@ -1386,6 +1392,7 @@ effectIt.effect.each([
     if (fixture.outcome === "accepted") {
       const detail = yield* service.details({ threadId }, human);
       expect(detail).toMatchObject({ seedText: expect.stringContaining(seedCanary) });
+      expect(JSON.stringify(detail).includes(configuredCredential)).toBe(false);
       const viewer = {
         principal: { kind: "human", key: "team-viewer" },
         authorize: (_threadId: ThreadId, operation: string) => Effect.succeed(operation === "read"),
@@ -1419,6 +1426,21 @@ effectIt.effect.each([
     Effect.provide(
       layerFixture({
         methods,
+        settings: {
+          providerInstances: {
+            [instanceId]: {
+              driver,
+              environment: [
+                {
+                  name: "CUSTOM_PROVIDER_VALUE",
+                  value: configuredCredential,
+                  sensitive: true,
+                  valueRedacted: true,
+                },
+              ],
+            },
+          },
+        },
         prepare: ({ reservationId }) =>
           Effect.sync(() => {
             bindings++;

@@ -205,13 +205,15 @@ export const make = Effect.gen(function* () {
     const generateRescueSummary = Effect.fn("TextGenerators.generateRescueSummary")(function* (
       prompt: string,
     ) {
+      const stale = { type: "refused", reason: "stale-cut", transfer: "not-sent" } as const;
       if (Buffer.byteLength(prompt) > approved.route.maxInputBytes)
         return TextGenerationOperations.rescueSummaryNotSent;
       const current = yield* assessRescueSummary(input);
-      if (current.type !== "qualified" || current.route.key !== approved.route.key)
-        return TextGenerationOperations.rescueSummaryNotSent;
+      if (current.type !== "qualified" || current.route.key !== approved.route.key) return stale;
       const connection = yield* connect(current.config).pipe(Effect.option);
       if (Option.isNone(connection)) return TextGenerationOperations.rescueSummaryNotSent;
+      const ready = yield* assessRescueSummary(input);
+      if (ready.type !== "qualified" || ready.route.key !== approved.route.key) return stale;
       return yield* generateStandaloneRescueSummary({
         kind: current.config.kind,
         connection: connection.value,

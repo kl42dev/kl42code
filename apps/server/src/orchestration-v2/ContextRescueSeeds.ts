@@ -531,7 +531,6 @@ function knownRescueCredentials(settings: Settings) {
   mapSettingsSecrets(settings, (secret) => {
     if (
       secret.sensitive &&
-      !secret.redacted &&
       secret.value !== "" &&
       secret.value !== SECRET_REDACTED &&
       !credentials.has(secret.value)
@@ -779,6 +778,7 @@ const make = Effect.gen(function* () {
         return { type: "accepted", value: build("soft", "text", payload, 0, 0).seed };
       }),
     );
+    if (generated.type === "refused" && generated.reason === "stale-cut") return yield* stale();
     // A received response pins Soft even when it yields no usable seed.
     return generated.type === "accepted" && generated.value.payload === null
       ? ({ type: "refused", reason: "seed-unavailable", transfer: "rejected" } as const)

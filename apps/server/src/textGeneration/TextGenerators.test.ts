@@ -4,10 +4,13 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  SecretProviderId,
   type TextGeneratorConfig,
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -244,7 +247,10 @@ const rescueProjectId = ProjectId.make("rescue-project");
 const otherGenerator = ProviderInstanceId.make("project-generator");
 const knownRescueModel = "qualified/model";
 
-const rescueLayer = (managed?: ManagedPolicySummary) =>
+const rescueLayer = (
+  managed?: ManagedPolicySummary,
+  resolver: Partial<SecretResolver.SecretResolver["Service"]> = {},
+) =>
   Layer.effect(TextGenerators.TextGenerators, TextGenerators.make).pipe(
     Layer.provideMerge(
       ServerSettings.layerTest(
@@ -264,7 +270,7 @@ const rescueLayer = (managed?: ManagedPolicySummary) =>
       ),
     ),
     Layer.provide(FetchHttpClient.layer),
-    Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+    Layer.provide(Layer.mock(SecretResolver.SecretResolver)(resolver)),
     Layer.provide(
       Layer.succeed(TextGenerators.StandaloneRescueQualification, {
         assess: ({ config, selection }) =>
@@ -463,4 +469,67 @@ it.effect("Soft can use only the captured qualified coding model when standalone
       ),
     ),
   ),
+);
+
+it.effect("Soft rechecks its committed route after a credential read suspends", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const upstream = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        model: knownRescueModel,
+        choices: [{ finish_reason: "stop", message: { content: "summary" } }],
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const generators = yield* TextGenerators.TextGenerators;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        textGenerators: {
+          [ID]: {
+            kind: "openaiCompatible",
+            baseUrl: "https://api.test/v1",
+            enabled: true,
+            apiKey: {
+              provider: SecretProviderId.make("fixture-vault"),
+              reference: "synthetic-ref",
+            },
+          },
+        },
+      });
+      const resolved = yield* generators.resolveRescueSummary({
+        projectId: rescueProjectId,
+        choice: { generatorId: ID, model: knownRescueModel },
+      });
+      if (resolved.type !== "available") throw new Error("Expected the pinned test route.");
+      const handling = yield* resolved.generator
+        .generateRescueSummary("Synthetic fixture.")
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream), Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* settings.updateSettings({
+        textGenerators: {
+          [ID]: {
+            kind: "openaiCompatible",
+            baseUrl: "https://updated.test",
+            enabled: true,
+            apiKey: "",
+          },
+        },
+      });
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(handling);
+      expect(upstream).toHaveBeenCalledTimes(0);
+      expect(result).toEqual({ type: "refused", reason: "stale-cut", transfer: "not-sent" });
+    }).pipe(
+      Effect.provide(
+        rescueLayer(undefined, {
+          read: () =>
+            Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as(["synthetic-credential"]),
+            ),
+        }),
+      ),
+    );
+  }),
 );
