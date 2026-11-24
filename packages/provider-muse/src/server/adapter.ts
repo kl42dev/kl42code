@@ -2033,14 +2033,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* request("session/setApprovalMode", {
               mode: museApprovalMode(args.runtimePolicy.runtimeMode),
             });
-          input.observeThreadTools?.({
-            threadId: args.threadId,
-            cwd: args.runtimePolicy.cwd,
-            facts:
-              config === undefined
-                ? { attachment: "unattached" }
-                : { attachment: "unknown", delivery: "muse_config" },
-          });
           const createdAt = yield* DateTime.now;
           thread = existing
             ? {
@@ -2071,6 +2063,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
+          input.observeThreadTools?.({
+            threadId: args.threadId,
+            providerThreadId: thread.id,
+            cwd: args.runtimePolicy.cwd,
+            facts:
+              config === undefined
+                ? { attachment: "unattached" }
+                : { attachment: "unknown", delivery: "muse_config" },
+          });
           session = {
             ...session,
             model: result.session.modelId ?? args.modelSelection.model,

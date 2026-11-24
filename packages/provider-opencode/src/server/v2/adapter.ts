@@ -4515,6 +4515,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       input.observeThreadTools?.({
         threadId: turnInput.threadId,
+        providerThreadId: turnInput.providerThread.id,
         cwd: turnInput.runtimePolicy.cwd,
         facts:
           wanted === undefined

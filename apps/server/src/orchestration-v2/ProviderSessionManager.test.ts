@@ -527,6 +527,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly beforeOpen?: (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onResumeThread?: (
+      input: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
+    ) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -670,6 +673,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               Effect.andThen(
                 recordLibraryCall(state, "resume", threadInput.threadId, threadInput.runtimePolicy),
               ),
+              Effect.andThen(options.onResumeThread?.(threadInput) ?? Effect.void),
               Effect.as(threadInput.providerThread),
             ),
           startTurn: (turnInput) =>
@@ -731,6 +735,9 @@ function layerTest(input: {
   readonly beforeOpen?: (
     input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onResumeThread?: (
+    input: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
+  ) => Effect.Effect<void>;
   readonly failReleaseEventWrites?: boolean;
   readonly flakyReleaseWrites?: FlakyReleaseWrites;
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
@@ -791,6 +798,7 @@ function layerTest(input: {
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+      ...(input.onResumeThread === undefined ? {} : { onResumeThread: input.onResumeThread }),
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
         : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
@@ -2511,6 +2519,12 @@ it.effect(
         mcp: { coverage: "observed", servers: [{ ordinal: 1, state: "ready", name: "Trusted" }] },
       } as const;
       const liveObservation = { threadId, providerThreadId: native, cwd: policy.cwd, facts };
+      const replacementNative = ProviderThreadId.make("provider-thread:tools-replacement");
+      const replacementFacts = {
+        attachment: "attached",
+        delivery: "codex_split",
+      } as const;
+      let observeOnResume: ProviderAdapter.ProviderThreadToolsObservation | undefined;
       let observeLive: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
       let observeConfigured: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
       yield* Effect.gen(function* () {
@@ -2583,6 +2597,72 @@ it.effect(
         assert.isUndefined(reloaded?.facts);
         observeLive!(liveObservation);
         assert.deepEqual((yield* manager.peekThreadToolsAttachment(input))?.facts, facts);
+        // Replacing the native thread on the same live session and cwd retires prior per-thread facts.
+        const replacementThread = {
+          ...makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+          id: replacementNative,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "native-thread-replacement",
+            strength: "strong" as const,
+          },
+        };
+        yield* runtime.resumeThread({
+          threadId,
+          providerThread: replacementThread,
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        const replacementInput = { ...input, providerThreadId: replacementNative };
+        const replaced = yield* manager.peekThreadToolsAttachment(replacementInput);
+        assert.notEqual(replaced?.incarnation, reloaded?.incarnation);
+        assert.isUndefined(replaced?.facts);
+        assert.isUndefined(replaced?.evidenceCredentialId);
+        // Fresh per-thread facts observed during a reload/replacement survive markProviderThreadLoaded.
+        yield* manager.forgetLoadedProviderThread({
+          threadId,
+          providerThread: replacementThread,
+          modelSelection,
+          runtimePolicy: policy,
+          providerSessionId,
+        });
+        observeOnResume = {
+          threadId,
+          providerThreadId: replacementNative,
+          cwd: policy.cwd,
+          facts: replacementFacts,
+        };
+        yield* runtime.resumeThread({
+          threadId,
+          providerThread: replacementThread,
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        observeOnResume = undefined;
+        assert.deepEqual(
+          (yield* manager.peekThreadToolsAttachment(replacementInput))?.facts,
+          replacementFacts,
+        );
+        // Session-scoped facts (providerThreadId omitted, as in openSession-only providers) survive reloads.
+        const sessionFacts = { attachment: "attached", delivery: "pi_extension" } as const;
+        observeLive!({ threadId, cwd: policy.cwd, facts: sessionFacts });
+        yield* manager.forgetLoadedProviderThread({
+          threadId,
+          providerThread: replacementThread,
+          modelSelection,
+          runtimePolicy: policy,
+          providerSessionId,
+        });
+        yield* runtime.resumeThread({
+          threadId,
+          providerThread: replacementThread,
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        assert.deepEqual(
+          (yield* manager.peekThreadToolsAttachment(replacementInput))?.facts,
+          sessionFacts,
+        );
         yield* manager.close(providerSessionId);
         assert.isUndefined(yield* manager.peekThreadToolsAttachment(input));
         yield* manager.open(open);
@@ -2598,6 +2678,10 @@ it.effect(
                 observeLive = input.observeThreadTools;
                 observeConfigured = input.observeConfiguredThreadTools;
                 observeLive?.(liveObservation);
+              }),
+            onResumeThread: () =>
+              Effect.sync(() => {
+                if (observeOnResume !== undefined) observeLive?.(observeOnResume);
               }),
           }),
         ),

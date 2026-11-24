@@ -2148,11 +2148,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
       function* (input) {
         const recordMcpDelivery = (
           threadId: ThreadId,
+          providerThreadId: ProviderThreadId,
           cwd: string | null,
           mcp: McpProviderSession.McpProviderSessionConfig | undefined,
         ) =>
           input.observeThreadTools?.({
             threadId,
+            providerThreadId,
             cwd,
             facts:
               mcp === undefined
@@ -8349,28 +8351,30 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           : {}),
                       })
                       .pipe(
-                        Effect.tap(() =>
-                          Effect.sync(() =>
-                            recordMcpDelivery(threadInput.threadId, params.cwd ?? null, mcpSession),
-                          ),
-                        ),
+                        Effect.map((response): OrchestrationV2ProviderThread => {
+                          if (usageStateForThread(response.thread.id).pricing === undefined) {
+                            rememberThreadServiceTier(response.thread.id, response.serviceTier);
+                          }
+                          const providerThread = providerThreadFromCodexThread({
+                            appThreadId: threadInput.threadId,
+                            idAllocator,
+                            ownerNodeId: null,
+                            providerSessionId: input.providerSessionId,
+                            providerInstanceId: adapterOptions.instanceId,
+                            thread: response.thread,
+                          });
+                          recordMcpDelivery(
+                            threadInput.threadId,
+                            providerThread.id,
+                            params.cwd ?? null,
+                            mcpSession,
+                          );
+                          return providerThread;
+                        }),
                       ),
                   ),
                 ),
               ),
-              Effect.map((response): OrchestrationV2ProviderThread => {
-                if (usageStateForThread(response.thread.id).pricing === undefined) {
-                  rememberThreadServiceTier(response.thread.id, response.serviceTier);
-                }
-                return providerThreadFromCodexThread({
-                  appThreadId: threadInput.threadId,
-                  idAllocator,
-                  ownerNodeId: null,
-                  providerSessionId: input.providerSessionId,
-                  providerInstanceId: adapterOptions.instanceId,
-                  thread: response.thread,
-                });
-              }),
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterEnsureThreadError({
@@ -8416,7 +8420,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ),
               );
               if (appThreadId !== null)
-                recordMcpDelivery(appThreadId, params.cwd ?? null, mcpSession);
+                recordMcpDelivery(
+                  appThreadId,
+                  threadInput.providerThread.id,
+                  params.cwd ?? null,
+                  mcpSession,
+                );
               if (usageState.pricing === beforeResume) {
                 usageState.pricing = undefined;
                 rememberThreadServiceTier(nativeThreadId, response.serviceTier);
@@ -9462,20 +9471,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
+              const mcpSession = yield* readMcpSession(threadInput.targetThreadId);
+              const params = yield* threadRuntimeParams({
+                threadId: threadInput.targetThreadId,
+                mcpSession,
+                ...(threadInput.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: threadInput.modelSelection }),
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: threadInput.runtimePolicy }),
+              });
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
                 ...(boundary.lastTurnId === undefined ? {} : { lastTurnId: boundary.lastTurnId }),
-                ...(yield* threadRuntimeParams({
-                  threadId: threadInput.targetThreadId,
-                  mcpSession: yield* readMcpSession(threadInput.targetThreadId),
-                  ...(threadInput.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: threadInput.modelSelection }),
-                  ...(threadInput.runtimePolicy === undefined
-                    ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
-                })),
+                ...params,
               });
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(
@@ -9528,7 +9539,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ),
                 )).thread;
               }
-              return providerThreadFromCodexThread({
+              const providerThread = providerThreadFromCodexThread({
                 appThreadId: threadInput.targetThreadId,
                 idAllocator,
                 ownerNodeId: threadInput.ownerNodeId ?? null,
@@ -9542,6 +9553,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : { providerTurnId: threadInput.providerTurnId }),
                 },
               });
+              recordMcpDelivery(
+                threadInput.targetThreadId,
+                providerThread.id,
+                params.cwd ?? null,
+                mcpSession,
+              );
+              return providerThread;
             },
             (effect, threadInput) =>
               effect.pipe(

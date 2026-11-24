@@ -2279,12 +2279,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }),
       });
       const threadId = ThreadId.make(`thread-${transcript.scenario}`);
+      const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make(`provider-session-${transcript.scenario}`),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
         promptSuggestions,
+        observeThreadTools: (sample) => {
+          toolObservations.push(sample);
+        },
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
@@ -2333,6 +2337,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         runtime,
         providerThread,
         threadId,
+        toolObservations,
         serverConfig,
         events,
         continuationRequests,
@@ -5414,6 +5419,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(resumed.status, "idle");
       assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1782622450000);
       assert.deepEqual(resumeThreadEnvs, [harness.threadId, undefined, explicitThreadId]);
+      assert.deepEqual(
+        harness.toolObservations.map(({ threadId, providerThreadId }) => ({
+          threadId,
+          providerThreadId,
+        })),
+        [
+          { threadId: harness.threadId, providerThreadId: harness.providerThread.id },
+          { threadId: harness.threadId, providerThreadId: harness.providerThread.id },
+          { threadId: explicitThreadId, providerThreadId: harness.providerThread.id },
+        ],
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -11969,6 +11985,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(forkedProviderThread.nativeThreadRef?.nativeId, forkThreadId);
       assert.equal(forkedProviderThread.forkedFrom?.providerTurnId, firstTurn.id);
+      assert.deepEqual(
+        harness.toolObservations.map(({ threadId, providerThreadId, facts }) => ({
+          threadId,
+          providerThreadId,
+          facts,
+        })),
+        [
+          {
+            threadId: harness.threadId,
+            providerThreadId: harness.providerThread.id,
+            facts: { attachment: "unattached" },
+          },
+          {
+            threadId: ThreadId.make("thread-archived-fork-target"),
+            providerThreadId: forkedProviderThread.id,
+            facts: { attachment: "unattached" },
+          },
+        ],
+      );
     }).pipe(
       Effect.scoped,
       Effect.provide(

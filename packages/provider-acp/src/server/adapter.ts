@@ -2382,6 +2382,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         } | null>(null);
         const activeSessionSetup =
           yield* Ref.make<AcpSessionRuntime.AcpSessionRuntimeStartResult | null>(null);
+        const activeSessionMcp = yield* Ref.make<AcpMcpContext | null>(null);
         const instructionOverrides = Ref.get(activeSessionSetup).pipe(
           Effect.map((setup) => ({
             acpHarness,
@@ -7934,6 +7935,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           threadId: ThreadId | null,
           commitSessionState: (
             replacement: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+            mcpContext: AcpMcpContext,
           ) => Effect.Effect<void>,
         ) {
           const previousScope = runtimeScope;
@@ -7997,7 +7999,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             yield* wireAcpRuntimeMcpHandlers(replacementRuntime, replacementMcpBridge);
             const started = yield* replacementRuntime.start();
-            return { replacementRuntime, started };
+            return { replacementRuntime, started, mcpContext };
           });
           const replacementExit = yield* Effect.exit(
             (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
@@ -8051,7 +8053,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     replacementExit.value.started.sessionId,
                   );
                   yield* wireAcpRuntimeTerminalHandlers(replacementExit.value.replacementRuntime);
-                  yield* commitSessionState(replacementExit.value.started);
+                  yield* commitSessionState(
+                    replacementExit.value.started,
+                    replacementExit.value.mcpContext,
+                  );
                   while (true) {
                     const buffered = stagedSessionUpdates.splice(0, stagedSessionUpdates.length);
                     if (buffered.length === 0) {
@@ -8107,7 +8112,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           function* (
             threadId: ThreadId | null,
             candidate: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+            mcpContext: AcpMcpContext,
           ) {
+            yield* Ref.set(activeSessionMcp, mcpContext);
             rememberTerminalEnvironment(candidate.sessionId, yield* readMcpContext(threadId));
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
@@ -8170,6 +8177,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           threadId: ThreadId,
           mcp: AcpMcpContext,
           started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+          providerThreadId?: ProviderThreadId,
         ) => {
           const supported = started.initializeResult.agentCapabilities?.mcpCapabilities;
           const delivery =
@@ -8182,6 +8190,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   : undefined;
           input.observeThreadTools?.({
             threadId,
+            ...(providerThreadId === undefined ? {} : { providerThreadId }),
             cwd: input.runtimePolicy.cwd,
             facts:
               delivery === undefined
@@ -8193,6 +8202,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         yield* Ref.set(loadingSessionId, null);
         yield* setActiveSessionSetup(started);
         const startedMcp = yield* readMcpContext(input.threadId);
+        yield* Ref.set(activeSessionMcp, startedMcp);
         rememberTerminalEnvironment(started.sessionId, startedMcp);
         recordMcpDelivery(input.threadId, startedMcp, started);
         yield* runtime.drainEvents;
@@ -8210,6 +8220,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const loadOrResumeSession = Effect.fn("AcpAdapterV2.loadOrResumeSession")(function* (
           sessionId: string,
           threadId: ThreadId | null,
+          providerThreadId?: ProviderThreadId,
         ) {
           const mcpContext = yield* readMcpContext(threadId);
           const activationOptions = acpMcpActivation(mcpContext);
@@ -8226,14 +8237,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     detail: `ACP driver cannot load or resume session ${sessionId}`,
                   });
           }).pipe(Effect.onError(() => Ref.set(loadingSessionId, null)));
+          yield* Ref.set(activeSessionMcp, mcpContext);
           rememberTerminalEnvironment(activated.sessionId, yield* readMcpContext(threadId));
-          if (threadId !== null) recordMcpDelivery(threadId, mcpContext, activated);
+          if (threadId !== null)
+            recordMcpDelivery(threadId, mcpContext, activated, providerThreadId);
           return activated;
         });
 
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
           threadId: ThreadId | null,
+          providerThreadId?: ProviderThreadId,
         ) {
           const initialFailure = yield* Ref.modify(initialSessionActivationFailure, (failure) =>
             failure?.sessionId === sessionId ? [failure.error, null] : [undefined, failure],
@@ -8241,7 +8255,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (initialFailure !== undefined) {
             return yield* initialFailure;
           }
-          return yield* loadOrResumeSession(sessionId, threadId);
+          return yield* loadOrResumeSession(sessionId, threadId, providerThreadId);
         });
 
         const validateModelSelection = Effect.fn("AcpAdapterV2.validateModelSelection")(function* (
@@ -9211,6 +9225,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(runtimeRestartRequired, false);
           yield* Ref.set(activeSessionId, null);
           yield* Ref.set(activeSessionSetup, null);
+          yield* Ref.set(activeSessionMcp, null);
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
           // A failed prompt may have been dropped, so the fresh runtime sends T3's notes again.
@@ -9494,7 +9509,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const previousIdentityVersion = itemIdentityVersion;
               // Load/resume can invoke client methods under the incoming policy.
               activated = yield* Effect.sync(applyTurnPolicy).pipe(
-                Effect.andThen(activateSession(requestedSessionId, turnInput.threadId)),
+                Effect.andThen(
+                  activateSession(
+                    requestedSessionId,
+                    turnInput.threadId,
+                    turnInput.providerThread.id,
+                  ),
+                ),
                 Effect.ensuring(
                   Effect.sync(() => {
                     latestRuntimePolicy = previousPolicy;
@@ -10123,8 +10144,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     const previousItemIdentityVersion = itemIdentityVersion;
                     itemIdentityVersion = 2;
                     prepareTerminalEnvironment(yield* readMcpContext(threadInput.threadId));
-                    yield* startReplacementAcpRuntime(threadInput.threadId, (candidate) =>
-                      commitReplacementSession(threadInput.threadId, candidate),
+                    yield* startReplacementAcpRuntime(
+                      threadInput.threadId,
+                      (candidate, mcpContext) =>
+                        commitReplacementSession(threadInput.threadId, candidate, mcpContext),
                     ).pipe(
                       Effect.tapError(() =>
                         Effect.sync(() => {
@@ -10158,6 +10181,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, providerThread),
                   );
+                  const setup = yield* Ref.get(activeSessionSetup);
+                  const mcp = yield* Ref.get(activeSessionMcp);
+                  if (setup !== null && mcp !== null) {
+                    recordMcpDelivery(threadInput.threadId, mcp, setup, providerThread.id);
+                  }
                   return providerThread;
                 }),
               );
@@ -10204,6 +10232,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     const activated = yield* activateSession(
                       sessionId,
                       threadInput.providerThread.appThreadId,
+                      threadInput.providerThread.id,
                     ).pipe(Effect.tapError(() => restorePreviousItemIdentity));
                     yield* Ref.set(activeSessionId, activated.sessionId);
                     yield* Ref.set(loadingSessionId, null);
@@ -10213,6 +10242,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* configureSession(activated, nextSelection, nextRuntimePolicy);
                     yield* Ref.set(activeSelection, nextSelection);
                     yield* Ref.set(activeInteractionMode, nextRuntimePolicy.interactionMode);
+                  } else if (threadInput.providerThread.appThreadId !== null) {
+                    const setup = yield* Ref.get(activeSessionSetup);
+                    const mcp = yield* Ref.get(activeSessionMcp);
+                    if (setup !== null && mcp !== null) {
+                      recordMcpDelivery(
+                        threadInput.providerThread.appThreadId,
+                        mcp,
+                        setup,
+                        threadInput.providerThread.id,
+                      );
+                    }
                   }
                   const now = yield* DateTime.now;
                   return {
@@ -10743,6 +10783,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     const activated = yield* loadOrResumeSession(
                       sessionId,
                       snapshotInput.providerThread.appThreadId,
+                      snapshotInput.providerThread.id,
                     );
                     yield* Ref.set(activeSessionId, activated.sessionId);
                     yield* Ref.set(loadingSessionId, null);
@@ -10805,9 +10846,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   );
                   const replacement = yield* startReplacementAcpRuntime(
                     rollbackInput.providerThread.appThreadId,
-                    (candidate) =>
-                      commitReplacementSession(rollbackInput.providerThread.appThreadId, candidate),
+                    (candidate, mcpContext) =>
+                      commitReplacementSession(
+                        rollbackInput.providerThread.appThreadId,
+                        candidate,
+                        mcpContext,
+                      ),
                   ).pipe(Effect.retry({ times: 1 }));
+                  if (rollbackInput.providerThread.appThreadId !== null) {
+                    const mcp = yield* Ref.get(activeSessionMcp);
+                    if (mcp !== null) {
+                      recordMcpDelivery(
+                        rollbackInput.providerThread.appThreadId,
+                        mcp,
+                        replacement,
+                        rollbackInput.providerThread.id,
+                      );
+                    }
+                  }
                   const now = yield* DateTime.now;
                   return {
                     providerThread: {
@@ -10886,6 +10942,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   );
                   yield* Ref.set(activeSessionId, forked.sessionId);
                   yield* setActiveSessionSetup(forked);
+                  yield* Ref.set(activeSessionMcp, mcpContext);
                   yield* Ref.set(activeSelection, null);
                   yield* Ref.set(activeInteractionMode, null);
                   itemIdentityVersion = 2;
@@ -10909,6 +10966,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     },
                     now,
                   });
+                  recordMcpDelivery(
+                    forkInput.targetThreadId,
+                    mcpContext,
+                    forked,
+                    providerThread.id,
+                  );
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(forked.sessionId, providerThread),
                   );

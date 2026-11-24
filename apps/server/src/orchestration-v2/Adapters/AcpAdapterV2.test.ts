@@ -6504,11 +6504,15 @@ describe("AcpAdapterV2", () => {
         cwd: process.cwd(),
       });
       const modelSelection = { instanceId, model: "default" } as const;
+      const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
       const runtime = yield* adapter.openSession({
         threadId: sourceThreadId,
         providerSessionId: ProviderSessionId.make("provider-session-acp-native-fork"),
         modelSelection,
         runtimePolicy,
+        observeThreadTools: (sample) => {
+          toolObservations.push(sample);
+        },
       });
 
       assert.isTrue(runtime.providerSession.capabilities.threads.canForkThread);
@@ -6544,6 +6548,23 @@ describe("AcpAdapterV2", () => {
       assert.equal(forkedProviderThread.nativeThreadRef?.nativeId, "mock-session-1-fork");
       assert.equal(forkedProviderThread.appThreadId, targetThreadId);
       assert.equal(forkedProviderThread.forkedFrom?.providerThreadId, sourceProviderThread.id);
+      assert.deepEqual(
+        toolObservations.filter((sample) => sample.providerThreadId !== undefined),
+        [
+          {
+            threadId: sourceThreadId,
+            providerThreadId: sourceProviderThread.id,
+            cwd: runtimePolicy.cwd,
+            facts: { attachment: "unknown", delivery: "acp_stdio" },
+          },
+          {
+            threadId: targetThreadId,
+            providerThreadId: forkedProviderThread.id,
+            cwd: runtimePolicy.cwd,
+            facts: { attachment: "unknown", delivery: "acp_stdio" },
+          },
+        ],
+      );
       assert.deepEqual(forkRequest.params, {
         sessionId: "mock-session-1",
         cwd: process.cwd(),

@@ -258,7 +258,11 @@ interface InstructionSessionContext {
 }
 
 type ToolsObservation =
-  | { readonly kind: "live"; readonly sample: ProviderAdapter.ProviderThreadToolsObservation }
+  | {
+      readonly kind: "live";
+      readonly sample: ProviderAdapter.ProviderThreadToolsObservation;
+      readonly sequence: number;
+    }
   | {
       readonly kind: "configured";
       readonly version: symbol;
@@ -669,6 +673,7 @@ export const layerWithOptions = (
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
       const reusedCredentials = new WeakSet<McpProviderSessionConfig>();
       let toolsIncarnation = 0;
+      let toolObservationSequence = 0;
       const threadToolFacts = new Map<string, ToolsObservation>();
       const toolFactsKey = (generation: string, threadId: ThreadId) =>
         `live\0${generation}\0${threadId}`;
@@ -684,7 +689,7 @@ export const layerWithOptions = (
       ) => {
         const key = toolFactsKey(generation, sample.threadId);
         if (sample.facts === undefined) threadToolFacts.delete(key);
-        else rememberToolFacts(key, { kind: "live", sample });
+        else rememberToolFacts(key, { kind: "live", sample, sequence: ++toolObservationSequence });
       };
       const configuredToolsReader =
         (key: string, version: symbol): ProviderAdapter.ReadWarmThreadTools =>
@@ -2059,6 +2064,7 @@ export const layerWithOptions = (
         readonly providerThreadId: ProviderThreadId;
         readonly cwd: string | null | undefined;
         readonly linkedEnvironments: boolean | null | undefined;
+        readonly observedThrough: number;
       }) =>
         Ref.update(sessions, (current) => {
           const key = sessionKey(input.providerSessionId);
@@ -2081,8 +2087,14 @@ export const layerWithOptions = (
           if (loadChanged && previousTools?.loaded !== undefined) {
             const factsKey = toolFactsKey(entry.continuationGeneration, input.threadId);
             const observation = threadToolFacts.get(factsKey);
-            if (observation?.kind === "live" && observation.sample.providerThreadId !== undefined)
+            if (
+              observation?.kind === "live" &&
+              observation.sample.providerThreadId !== undefined &&
+              (observation.sequence <= input.observedThrough ||
+                observation.sample.providerThreadId !== input.providerThreadId)
+            ) {
               threadToolFacts.delete(factsKey);
+            }
           }
           const toolsIncarnations =
             previousTools === undefined || !loadChanged
@@ -2113,7 +2125,13 @@ export const layerWithOptions = (
       const loadNatively = <A, E>(load: Effect.Effect<A, E>) =>
         readLinkedEnvironments.pipe(
           Effect.flatMap((linkedEnvironments) =>
-            load.pipe(Effect.map((loaded) => ({ loaded, linkedEnvironments }))),
+            Effect.sync(() => toolObservationSequence).pipe(
+              Effect.flatMap((observedThrough) =>
+                load.pipe(
+                  Effect.map((loaded) => ({ loaded, linkedEnvironments, observedThrough })),
+                ),
+              ),
+            ),
           ),
         );
 
@@ -2728,7 +2746,7 @@ export const layerWithOptions = (
           ensureThread: (input) =>
             attachForNative(input.threadId).pipe(
               Effect.andThen(loadNatively(runtime.ensureThread(input))),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+              Effect.tap(({ loaded: providerThread, linkedEnvironments, observedThrough }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
                   runtime,
@@ -2742,6 +2760,7 @@ export const layerWithOptions = (
                     runtimePolicy: input.runtimePolicy,
                   }),
                   linkedEnvironments,
+                  observedThrough,
                 }),
               ),
               Effect.map(({ loaded }) => loaded),
@@ -2782,10 +2801,11 @@ export const layerWithOptions = (
                   ? Effect.succeed({
                       loaded: input.providerThread,
                       linkedEnvironments: undefined,
+                      observedThrough: toolObservationSequence,
                     })
                   : loadNatively(runtime.resumeThread(input)),
               ),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+              Effect.tap(({ loaded: providerThread, linkedEnvironments, observedThrough }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
                   runtime,
@@ -2803,6 +2823,7 @@ export const layerWithOptions = (
                       : { runtimePolicy: input.runtimePolicy }),
                   }),
                   linkedEnvironments,
+                  observedThrough,
                 }),
               ),
               Effect.map(({ loaded }) => loaded),
@@ -2811,7 +2832,7 @@ export const layerWithOptions = (
           forkThread: (input) =>
             attachForNative(input.targetThreadId).pipe(
               Effect.andThen(loadNatively(runtime.forkThread(input))),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+              Effect.tap(({ loaded: providerThread, linkedEnvironments, observedThrough }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
                   runtime,
@@ -2829,6 +2850,7 @@ export const layerWithOptions = (
                       : { runtimePolicy: input.runtimePolicy }),
                   }),
                   linkedEnvironments,
+                  observedThrough,
                 }),
               ),
               Effect.map(({ loaded }) => loaded),
