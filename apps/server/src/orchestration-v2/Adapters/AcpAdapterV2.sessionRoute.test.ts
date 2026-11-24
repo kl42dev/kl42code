@@ -1095,3 +1095,74 @@ it.effect.each([false, true] as const)(
       assert.equal(yield* fixture2.runtime.hasPendingBackgroundWork!, false);
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "keeps fork transition active until destination commits and cleans up on interruption (R6 P1-1)",
+  () =>
+    Effect.gen(function* () {
+      const fullPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: null,
+      });
+      const beforeCommitEntered = yield* Deferred.make<void>();
+      const beforeCommitRelease = yield* Deferred.make<void>();
+      let atForkCommit = false;
+      const fixture = yield* open({
+        initialPolicy: fullPolicy,
+        onFork: () =>
+          Effect.sync(() => {
+            atForkCommit = true;
+          }),
+        onReadContext: () => {
+          if (!atForkCommit) return Effect.void;
+          atForkCommit = false;
+          return Deferred.succeed(beforeCommitEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(beforeCommitRelease)),
+          );
+        },
+      });
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.thread, 2, fullPolicy));
+      const fork = yield* fixture.runtime
+        .forkThread({
+          sourceProviderThread: fixture.thread,
+          targetThreadId: ThreadId.make("r6-p1-1-fork-target"),
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(beforeCommitEntered);
+
+      const waitingCard = fixture.runtime.events.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "user_input_request" &&
+            event.turnItem.status === "waiting",
+        ),
+        Stream.runHead,
+      );
+      const request = yield* fixture
+        .askMcpForm("r6-p1-1-fork-before-commit")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const observed = yield* Effect.raceFirst(
+        Fiber.join(request).pipe(Effect.map((reply) => ({ reply }))),
+        waitingCard.pipe(Effect.map((card) => ({ card: Option.getOrThrow(card) }))),
+      );
+      assert.ok(
+        "card" in observed,
+        "id-less approval during fork commit must ask on attached turn",
+      );
+      if ("card" in observed && observed.card.type === "turn_item.updated") {
+        assert.equal(observed.card.turnItem.threadId, threadId);
+      }
+
+      // Interrupting the fork before commit clears the transition marker so A regains sole ownership.
+      yield* Fiber.interrupt(fork);
+      yield* Fiber.interrupt(request);
+      const afterInterrupt = yield* fixture
+        .askMcpForm("r6-p1-1-after-interrupt")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.deepEqual(yield* Fiber.join(afterInterrupt), { action: "accept", content: {} });
+      yield* fixture.acknowledge("r6-p1-1-after-interrupt");
+    }).pipe(Effect.provide(layer)),
+);

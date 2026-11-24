@@ -11108,17 +11108,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   );
                   const mcpContext = yield* readMcpContext(forkInput.targetThreadId);
                   prepareTerminalEnvironment(mcpContext);
-                  const forked = yield* Effect.sync(() => {
-                    forkInFlight = true;
-                  }).pipe(
-                    Effect.andThen(
-                      runtime.forkSession(sourceSessionId, acpMcpActivation(mcpContext), forkMeta),
-                    ),
-                    Effect.ensuring(
-                      Effect.sync(() => {
-                        forkInFlight = false;
-                      }),
-                    ),
+                  forkInFlight = true;
+                  const forked = yield* runtime.forkSession(
+                    sourceSessionId,
+                    acpMcpActivation(mcpContext),
+                    forkMeta,
                   );
                   rememberTerminalEnvironment(
                     forked.sessionId,
@@ -11135,6 +11129,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         confirmedRuntimePolicyBySessionId.delete(forked.sessionId);
                       }
                       yield* commitActivatedSession(forked, 2);
+                      forkInFlight = false;
                     }),
                   );
                   const now = yield* DateTime.now;
@@ -11165,7 +11160,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     providerThreadId: providerThread.id,
                   });
                   return providerThread;
-                }),
+                }).pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      forkInFlight = false;
+                    }),
+                  ),
+                ),
               );
             },
             (effect, forkInput) =>
