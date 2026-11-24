@@ -283,3 +283,43 @@ it.effect("retires list evidence across availability and attachment changes", ()
     expect(findTool(replacement)?.serverListEvidence).toBe("unknown");
   }),
 );
+
+it.effect(
+  "reports unknown rather than confirmed unattached while a bound session is starting or reopening",
+  () =>
+    Effect.gen(function* () {
+      let liveAttachment: Effect.Success<ReturnType<PeekAttachment>> = {
+        incarnation: 7,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        capabilities: new Set(["orchestration", "preview"]),
+        evidenceCredentialId: undefined,
+        facts: undefined,
+      };
+      const service = yield* ThreadToolsService.ThreadToolsService.pipe(
+        Effect.provide(
+          layerTest({
+            findThread: () => Effect.succeed({ ...context, providerThreadId: null }),
+            peekAttachment: () => Effect.sync(() => liveAttachment),
+          }),
+        ),
+      );
+      const starting = yield* service.read({ threadId }, owner);
+      expect(starting.attachment.state).toBe("unknown");
+      expect(starting.attachment.issued.browser).toBe("granted");
+      expect(
+        starting.groups
+          .flatMap((group) => group.tools)
+          .some((tool) => tool.hiddenReason === "not_attached"),
+      ).toBe(false);
+
+      // A stale or other-environment binding with no live in-memory session stays unattached.
+      liveAttachment = undefined;
+      const stale = yield* service.read({ threadId }, owner);
+      expect(stale.attachment.state).toBe("unattached");
+      expect(
+        stale.groups
+          .flatMap((group) => group.tools)
+          .every((tool) => tool.hiddenReason === "not_attached"),
+      ).toBe(true);
+    }),
+);

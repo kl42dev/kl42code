@@ -6080,11 +6080,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           t.project_id,
           t.provider_instance_id,
           t.active_provider_thread_id,
-          s.provider_session_id,
+          COALESCE(s.provider_session_id, fallback.provider_session_id) AS provider_session_id,
           COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
           p.project_id IS NOT NULL AS project_present,
           json_extract(t.payload_json, '$.lineage.relationshipToParent') AS relationship,
-          json_array_length(s.payload_json, '$.extensionStatuses') AS extension_count,
+          json_array_length(
+            COALESCE(s.payload_json, fallback.payload_json),
+            '$.extensionStatuses'
+          ) AS extension_count,
           json_extract(t.payload_json, '$.toolkitPolicySummary') AS summary_json
         FROM orchestration_v2_projection_threads AS t
         LEFT JOIN projection_projects AS p ON p.project_id = t.project_id AND p.deleted_at IS NULL
@@ -6095,6 +6098,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ON b.provider_session_id = n.provider_session_id AND b.thread_id = t.thread_id
         LEFT JOIN orchestration_v2_projection_provider_sessions AS s
           ON s.provider_session_id = b.provider_session_id AND s.provider_instance_id = t.provider_instance_id
+        LEFT JOIN orchestration_v2_projection_provider_sessions AS fallback
+          ON s.provider_session_id IS NULL
+          AND fallback.provider_session_id = (
+            SELECT s2.provider_session_id
+            -- Keep bindings outermost: one provider instance can hold every session.
+            FROM orchestration_v2_projection_provider_session_bindings AS b2
+            CROSS JOIN orchestration_v2_projection_provider_sessions AS s2
+              ON s2.provider_session_id = b2.provider_session_id
+            WHERE b2.thread_id = t.thread_id
+              AND s2.provider_instance_id = t.provider_instance_id
+            ORDER BY s2.updated_at DESC, s2.provider_session_id DESC
+            LIMIT 1
+          )
         WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL
       `;
         if (row === undefined) return null;
