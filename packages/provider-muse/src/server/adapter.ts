@@ -286,6 +286,7 @@ interface ActiveTurn {
   readonly expectedModelId: string | undefined;
   readonly tokenUsageModelByFact: Map<string, string | null | "ambiguous">;
   modelChangedAway: boolean;
+  unplacedCompactionBarrier: boolean;
   latestRunUsageSeq?: number | undefined;
 }
 
@@ -1199,6 +1200,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           status === "completed" &&
           !turn.compact &&
           !turn.modelChangedAway &&
+          !turn.unplacedCompactionBarrier &&
           turn.expectedModelId !== undefined &&
           attachment !== undefined &&
           attachment.nativeThreadId === nativeSessionId
@@ -1664,6 +1666,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (
               !active.compact &&
               !active.modelChangedAway &&
+              !active.unplacedCompactionBarrier &&
               active.expectedModelId !== undefined &&
               usage.sourceRange?.stream.kind === "run" &&
               usage.sourceRange.stream.id === active.nativeId &&
@@ -1820,7 +1823,38 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           }
         }
         const turn = active;
-        if (!turn) return;
+        if (!turn) {
+          if (itemEvent?.kind === "compaction" && itemEvent.status !== "inProgress") {
+            const boundary = lastCompletedBoundary;
+            if (boundary !== undefined) {
+              const range = decodedItemEvent?.sourceRange;
+              if (range?.stream.kind === "run" && range.stream.id === boundary.nativeId) {
+                const streamKey = `run:${boundary.nativeId}`;
+                const compSeq = range.last.sequence;
+                compactionBarrierSeqByStream.set(
+                  streamKey,
+                  Math.max(compactionBarrierSeqByStream.get(streamKey) ?? -1, compSeq),
+                );
+                if (compSeq >= (lastQualifiedSeqByStream.get(streamKey) ?? -1)) {
+                  lastCompletedBoundary = undefined;
+                  if (thread?.contextUsage?.policyMeasurement !== undefined) {
+                    yield* updateThread({
+                      contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
+                    });
+                  }
+                }
+              } else {
+                lastCompletedBoundary = undefined;
+                if (thread?.contextUsage?.policyMeasurement !== undefined) {
+                  yield* updateThread({
+                    contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
+                  });
+                }
+              }
+            }
+          }
+          return;
+        }
         if (typeof params.turnId === "string" && !owns(turn, params.turnId) && !turn.compact)
           return;
         switch (method) {
@@ -1843,28 +1877,46 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* publishItem(turn, item);
             if (item.kind === "compaction" && item.status !== "inProgress") {
               const compactionStatus = itemStatus(item);
-              turn.qualifiedContextUsage = undefined;
-              lastCompletedBoundary = undefined;
-              if (compactionStatus === "completed") {
-                if (decodedItemEvent?.sourceRange?.stream.kind === "run") {
-                  const streamKey = `run:${decodedItemEvent.sourceRange.stream.id}`;
-                  compactionBarrierSeqByStream.set(
-                    streamKey,
-                    Math.max(
-                      compactionBarrierSeqByStream.get(streamKey) ?? -1,
-                      decodedItemEvent.sourceRange.last.sequence,
-                    ),
-                  );
+              const range = decodedItemEvent?.sourceRange;
+              const matchesRootRunRange =
+                range?.stream.kind === "run" && range.stream.id === turn.nativeId;
+              let olderReplay = false;
+              if (matchesRootRunRange) {
+                const streamKey = `run:${range.stream.id}`;
+                const compSeq = range.last.sequence;
+                compactionBarrierSeqByStream.set(
+                  streamKey,
+                  Math.max(compactionBarrierSeqByStream.get(streamKey) ?? -1, compSeq),
+                );
+                const newestSeq = Math.max(
+                  turn.latestRunUsageSeq ?? -1,
+                  turn.qualifiedContextUsage?.lastSequence ?? -1,
+                );
+                if (compSeq < newestSeq) {
+                  olderReplay = true;
+                } else {
+                  turn.qualifiedContextUsage = undefined;
+                  turn.pendingContextUsage = undefined;
+                  lastCompletedBoundary = undefined;
                 }
-                const { tokenUsage: _cleared, ...turnWithoutUsage } = turn.providerTurn;
-                turn.providerTurn = turnWithoutUsage;
-                if (thread?.contextUsage !== null) {
-                  yield* updateThread({ contextUsage: null });
+              } else {
+                turn.unplacedCompactionBarrier = true;
+                turn.qualifiedContextUsage = undefined;
+                turn.pendingContextUsage = undefined;
+                lastCompletedBoundary = undefined;
+              }
+              if (!olderReplay) {
+                if (compactionStatus === "completed") {
+                  const { tokenUsage: _cleared, ...turnWithoutUsage } = turn.providerTurn;
+                  turn.providerTurn = turnWithoutUsage;
+                  if (thread?.contextUsage !== null) {
+                    yield* updateThread({ contextUsage: null });
+                  }
+                } else if (thread?.contextUsage?.policyMeasurement !== undefined) {
+                  yield* updateThread({
+                    contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
+                  });
                 }
-              } else if (thread?.contextUsage?.policyMeasurement !== undefined) {
-                yield* updateThread({
-                  contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
-                });
               }
             }
             if (turn.compact && item.kind === "compaction" && item.status !== "inProgress") {
@@ -2539,6 +2591,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           expectedModelId: targetModel,
           tokenUsageModelByFact: new Map(),
           modelChangedAway: false,
+          unplacedCompactionBarrier: false,
         };
         yield* Effect.gen(function* () {
           lastCompletedBoundary = undefined;

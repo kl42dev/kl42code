@@ -894,6 +894,161 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }),
   );
 
+  it.effect(
+    "deduplicates replayed 2.x compaction endings and treats unmatched step endings as display-only",
+    () =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2-p1-4",
+        };
+        const durableEvent = (
+          id: string,
+          seq: number,
+          type: string,
+          data: Record<string, unknown>,
+        ): ProviderReplayEntry => ({
+          type: "emit_inbound",
+          frame: {
+            type: "sdk.event",
+            event: {
+              id,
+              created: 1,
+              type,
+              data,
+              durable: { aggregateID: SESSION, seq, version: 1 },
+            },
+          },
+        });
+        const { runtime, thread: initialThread } = yield* resumed([
+          // Turn 1: compaction -> valid post-compaction step -> replayed older compaction.ended
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          durableEvent("evt_cmp_start_1", 10, "session.compaction.started", {
+            sessionID: SESSION,
+            reason: "auto",
+            recent: "",
+          }),
+          durableEvent("evt_cmp_end_1", 11, "session.compaction.ended", {
+            sessionID: SESSION,
+            reason: "auto",
+            text: "Compacted",
+            recent: "",
+          }),
+          durableEvent("evt_step_start_1", 12, "session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_post_1",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 1,
+          }),
+          durableEvent("evt_step_end_1", 13, "session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_post_1",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 24_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          // Replayed older compaction.ended must NOT create a second item or wipe msg_post_1.
+          durableEvent("evt_cmp_end_1", 11, "session.compaction.ended", {
+            sessionID: SESSION,
+            reason: "auto",
+            text: "Compacted",
+            recent: "",
+          }),
+          durableEvent("evt_exec_ok_1", 14, "session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 2: unmatched session.step.ended without session.step.started is display-only
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          durableEvent("evt_step_end_unmatched", 20, "session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_unmatched_2",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 110_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          durableEvent("evt_exec_ok_2", 21, "session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 3: pre-compaction step started before compaction but ending after compaction is display-only
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          durableEvent("evt_step_start_pre", 30, "session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_pre_3",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 3,
+          }),
+          durableEvent("evt_cmp_start_3", 31, "session.compaction.started", {
+            sessionID: SESSION,
+            reason: "auto",
+            recent: "",
+          }),
+          durableEvent("evt_cmp_end_3", 32, "session.compaction.ended", {
+            sessionID: SESSION,
+            reason: "auto",
+            text: "Compacted",
+            recent: "",
+          }),
+          durableEvent("evt_step_end_pre", 33, "session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_pre_3",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 140_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          durableEvent("evt_exec_ok_3", 34, "session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+
+        let currentThread = initialThread;
+        const runTurn = Effect.fnUntraced(function* (ordinal: number) {
+          const collected = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* runtime.startTurn({
+            ...turnInput(currentThread),
+            runId: RunId.make(`run:oc2-p1-4-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt:oc2-p1-4-${ordinal}`),
+            rootNodeId: NodeId.make(`node:oc2-p1-4-${ordinal}`),
+            contextPolicyAttachment: attachment,
+          });
+          const events = Array.from(yield* Fiber.join(collected));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          currentThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return {
+            providerTurn: lastTurn.providerTurn,
+            providerThread: lastThread.providerThread,
+            compactions,
+          };
+        });
+
+        const turn1 = yield* runTurn(1);
+        assert.equal(turn1.compactions.filter((c) => c.status === "completed").length, 1);
+        assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 25_000);
+        assert.isDefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+
+        const turn2 = yield* runTurn(2);
+        assert.equal(turn2.providerTurn.tokenUsage?.usedTokens, 110_500);
+        assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
+
+        const turn3 = yield* runTurn(3);
+        assert.isUndefined(turn3.providerTurn.tokenUsage?.policyMeasurement);
+      }),
+  );
+
   it.effect("never sends a saved variant the catalog model does not list", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([

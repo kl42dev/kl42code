@@ -2759,4 +2759,164 @@ describe("MuseAdapterV2", () => {
       );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "preserves newer Muse usage on older compaction replay, parks unplaced compaction, and fences idle compaction",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        let providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-p1-4",
+        };
+        const sourceRange = (streamId: string, sequence: number) => ({
+          first: { id: `evt-${streamId}-${sequence}`, sequence },
+          last: { id: `evt-${streamId}-${sequence}`, sequence },
+          stream: { kind: "run", id: streamId },
+        });
+        const startAttached = Effect.fnUntraced(function* (ordinal: number) {
+          const base = yield* turnInput(providerThread, ordinal, harness.policy);
+          const input = { ...base, contextPolicyAttachment: attachment };
+          yield* harness.runtime.startTurn(input);
+          const call = yield* fake.takeCall("turn/start");
+          return { nativeId: call.commandId!, input };
+        });
+
+        // 1. Sequence 20 sample then replayed older compaction at sequence 15 keeps sequence 20.
+        const turn1 = yield* startAttached(1);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 22_000,
+          usage: { inputTokens: 22_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn1.nativeId, 20),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 24_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn1.nativeId, 20),
+        });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 24_000,
+        );
+        yield* fake.emit("item/completed", {
+          turnId: turn1.nativeId,
+          sourceRange: sourceRange(turn1.nativeId, 15),
+          item: {
+            itemId: "auto-cmp-old",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            turnId: turn1.nativeId,
+          },
+        });
+        yield* fake.emit("turn/completed", { turnId: turn1.nativeId, terminal: "completed" });
+        const turn1Done = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread1Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread1Done.providerThread;
+        assert.strictEqual(turn1Done.providerTurn.tokenUsage?.usedTokens, 24_000);
+        assert.isDefined(turn1Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.strictEqual(thread1Done.providerThread.contextUsage?.usedTokens, 24_000);
+        assert.isDefined(thread1Done.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Idle compaction fences the previous late boundary so a late seq 21 cannot qualify.
+        yield* fake.emit("item/completed", {
+          turnId: turn1.nativeId,
+          item: {
+            itemId: "idle-cmp",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            turnId: turn1.nativeId,
+          },
+        });
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 25_000,
+          usage: { inputTokens: 25_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn1.nativeId, 21),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 26_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn1.nativeId, 21),
+        });
+        const lateAfterIdleCmp = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 26_000,
+        );
+        yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.tokenUsage?.usedTokens === 26_000,
+        );
+        providerThread = lateAfterIdleCmp.providerThread;
+        assert.isUndefined(lateAfterIdleCmp.providerThread.contextUsage?.policyMeasurement);
+
+        // 3. Unplaced compaction (no sourceRange) parks qualification for delayed seq 11 on that turn.
+        const turn2 = yield* startAttached(2);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn2.nativeId,
+          modelId: turn2.input.modelSelection.model,
+          promptTokens: 80_000,
+          usage: { inputTokens: 80_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn2.nativeId, 10),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 81_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn2.nativeId, 10),
+        });
+        yield* fake.emit("item/completed", {
+          turnId: turn2.nativeId,
+          item: {
+            itemId: "cmp-unplaced",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            turnId: turn2.nativeId,
+          },
+        });
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn2.nativeId,
+          modelId: turn2.input.modelSelection.model,
+          promptTokens: 85_000,
+          usage: { inputTokens: 85_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn2.nativeId, 11),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 86_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn2.nativeId, 11),
+        });
+        yield* fake.emit("turn/completed", { turnId: turn2.nativeId, terminal: "completed" });
+        const turn2Done = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread2Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        assert.isUndefined(turn2Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

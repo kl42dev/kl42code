@@ -1689,6 +1689,163 @@ describe("OpenCodeAdapterV2", () => {
         assert.equal(turn8.providerTurn.tokenUsage?.usedTokens, 120_000);
         assert.isUndefined(turn8.providerTurn.tokenUsage?.policyMeasurement);
         assert.isUndefined(turn8.providerThread.contextUsage?.policyMeasurement);
+
+        // 9. P1-4: Duplicate session.compacted after a post-compaction step must keep the
+        //    25,000-token display step intact while refusing to qualify without causal order.
+        const fiber9 = yield* startAttached("turn 9 duplicate compaction");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 9 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        const compactedEvent = { type: "session.compacted", properties: { sessionID: "root-v1" } };
+        yield* Effect.promise(() => nativeEvents.push(compactedEvent));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-9-after",
+                role: "assistant",
+                time: { created: 9 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-9-after",
+                sessionID: "root-v1",
+                messageID: "asst-9-after",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 24_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(compactedEvent));
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn9 = yield* collectTurn(fiber9);
+        assert.equal(turn9.terminal.status, "completed");
+        assert.equal(turn9.compactions.length, 1);
+        assert.equal(turn9.providerTurn.tokenUsage?.usedTokens, 25_000);
+        assert.isUndefined(turn9.providerTurn.tokenUsage?.policyMeasurement);
+
+        // 10. P1-4: An older buffered step resolved late keeps billing counters, never overwrites
+        //     a newer resolved step, and pre-compaction buffered steps still count toward billing.
+        const fiber10 = yield* startAttached("turn 10 step ordering");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 10 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        // Older step buffered before its assistant message arrives
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-10-old",
+                sessionID: "root-v1",
+                messageID: "asst-10-old",
+                reason: "tool-calls",
+                cost: 0,
+                tokens: {
+                  input: 150_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        // Newer assistant and step resolve first
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-10-new",
+                role: "assistant",
+                time: { created: 20 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-10-new",
+                sessionID: "root-v1",
+                messageID: "asst-10-new",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 40_000,
+                  output: 2_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        // Older assistant resolves late (time.created: 11 < 20)
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-10-old",
+                role: "assistant",
+                time: { created: 11 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn10 = yield* collectTurn(fiber10);
+        assert.equal(turn10.terminal.status, "completed");
+        assert.equal(turn10.providerTurn.tokenUsage?.usedTokens, 42_000);
+        assert.equal(turn10.providerTurn.turnTokenUsage?.inputTokens, 190_000);
+        assert.isDefined(turn10.providerTurn.tokenUsage?.policyMeasurement);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

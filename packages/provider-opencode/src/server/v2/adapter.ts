@@ -259,7 +259,16 @@ interface ActiveTurn {
     output: number;
     reasoning: number;
   };
-  readonly openStepsByMessage: Map<string, Array<ModelRef>>;
+  readonly openStepsByMessage: Map<
+    string,
+    Array<{ readonly model: ModelRef; readonly startOrdinal: number; readonly startSeq: number }>
+  >;
+  stepEventOrdinal: number;
+  compactionBarrierOrdinal: number;
+  compactionBarrierSeq: number;
+  lastStepEventSeq: number | undefined;
+  readonly seenCompactionTerminals: Set<string>;
+  readonly seenStepEndKeys: Set<string>;
   missingStepStart: boolean;
   missingStepTokens: boolean;
   // A reconnect dropped events, so steps may have ended unseen.
@@ -1625,10 +1634,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.lastStep = undefined;
         turn.lastStepQuality = undefined;
         turn.lastStepModel = undefined;
+        turn.lastStepEventSeq = undefined;
       } else if (status === "failed") {
         turn.lastStep = undefined;
         turn.lastStepQuality = undefined;
         turn.lastStepModel = undefined;
+        turn.lastStepEventSeq = undefined;
       }
       if (status === "completed" && state.providerThread.contextUsage !== null) {
         state.providerThread = {
@@ -1748,6 +1759,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       nextOrdinal: providerTurn.ordinal * 100 + 1,
       usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
       openStepsByMessage: new Map(),
+      stepEventOrdinal: 0,
+      compactionBarrierOrdinal: -1,
+      compactionBarrierSeq: -1,
+      lastStepEventSeq: undefined,
+      seenCompactionTerminals: new Set(),
+      seenStepEndKeys: new Set(),
       missingStepStart: false,
       missingStepTokens: false,
       missedEvents: false,
@@ -3152,23 +3169,53 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             startedAt: yield* DateTime.now,
           };
           return yield* emitCompaction(state, turn, "running");
-        case "session.compaction.ended":
+        case "session.compaction.ended": {
+          const eventSeq = event.durable.seq;
+          const terminalKey = `ended:${event.id}:${eventSeq}`;
+          if (
+            turn.compaction === undefined &&
+            (turn.seenCompactionTerminals.has(terminalKey) ||
+              (turn.lastStepEventSeq !== undefined && eventSeq < turn.lastStepEventSeq))
+          ) {
+            return;
+          }
+          turn.seenCompactionTerminals.add(terminalKey);
+          turn.compactionBarrierOrdinal = ++turn.stepEventOrdinal;
+          turn.compactionBarrierSeq = Math.max(turn.compactionBarrierSeq, eventSeq);
           turn.compaction ??= {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
           };
           return yield* emitCompaction(state, turn, "completed", event.data.text);
-        case "session.compaction.failed":
+        }
+        case "session.compaction.failed": {
+          const eventSeq = event.durable.seq;
+          const terminalKey = `failed:${event.id}:${eventSeq}`;
+          if (
+            turn.compaction === undefined &&
+            (turn.seenCompactionTerminals.has(terminalKey) ||
+              (turn.lastStepEventSeq !== undefined && eventSeq < turn.lastStepEventSeq))
+          ) {
+            return;
+          }
+          turn.seenCompactionTerminals.add(terminalKey);
+          turn.compactionBarrierOrdinal = ++turn.stepEventOrdinal;
+          turn.compactionBarrierSeq = Math.max(turn.compactionBarrierSeq, eventSeq);
           turn.compaction ??= {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
           };
           turn.compactionFailed = event.data.error.message;
           return yield* emitCompaction(state, turn, "failed", event.data.error.message);
+        }
         case "session.step.started": {
           const messageId = event.data.assistantMessageID;
           const open = turn.openStepsByMessage.get(messageId) ?? [];
-          open.push(event.data.model);
+          open.push({
+            model: event.data.model,
+            startOrdinal: ++turn.stepEventOrdinal,
+            startSeq: event.durable.seq,
+          });
           turn.openStepsByMessage.set(messageId, open);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
@@ -3176,9 +3223,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.step.ended":
         case "session.step.failed": {
           const messageId = event.data.assistantMessageID;
+          const eventSeq = event.durable.seq;
+          const stepEndKey = `${event.type}:${event.id}:${messageId}:${eventSeq}`;
           const openSteps = turn.openStepsByMessage.get(messageId);
-          const startedModel = openSteps?.shift();
-          if (startedModel === undefined) turn.missingStepStart = true;
+          if (openSteps === undefined && turn.seenStepEndKeys.has(stepEndKey)) return;
+          turn.seenStepEndKeys.add(stepEndKey);
+          const startedStep = openSteps?.shift();
+          if (startedStep === undefined) turn.missingStepStart = true;
           else if (openSteps!.length === 0) turn.openStepsByMessage.delete(messageId);
 
           const cost = providerReportedTurnCost(event.data.cost);
@@ -3191,18 +3242,31 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               turn.lastStep = undefined;
               turn.lastStepQuality = undefined;
               turn.lastStepModel = undefined;
+              turn.lastStepEventSeq = undefined;
             }
             return;
           }
           turn.steps += 1;
           if (event.type === "session.step.ended") {
             turn.lastStep = tokens;
-            turn.lastStepModel = startedModel;
-            turn.lastStepQuality = startedModel === undefined ? undefined : "exact";
+            const pastBarrier =
+              startedStep !== undefined &&
+              startedStep.startOrdinal > turn.compactionBarrierOrdinal &&
+              startedStep.startSeq >= turn.compactionBarrierSeq &&
+              eventSeq >= turn.compactionBarrierSeq;
+            if (pastBarrier) {
+              turn.lastStepModel = startedStep.model;
+              turn.lastStepQuality = "exact";
+              turn.lastStepEventSeq = eventSeq;
+            } else {
+              turn.lastStepModel = undefined;
+              turn.lastStepQuality = undefined;
+            }
           } else {
             turn.lastStep = undefined;
             turn.lastStepQuality = undefined;
             turn.lastStepModel = undefined;
+            turn.lastStepEventSeq = undefined;
           }
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
           turn.usage.cached += tokens.cache.read;
