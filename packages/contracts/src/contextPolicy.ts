@@ -281,6 +281,13 @@ export const ContextPolicyBinding = Schema.Struct({
 });
 export type ContextPolicyBinding = typeof ContextPolicyBinding.Type;
 
+export const ContextPolicyBindingEpoch = Schema.Struct({
+  attachment: ContextPolicyAttachment,
+  /** Minimum binding epoch accepted for this attachment (clears advance it past invalidated epochs). */
+  epoch: NonNegativeInt,
+});
+export type ContextPolicyBindingEpoch = typeof ContextPolicyBindingEpoch.Type;
+
 export const ContextPolicyNegotiation = Schema.Struct({
   attachment: ContextPolicyAttachment,
   basis: ContextPolicyBasis,

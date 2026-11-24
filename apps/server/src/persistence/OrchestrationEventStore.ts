@@ -199,6 +199,9 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
     ...(event.type === "provider-thread.updated" && event.preserveActiveProviderThread === true
       ? { preserveActiveProviderThread: true }
       : {}),
+    ...(event.type === "provider-thread.updated" && event.contextPolicyBindingEpoch !== undefined
+      ? { contextPolicyBindingEpoch: event.contextPolicyBindingEpoch }
+      : {}),
   };
 }
 
@@ -226,6 +229,9 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
     ...(values.preserveActiveProviderThread === undefined
       ? {}
       : { preserveActiveProviderThread: values.preserveActiveProviderThread }),
+    ...(values.contextPolicyBindingEpoch === undefined
+      ? {}
+      : { contextPolicyBindingEpoch: values.contextPolicyBindingEpoch }),
   });
   return yield* decodeV2StoredEvent({
     sequence: row.sequence,
