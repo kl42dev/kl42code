@@ -882,7 +882,8 @@ export const makePiDurableSessionRuntime = Object.assign(
     ) {
       if (!matches(input.steer.identity, proof.identity) || proof.fingerprint !== input.fingerprint)
         return yield* new HostError({ code: "invalid-frame" });
-      if (!(yield* input.commit(owner, proof))) return;
+      if (!(yield* input.commit(owner, proof)))
+        return yield* new HostError({ code: "resume-required" });
       if (proof.kind !== "admission" || proof.receipt.status !== "queued") {
         protectedSteers.delete(input.steer.identity.deliveryId);
       }
@@ -1458,14 +1459,21 @@ export const makePiDurableSessionRuntime = Object.assign(
             return yield* reconcileProtectedSteers(feed);
           }
           if (policyRestricted) return yield* new HostError({ code: "unsupported-runtime-mode" });
-          const send = Effect.gen(function* () {
+          const send = Effect.fn("PiDurable.submitProtectedSteer")(function* (
+            modelRevision?: string,
+          ) {
             if (!(yield* input.authorize(owner))) return;
             protectedSteers.set(input.steer.identity.deliveryId, input);
             const result = yield* Effect.result(
               hostRequest(() =>
                 feed.peer.request({
                   method: "submit-protected-steer",
-                  body: { binding: input.binding, steer: input.steer, ...turn?.admissionPolicy },
+                  body: {
+                    binding: input.binding,
+                    steer: input.steer,
+                    ...turn?.admissionPolicy,
+                    ...(modelRevision === undefined ? {} : { modelRevision }),
+                  },
                 }),
               ),
             );
@@ -1476,7 +1484,7 @@ export const makePiDurableSessionRuntime = Object.assign(
               yield* reconcileProtectedSteers(confirmed);
             }
           });
-          if (coding === undefined) return yield* send;
+          if (coding === undefined) return yield* send();
           if (turn === undefined) return yield* new HostError({ code: "resume-required" });
           yield* coding.withModelConfig(
             feed.peer,
@@ -1485,10 +1493,7 @@ export const makePiDurableSessionRuntime = Object.assign(
               binding: input.binding,
               runtimePolicy: turn.turn.runtimePolicy,
             },
-            (revision) =>
-              revision === turn.admissionPolicy?.modelRevision
-                ? send
-                : Effect.fail(new HostError({ code: "stale-model-config" })),
+            send,
           );
         });
         yield* operation.pipe(Effect.mapError(() => unknown(input.providerThread)));

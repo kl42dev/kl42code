@@ -97,6 +97,7 @@ const workspace = new URL(
 );
 
 const visionModelId = "fixture/vision";
+const revisedModelConfig = "00000000-0000-4000-8000-000000000002";
 const fixtureRules = "Use the replay workspace rules.";
 const fixtureAnswer = "The offline image turn finished.";
 const png =
@@ -646,6 +647,9 @@ function replayPeer(
       }
       case "submit-protected-steer": {
         const { steer, binding } = command.body;
+        if (loss === "protected-steer") {
+          assert.equal(command.body.modelRevision, revisedModelConfig);
+        }
         assert.isUndefined(steerProof);
         assert.equal(steer.target.deliveryId, receipt?.identity.deliveryId);
         steerProof = {
@@ -721,7 +725,7 @@ function replayPeer(
         throw new Error(`Unexpected fixture command ${command.method}`);
     }
   }
-  const base: PiDurablePeer = {
+  const base = {
     instanceId: modelSelection.instanceId,
     agreement: {
       management: 1,
@@ -757,9 +761,12 @@ function replayPeer(
         },
       } as never;
     },
-  };
+  } satisfies PiDurablePeer;
   const replacement: PiDurablePeer = {
     ...base,
+    get generation() {
+      return loss === "protected-reconnect" ? controllerGeneration + 1 : base.generation;
+    },
     request: async (command) => {
       switch (command.method) {
         case "create":
@@ -920,6 +927,7 @@ it.effect.each([
       environment: {},
       policy: { runtimeMode: "full-access", interactionMode: "default", fullAccessOptIn: true },
     } as const;
+    let modelConfigReads = 0;
     const harness: OrchestratorV2ProviderReplayHarness = {
       driver: PI_DURABLE_DRIVER,
       decodeTranscript: (input) => Effect.succeed(input),
@@ -936,13 +944,21 @@ it.effect.each([
               instanceId: modelSelection.instanceId,
               peer: connect,
               resolveModel: () => ({ provider: "faux", modelId: "offline" }),
-              ...(loss !== "image"
+              ...(loss !== "image" && loss !== "protected-steer"
                 ? {}
                 : {
                     coding: {
                       updatePolicy: () => Effect.void,
                       prepareBinding: () => Effect.succeed(execution),
-                      withModelConfig: (_peer, _policy, use) => use(epoch, execution),
+                      withModelConfig: (_peer, _policy, use) => {
+                        modelConfigReads += 1;
+                        return use(
+                          loss === "protected-steer" && modelConfigReads > 1
+                            ? revisedModelConfig
+                            : epoch,
+                          execution,
+                        );
+                      },
                       prepareAttachments: ({ text }) => Effect.succeed({ text, attachments: [] }),
                       stageInstructions: () => Effect.succeed(epoch),
                       stageToolImage: (peer, image) =>
@@ -1035,7 +1051,9 @@ it.effect.each([
         if (step.command.type === "message.dispatch" && step.command.text === prompt) {
           const state = yield* orchestrator.getThreadProjection(step.command.threadId);
           const effectId = `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`;
-          if (loss === "connection" || manualReclaim || manualDecision) {
+          if (
+            loss === "connection" || manualReclaim || manualDecision || loss === "protected-steer"
+          ) {
             yield* worker.drain();
           } else {
             yield* outbox.awaitSettled(effectId);
@@ -1156,6 +1174,10 @@ it.effect.each([
             yield* Fiber.join(placed);
             const saved = yield* sink.getPiDurableProtectedSteer(steer!.id);
             assert.equal(saved?.disposition, "placed");
+            assert.equal(
+              saved?.delivery.owner?.controllerGeneration,
+              loss === "protected-reconnect" ? 2 : 1,
+            );
             assert.deepEqual(attachments, loss === "protected-reconnect" ? [epoch] : []);
             const projection = yield* orchestrator.getThreadProjection(step.command.threadId);
             assert.lengthOf(projection.runs, 1);
@@ -1523,6 +1545,7 @@ it.effect.each([
               loss !== "create-before" &&
               loss !== "create-after" &&
               loss !== "absent" &&
+              loss !== "protected-steer" &&
               !(loss.startsWith("wait-") && loss !== "wait-reply"),
           }),
         ),

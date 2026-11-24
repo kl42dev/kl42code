@@ -1746,7 +1746,9 @@ export const checkProtectedSteerProof = Effect.fn(
   if (
     state === undefined ||
     row === undefined ||
-    !matchesOwner(row, owner) ||
+    row.owner_epoch !== owner.epoch ||
+    row.controller_generation === null ||
+    owner.controllerGeneration < row.controller_generation ||
     !matchesBinding(row, proof.binding) ||
     !matchesIdentity(row, proof.identity) ||
     proof.identity.providerTurnId !== state.request.identity.providerTurnId ||
@@ -1812,6 +1814,12 @@ export const recordProtectedSteerProof = Effect.fn(
   const sql = yield* SqlClient.SqlClient;
   const { owner, proof, disposition } = input;
   const effectId = proof.identity.deliveryId;
+  yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET controller_generation = ${owner.controllerGeneration}
+    WHERE effect_id = ${effectId} AND owner_epoch = ${owner.epoch}
+      AND controller_generation < ${owner.controllerGeneration}
+  `;
   let outboxSettled: boolean;
   if (disposition === "withdrawn") {
     const now = DateTime.formatIso(yield* DateTime.now);

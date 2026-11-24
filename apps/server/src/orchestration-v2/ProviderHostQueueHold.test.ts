@@ -1922,11 +1922,16 @@ it.effect.each(["placed", "withdrawn", "follow-up"] as const)(
               held: false,
             }
           : undefined;
-      const commit = sink.commitPiDurableProtectedSteer(owner, proof, () =>
-        Effect.succeed(handoff),
+      const nextController = { ...owner, controllerGeneration: owner.controllerGeneration + 1 };
+      const commitWith = (controller: typeof owner) =>
+        sink.commitPiDurableProtectedSteer(controller, proof, () => Effect.succeed(handoff));
+      assert.equal(
+        yield* commitWith({ ...nextController, epoch: "10000000-0000-4000-8000-000000000001" }),
+        "conflict",
       );
-      assert.equal(yield* commit, "committed");
-      assert.equal(yield* commit, "duplicate");
+      assert.equal(yield* commitWith(nextController), "committed");
+      assert.equal(yield* commitWith(nextController), "duplicate");
+      assert.equal(yield* commitWith(owner), "conflict");
       assert.equal((yield* runFor(original)).status, "running");
       assert.equal((yield* sink.getPiDurableDelivery(first.id))?.phase, "terminal");
       assert.equal(Option.getOrThrow(yield* outbox.get(first.id)).status, "succeeded");
