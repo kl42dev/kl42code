@@ -99,6 +99,7 @@ const open = Effect.fnUntraced(function* (options?: {
   let activeSid = "sess-a";
   let starts = 0;
   let acknowledge!: NonNullable<AcpAdapterV2RuntimeInput["onOutgoingResponse"]>;
+  const runtimeInputs: AcpAdapterV2RuntimeInput[] = [];
   const offers: ProviderContinuationRequest[] = [];
   const service: Service = {
     handleRequestPermission: (handler) =>
@@ -210,6 +211,7 @@ const open = Effect.fnUntraced(function* (options?: {
         Effect.sync(() => {
           assert.ok(runtimeInput.onOutgoingResponse);
           acknowledge = runtimeInput.onOutgoingResponse;
+          runtimeInputs.push(runtimeInput);
           return service;
         }),
     },
@@ -310,6 +312,7 @@ const open = Effect.fnUntraced(function* (options?: {
     turnInput,
     settle,
     offers,
+    runtimeInputs,
     requestApproval,
     askMcpForm,
     update,
@@ -1413,5 +1416,47 @@ it.effect(
       const result = request.pollUnsafe();
       assert.ok(result !== undefined && Exit.isSuccess(result));
       assert.deepEqual(result.value.outcome, { outcome: "cancelled" });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "clears live routes on runtime restart after native transport termination while keeping historical records (R6 P3-2)",
+  () =>
+    Effect.gen(function* () {
+      const fullPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: null,
+      });
+      const fixture = yield* open({ initialPolicy: fullPolicy });
+      const onTermination = fixture.runtimeInputs[0]?.onTermination;
+      assert.ok(onTermination !== undefined);
+      yield* onTermination(
+        new EffectAcpErrors.AcpTransportError({
+          detail: "Fixture runtime terminated",
+          cause: "Fixture transport closed",
+        }),
+      );
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.otherThread, 2, fullPolicy));
+      assert.equal(fixture.runtimeInputs.length, 2);
+
+      const waitingCard = fixture.runtime.events.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "user_input_request" &&
+            event.turnItem.status === "waiting",
+        ),
+        Stream.runHead,
+      );
+      const request = yield* fixture
+        .askMcpForm("r6-p3-2-restart-only")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const observed = yield* Effect.raceFirst(
+        Fiber.join(request).pipe(Effect.map((reply) => ({ reply }))),
+        waitingCard.pipe(Effect.map((card) => ({ card: Option.getOrThrow(card) }))),
+      );
+      if ("reply" in observed) yield* fixture.acknowledge("r6-p3-2-restart-only");
+      assert.deepEqual(observed, { reply: { action: "accept", content: {} } });
     }).pipe(Effect.provide(layer)),
 );
