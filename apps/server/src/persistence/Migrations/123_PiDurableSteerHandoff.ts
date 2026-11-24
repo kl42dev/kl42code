@@ -48,7 +48,8 @@ export default Effect.gen(function* () {
       readiness_effect_id TEXT,
       readiness_revision INTEGER NOT NULL DEFAULT 0 CHECK (readiness_revision >= 0),
       readiness_reason TEXT CHECK (readiness_reason IN (
-        'workspace-unavailable', 'provider-disabled', 'policy-unavailable', 'binding-unverified'
+        'workspace-unavailable', 'provider-disabled', 'policy-unavailable', 'binding-unverified',
+        'credential-unavailable', 'model-unavailable'
       )),
       automatic_start_effect_id TEXT,
       automatic_stop_sequence INTEGER CHECK (automatic_stop_sequence >= 0),

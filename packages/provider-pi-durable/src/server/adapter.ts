@@ -1693,6 +1693,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         const resource = current;
         const deliveryId = turn.deliveryRequestId;
         const model = resolveModel(turn.modelSelection);
+        if (model === undefined && turn.piDurableDelivery?.linkedSteerSeal !== undefined) {
+          return yield* new HostError({ code: "model-unavailable" });
+        }
         if (
           resource === undefined ||
           resource.thread.id !== turn.providerThread.id ||

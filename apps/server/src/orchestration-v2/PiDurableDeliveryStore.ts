@@ -90,7 +90,9 @@ export type PiDurableLinkedReadinessReason =
   | "workspace-unavailable"
   | "provider-disabled"
   | "policy-unavailable"
-  | "binding-unverified";
+  | "binding-unverified"
+  | "credential-unavailable"
+  | "model-unavailable";
 
 export interface PiDurableQueueSelection {
   readonly commandId: CommandId;

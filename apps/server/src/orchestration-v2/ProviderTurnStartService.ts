@@ -1,5 +1,5 @@
 import type { PiDurablePreparedDelivery } from "@t3tools/contracts/piDurableHost";
-import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
+import { isHostError, PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -2583,6 +2583,32 @@ export const layer: Layer.Layer<
         !noteContinuation
           ? session
           : makeDeliverySession(session, startWithHandoffs);
+      const linkedDeliverySession: ProviderAdapter.ProviderAdapterV2SessionRuntime =
+        linkedSteerSeal === undefined
+          ? deliverySession
+          : {
+              ...deliverySession,
+              startTurn: (input) =>
+                deliverySession.startTurn(input).pipe(
+                  Effect.tapError((error) => {
+                    if (error._tag !== "ProviderAdapterTurnStartError" || !isHostError(error.cause))
+                      return Effect.void;
+                    switch (error.cause.code) {
+                      case "credential-unavailable":
+                        return parkLinkedStart("credential-unavailable").pipe(
+                          Effect.ignore({ log: true }),
+                        );
+                      case "model-unavailable":
+                      case "stale-model-config":
+                        return parkLinkedStart("model-unavailable").pipe(
+                          Effect.ignore({ log: true }),
+                        );
+                      default:
+                        return Effect.void;
+                    }
+                  }),
+                ),
+            };
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2590,7 +2616,7 @@ export const layer: Layer.Layer<
           ? {}
           : { deliveryRequestId: input.deliveryRequestId }),
         providerSessionId,
-        session: deliverySession,
+        session: linkedDeliverySession,
         ...(piDurableDelivery === undefined ? {} : { piDurableDelivery }),
         run: runningRun,
         rootNode: runningRootNode,

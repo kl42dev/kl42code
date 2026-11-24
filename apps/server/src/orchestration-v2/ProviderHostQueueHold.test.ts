@@ -975,6 +975,44 @@ it.effect("blocks the exact linked start after its stored worktree is deleted", 
   }).pipe(Effect.provide(Layer.merge(layerQueue, NodeServices.layer))),
 );
 
+it.effect.each(["credential-unavailable", "model-unavailable"] as const)(
+  "records a checked %s start blocker before authorizing a linked send",
+  (reason) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "readiness-parent");
+      yield* orchestrator.dispatch(original);
+      const source = yield* runFor(original);
+      const { finish } = yield* useFixtureReceipt(source, yield* claimStart(source.id), null, true);
+      assert.equal(yield* finish, "committed");
+      const steer = {
+        ...message(stoppedThread, "readiness-new-route"),
+        dispatchMode: { type: "steer_active", targetRunId: source.id },
+      } as const;
+      yield* orchestrator.dispatch(steer);
+      yield* orchestrator.resumeQueuedRuns;
+      const linked = yield* runFor(steer);
+      const effect = yield* claimStart(linked.id);
+      assert.isTrue(
+        yield* sink.parkPiDurableLinkedStart(
+          { effectId: effect.id, attemptCount: effect.attemptCount, workerId },
+          reason,
+        ),
+      );
+      assert.deepEqual(
+        yield* sink.getPiDurableLinkedReadiness(linked.id, linked.activeAttemptId!),
+        { effectId: effect.id, reason, revision: 1 },
+      );
+      assert.include(yield* sink.getPiDurableDelivery(effect.id), {
+        phase: "reserved",
+        fence: "recovery",
+        envelope: undefined,
+      });
+    }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect("uses one automatic linked start for consecutive turn-limit failures", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
