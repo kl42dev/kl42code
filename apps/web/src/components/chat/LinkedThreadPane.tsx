@@ -189,7 +189,12 @@ export function LinkedThread(props: {
     });
   };
   const agentPanel = showAgent ? (
-    <LinkedAgentPanel target={surface} onConnect={connectStable} focusOnMount />
+    <LinkedAgentPanel
+      target={surface}
+      visible={props.visible}
+      onConnect={connectStable}
+      focusOnMount
+    />
   ) : null;
   const linkedThreadFooter = (
     <>

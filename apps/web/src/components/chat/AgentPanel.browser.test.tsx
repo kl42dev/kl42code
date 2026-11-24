@@ -644,3 +644,165 @@ it("resets Recent stops history, target details, and Stop all feedback on access
   expect(screen.getByText(/7 confirmed/).query()).toBeNull();
   expect(screen.getByText(/5 confirmed/).query()).toBeNull();
 });
+
+it("windows large Tasks inventories instead of mounting every row into the DOM (P2-3)", async () => {
+  setup();
+  const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+  const rows = Array.from({ length: 80 }, (_, index) => {
+    const key = (index + 1).toString(16).padStart(64, "0");
+    return {
+      kind: "row" as const,
+      row: {
+        key,
+        kind: "background" as const,
+        work: "command" as const,
+        status: "running" as const,
+        title: `Background worker ${index}`,
+        control: {
+          kind: "row" as const,
+          action: "stopBackgroundCommand" as const,
+          locator: { kind: "registration" as const, registrationKey: `cmd-${index}` },
+          expectedGeneration: (index + 1000).toString(16).padStart(64, "0"),
+        },
+      },
+    };
+  });
+  const largeState = buildStateFromFixture({
+    owner: { environmentId, threadId },
+    mode: "direct",
+    frames: [
+      {
+        version: 1,
+        kind: "reset",
+        epoch,
+        revision: 1,
+        ownerAvailability: "complete",
+        totalCount: rows.length,
+      },
+      { version: 1, kind: "rows", epoch, revision: 1, index: 0, entries: rows },
+      {
+        version: 1,
+        kind: "ready",
+        epoch,
+        revision: 1,
+        totalCount: rows.length,
+        finalChunkIndex: 0,
+      },
+    ],
+  });
+
+  await using screen = await render(
+    <div style={{ height: 420, width: 380, display: "flex", flexDirection: "column" }}>
+      <ThreadTasksOverrideProvider
+        value={{
+          getDirectState: () => largeState,
+          isActionAllowed: () => true,
+        }}
+      >
+        <AgentPanel
+          threadRef={threadRef}
+          config={null}
+          projectPath={null}
+          environmentLabel="Local"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </div>,
+  );
+
+  await expect.element(screen.getByText("Background worker 0")).toBeVisible();
+  const mountedRows = screen.container.querySelectorAll("[data-task-row-key]").length;
+  expect(mountedRows).toBeGreaterThan(0);
+  expect(mountedRows).toBeLessThan(40);
+
+  // A receipt-only revision keeps unaffected row DOM nodes and stable row inputs intact.
+  const firstRowNodeBefore = screen.container.querySelector(
+    `[data-task-row-key="${(1).toString(16).padStart(64, "0")}"]`,
+  );
+  const receiptOnlyPatch = reduceThreadTasks(largeState, {
+    kind: "frame",
+    connectionId: "fixture-conn",
+    frame: {
+      version: 1,
+      epoch,
+      revision: 2,
+      kind: "patch",
+      baseRevision: 1,
+      index: 0,
+      upserts: [
+        {
+          kind: "receipt",
+          receipt: threadTaskStopReceiptFixtures.history.receipts[0],
+        },
+      ],
+      removes: [],
+    },
+  });
+  const receiptOnlyReady = reduceThreadTasks(receiptOnlyPatch, {
+    kind: "frame",
+    connectionId: "fixture-conn",
+    frame: {
+      version: 1,
+      epoch,
+      revision: 2,
+      kind: "ready",
+      totalCount: rows.length,
+      finalChunkIndex: 0,
+    },
+  });
+  await screen.rerender(
+    <div style={{ height: 420, width: 380, display: "flex", flexDirection: "column" }}>
+      <ThreadTasksOverrideProvider
+        value={{
+          getDirectState: () => receiptOnlyReady,
+          isActionAllowed: () => true,
+        }}
+      >
+        <AgentPanel
+          threadRef={threadRef}
+          config={null}
+          projectPath={null}
+          environmentLabel="Local"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </div>,
+  );
+  await expect.element(screen.getByRole("button", { name: "Recent stops (1)" })).toBeVisible();
+  expect(
+    screen.container.querySelector(`[data-task-row-key="${(1).toString(16).padStart(64, "0")}"]`),
+  ).toBe(firstRowNodeBefore);
+  expect(screen.container.querySelectorAll("[data-task-row-key]").length).toBeLessThan(40);
+});
+
+it("gates LinkedAgentPanel Tasks reads on explicit visibility (P2-3)", async () => {
+  setup();
+  const linkedState = buildStateFromFixture(threadTasksFixtures.linked);
+  const getLinkedState = vi.fn(() => linkedState);
+  const linkedTarget = {
+    viaEnvironmentId: EnvironmentId.make("local-owner"),
+    environmentId: EnvironmentId.make("linked-owner"),
+    threadId,
+    label: "Studio",
+    title: "Linked thread",
+  };
+
+  await using screen = await render(
+    <ThreadTasksOverrideProvider value={{ getLinkedState }}>
+      <LinkedAgentPanel target={linkedTarget} onConnect={() => undefined} visible={false} />
+    </ThreadTasksOverrideProvider>,
+  );
+  expect(getLinkedState).not.toHaveBeenCalled();
+
+  await screen.rerender(
+    <ThreadTasksOverrideProvider value={{ getLinkedState }}>
+      <LinkedAgentPanel target={linkedTarget} onConnect={() => undefined} visible />
+    </ThreadTasksOverrideProvider>,
+  );
+  expect(getLinkedState).toHaveBeenCalled();
+  await expect.element(screen.getByText("Read-only view of work on Studio.")).toBeVisible();
+});

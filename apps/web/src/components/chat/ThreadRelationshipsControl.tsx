@@ -106,6 +106,7 @@ import {
   presentThreadTaskStopSummary,
   receiptNeedsTargetDetail,
   resolveLineageStopEligibility,
+  selectLineageTargetedTaskLocators,
 } from "./agentTasks.logic";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { ThreadLineageWorkflowRow } from "./ThreadLineageWorkflowRow";
@@ -1082,25 +1083,6 @@ export function ThreadRelationshipsPanel(props: {
   const workflowGroupsById = new Map(
     deriveWorkflowGroups(runtimeSubagents, m).map((group) => [group.workflow.id, group]),
   );
-  const activeSubagentTargets: ReadonlyArray<ThreadTaskLocator> = projected
-    .filter(
-      (subagent) =>
-        isOrchestrationV2WorkActive(subagent.status) ||
-        workflowGroupsById.get(subagent.id)?.workflow.status === "running",
-    )
-    .slice(0, 16)
-    .map((subagent) => ({ kind: "subagent" as const, taskId: subagent.id }));
-  const supportsExactActions = useSupportsThreadTaskActions(props.environmentId);
-  const canOperateLegacy =
-    useAtomValue(orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId)) ===
-    true;
-  // Reuses an open full Tasks cut when present; otherwise mounts a narrow targeted stream only while active subagents exist on servers advertising exact Tasks actions.
-  const tasksState = useTargetedThreadTasks({
-    environmentId: props.environmentId,
-    threadId: props.threadId,
-    targets: activeSubagentTargets,
-    enabled: supportsExactActions && props.showLineage && activeSubagentTargets.length > 0,
-  });
   const shells: ReadonlyArray<OrchestrationV2ThreadShell> = [
     ...relationshipShells,
     ...(archivedShells ?? []),
@@ -1181,6 +1163,27 @@ export function ThreadRelationshipsPanel(props: {
       .map((remote) => ({ remote })),
     ({ remote }) => (isFinishedAgentStatus(remote.status) ? "remotePrevious" : "remoteActive"),
   );
+  const visibleActiveSubagentIds = [
+    ...active.flatMap((row) => {
+      const agent = subagentsByThreadId.get(row.threadId);
+      return agent === undefined ? [] : [agent.id];
+    }),
+    ...remoteActive.map(({ remote }) => remote.id),
+  ];
+  const activeSubagentTargets: ReadonlyArray<ThreadTaskLocator> = selectLineageTargetedTaskLocators(
+    { visibleActiveSubagentIds },
+  );
+  const supportsExactActions = useSupportsThreadTaskActions(props.environmentId);
+  const canOperateLegacy =
+    useAtomValue(orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId)) ===
+    true;
+  // Reuses an open full Tasks cut when present; otherwise mounts a narrow targeted stream only for displayed active Lineage subagents.
+  const tasksState = useTargetedThreadTasks({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    targets: activeSubagentTargets,
+    enabled: supportsExactActions && props.showLineage && activeSubagentTargets.length > 0,
+  });
   const groups: ReadonlyArray<{
     id: string;
     label: string | null;

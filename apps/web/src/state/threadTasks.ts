@@ -262,13 +262,16 @@ export function useLinkedThreadTasks(input: {
   readonly viaEnvironmentId: EnvironmentId;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly enabled?: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
+  const enabled = input.enabled !== false;
   const liveAtom =
-    override?.getLinkedState !== undefined
+    !enabled || override?.getLinkedState !== undefined
       ? EMPTY_TASKS_ATOM
       : threadTasksTransport.linkedTasksAtom(input);
   const live = useAtomValue(liveAtom);
+  if (!enabled) return initialThreadTasksState;
   return override?.getLinkedState !== undefined
     ? override.getLinkedState(input.viaEnvironmentId, input.environmentId, input.threadId)
     : isThreadTasksState(live)

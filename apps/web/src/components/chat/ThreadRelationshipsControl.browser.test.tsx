@@ -1265,3 +1265,86 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
   expect(seenRequestIds[3]).not.toBe(seenRequestIds[2]);
   void screen;
 });
+
+it("prioritizes displayed Lineage children ahead of unrendered provider-native roster entries within the 16-target cap (P2-3)", async () => {
+  setup();
+  state.useRealAtomValue = true;
+  const projection = makeThreadProjectionFixture();
+  const now = projection.thread.updatedAt;
+  const unrenderedRoster = Array.from({ length: 18 }, (_, index) => ({
+    id: NodeId.make(`roster-only-${index}`),
+    threadId: projection.thread.id,
+    runId: RunId.make(`run-${index}`),
+    parentNodeId: NodeId.make("parent"),
+    origin: "provider_native" as const,
+    createdBy: "agent" as const,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    providerInstanceId: projection.thread.providerInstanceId,
+    providerThreadId: null,
+    childThreadId: null,
+    nativeTaskRef: null,
+    prompt: `Roster entry ${index}`,
+    title: `Roster entry ${index}`,
+    model: null,
+    status: "running" as const,
+    result: null,
+    startedAt: now,
+    completedAt: null,
+    updatedAt: now,
+  }));
+  const visibleChildId = NodeId.make("visible-child-19");
+  const visibleChildThreadId = ThreadId.make("visible-child-thread-19");
+  state.projection = {
+    ...projection,
+    subagents: [
+      ...unrenderedRoster,
+      {
+        id: visibleChildId,
+        threadId: projection.thread.id,
+        runId: RunId.make("run-visible"),
+        parentNodeId: NodeId.make("parent"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: visibleChildThreadId,
+        nativeTaskRef: null,
+        prompt: "Visible child",
+        title: "Displayed child 19",
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      },
+    ],
+  };
+
+  let requestedTargets: ReadonlyArray<unknown> = [];
+  const idleTasks = buildTasksFixtureState(threadTasksFixtures.idle);
+  await using screen = await render(
+    <ThreadTasksOverrideProvider
+      value={{
+        supportsActions: true,
+        isActionAllowed: () => true,
+        getTargetedState: (_env, _thread, targets) => {
+          requestedTargets = targets;
+          return idleTasks;
+        },
+      }}
+    >
+      <ThreadRelationshipsPanel
+        environmentId={environmentId}
+        threadId={projection.thread.id}
+        showLineage
+        showSideChats={false}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+
+  await expect.element(screen.getByText("Displayed child 19")).toBeVisible();
+  expect(requestedTargets.length).toBeLessThanOrEqual(16);
+  expect(requestedTargets).toContainEqual({ kind: "subagent", taskId: visibleChildId });
+});

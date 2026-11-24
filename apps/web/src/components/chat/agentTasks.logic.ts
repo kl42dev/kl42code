@@ -991,6 +991,64 @@ export function presentThreadTaskStopTarget(
   };
 }
 
+export interface FlatThreadTaskRowItem {
+  readonly row: ThreadTasksRowV1;
+  readonly nested: boolean;
+  readonly selection: ThreadTaskRowSelectionV1 | null;
+  readonly sourceLabel: string | undefined;
+}
+
+/**
+ * Flattens root and nested Tasks rows into a single windowable list carrying only row-specific
+ * inputs so receipt-only revisions do not force unaffected rows to re-render.
+ */
+export function flattenThreadTaskRows(
+  state: ThreadTasksState,
+  selected: ReturnType<typeof selectThreadTasks>,
+): ReadonlyArray<FlatThreadTaskRowItem> {
+  const items: FlatThreadTaskRowItem[] = [];
+  for (const row of selected.rows) {
+    items.push({
+      row,
+      nested: false,
+      selection: selectThreadTaskAction(state, row.key)?.selection ?? null,
+      sourceLabel: row.sourceKey ? selected.sources.get(row.sourceKey)?.label : undefined,
+    });
+    const children = selected.childrenByParent.get(row.key);
+    if (children) {
+      for (const child of children) {
+        items.push({
+          row: child,
+          nested: true,
+          selection: selectThreadTaskAction(state, child.key)?.selection ?? null,
+          sourceLabel: child.sourceKey ? selected.sources.get(child.sourceKey)?.label : undefined,
+        });
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * Builds bounded targeted Tasks locators strictly from displayed active Lineage subagents so
+ * unrendered provider-native roster entries never displace visible children from the 16-target cap.
+ */
+export function selectLineageTargetedTaskLocators(input: {
+  readonly visibleActiveSubagentIds: ReadonlyArray<NodeId>;
+  readonly limit?: number;
+}): ReadonlyArray<{ readonly kind: "subagent"; readonly taskId: NodeId }> {
+  const limit = input.limit ?? 16;
+  const seen = new Set<NodeId>();
+  const locators: Array<{ readonly kind: "subagent"; readonly taskId: NodeId }> = [];
+  for (const taskId of input.visibleActiveSubagentIds) {
+    if (seen.has(taskId)) continue;
+    seen.add(taskId);
+    locators.push({ kind: "subagent", taskId });
+    if (locators.length >= limit) break;
+  }
+  return locators;
+}
+
 export function selectedTasksEmptyState(
   selected: ReturnType<typeof selectThreadTasks>,
 ): "empty" | "incomplete-empty" | "non-empty" {

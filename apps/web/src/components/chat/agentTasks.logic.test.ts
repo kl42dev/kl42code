@@ -24,6 +24,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { m } from "~/i18n/messages";
 
 import {
+  flattenThreadTaskRows,
   isLegacyLineageSubagentStopEligible,
   isLegacyLineageWorkflowStopEligible,
   nativeChildInspectionTaskId,
@@ -36,6 +37,7 @@ import {
   resolveLineageStopEligibility,
   resolveNativeChildDialogStop,
   resolveTasksFocusFallback,
+  selectLineageTargetedTaskLocators,
   selectThreadTaskReceiptTargetOutcome,
   selectedTasksEmptyState,
   taskRowElapsedAgent,
@@ -622,5 +624,21 @@ describe("agentTasks.logic", () => {
     });
     expect(naturalEndOutcome).toEqual({ state: "ended" });
     expect(presentThreadTaskOutcome(naturalEndOutcome!, m).text).toBe("Already finished");
+  });
+
+  it("flattens root and nested rows with stable row-local inputs and caps displayed Lineage targets", () => {
+    const localState = applyFixture(threadTasksFixtures.local);
+    const flat = flattenThreadTaskRows(localState, selectThreadTasks(localState));
+    expect(flat.length).toBe(localState.cut!.rows.size);
+    expect(flat.some((item) => item.nested)).toBe(true);
+    expect(flat.some((item) => !item.nested)).toBe(true);
+
+    const visibleIds = Array.from({ length: 20 }, (_, i) => NodeId.make(`visible-${i}`));
+    const targets = selectLineageTargetedTaskLocators({
+      visibleActiveSubagentIds: [visibleIds[0]!, visibleIds[0]!, ...visibleIds.slice(1)],
+    });
+    expect(targets).toHaveLength(16);
+    expect(targets[0]).toEqual({ kind: "subagent", taskId: visibleIds[0] });
+    expect(targets[15]).toEqual({ kind: "subagent", taskId: visibleIds[15] });
   });
 });

@@ -296,10 +296,12 @@ export function AgentPanel({
 
 export function LinkedAgentPanel({
   target,
+  visible,
   onConnect,
   focusOnMount,
 }: {
   readonly target: LinkedThreadTarget;
+  readonly visible?: boolean | undefined;
   readonly onConnect?: (() => void) | undefined;
   readonly focusOnMount?: boolean | undefined;
 }) {
@@ -311,6 +313,7 @@ export function LinkedAgentPanel({
         environmentId={target.environmentId}
         threadId={target.threadId}
         environmentLabel={target.label}
+        visible={visible}
         onConnect={onConnect}
         focusOnMount={focusOnMount}
       />

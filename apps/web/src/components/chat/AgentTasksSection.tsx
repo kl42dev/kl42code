@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
+import { LegendList } from "@legendapp/list/react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
-  selectThreadTaskAction,
   selectThreadTasks,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -21,7 +21,7 @@ import type {
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, ChevronRightIcon, PlugIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 
 import { useRightPanelStore } from "../../rightPanelStore";
 import { serverEnvironment } from "../../state/server";
@@ -39,9 +39,9 @@ import {
 import type { ThreadTasksReadAccess } from "../../state/threadTasksStream";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { ScrollArea } from "../ui/scroll-area";
 import { AgentElapsed } from "./AgentElapsed";
 import {
+  flattenThreadTaskRows,
   nativeChildInspectionTaskId,
   presentThreadTaskActionLabel,
   presentThreadTaskOutcome,
@@ -55,6 +55,7 @@ import {
   resolveTasksFocusFallback,
   selectedTasksEmptyState,
   taskRowElapsedAgent,
+  type FlatThreadTaskRowItem,
 } from "./agentTasks.logic";
 import { NativeChildWorkDialog } from "./NativeChildWorkDialog";
 import { scheduledTasksSettingsSearch } from "./ThreadAutomationsPanel";
@@ -78,6 +79,7 @@ export interface LinkedAgentTasksSectionProps {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly environmentLabel: string;
+  readonly visible?: boolean | undefined;
   readonly onConnect?: (() => void) | undefined;
   readonly focusOnMount?: boolean | undefined;
 }
@@ -375,17 +377,23 @@ function RecentStopsDisclosure(props: {
   );
 }
 
-function TaskRowItem(props: {
+interface WindowedTaskRowItem extends FlatThreadTaskRowItem {
+  readonly reconciledReceipt: ThreadTaskStopSummaryV1 | null;
+}
+
+const taskRowItemKey = (item: WindowedTaskRowItem) => item.row.key;
+
+const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly scopeKey: string;
   readonly mode: "direct" | "linked" | "targeted";
-  readonly state: ThreadTasksState;
   readonly row: ThreadTasksRowV1;
-  readonly childrenRows: ReadonlyArray<ThreadTasksRowV1> | undefined;
+  readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly sourceLabel: string | undefined;
+  readonly reconciledReceipt: ThreadTaskStopSummaryV1 | null;
   readonly canEditSchedules: boolean;
-  readonly nested?: boolean;
+  readonly nested: boolean;
   readonly onInspectNativeChild: (taskId: NodeId) => void;
   readonly onOpenThread?: ((threadId: ThreadId, environmentId: EnvironmentId) => void) | undefined;
   readonly onOpenPullRequest?: ((target: WatchNavigationTarget) => void) | undefined;
@@ -394,9 +402,7 @@ function TaskRowItem(props: {
   const gt = useGT();
   const resolve = useMessages();
   const navigate = useNavigate();
-  const { environmentId, threadId, scopeKey, row } = props;
-  const boundAction = selectThreadTaskAction(props.state, row.key);
-  const selection: ThreadTaskRowSelectionV1 | null = boundAction?.selection ?? null;
+  const { environmentId, threadId, scopeKey, row, selection, reconciledReceipt } = props;
   const actionAllowed = useThreadTaskActionPermission(environmentId, selection);
   const pending = useIsThreadTaskActionPending(environmentId, selection);
   const dispatchAction = useDispatchThreadTaskAction();
@@ -404,17 +410,10 @@ function TaskRowItem(props: {
   const [feedback, setFeedback] = useState<{
     readonly scopeKey: string;
     readonly error?: string | undefined;
-    readonly ambiguousRequestId?: string | undefined;
     readonly receipt?: ThreadTaskStopSummaryV1 | undefined;
     readonly outcome?: ReturnType<typeof presentThreadTaskOutcome> | undefined;
   } | null>(null);
   const scopedFeedback = feedback?.scopeKey === scopeKey ? feedback : null;
-  const reconciledReceipt = reconcileAmbiguousThreadTaskReceipt(
-    props.state,
-    environmentId,
-    selection,
-    scopedFeedback?.ambiguousRequestId,
-  );
   const feedbackError = reconciledReceipt !== null ? null : (scopedFeedback?.error ?? null);
   const feedbackReceipt = reconciledReceipt ?? scopedFeedback?.receipt ?? null;
 
@@ -431,7 +430,7 @@ function TaskRowItem(props: {
   const readOnlyNote =
     row.control.kind === "readOnly"
       ? presentThreadTaskReadOnlyReason(row.control.reason, row, resolve)
-      : boundAction !== null && !actionAllowed
+      : selection !== null && !actionAllowed
         ? gt("Not permitted on this connection")
         : null;
 
@@ -452,7 +451,6 @@ function TaskRowItem(props: {
       setFeedback({
         scopeKey: capturedScopeKey,
         error: result.errorMessage ?? gt("Could not stop task."),
-        ...(result.ambiguous ? { ambiguousRequestId: result.requestId } : {}),
       });
     } else if (result.receipt !== undefined) {
       setFeedback({
@@ -481,7 +479,8 @@ function TaskRowItem(props: {
   const canAct = props.mode !== "linked" && selection !== null && actionAllowed;
 
   return (
-    <li
+    <div
+      role="listitem"
       data-task-row-key={row.key}
       tabIndex={-1}
       className={
@@ -621,34 +620,9 @@ function TaskRowItem(props: {
           ) : null}
         </div>
       </div>
-      {props.childrenRows && props.childrenRows.length > 0 ? (
-        <ul className="m-0 list-none space-y-1 p-0">
-          {props.childrenRows.map((child) => (
-            <TaskRowItem
-              key={child.key}
-              environmentId={environmentId}
-              threadId={threadId}
-              scopeKey={scopeKey}
-              mode={props.mode}
-              state={props.state}
-              row={child}
-              childrenRows={undefined}
-              sourceLabel={
-                child.sourceKey ? props.state.cut?.sources.get(child.sourceKey)?.label : undefined
-              }
-              canEditSchedules={props.canEditSchedules}
-              nested
-              onInspectNativeChild={props.onInspectNativeChild}
-              onOpenThread={props.onOpenThread}
-              onOpenPullRequest={props.onOpenPullRequest}
-              onFocusRequest={props.onFocusRequest}
-            />
-          ))}
-        </ul>
-      ) : null}
-    </li>
+    </div>
   );
-}
+});
 
 function AgentTasksSectionBody(props: {
   readonly environmentId: EnvironmentId;
@@ -793,6 +767,29 @@ function AgentTasksSectionBody(props: {
     }
   };
 
+  const flatRows: ReadonlyArray<WindowedTaskRowItem> = flattenThreadTaskRows(
+    props.state,
+    selected,
+  ).map((item) => ({
+    ...item,
+    reconciledReceipt: reconcileAmbiguousThreadTaskReceipt(
+      props.state,
+      props.environmentId,
+      item.selection,
+    ),
+  }));
+  const rowInputs = {
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    scopeKey,
+    mode: props.state.mode,
+    canEditSchedules,
+    onOpenThread: props.onOpenThread,
+    onOpenPullRequest: props.onOpenPullRequest,
+    onFocusRequest: props.onFocusRequest,
+  };
+  const listHeight = Math.min(flatRows.length * 76, 288);
+
   return (
     <section
       aria-labelledby="agent-tasks-heading"
@@ -926,10 +923,11 @@ function AgentTasksSectionBody(props: {
         </p>
       ) : null}
 
-      {selected.rows.length > 0 ? (
+      {flatRows.length > 0 ? (
         <div
           ref={listRef}
-          className="flex max-h-72 min-h-0 flex-col"
+          style={{ height: listHeight }}
+          className="flex min-h-0 flex-col"
           onFocusCapture={(event) => {
             const key =
               event.target instanceof Element
@@ -951,30 +949,35 @@ function AgentTasksSectionBody(props: {
             }
           }}
         >
-          <ScrollArea chainVerticalScroll>
-            <ul aria-label={gt("Active tasks")} className="m-0 list-none p-0 pe-2">
-              {selected.rows.map((row) => (
-                <TaskRowItem
-                  key={row.key}
-                  environmentId={props.environmentId}
-                  threadId={props.threadId}
-                  scopeKey={scopeKey}
-                  mode={props.state.mode}
-                  state={props.state}
-                  row={row}
-                  childrenRows={selected.childrenByParent.get(row.key)}
-                  sourceLabel={
-                    row.sourceKey ? selected.sources.get(row.sourceKey)?.label : undefined
-                  }
-                  canEditSchedules={canEditSchedules}
-                  onInspectNativeChild={setInspectSubagentId}
-                  onOpenThread={props.onOpenThread}
-                  onOpenPullRequest={props.onOpenPullRequest}
-                  onFocusRequest={props.onFocusRequest}
-                />
-              ))}
-            </ul>
-          </ScrollArea>
+          <LegendList<WindowedTaskRowItem>
+            data={flatRows}
+            keyExtractor={taskRowItemKey}
+            extraData={rowInputs}
+            estimatedItemSize={56}
+            drawDistance={240}
+            recycleItems={false}
+            role="list"
+            aria-label={gt("Active tasks")}
+            className="min-h-0 flex-1 overscroll-contain pe-2"
+            renderItem={({ item }) => (
+              <TaskRowItem
+                environmentId={props.environmentId}
+                threadId={props.threadId}
+                scopeKey={scopeKey}
+                mode={props.state.mode}
+                row={item.row}
+                selection={item.selection}
+                sourceLabel={item.sourceLabel}
+                reconciledReceipt={item.reconciledReceipt}
+                canEditSchedules={canEditSchedules}
+                nested={item.nested}
+                onInspectNativeChild={setInspectSubagentId}
+                onOpenThread={props.onOpenThread}
+                onOpenPullRequest={props.onOpenPullRequest}
+                onFocusRequest={props.onFocusRequest}
+              />
+            )}
+          />
         </div>
       ) : null}
 
@@ -1031,10 +1034,16 @@ export function LinkedAgentTasksSection({
   environmentId,
   threadId,
   environmentLabel,
+  visible,
   onConnect,
   focusOnMount,
 }: LinkedAgentTasksSectionProps) {
-  const state = useLinkedThreadTasks({ viaEnvironmentId, environmentId, threadId });
+  const state = useLinkedThreadTasks({
+    viaEnvironmentId,
+    environmentId,
+    threadId,
+    enabled: visible !== false,
+  });
   const [mountFocusRequestId, setMountFocusRequestId] = useState<number | null>(() =>
     focusOnMount ? 1 : null,
   );

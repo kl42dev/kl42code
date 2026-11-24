@@ -750,6 +750,12 @@ describe("createThreadTasksTransport (P1-1)", () => {
         Effect.gen(function* () {
           const h = yield* createHarness({
             capabilities: { threadTasksV1: true, threadTaskActionsV1: true },
+            onDirectSubscribe: (payload) =>
+              Stream.fromIterable(
+                typeof payload === "object" && payload !== null && "targets" in payload
+                  ? threadTasksFixtures.targeted.frames
+                  : threadTasksFixtures.local.frames,
+              ).pipe(Stream.concat(Stream.never)),
           });
 
           const directAtom = h.transport.directTasksAtom({
@@ -803,6 +809,57 @@ describe("createThreadTasksTransport (P1-1)", () => {
           );
           expect(unsupportedState.cut).toBeNull();
           expect(unsupported.getDirectCalls()).toBe(0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "isolates direct-cut reuse per thread so opening direct Tasks on another thread never wakes unrelated targeted readers (P2-3)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* createHarness({
+            capabilities: { threadTasksV1: true, threadTaskActionsV1: true },
+            onDirectSubscribe: (payload) =>
+              Stream.fromIterable(
+                typeof payload === "object" && payload !== null && "targets" in payload
+                  ? threadTasksFixtures.targeted.frames
+                  : threadTasksFixtures.local.frames,
+              ).pipe(Stream.concat(Stream.never)),
+          });
+          const threadA = ThreadId.make("thread-a");
+          const threadB = ThreadId.make("thread-b");
+
+          const targetedA = h.transport.targetedTasksAtom({
+            environmentId: LOCAL_ENV,
+            threadId: threadA,
+            targets: [{ kind: "run", runId: RunId.make("run-a") }],
+          });
+          const unmountA = h.registry.mount(targetedA);
+          const readyA = yield* awaitAtomState(
+            h.registry,
+            targetedA,
+            (s) => s.sync.kind === "ready",
+          );
+          yield* Effect.yieldNow;
+
+          const observedA: Array<ThreadTasksState> = [];
+          const unsubscribeA = h.registry.subscribe(targetedA, (next) => {
+            observedA.push(next);
+          });
+
+          const directB = h.transport.directTasksAtom({
+            environmentId: LOCAL_ENV,
+            threadId: threadB,
+          });
+          const unmountB = h.registry.mount(directB);
+          yield* awaitAtomState(h.registry, directB, (s) => s.sync.kind === "ready");
+          unmountB();
+
+          expect(observedA).toEqual([]);
+          expect(h.registry.get(targetedA)).toBe(readyA);
+          unsubscribeA();
+          unmountA();
         }),
       ),
   );
