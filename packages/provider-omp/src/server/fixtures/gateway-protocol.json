@@ -86,6 +86,28 @@
         "max_output_tokens": 1024
       }
     },
+    "exchangeStartJson": {
+      "type": "exchange.start",
+      "childGeneration": 1,
+      "exchangeId": "ex-json-1",
+      "credentialGeneration": 2,
+      "lineageTag": "lineage-fixture-a",
+      "targetModel": "anthropic/claude-opus-5-5",
+      "stream": false,
+      "initialCredits": 1,
+      "headerDeadlineMs": 30000,
+      "idleDeadlineMs": 120000,
+      "body": {
+        "model": "anthropic/claude-opus-5-5",
+        "store": false,
+        "stream": false,
+        "instructions": "Be concise.",
+        "input": [
+          { "role": "user", "content": [{ "type": "input_text", "text": "Reply with 42." }] }
+        ],
+        "max_output_tokens": 1024
+      }
+    },
     "exchangePull": {
       "type": "exchange.pull",
       "childGeneration": 1,
@@ -172,6 +194,16 @@
       "listenerBound": true,
       "expiresAt": "2026-11-24T17:05:00.000Z"
     },
+    "authAuthorizeManual": {
+      "type": "auth.authorize",
+      "childGeneration": 1,
+      "requestId": "req-auth-2",
+      "flowId": "flow-manual-1",
+      "authorizationUrl": "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic-client&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&scope=user%3Ainference&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=synthetic-state-01",
+      "redirectUri": "http://localhost:54545/callback",
+      "listenerBound": false,
+      "expiresAt": "2026-11-24T17:05:00.000Z"
+    },
     "authCallbackClosed": {
       "type": "auth.callback_closed",
       "childGeneration": 1,
@@ -241,6 +273,15 @@
       "exchangeId": "ex-sse-1",
       "status": 200,
       "contentType": "text/event-stream",
+      "attestedModel": "anthropic/claude-opus-5-5",
+      "credentialGeneration": 2
+    },
+    "exchangeHeadersJson": {
+      "type": "exchange.headers",
+      "childGeneration": 1,
+      "exchangeId": "ex-json-1",
+      "status": 200,
+      "contentType": "application/json",
       "attestedModel": "anthropic/claude-opus-5-5",
       "credentialGeneration": 2
     },
@@ -339,7 +380,7 @@
       "deactivateBlockedReason": "not-installed",
       "managedCapabilitySupported": false,
       "reason": "missing",
-      "message": "Install WS OMP on this environment to use the Claude subscription preset."
+      "message": "WS OMP runtime is not installed."
     },
     "readyFirstInstall": {
       "revision": 1,
@@ -423,7 +464,131 @@
       "deactivateBlockedReason": "host-unsupported",
       "managedCapabilitySupported": false,
       "reason": "host-unsupported",
-      "message": "Install Python 3.12+ and authenticated GitHub CLI on this environment to manage WS OMP."
+      "message": "Private WS OMP runtime installation requires macOS or Linux with Python 3.12+."
+    }
+  },
+  "transcripts": {
+    "positive": {
+      "jsonExchange": {
+        "description": "Matched JSON exchange.headers -> exchange.json exchange",
+        "stream": false,
+        "exchangeId": "ex-json-1",
+        "childFrames": ["exchangeHeadersJson", "exchangeJson"]
+      },
+      "sseExchange": {
+        "description": "Matched SSE exchange.headers -> exchange.sse -> exchange.end",
+        "stream": true,
+        "exchangeId": "ex-sse-1",
+        "childFrames": ["exchangeHeadersSse", "exchangeSseDelta", "exchangeEnd"]
+      },
+      "streamingErrorAfterHeaders": {
+        "description": "SSE headers followed by delta then streaming exchange.error",
+        "stream": true,
+        "exchangeId": "ex-sse-err-1",
+        "childFrames": [
+          {
+            "type": "exchange.headers",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-err-1",
+            "status": 200,
+            "contentType": "text/event-stream",
+            "attestedModel": "anthropic/claude-opus-5-5",
+            "credentialGeneration": 2
+          },
+          {
+            "type": "exchange.sse",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-err-1",
+            "seq": 0,
+            "event": "response.output_text.delta",
+            "data": { "delta": "part" }
+          },
+          {
+            "type": "exchange.error",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-err-1",
+            "phase": "streaming",
+            "code": "upstream-unavailable",
+            "status": 503
+          }
+        ]
+      }
+    },
+    "negative": {
+      "postTerminalAfterEnd": {
+        "description": "Extra exchange.sse after exchange.end breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-end\",\"status\":200,\"contentType\":\"text/event-stream\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}",
+          "{\"type\":\"exchange.end\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-end\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"terminal\":{\"status\":\"completed\",\"stopReason\":\"end-turn\"}}",
+          "{\"type\":\"exchange.sse\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-end\",\"seq\":0,\"event\":\"response.output_text.delta\",\"data\":{\"delta\":\"late\"}}"
+        ]
+      },
+      "postTerminalAfterJson": {
+        "description": "Extra exchange.json after exchange.json breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-json\",\"status\":200,\"contentType\":\"application/json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}",
+          "{\"type\":\"exchange.json\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"body\":{\"id\":\"resp_1\"},\"terminal\":{\"status\":\"completed\",\"stopReason\":\"end-turn\"}}",
+          "{\"type\":\"exchange.json\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"body\":{\"id\":\"resp_2\"},\"terminal\":{\"status\":\"completed\",\"stopReason\":\"end-turn\"}}"
+        ]
+      },
+      "postTerminalAfterError": {
+        "description": "Extra exchange.headers after exchange.error breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.error\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-err\",\"phase\":\"pre-headers\",\"code\":\"rate-limited\",\"status\":429,\"retryAfterSeconds\":10}",
+          "{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-err\",\"status\":200,\"contentType\":\"application/json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}"
+        ]
+      },
+      "unknownExchangeId": {
+        "description": "Exchange frame for unknown exchangeId breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-never-started\",\"status\":200,\"contentType\":\"application/json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}"
+        ]
+      },
+      "wrongErrorPhaseBeforeHeaders": {
+        "description": "exchange.error with phase=streaming before exchange.headers breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.error\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-phase-pre\",\"phase\":\"streaming\",\"code\":\"upstream-unavailable\",\"status\":503}"
+        ]
+      },
+      "wrongErrorPhaseAfterHeaders": {
+        "description": "exchange.error with phase=pre-headers after exchange.headers breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-phase-post\",\"status\":200,\"contentType\":\"text/event-stream\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}",
+          "{\"type\":\"exchange.error\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-phase-post\",\"phase\":\"pre-headers\",\"code\":\"upstream-unavailable\",\"status\":503}"
+        ]
+      },
+      "duplicateJsonMember": {
+        "description": "Duplicate JSON object member breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.headers\",\"childGeneration\":99,\"childGeneration\":1,\"exchangeId\":\"ex-neg-dup\",\"status\":200,\"contentType\":\"application/json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}"
+        ]
+      },
+      "emptyLine": {
+        "description": "Empty LF line breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [""]
+      },
+      "crlfLine": {
+        "description": "Raw CR before LF breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-cr\",\"status\":200,\"contentType\":\"application/json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}\r"
+        ]
+      },
+      "utf8Bom": {
+        "description": "Leading UTF-8 BOM breaks the channel",
+        "expectedError": "protocol-violation",
+        "rawChildLines": [
+          "\ufeff{\"type\":\"exchange.headers\",\"childGeneration\":1,\"exchangeId\":\"ex-neg-bom\",\"status\":200,\"contentType\":\"application/json\",\"attestedModel\":\"anthropic/claude-opus-5-5\",\"credentialGeneration\":2}"
+        ]
+      }
     }
   }
 }

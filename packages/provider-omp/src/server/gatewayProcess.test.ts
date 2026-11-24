@@ -44,13 +44,14 @@ function writeFrame(frame) {
 }
 
 function accountSnapshot(overrides = {}) {
+  const hasGrant = accountState !== "signed-out";
   return {
     credentialGeneration,
     state: accountState,
-    accountLabel: accountState === "signed-in" ? "fixture@example.invalid (Fixture Org)" : null,
-    lineageTag: accountState === "signed-in" ? "lineage-fixture-a" : null,
-    authorizedAt: accountState === "signed-in" ? "2026-11-01T00:00:00.000Z" : null,
-    estimatedExpiresAt: accountState === "signed-in" ? "2026-12-01T00:00:00.000Z" : null,
+    accountLabel: hasGrant ? "fixture@example.invalid (Fixture Org)" : null,
+    lineageTag: hasGrant ? "lineage-fixture-a" : null,
+    authorizedAt: hasGrant ? "2026-11-01T00:00:00.000Z" : null,
+    estimatedExpiresAt: hasGrant ? "2026-12-01T00:00:00.000Z" : null,
     invalidatedReason: null,
     refresherActive: accountState === "signed-in",
     ...overrides,
@@ -489,6 +490,7 @@ const startRendezvous = Effect.fn("GatewayProcessTest.startRendezvous")(function
         new Promise<NodeNet.Server>((resolve, reject) => {
           const listener = NodeNet.createServer((socket) => {
             sockets.push(socket);
+            socket.on("error", () => {});
             let data = "";
             socket.on("data", (chunk) => {
               data += chunk.toString("utf8");
@@ -621,7 +623,12 @@ it.live(
               lineageTag: "lineage-fixture-a",
               stream: true,
               initialCredits: 2,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, chunks: 6 },
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: true,
+                chunks: 6,
+              },
             });
             expect(reply.kind).toBe("sse");
             if (reply.kind !== "sse") return [] as ReadonlyArray<OmpGatewaySseStreamItem>;
@@ -645,7 +652,12 @@ it.live(
             lineageTag: "lineage-fixture-a",
             stream: true,
             initialCredits: 2,
-            body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "hold-until-cancel" },
+            body: {
+              model: OMP_GATEWAY_PROTOCOL.targetModel,
+              store: false,
+              stream: true,
+              scenario: "hold-until-cancel",
+            },
           })
           .pipe(Scope.provide(cancelScope));
         expect(heldReply.kind).toBe("sse");
@@ -656,7 +668,7 @@ it.live(
             credentialGeneration: 2,
             lineageTag: "lineage-fixture-a",
             stream: false,
-            body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
           }),
         );
         expect(survivor).toMatchObject({
@@ -675,7 +687,12 @@ it.live(
             credentialGeneration: 2,
             lineageTag: "lineage-fixture-a",
             stream: true,
-            body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "rate-limited" },
+            body: {
+              model: OMP_GATEWAY_PROTOCOL.targetModel,
+              store: false,
+              stream: true,
+              scenario: "rate-limited",
+            },
           }),
         ).pipe(Effect.flip);
         expect(rateLimited).toBeInstanceOf(OmpGatewayExchangeError);
@@ -693,7 +710,12 @@ it.live(
             credentialGeneration: 2,
             lineageTag: "lineage-fixture-a",
             stream: false,
-            body: { payload: "x".repeat(OMP_GATEWAY_PROTOCOL.maxExchangeRequestBytes + 128) },
+            body: {
+              model: OMP_GATEWAY_PROTOCOL.targetModel,
+              store: false,
+              stream: false,
+              payload: "x".repeat(OMP_GATEWAY_PROTOCOL.maxExchangeRequestBytes + 128),
+            },
           }),
         ).pipe(Effect.flip);
         expect(tooLarge).toBeInstanceOf(OmpGatewayProcessError);
@@ -880,7 +902,12 @@ it.live(
               lineageTag: "lineage-fixture-a",
               stream: true,
               initialCredits: 2,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, chunks: 6 },
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: true,
+                chunks: 6,
+              },
             });
             if (reply.kind !== "sse") return;
             yield* Stream.runCollect(reply.stream);
@@ -904,7 +931,12 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: true,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "oversized-sse" },
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: true,
+                scenario: "oversized-sse",
+              },
             });
             if (reply.kind !== "sse") return;
             yield* Stream.runCollect(reply.stream);
@@ -972,6 +1004,8 @@ it.live(
               stream: true,
               body: {
                 model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: true,
                 scenario: "mid-stream-invalidated",
               },
             });
@@ -985,6 +1019,249 @@ it.live(
           status: 401,
         });
         expect((yield* invalidatingChild.currentAccount).state).toBe("invalidated");
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+const TRANSCRIPT_CHILD_SOURCE = String.raw`
+const rawLines = JSON.parse(process.env.TRANSCRIPT_RAW_LINES ?? "[]");
+const trailingPartial = process.env.TRANSCRIPT_TRAILING_PARTIAL ?? "";
+let childGeneration = 1;
+let profileId = "conformance-profile";
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      childGeneration = frame.childGeneration;
+      profileId = frame.profileId;
+      process.stdout.write(JSON.stringify({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: {
+          credentialGeneration: 2,
+          state: "signed-in",
+          accountLabel: "fixture@example.invalid (Fixture Org)",
+          lineageTag: "lineage-fixture-a",
+          authorizedAt: "2026-11-01T00:00:00.000Z",
+          estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+          invalidatedReason: null,
+          refresherActive: true,
+        },
+      }) + "\n");
+    } else if (frame.type === "exchange.start") {
+      for (const raw of rawLines) {
+        process.stdout.write(raw + "\n");
+      }
+      if (trailingPartial) {
+        process.stdout.write(trailingPartial);
+        process.stdout.end();
+      }
+    } else if (frame.type === "status.get") {
+      process.stdout.write(JSON.stringify({
+        type: "status.result",
+        childGeneration,
+        requestId: frame.requestId,
+        account: {
+          credentialGeneration: 2,
+          state: "signed-in",
+          accountLabel: "fixture@example.invalid (Fixture Org)",
+          lineageTag: "lineage-fixture-a",
+          authorizedAt: "2026-11-01T00:00:00.000Z",
+          estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+          invalidatedReason: null,
+          refresherActive: true,
+        },
+      }) + "\n");
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+it.live(
+  "enforces positive and negative ordered protocol transcripts against the real launcher",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-transcript-" });
+        const scriptPath = path.join(dir, "transcript-child.mjs");
+        const profileDir = path.join(dir, "profile");
+        yield* fs.writeFileString(scriptPath, TRANSCRIPT_CHILD_SOURCE);
+
+        const resolveFixtureFrame = (entry: string | Record<string, unknown>) =>
+          typeof entry === "string"
+            ? (fixture.childFrames as Record<string, unknown>)[entry]
+            : entry;
+
+        // Positive transcripts: JSON, SSE, and streaming error after headers.
+        for (const [name, spec] of Object.entries(fixture.transcripts.positive)) {
+          const lines = spec.childFrames.map((item) => JSON.stringify(resolveFixtureFrame(item)));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: `pos-${name}`,
+                profileDir,
+                childGeneration: 1,
+                hostEnv: process.env,
+                extraEnv: { TRANSCRIPT_RAW_LINES: JSON.stringify(lines) },
+              });
+              const reply = yield* child.openExchange({
+                exchangeId: spec.exchangeId,
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: spec.stream,
+                body: {
+                  model: OMP_GATEWAY_PROTOCOL.targetModel,
+                  store: false,
+                  stream: spec.stream,
+                },
+              });
+              if (name === "jsonExchange") {
+                expect(reply.kind).toBe("json");
+                if (reply.kind === "json") {
+                  expect(reply.headers.status).toBe(200);
+                  expect(reply.terminal.status).toBe("completed");
+                }
+              } else if (name === "sseExchange") {
+                expect(reply.kind).toBe("sse");
+                if (reply.kind === "sse") {
+                  const collected = yield* Stream.runCollect(reply.stream);
+                  expect(collected.map((i) => i.kind)).toEqual(["sse", "end"]);
+                }
+              } else if (name === "streamingErrorAfterHeaders") {
+                expect(reply.kind).toBe("sse");
+                if (reply.kind === "sse") {
+                  const err = yield* Stream.runCollect(reply.stream).pipe(Effect.flip);
+                  expect(err).toBeInstanceOf(OmpGatewayExchangeError);
+                  expect(err).toMatchObject({
+                    phase: "streaming",
+                    code: "upstream-unavailable",
+                    status: 503,
+                  });
+                }
+              }
+              // Reusing the same exchangeId on the same child generation is rejected immediately.
+              const reuseErr = yield* child
+                .openExchange({
+                  exchangeId: spec.exchangeId,
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-fixture-a",
+                  stream: spec.stream,
+                  body: {
+                    model: OMP_GATEWAY_PROTOCOL.targetModel,
+                    store: false,
+                    stream: spec.stream,
+                  },
+                })
+                .pipe(Effect.flip);
+              expect(reuseErr).toMatchObject({ reason: "protocol-violation" });
+              // Channel remains healthy after rejected local reuse.
+              expect((yield* child.getStatus()).state).toBe("signed-in");
+            }),
+          );
+        }
+
+        // Negative transcripts: every malformed/post-terminal/out-of-phase sequence breaks the channel.
+        const negExchangeIds: Record<
+          string,
+          { readonly exchangeId: string; readonly stream: boolean }
+        > = {
+          postTerminalAfterEnd: { exchangeId: "ex-neg-end", stream: true },
+          postTerminalAfterJson: { exchangeId: "ex-neg-json", stream: false },
+          postTerminalAfterError: { exchangeId: "ex-neg-err", stream: false },
+          unknownExchangeId: { exchangeId: "ex-other", stream: false },
+          wrongErrorPhaseBeforeHeaders: { exchangeId: "ex-neg-phase-pre", stream: false },
+          wrongErrorPhaseAfterHeaders: { exchangeId: "ex-neg-phase-post", stream: true },
+          duplicateJsonMember: { exchangeId: "ex-neg-dup", stream: false },
+          emptyLine: { exchangeId: "ex-neg-empty", stream: false },
+          crlfLine: { exchangeId: "ex-neg-cr", stream: false },
+          utf8Bom: { exchangeId: "ex-neg-bom", stream: false },
+        };
+        for (const [name, spec] of Object.entries(fixture.transcripts.negative)) {
+          const meta = negExchangeIds[name]!;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: `neg-${name}`,
+                profileDir,
+                childGeneration: 1,
+                hostEnv: process.env,
+                extraEnv: { TRANSCRIPT_RAW_LINES: JSON.stringify(spec.rawChildLines) },
+              });
+              const outcome = yield* child
+                .openExchange({
+                  exchangeId: meta.exchangeId,
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-fixture-a",
+                  stream: meta.stream,
+                  body: {
+                    model: OMP_GATEWAY_PROTOCOL.targetModel,
+                    store: false,
+                    stream: meta.stream,
+                  },
+                })
+                .pipe(
+                  Effect.flatMap((reply) =>
+                    reply.kind === "sse" ? Stream.runDrain(reply.stream) : Effect.void,
+                  ),
+                  Effect.exit,
+                );
+              // Either the exchange itself failed with protocol-violation, OR a post-terminal line broke the channel right after settlement:
+              // a subsequent control round-trip MUST observe protocol-violation!
+              const statusErr = yield* child.getStatus().pipe(Effect.flip);
+              expect(statusErr).toMatchObject({ reason: spec.expectedError });
+              void outcome;
+            }),
+          );
+        }
+
+        // Partial trailing line at EOF without LF breaks the channel with protocol-violation.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "neg-partial-eof",
+              profileDir,
+              childGeneration: 1,
+              hostEnv: process.env,
+              extraEnv: {
+                TRANSCRIPT_RAW_LINES: "[]",
+                TRANSCRIPT_TRAILING_PARTIAL: '{"type":"status.result"',
+              },
+            });
+            const err = yield* child
+              .openExchange({
+                exchangeId: "ex-partial-eof",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              })
+              .pipe(Effect.flip);
+            expect(err).toMatchObject({ reason: "protocol-violation" });
+          }),
+        );
       }),
     ).pipe(Effect.provide(testLayer)),
 );

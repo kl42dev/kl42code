@@ -50,13 +50,202 @@ it("round-trips every shared parent, child, and safe owner runtime status fixtur
   expect(estimateOmpGrantExpiresAt(null)).toBeNull();
 });
 
-it("rejects oversized, non-UTF-8, malformed, wrong-model, excess-property, and unmeasured-usage frames", () => {
+it("rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations", () => {
   expect(decodeGatewayChildFrame(new Uint8Array([0xff, 0xfe]))).toEqual(
     Result.fail({ reason: "invalid-utf8" }),
   );
   expect(decodeGatewayChildFrame(encoder.encode("{"))).toEqual(
     Result.fail({ reason: "invalid-json" }),
   );
+  // Empty line, UTF-8 BOM, raw CR (bare or CRLF), and duplicate keys (raw or escaped) are forbidden.
+  expect(decodeGatewayChildFrame(new Uint8Array(0))).toEqual(
+    Result.fail({ reason: "invalid-frame" }),
+  );
+  expect(
+    decodeGatewayChildFrame(
+      new Uint8Array([
+        0xef,
+        0xbb,
+        0xbf,
+        ...encoder.encode(JSON.stringify(fixture.childFrames.drainAck)),
+      ]),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(encoder.encode(`${JSON.stringify(fixture.childFrames.drainAck)}\r`)),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        '{"type":"startup_error","childGeneration":99,"childGeneration":1,"code":"startup-failed"}',
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        '{"type":"startup_error","childGeneration":1,"\\u0063ode":"profile-corrupt","code":"startup-failed"}',
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        '{"type":"exchange.end","childGeneration":1,"exchangeId":"ex-1","attestedModel":"anthropic/claude-opus-5-5","terminal":{"status":"completed","status":"failed","stopReason":"end-turn"}}',
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+
+  // Deep JSON (> maxJsonDepth) rejected before parse.
+  const deepJson = `${'{"a":'.repeat(70)}1${"}".repeat(70)}`;
+  expect(decodeGatewayChildFrame(encoder.encode(deepJson))).toEqual(
+    Result.fail({ reason: "invalid-frame" }),
+  );
+
+  // allowedModels must be exact singleton ["anthropic/claude-opus-5-5"].
+  const duplicateAllowedModels = encoder.encode(
+    JSON.stringify({
+      ...fixture.childFrames.readySignedOut,
+      allowedModels: [OMP_GATEWAY_PROTOCOL.targetModel, OMP_GATEWAY_PROTOCOL.targetModel],
+    }),
+  );
+  expect(decodeGatewayChildFrame(duplicateAllowedModels)).toEqual(
+    Result.fail({ reason: "incompatible-protocol" }),
+  );
+
+  // Incompatible ready protocolVersion and profileFormatVersion report typed compatibility errors.
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(JSON.stringify({ ...fixture.childFrames.readySignedOut, protocolVersion: 2 })),
+    ),
+  ).toEqual(Result.fail({ reason: "incompatible-protocol" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({ ...fixture.childFrames.readySignedOut, profileFormatVersion: 2 }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "incompatible-profile-format" }));
+
+  // Illegal terminal (status, stopReason) pairings and usage cache-subset violations.
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeEnd,
+          terminal: { status: "completed", stopReason: "cancelled" },
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeEnd,
+          terminal: { status: "incomplete", stopReason: "end-turn" },
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeEnd,
+          terminal: {
+            status: "completed",
+            stopReason: "end-turn",
+            usage: { inputTokens: 5, outputTokens: 2, cachedInputTokens: 6 },
+          },
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeEnd,
+          terminal: {
+            status: "completed",
+            stopReason: "end-turn",
+            usage: { outputTokens: 2, cachedInputTokens: 1 },
+          },
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+
+  // Non-200 status on exchange.headers is forbidden (must use exchange.error).
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(JSON.stringify({ ...fixture.childFrames.exchangeHeadersSse, status: 429 })),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+
+  // Contradictory account snapshots are rejected.
+  const badAccounts = [
+    { ...fixture.childFrames.statusResultSignedIn.account, credentialGeneration: 0 },
+    { ...fixture.childFrames.statusResultSignedIn.account, lineageTag: null },
+    { ...fixture.childFrames.statusResultSignedIn.account, invalidatedReason: "denied" },
+    { ...fixture.childFrames.readySignedOut.account, lineageTag: "leaked" },
+    { ...fixture.childFrames.readySignedOut.account, refresherActive: true },
+    { ...fixture.childFrames.accountUpdatedInvalidated.account, invalidatedReason: null },
+    { ...fixture.childFrames.accountUpdatedInvalidated.account, refresherActive: true },
+  ];
+  for (const badAccount of badAccounts) {
+    expect(
+      decodeGatewayChildFrame(
+        encoder.encode(
+          JSON.stringify({ ...fixture.childFrames.statusResultSignedIn, account: badAccount }),
+        ),
+      ),
+    ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  }
+
+  // Illegal auth.manual_input_result (accepted, reason) pairs.
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.authManualInputAccepted,
+          accepted: true,
+          reason: "invalid-code",
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.authManualInputAccepted,
+          accepted: false,
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+
+  // exchange.start body must enforce exact targetModel, store:false, and matching stream flag.
+  expect(
+    encodeGatewayParentFrame({
+      ...(fixture.parentFrames.exchangeStartJson as Extract<
+        OmpGatewayParentFrame,
+        { type: "exchange.start" }
+      >),
+      body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: true, stream: false },
+    }),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    encodeGatewayParentFrame({
+      ...(fixture.parentFrames.exchangeStartJson as Extract<
+        OmpGatewayParentFrame,
+        { type: "exchange.start" }
+      >),
+      body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+    }),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
 
   const oversizedControl = encoder.encode(
     JSON.stringify({

@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
+import fixture from "./fixtures/gateway-protocol.json" with { type: "json" };
 import { OMP_GATEWAY_PROTOCOL } from "./gatewayProtocol.ts";
 import {
   compareWsOmpVersions,
@@ -202,6 +203,150 @@ it.live(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it("derives safe owner runtime statuses matching every shared fixture exactly", () => {
+  const receiptV1: WsOmpActivationReceipt = {
+    version: "19.1.0-ws.900012.1",
+    releaseTag: "0.1.12-nightly.20261124.ws-900012.1",
+    ompCommit: "1".repeat(40),
+    t3Commit: "2".repeat(40),
+    sha256: "a".repeat(64),
+    binarySha256: "b".repeat(64),
+  };
+  const receiptV2: WsOmpActivationReceipt = {
+    ...receiptV1,
+    version: "19.1.0-ws.900012.2",
+  };
+  const receiptIncompat: WsOmpActivationReceipt = {
+    ...receiptV1,
+    version: "19.1.0-ws.900010.1",
+  };
+  const baseRoot = { root: "/r", channelMajor: "19" as const, launcherPath: "/r/omp-bridge" };
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "missing",
+        active: null,
+        previous: null,
+        canRollback: false,
+      },
+      revision: 0,
+      hostSupported: true,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.missing);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "ready",
+        binaryPath: "/r/v1/omp",
+        active: receiptV1,
+        previous: null,
+        canRollback: false,
+      },
+      revision: 1,
+      hostSupported: true,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.readyFirstInstall);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "ready",
+        binaryPath: "/r/v2/omp",
+        active: receiptV2,
+        previous: receiptV1,
+        canRollback: true,
+      },
+      revision: 2,
+      hostSupported: true,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.readyWithRollback);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "ready",
+        binaryPath: "/r/v1/omp",
+        active: receiptV1,
+        previous: null,
+        canRollback: false,
+      },
+      revision: 3,
+      hostSupported: true,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: true,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.readySharedDeactivateBlocked);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "incompatible",
+        binaryPath: "/r/incompat/omp",
+        active: receiptIncompat,
+        previous: receiptV1,
+        canRollback: true,
+      },
+      revision: 4,
+      hostSupported: true,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.incompatible);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "ready",
+        binaryPath: "/r/v1/omp",
+        active: receiptV1,
+        previous: null,
+        canRollback: false,
+      },
+      revision: 5,
+      hostSupported: true,
+      changing: true,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.changing);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
+        kind: "missing",
+        active: null,
+        previous: null,
+        canRollback: false,
+      },
+      revision: 0,
+      hostSupported: false,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.hostUnsupported);
+});
 
 it.live(
   "resolves owner-level WS OMP maintenance commands sharing the root lock key and reports unsupported on win32",

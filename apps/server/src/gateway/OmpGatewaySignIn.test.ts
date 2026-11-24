@@ -50,13 +50,14 @@ function writeFrame(frame) {
 }
 
 function accountSnapshot(overrides = {}) {
+  const hasGrant = accountState !== "signed-out";
   return {
     credentialGeneration,
     state: accountState,
-    accountLabel: accountState === "signed-in" ? "fixture@example.invalid (Fixture Org)" : null,
-    lineageTag: accountState === "signed-in" ? "lineage-fixture-a" : null,
-    authorizedAt: accountState === "signed-in" ? "2026-11-01T00:00:00.000Z" : null,
-    estimatedExpiresAt: accountState === "signed-in" ? "2026-12-01T00:00:00.000Z" : null,
+    accountLabel: hasGrant ? "fixture@example.invalid (Fixture Org)" : null,
+    lineageTag: hasGrant ? "lineage-fixture-a" : null,
+    authorizedAt: hasGrant ? "2026-11-01T00:00:00.000Z" : null,
+    estimatedExpiresAt: hasGrant ? "2026-12-01T00:00:00.000Z" : null,
     invalidatedReason: null,
     refresherActive: accountState === "signed-in",
     ...overrides,
@@ -330,6 +331,7 @@ const startRendezvous = Effect.fn("OmpGatewaySignInTest.startRendezvous")(functi
         new Promise<NodeNet.Server>((resolve, reject) => {
           const listener = NodeNet.createServer((socket) => {
             sockets.push(socket);
+            socket.on("error", () => {});
             let data = "";
             socket.on("data", (chunk) => {
               data += chunk.toString("utf8");
@@ -792,7 +794,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           );
           expect(first.childGeneration).toBe(1);
@@ -870,7 +872,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           );
 
@@ -938,7 +940,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           );
           expect(ex1.childGeneration).toBe(1);
@@ -956,7 +958,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           );
           expect(ex2.childGeneration).toBe(2);
@@ -973,7 +975,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           ).pipe(Effect.flip);
           const isSignInError = Schema.is(OmpGatewaySignIn.OmpGatewaySignInError);
@@ -989,7 +991,12 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "push-invalidated" },
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: false,
+                scenario: "push-invalidated",
+              },
             }),
           ).pipe(Effect.flip);
           expect((yield* Queue.take(revocations)).reason).toBe("account-invalidated");
@@ -1001,7 +1008,12 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "crash" },
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: false,
+                scenario: "crash",
+              },
             }),
           ).pipe(Effect.flip);
           expect((yield* Queue.take(revocations)).reason).toBe("child-exited");
@@ -1013,7 +1025,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           );
           expect(ex3.childGeneration).toBe(3);
@@ -1029,7 +1041,7 @@ it.live(
               credentialGeneration: 2,
               lineageTag: "lineage-fixture-a",
               stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
             }),
           );
           expect(ex4.childGeneration).toBe(4);

@@ -481,7 +481,7 @@ export function deriveWsOmpRuntimeStatus(input: {
     canRollback: hostSupported && !changing && !busy && inspection.canRollback,
     canDeactivate: deactivateBlockedReason === null,
     deactivateBlockedReason,
-    managedCapabilitySupported: hostSupported && inspection.kind === "ready",
+    managedCapabilitySupported: hostSupported && !changing && inspection.kind === "ready",
     reason,
     message,
   };

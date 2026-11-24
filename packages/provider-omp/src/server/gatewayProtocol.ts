@@ -16,21 +16,33 @@ export const OMP_GATEWAY_PROTOCOL = {
   oauthRedirectUri: "http://localhost:54545/callback",
   oauthAuthorizeOrigin: "https://claude.ai",
   oauthAuthorizePath: "/oauth/authorize",
+  startupTimeoutMs: 15_000,
+  controlTimeoutMs: 15_000,
+  drainTimeoutMs: 15_000,
   headerDeadlineMs: 30_000,
   idleDeadlineMs: 120_000,
   authNetworkDeadlineMs: 30_000,
   interactiveAuthDeadlineMs: 300_000,
+  parentLossExitDeadlineMs: 5_000,
+  stdoutWriteDeadlineMs: 15_000,
+  terminationGraceMs: 1_000,
   grantEstimatedTtlMs: 30 * 24 * 60 * 60 * 1000,
   maxControlFrameBytes: 64 * 1024,
   maxSseEventBytes: 256 * 1024,
   maxExchangeRequestBytes: 4 * 1024 * 1024,
   maxExchangeResponseBytes: 4 * 1024 * 1024,
   maxFrameBytes: 4 * 1024 * 1024 + 64 * 1024,
+  maxJsonDepth: 64,
+  maxJsonTokens: 100_000,
   maxConcurrentExchanges: 4,
+  maxPendingControls: 16,
   maxQueuedOutboundFrames: 64,
+  maxAuthFlowEvents: 32,
   defaultInitialCredits: 16,
   maxCredits: 256,
   privateProfileSubpath: "model-gateway-private/claude-omp",
+  profileLeaseFileName: "profile.lock",
+  childPidRecordFileName: "managed-child.pid.json",
   incompatibleRuntimeMessage: "This WS OMP version cannot run the Claude subscription preset",
   portInUseMessage: "Port 54545 is already in use. Free port 54545 and retry.",
 } as const;
@@ -137,21 +149,28 @@ const OmpGatewayUsage = Schema.Struct({
 });
 export type OmpGatewayUsage = typeof OmpGatewayUsage.Type;
 
-const OmpGatewayTerminalOutcome = Schema.Struct({
-  status: Schema.Literals(["completed", "incomplete", "failed", "cancelled"]),
-  stopReason: Schema.Literals([
-    "end-turn",
-    "tool-calls",
-    "max-output-tokens",
-    "context-length",
-    "pause",
-    "compaction",
-    "stop-sequence",
-    "cancelled",
-    "error",
-  ]),
-  usage: Schema.optionalKey(OmpGatewayUsage),
-});
+const OmpGatewayTerminalOutcome = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("completed"),
+    stopReason: Schema.Literals(["end-turn", "tool-calls", "stop-sequence", "pause", "compaction"]),
+    usage: Schema.optionalKey(OmpGatewayUsage),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("incomplete"),
+    stopReason: Schema.Literals(["max-output-tokens", "context-length", "pause", "compaction"]),
+    usage: Schema.optionalKey(OmpGatewayUsage),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("cancelled"),
+    stopReason: Schema.Literal("cancelled"),
+    usage: Schema.optionalKey(OmpGatewayUsage),
+  }),
+  Schema.Struct({
+    status: Schema.Literal("failed"),
+    stopReason: Schema.Literal("error"),
+    usage: Schema.optionalKey(OmpGatewayUsage),
+  }),
+]);
 export type OmpGatewayTerminalOutcome = typeof OmpGatewayTerminalOutcome.Type;
 
 const OmpGatewayDrainReason = Schema.Literals([
@@ -266,7 +285,7 @@ const OmpGatewayChildFrame = Schema.Union([
     runtimeVersion: WsOmpVersion,
     ompCommit: GitCommitHex,
     t3Commit: GitCommitHex,
-    allowedModels: Schema.Array(TargetModel).check(Schema.isMinLength(1), Schema.isMaxLength(16)),
+    allowedModels: Schema.Tuple([TargetModel]),
     account: OmpGatewayAccountSnapshot,
   }),
   Schema.Struct({
@@ -347,11 +366,10 @@ const OmpGatewayChildFrame = Schema.Union([
     type: Schema.Literal("exchange.headers"),
     childGeneration: PositiveInt,
     exchangeId: SafeId,
-    status: Schema.Int.check(Schema.isBetween({ minimum: 200, maximum: 599 })),
+    status: Schema.Literal(200),
     contentType: Schema.Literals(["application/json", "text/event-stream"]),
     attestedModel: TargetModel,
     credentialGeneration: PositiveInt,
-    retryAfterSeconds: Schema.optionalKey(RetryAfterSeconds),
   }),
   Schema.Struct({
     type: Schema.Literal("exchange.json"),
@@ -447,13 +465,291 @@ const decodeChildFrameUnknown = Schema.decodeUnknownSync(OmpGatewayChildFrame, {
 });
 const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type GatewayFrameCodecError =
   | { readonly reason: "frame-too-large"; readonly bytes: number; readonly maxBytes: number }
   | { readonly reason: "invalid-utf8" }
   | { readonly reason: "invalid-json" }
+  | { readonly reason: "incompatible-protocol" }
+  | { readonly reason: "incompatible-profile-format" }
   | { readonly reason: "invalid-frame" };
+
+export function isValidAccountSnapshot(account: OmpGatewayAccountSnapshot): boolean {
+  const authorizedMs = account.authorizedAt === null ? null : DateTime.make(account.authorizedAt);
+  const expiresMs =
+    account.estimatedExpiresAt === null ? null : DateTime.make(account.estimatedExpiresAt);
+  if (authorizedMs !== null && Option.isNone(authorizedMs)) return false;
+  if (expiresMs !== null && Option.isNone(expiresMs)) return false;
+  if (account.authorizedAt === null && account.estimatedExpiresAt !== null) return false;
+  if (
+    authorizedMs !== null &&
+    expiresMs !== null &&
+    Option.isSome(authorizedMs) &&
+    Option.isSome(expiresMs) &&
+    DateTime.toEpochMillis(expiresMs.value) < DateTime.toEpochMillis(authorizedMs.value)
+  ) {
+    return false;
+  }
+
+  switch (account.state) {
+    case "signed-out":
+      return (
+        account.accountLabel === null &&
+        account.lineageTag === null &&
+        account.authorizedAt === null &&
+        account.estimatedExpiresAt === null &&
+        account.invalidatedReason === null &&
+        account.refresherActive === false
+      );
+    case "signed-in":
+    case "transient-error":
+      return (
+        account.credentialGeneration >= 1 &&
+        account.lineageTag !== null &&
+        account.invalidatedReason === null
+      );
+    case "expired":
+      return (
+        account.credentialGeneration >= 1 &&
+        account.lineageTag !== null &&
+        account.invalidatedReason === null &&
+        account.refresherActive === false
+      );
+    case "invalidated":
+      return (
+        account.credentialGeneration >= 1 &&
+        account.lineageTag !== null &&
+        account.invalidatedReason !== null &&
+        account.refresherActive === false
+      );
+  }
+}
+
+function isValidUsage(usage: OmpGatewayUsage | undefined): boolean {
+  if (usage === undefined) return true;
+  if (usage.cachedInputTokens !== undefined) {
+    if (usage.inputTokens === undefined || usage.cachedInputTokens > usage.inputTokens) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readJsonString(
+  text: string,
+  start: number,
+): { readonly value: string; readonly next: number } | null {
+  let i = start + 1;
+  let segmentStart = i;
+  let out = "";
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code === 0x22) {
+      out += text.slice(segmentStart, i);
+      return { value: out, next: i + 1 };
+    }
+    if (code < 0x20) return null;
+    if (code === 0x5c) {
+      out += text.slice(segmentStart, i);
+      i += 1;
+      if (i >= text.length) return null;
+      const esc = text.charCodeAt(i);
+      if (esc === 0x22) out += '"';
+      else if (esc === 0x5c) out += "\\";
+      else if (esc === 0x2f) out += "/";
+      else if (esc === 0x62) out += "\b";
+      else if (esc === 0x66) out += "\f";
+      else if (esc === 0x6e) out += "\n";
+      else if (esc === 0x72) out += "\r";
+      else if (esc === 0x74) out += "\t";
+      else if (esc === 0x75) {
+        if (i + 4 >= text.length) return null;
+        const hex = text.slice(i + 1, i + 5);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 4;
+      } else {
+        return null;
+      }
+      i += 1;
+      segmentStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function validateStrictJsonObject(text: string): "ok" | "invalid-json" | "invalid-frame" {
+  type Container =
+    | {
+        readonly kind: "object";
+        readonly keys: Set<string>;
+        state: "key-or-end" | "key" | "colon" | "value" | "comma-or-end";
+      }
+    | {
+        readonly kind: "array";
+        state: "value-or-end" | "value" | "comma-or-end";
+      };
+
+  const skipWs = (idx: number): number => {
+    let i = idx;
+    while (i < text.length) {
+      const c = text.charCodeAt(i);
+      if (c === 0x20 || c === 0x09) i += 1;
+      else break;
+    }
+    return i;
+  };
+
+  let i = skipWs(0);
+  if (i >= text.length) return "invalid-json";
+  if (text.charCodeAt(i) !== 0x7b) {
+    try {
+      JSON.parse(text);
+      return "invalid-frame";
+    } catch {
+      return "invalid-json";
+    }
+  }
+
+  const stack: Array<Container> = [
+    { kind: "object", keys: new Set<string>(), state: "key-or-end" },
+  ];
+  let tokens = 1;
+  i += 1;
+
+  const completeValue = (): boolean => {
+    if (stack.length === 0) return true;
+    const top = stack[stack.length - 1]!;
+    if (top.kind === "object") {
+      if (top.state !== "value") return false;
+      top.state = "comma-or-end";
+      return true;
+    }
+    if (top.state !== "value" && top.state !== "value-or-end") return false;
+    top.state = "comma-or-end";
+    return true;
+  };
+
+  while (stack.length > 0) {
+    i = skipWs(i);
+    if (i >= text.length) return "invalid-json";
+    const top = stack[stack.length - 1]!;
+    const ch = text.charCodeAt(i);
+
+    if (top.kind === "object" && (top.state === "key-or-end" || top.state === "key")) {
+      if (ch === 0x7d) {
+        if (top.state === "key") return "invalid-json";
+        tokens += 1;
+        if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+        i += 1;
+        stack.pop();
+        if (!completeValue()) return "invalid-json";
+        continue;
+      }
+      if (ch !== 0x22) return "invalid-json";
+      const key = readJsonString(text, i);
+      if (key === null) return "invalid-json";
+      tokens += 1;
+      if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+      if (top.keys.has(key.value)) return "invalid-frame";
+      top.keys.add(key.value);
+      top.state = "colon";
+      i = key.next;
+      continue;
+    }
+
+    if (top.kind === "object" && top.state === "colon") {
+      if (ch !== 0x3a) return "invalid-json";
+      tokens += 1;
+      if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+      top.state = "value";
+      i += 1;
+      continue;
+    }
+
+    if (top.state === "comma-or-end") {
+      if (ch === 0x2c) {
+        tokens += 1;
+        if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+        top.state = top.kind === "object" ? "key" : "value";
+        i += 1;
+        continue;
+      }
+      if ((top.kind === "object" && ch === 0x7d) || (top.kind === "array" && ch === 0x5d)) {
+        tokens += 1;
+        if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+        i += 1;
+        stack.pop();
+        if (!completeValue()) return "invalid-json";
+        continue;
+      }
+      return "invalid-json";
+    }
+
+    if (top.kind === "array" && top.state === "value-or-end" && ch === 0x5d) {
+      tokens += 1;
+      if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+      i += 1;
+      stack.pop();
+      if (!completeValue()) return "invalid-json";
+      continue;
+    }
+
+    // Parse a JSON value.
+    tokens += 1;
+    if (tokens > OMP_GATEWAY_PROTOCOL.maxJsonTokens) return "invalid-frame";
+    if (ch === 0x7b) {
+      if (stack.length >= OMP_GATEWAY_PROTOCOL.maxJsonDepth) return "invalid-frame";
+      stack.push({ kind: "object", keys: new Set<string>(), state: "key-or-end" });
+      i += 1;
+    } else if (ch === 0x5b) {
+      if (stack.length >= OMP_GATEWAY_PROTOCOL.maxJsonDepth) return "invalid-frame";
+      stack.push({ kind: "array", state: "value-or-end" });
+      i += 1;
+    } else if (ch === 0x22) {
+      const str = readJsonString(text, i);
+      if (str === null) return "invalid-json";
+      i = str.next;
+      if (!completeValue()) return "invalid-json";
+    } else if (ch === 0x74 && text.startsWith("true", i)) {
+      i += 4;
+      if (!completeValue()) return "invalid-json";
+    } else if (ch === 0x66 && text.startsWith("false", i)) {
+      i += 5;
+      if (!completeValue()) return "invalid-json";
+    } else if (ch === 0x6e && text.startsWith("null", i)) {
+      i += 4;
+      if (!completeValue()) return "invalid-json";
+    } else if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      let end = i;
+      while (end < text.length) {
+        const c = text.charCodeAt(end);
+        if (
+          (c >= 0x30 && c <= 0x39) ||
+          c === 0x2d ||
+          c === 0x2b ||
+          c === 0x2e ||
+          c === 0x65 ||
+          c === 0x45
+        ) {
+          end += 1;
+        } else {
+          break;
+        }
+      }
+      i = end;
+      if (!completeValue()) return "invalid-json";
+    } else {
+      return "invalid-json";
+    }
+  }
+
+  i = skipWs(i);
+  return i === text.length ? "ok" : "invalid-json";
+}
 
 function frameByteLimitForParent(frame: OmpGatewayParentFrame): number {
   return frame.type === "exchange.start"
@@ -467,7 +763,12 @@ function frameByteLimitForChild(frame: OmpGatewayChildFrame): number {
   return OMP_GATEWAY_PROTOCOL.maxControlFrameBytes;
 }
 
-function parseBoundedJsonLine(bytes: Uint8Array): Result.Result<unknown, GatewayFrameCodecError> {
+function parseBoundedJsonLine(
+  bytes: Uint8Array,
+): Result.Result<Record<string, unknown>, GatewayFrameCodecError> {
+  if (bytes.byteLength === 0) {
+    return Result.fail({ reason: "invalid-frame" });
+  }
   if (bytes.byteLength > OMP_GATEWAY_PROTOCOL.maxFrameBytes) {
     return Result.fail({
       reason: "frame-too-large",
@@ -475,11 +776,22 @@ function parseBoundedJsonLine(bytes: Uint8Array): Result.Result<unknown, Gateway
       maxBytes: OMP_GATEWAY_PROTOCOL.maxFrameBytes,
     });
   }
+  // Reject UTF-8 BOM and any raw CR bytes (bare CR or CRLF) per normative framing rules.
+  if (
+    (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) ||
+    bytes.includes(0x0d)
+  ) {
+    return Result.fail({ reason: "invalid-frame" });
+  }
   let text: string;
   try {
     text = utf8Decoder.decode(bytes);
   } catch {
     return Result.fail({ reason: "invalid-utf8" });
+  }
+  const structural = validateStrictJsonObject(text);
+  if (structural !== "ok") {
+    return Result.fail({ reason: structural });
   }
   let parsed: unknown;
   try {
@@ -487,7 +799,10 @@ function parseBoundedJsonLine(bytes: Uint8Array): Result.Result<unknown, Gateway
   } catch {
     return Result.fail({ reason: "invalid-json" });
   }
-  return Result.succeed(parsed);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return Result.fail({ reason: "invalid-frame" });
+  }
+  return Result.succeed(parsed as Record<string, unknown>);
 }
 
 export function encodeGatewayParentFrame(
@@ -508,6 +823,13 @@ export function encodeGatewayParentFrame(
     return Result.fail({ reason: "invalid-frame" });
   }
   if (validated.type === "exchange.start") {
+    if (
+      validated.body.model !== OMP_GATEWAY_PROTOCOL.targetModel ||
+      validated.body.store !== false ||
+      validated.body.stream !== validated.stream
+    ) {
+      return Result.fail({ reason: "invalid-frame" });
+    }
     const bodyBytes = utf8Encoder.encode(encodeUnknownJson(validated.body)).byteLength;
     if (bodyBytes > OMP_GATEWAY_PROTOCOL.maxExchangeRequestBytes) {
       return Result.fail({
@@ -534,15 +856,72 @@ export function decodeGatewayChildFrame(
 ): Result.Result<OmpGatewayChildFrame, GatewayFrameCodecError> {
   const parsed = parseBoundedJsonLine(bytes);
   if (Result.isFailure(parsed)) return Result.fail(parsed.failure);
+  const raw = parsed.success;
+  // Distinguish version/capability/model incompatibility on `ready` from generic schema errors.
+  if (raw.type === "ready") {
+    if (
+      typeof raw.protocolVersion === "number" &&
+      Number.isInteger(raw.protocolVersion) &&
+      raw.protocolVersion !== OMP_GATEWAY_PROTOCOL.protocolVersion
+    ) {
+      return Result.fail({ reason: "incompatible-protocol" });
+    }
+    if (
+      typeof raw.profileFormatVersion === "number" &&
+      Number.isInteger(raw.profileFormatVersion) &&
+      raw.profileFormatVersion !== OMP_GATEWAY_PROTOCOL.profileFormatVersion
+    ) {
+      return Result.fail({ reason: "incompatible-profile-format" });
+    }
+    if (typeof raw.capability === "string" && raw.capability !== OMP_GATEWAY_PROTOCOL.capability) {
+      return Result.fail({ reason: "incompatible-protocol" });
+    }
+    if (
+      Array.isArray(raw.allowedModels) &&
+      (raw.allowedModels.length !== 1 || raw.allowedModels[0] !== OMP_GATEWAY_PROTOCOL.targetModel)
+    ) {
+      return Result.fail({ reason: "incompatible-protocol" });
+    }
+  }
   let frame: OmpGatewayChildFrame;
   try {
-    frame = decodeChildFrameUnknown(parsed.success);
+    frame = decodeChildFrameUnknown(raw);
   } catch {
     return Result.fail({ reason: "invalid-frame" });
   }
   const limit = frameByteLimitForChild(frame);
   if (bytes.byteLength > limit) {
     return Result.fail({ reason: "frame-too-large", bytes: bytes.byteLength, maxBytes: limit });
+  }
+  if (
+    (frame.type === "ready" ||
+      frame.type === "status.result" ||
+      frame.type === "account.updated" ||
+      frame.type === "auth.completed" ||
+      frame.type === "auth.sign_out_result") &&
+    !isValidAccountSnapshot(frame.account)
+  ) {
+    return Result.fail({ reason: "invalid-frame" });
+  }
+  if (
+    frame.type === "exchange.error" &&
+    frame.account !== undefined &&
+    !isValidAccountSnapshot(frame.account)
+  ) {
+    return Result.fail({ reason: "invalid-frame" });
+  }
+  if (
+    frame.type === "auth.manual_input_result" &&
+    ((frame.accepted && frame.reason !== undefined) ||
+      (!frame.accepted && frame.reason === undefined))
+  ) {
+    return Result.fail({ reason: "invalid-frame" });
+  }
+  if (
+    (frame.type === "exchange.json" || frame.type === "exchange.end") &&
+    !isValidUsage(frame.terminal.usage)
+  ) {
+    return Result.fail({ reason: "invalid-frame" });
   }
   if (frame.type === "exchange.json") {
     const bodyBytes = utf8Encoder.encode(encodeUnknownJson(frame.body)).byteLength;
@@ -576,11 +955,29 @@ export function validateManagedOAuthAuthorizeUrl(rawUrl: string): ManagedAuthori
   ) {
     return { ok: false, reason: "invalid-authorize-url" };
   }
+  const entries = [...parsed.searchParams.entries()];
+  if (entries.length > 16) {
+    return { ok: false, reason: "invalid-authorize-url" };
+  }
+  for (const [key, value] of entries) {
+    if (
+      !/^[A-Za-z0-9_.-]{1,64}$/.test(key) ||
+      value.length > 1_024 ||
+      key === "code_verifier" ||
+      key === "client_secret" ||
+      key === "access_token" ||
+      key === "refresh_token"
+    ) {
+      return { ok: false, reason: "invalid-authorize-url" };
+    }
+  }
   const states = parsed.searchParams.getAll("state");
   const redirectUris = parsed.searchParams.getAll("redirect_uri");
   const challenges = parsed.searchParams.getAll("code_challenge");
   const challengeMethods = parsed.searchParams.getAll("code_challenge_method");
+  const responseTypes = parsed.searchParams.getAll("response_type");
   const state = states[0];
+  const challenge = challenges[0];
   if (
     states.length !== 1 ||
     state === undefined ||
@@ -590,10 +987,11 @@ export function validateManagedOAuthAuthorizeUrl(rawUrl: string): ManagedAuthori
     redirectUris.length !== 1 ||
     redirectUris[0] !== OMP_GATEWAY_PROTOCOL.oauthRedirectUri ||
     challenges.length !== 1 ||
-    (challenges[0]?.length ?? 0) === 0 ||
+    challenge === undefined ||
+    !/^[A-Za-z0-9._~-]{1,256}$/.test(challenge) ||
     challengeMethods.length !== 1 ||
     challengeMethods[0] !== "S256" ||
-    parsed.searchParams.has("code_verifier")
+    (responseTypes.length > 0 && (responseTypes.length !== 1 || responseTypes[0] !== "code"))
   ) {
     return { ok: false, reason: "invalid-authorize-url" };
   }
