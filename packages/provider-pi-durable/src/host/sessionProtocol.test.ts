@@ -32,7 +32,8 @@ import { acquireHostOwnership } from "./ownership.ts";
 import { makeSessionProtocol } from "./sessionProtocol.ts";
 import { makeNativeSessions, verifiesCurrentRunOnlyWriter } from "./sessions.ts";
 
-const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
+// The fixtures use private native storage and Unix sockets on supported Pi Durable host platforms.
+const live = it.live.skipIf(!hostSupported);
 const localStorage = it.live.skipIf(!hostSupported);
 const decodeReply = Schema.decodeUnknownSync(PiDurableReply);
 

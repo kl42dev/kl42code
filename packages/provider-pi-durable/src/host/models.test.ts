@@ -227,7 +227,8 @@ function stageFixtureInstructions(
 }
 const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
 
-it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
+// Managed runtime fixtures use the supported host's private filesystem paths.
+it.live.skipIf(!hostSupported)(
   "refuses older native offers including coding v1.7 while retaining management v1",
   () =>
     Effect.promise(async () => {
@@ -303,7 +304,8 @@ it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === 
     }),
 );
 
-it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
+// Managed runtime fixtures use the supported host's private filesystem paths.
+it.live.skipIf(!hostSupported)(
   "pins each instance's transport during admitted work and refuses redirect, revoked and stale admission",
   () =>
     Effect.promise(async () => {
@@ -434,7 +436,8 @@ it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === 
     }),
 );
 
-it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
+// Managed runtime fixtures use the supported host's private filesystem paths.
+it.live.skipIf(!hostSupported)(
   "uses the pinned OpenAI Responses catalog and an explicit API key",
   () =>
     Effect.promise(async () => {

@@ -177,8 +177,9 @@ async function codingTransport(holdFirstResponse = false) {
   };
 }
 
+// The in-process protocol fixture opens a Unix socket on the supported Pi Durable host platforms.
 for (const restrict of [false, true]) {
-  it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
+  it.live.skipIf(!hostSupported)(
     `replays a managed coding turn with live restriction ${restrict}`,
     () =>
       Effect.gen(function* () {

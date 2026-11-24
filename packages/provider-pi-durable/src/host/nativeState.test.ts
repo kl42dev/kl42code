@@ -19,7 +19,8 @@ import { makeNativeFeed } from "./nativeState.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
-const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
+// The fixture uses private native storage on the supported Pi Durable host platforms.
+const live = it.live.skipIf(!hostSupported);
 const offer = NATIVE_SESSION_OFFER;
 
 function capture(client: HostClient) {

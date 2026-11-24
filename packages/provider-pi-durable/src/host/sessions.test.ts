@@ -1,16 +1,27 @@
 // @effect-diagnostics nodeBuiltinImport:off -- storage fixtures use local files and a captured child PID.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import {
   CompactionTask,
+  GenerationTask,
+  Harness,
   InboxDoc,
+  LiveDoc,
   defineEntry,
+  defineTask,
+  hook,
+  hookTask,
+  type AnyTask,
   type Conversation,
+  type RegistryReader,
   type SubmissionId,
   type TaskId,
 } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { expect, it } from "@effect/vitest";
 import type { PiDurableImageAttachment, PiDurableInput } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
@@ -31,8 +42,210 @@ import { acquireHostOwnership } from "./ownership.ts";
 import { streamWithModelCause } from "./models.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
 
-const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
-const localStorage = it.live.skipIf(!hostSupported);
+// Host fixtures use private storage and ownership on supported Pi Durable host platforms.
+const live = it.live.skipIf(!hostSupported);
+
+function withGenerationDefinition(
+  registry: RegistryReader,
+  getDefinition: () => AnyTask | undefined,
+) {
+  return {
+    subscribe: (listener) => registry.subscribe(listener),
+    snapshot() {
+      const snapshot = registry.snapshot();
+      const definition = getDefinition();
+      return {
+        installed: () => snapshot.installed(),
+        extension: (name) => snapshot.extension(name),
+        tools: () => snapshot.tools(),
+        sections: () => snapshot.sections(),
+        tasks: () => [
+          ...snapshot
+            .tasks()
+            .filter((task) => task.definition.name !== GenerationTask.definition.name),
+          ...(definition === undefined ? [] : [definition]),
+        ],
+        task: (name) =>
+          name === GenerationTask.definition.name ? definition : snapshot.task(name),
+      };
+    },
+  } satisfies RegistryReader;
+}
+
+it.live.each(["orphaned", "answered restart limit"] as const)(
+  "withdraws a marked steer from SQLite on %s",
+  (outcome) =>
+    Effect.promise(async () => {
+      using directory = NodeFS.mkdtempDisposableSync(
+        NodePath.join(NodeOS.tmpdir(), "pd-boundary-"),
+      );
+      const database = NodePath.join(directory.path, "boundary.sqlite");
+      const interruptedDatabase = NodePath.join(directory.path, "interrupted.sqlite");
+      const modelEntered = Promise.withResolvers<void>();
+      const completeModel = Promise.withResolvers<string>();
+      const yieldEntered = Promise.withResolvers<void>();
+      const closeYield = Promise.withResolvers<void>();
+      const abortEntered = Promise.withResolvers<void>();
+      const closeAbort = Promise.withResolvers<void>();
+      const answered = outcome === "answered restart limit";
+      const runtime = await offlineRuntime([
+        () => {
+          modelEntered.resolve();
+          return completeModel.promise;
+        },
+      ]);
+      const { context, options } = runtime;
+      const registry = options.registry;
+      const yieldTask = defineTask<null, { phase: "finish" }, Record<string, never>>({
+        name: "fixture.yield",
+        version: 1,
+        initial: () => ({ phase: "finish" as const }),
+        phases: {
+          finish: async (_task, task, context) => {
+            await task.commit(
+              () => ({ status: "terminal", outcome: { status: "completed", result: {} } }),
+              context,
+            );
+          },
+        },
+        abort: async (_task, task, context) => {
+          await task.commit(
+            () => ({ status: "terminal", outcome: { status: "aborted" } }),
+            context,
+          );
+        },
+      });
+      if (answered) {
+        registry.install({
+          name: "fixture-yield",
+          tasks: [yieldTask],
+          hooks: [
+            hook(GenerationTask, { onYield: () => ({ tasks: [hookTask(yieldTask, null)] }) }),
+          ],
+        });
+      }
+      const stoppedGeneration = {
+        definition: {
+          ...GenerationTask.definition,
+          phases: {
+            ...GenerationTask.definition.phases,
+            yield: async (_task, _runtime, context) => {
+              context.abortSignal?.addEventListener("abort", () => closeYield.resolve(), {
+                once: true,
+              });
+              yieldEntered.resolve();
+              await closeYield.promise;
+            },
+          },
+          abort: async () => {
+            abortEntered.resolve();
+            await closeAbort.promise;
+          },
+        },
+      } satisfies typeof GenerationTask;
+      const first = await Harness.open(
+        await openNodeSqliteStorage(database),
+        {
+          ...options,
+          registry: answered
+            ? withGenerationDefinition(registry, () => stoppedGeneration)
+            : registry,
+        },
+        context,
+      );
+      let fixture;
+      try {
+        const root = await first.root(context);
+        await root.configure({ model: runtime.model }, context);
+        const initial = await root.submit({ type: "input", content: "Initial request." }, context);
+        await modelEntered.promise;
+        const steer = await root.commit(async (tx) => {
+          const placed = await tx.submission(initial.id);
+          if (placed?.entry === undefined) throw new Error("Expected the placed original input");
+          return root.submit(tx, {
+            type: "input",
+            whenBusy: "steer",
+            content: "Current run only.",
+            currentRunOnly: placed.entry,
+          });
+        }, context);
+        if (answered) {
+          completeModel.resolve("The answer was committed.");
+          await yieldEntered.promise;
+        }
+        const live = await first.snapshot(LiveDoc, root.id, context);
+        if (live?.run === undefined) throw new Error("Expected a running native task");
+        expect(live.run.yield?.answer !== undefined).toBe(answered);
+        const taskId = live.run.taskId;
+        if (answered) {
+          expect(await first.abortTask(taskId, context)).toBe("marked");
+          await abortEntered.promise;
+        }
+        const running = await first.getTask(taskId, context);
+        expect(running?.state).toMatchObject({
+          status: "running",
+          checkpoint: { phase: answered ? "yield" : "request" },
+        });
+        // Capture the committed running task before graceful close rewinds it.
+        using source = new NodeSqlite.DatabaseSync(database, { readOnly: true });
+        await NodeSqlite.backup(source, interruptedDatabase);
+        fixture = { taskId, steer, start: initial.id };
+      } finally {
+        const closing = first.close(context);
+        closeYield.resolve();
+        closeAbort.resolve();
+        completeModel.resolve("Fixture closed.");
+        await closing;
+      }
+      let omitGeneration = false;
+      const reopened = await Harness.open(
+        await openNodeSqliteStorage(interruptedDatabase),
+        {
+          ...options,
+          settings: { ...options.settings, restartLimit: 1 },
+          registry: withGenerationDefinition(registry, () =>
+            omitGeneration ? undefined : GenerationTask,
+          ),
+        },
+        context,
+      );
+      try {
+        omitGeneration = !answered;
+        const root = await reopened.root(context);
+        expect(await reopened.getTask(fixture.taskId, context)).toMatchObject({
+          restarts: 1,
+          state: { status: "pending" },
+        });
+        if (!answered) expect(await reopened.abortTask(fixture.taskId, context)).toBe("marked");
+        const settled = await reopened.waitForTask(fixture.taskId, context);
+        expect(settled.state.outcome).toMatchObject(
+          answered
+            ? { status: "faulted", error: { detail: { reason: "restart_limit" } } }
+            : { status: "orphaned" },
+        );
+        const { marked, original } = await root.commit(
+          async (tx) => ({
+            marked: await tx.submission(fixture.steer),
+            original: await tx.submission(fixture.start),
+          }),
+          context,
+        );
+        expect(marked).toMatchObject({
+          status: "unanswered",
+          reason: answered ? "aborted" : "t3_follow_up",
+        });
+        expect(marked?.entry).toBeUndefined();
+        expect(original).toMatchObject(
+          answered
+            ? { status: "done", answer: expect.any(Number) }
+            : { status: "unanswered", reason: "missing_task" },
+        );
+        expect(runtime.calls()).toBe(1);
+      } finally {
+        await reopened.close(context);
+      }
+    }),
+);
 
 it("fingerprints a native image independently of property order", () => {
   const binding = { storageId: fixtureStorageId, conversationId: 1 };
@@ -61,7 +274,7 @@ async function waitForAnswer(
   return receipt;
 }
 
-localStorage("recovers an interrupted reserved creation and refuses a different or used root", () =>
+live("recovers an interrupted reserved creation and refuses a different or used root", () =>
   Effect.promise(async () => {
     using home = nativeHome();
     const runtime = await offlineRuntime([]);
@@ -104,7 +317,7 @@ localStorage("recovers an interrupted reserved creation and refuses a different 
   }),
 );
 
-localStorage("refuses an unverified current-run-only writer before creating storage", () =>
+live("refuses an unverified current-run-only writer before creating storage", () =>
   Effect.promise(async () => {
     using home = nativeHome();
     const owner = nativeStorageOwner({
@@ -128,7 +341,7 @@ localStorage("refuses an unverified current-run-only writer before creating stor
   }),
 );
 
-localStorage("looks up the same maintenance receipt after reopening the native store", () =>
+live("looks up the same maintenance receipt after reopening the native store", () =>
   Effect.promise(async () => {
     using home = nativeHome();
     const runtime = await offlineRuntime([]);
@@ -769,7 +982,7 @@ for (const { boundary, reason, requests } of [
   { boundary: "abort before placement", reason: "aborted", requests: 1 },
   { boundary: "abort after placement", reason: "aborted", requests: 2 },
 ]) {
-  localStorage(`settles a current-run-only steer at ${boundary}`, () =>
+  live(`settles a current-run-only steer at ${boundary}`, () =>
     Effect.promise(async () => {
       using home = nativeHome();
       const entered = Promise.withResolvers<void>();
