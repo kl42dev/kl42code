@@ -1152,7 +1152,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             : {}),
         });
 
-        const mcpSession = yield* mcpSessions.read(input.threadId);
+        const mcpSession = yield* mcpSessions.read(input.threadId, options.instanceId);
         const hasT3Mcp = mcpSession !== undefined && !connection.external;
         const orchestrationSystemPrompt = buildOpenCodeOrchestrationSystemPrompt({
           hasT3Mcp,

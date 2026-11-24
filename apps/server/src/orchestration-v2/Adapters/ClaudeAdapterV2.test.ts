@@ -15396,6 +15396,66 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("keeps the Claude query when another provider instance opens MCP on its thread", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const now = yield* DateTime.now;
+      const config = {
+        environmentId: EnvironmentId.make("environment-overlapping-mcp"),
+        threadId: harness.threadId,
+        providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        providerSessionId: "mcp-session-claude-overlapping",
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer fixture-claude",
+        browserToolsAvailable: true,
+      };
+      const turn = (ordinal: number) =>
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make(`attempt-claude-overlapping-mcp:${ordinal}`),
+          text: "Continue the work.",
+          attachments: [],
+          providerTurnOrdinal: ordinal,
+        });
+
+      yield* mcpSessions.set(config);
+      yield* harness.runtime.startTurn(turn(1));
+      const mcpServer = harness.getOpenedOptions()?.mcpServers?.["t3-code"];
+      assert.isTrue(
+        mcpServer?.type === "http" &&
+          mcpServer.headers?.Authorization === config.authorizationHeader,
+      );
+      yield* harness.offerAndWait(wakeTaskStarted);
+      yield* harness.offerAndWait(turnOneResult);
+      yield* Queue.take(harness.terminalReceipts);
+      assert.isTrue(yield* harness.hasPendingBackgroundWork);
+
+      yield* mcpSessions.set({
+        ...config,
+        providerInstanceId: ProviderInstanceId.make("omp"),
+        providerSessionId: "mcp-session-omp-overlapping",
+        authorizationHeader: "Bearer fixture-omp",
+      });
+
+      const resumed = yield* harness.runtime.startTurn(turn(2)).pipe(Effect.result);
+      assert.equal(resumed._tag, "Success", "Claude rejected the next turn with background work");
+      assert.equal(harness.openedQueries.length, 1);
+      assert.isTrue(yield* harness.hasPendingBackgroundWork);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect("preserves settled background work until an explicit stop", () =>
     Effect.gen(function* () {
       let closes = 0;

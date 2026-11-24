@@ -13531,14 +13531,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           nativeThreadId: string,
           queryPolicy: Effect.Success<ReturnType<typeof queryPolicyForTurn>>,
         ) {
-          const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+          const mcpSession = yield* mcpSessions.read(turnInput.threadId, adapterOptions.instanceId);
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
           const onStop: HookCallback = () =>
             runPromise(
               Effect.gen(function* () {
                 if (goalsByNativeThread.get(nativeThreadId)?.status !== "active") return {};
-                const pendingWake = (yield* mcpSessions.read(turnInput.threadId))?.hasPendingWake;
+                const pendingWake = (yield* mcpSessions.read(
+                  turnInput.threadId,
+                  adapterOptions.instanceId,
+                ))?.hasPendingWake;
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );

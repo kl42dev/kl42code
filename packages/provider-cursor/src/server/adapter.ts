@@ -2838,7 +2838,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             runtimePolicy: openInput.runtimePolicy,
             platform,
             threadId: openInput.threadId,
-            mcpSession: yield* mcpSessions.read(openInput.threadId),
+            mcpSession: yield* mcpSessions.read(openInput.threadId, adapterOptions.instanceId),
           });
           if (
             platform === "win32" &&
@@ -2929,7 +2929,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             hasT3Mcp: mcpServers !== undefined,
             hasDeviceTools,
             linkedEnvironmentsEnabled:
-              (yield* mcpSessions.read(turnInput.threadId))?.linkedEnvironmentsEnabled ?? false,
+              (yield* mcpSessions.read(turnInput.threadId, adapterOptions.instanceId))
+                ?.linkedEnvironmentsEnabled ?? false,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
             activePrompts: turnInput.activePrompts,
@@ -2998,7 +2999,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               modelSelection: turnInput.modelSelection,
               runtimePolicy: turnInput.runtimePolicy,
             });
-            const mcpSession = yield* mcpSessions.read(turnInput.threadId);
+            const mcpSession = yield* mcpSessions.read(
+              turnInput.threadId,
+              adapterOptions.instanceId,
+            );
             const mcpServers = cursorMcpServers(mcpSession);
             const hasDeviceTools =
               mcpServers !== undefined && mcpSession?.capabilities?.has("device") === true;

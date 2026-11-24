@@ -540,7 +540,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             cause,
           }),
       });
-      const mcpSession = yield* mcpSessions.read(input.threadId);
+      const mcpSession = yield* mcpSessions.read(input.threadId, options.instanceId);
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
