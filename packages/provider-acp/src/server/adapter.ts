@@ -245,6 +245,7 @@ export type AcpAdapterV2NativeLogging = Pick<
 export interface AcpAdapterV2UserInputRequest {
   readonly nativeItemId: string;
   readonly nativeRequestId: string;
+  readonly nativeSessionId?: string;
   readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
 }
 
@@ -2344,17 +2345,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           deferWorkReset = false,
         ) {
-          followsAgentWorkState =
+          const nextFollowsAgentWorkState =
             flavor.followAgentWorkState === true &&
             continuationRequests !== undefined &&
             setup.initializeResult.protocolVersion === 2;
-          postSettleContinuationEnabled =
+          const nextPostSettleContinuationEnabled =
             continuationRequests !== undefined &&
             readNegotiatedFlag(flavor.enablePostSettleContinuation, setup.initializeResult);
-          defersFinalizeForBackgroundWork = readNegotiatedFlag(
+          const nextDefersFinalizeForBackgroundWork = readNegotiatedFlag(
             flavor.deferFinalizeForBackgroundWork,
             setup.initializeResult,
           );
+          followsAgentWorkState = nextFollowsAgentWorkState;
+          postSettleContinuationEnabled = nextPostSettleContinuationEnabled;
+          defersFinalizeForBackgroundWork = nextDefersFinalizeForBackgroundWork;
           if (deferWorkReset) sessionWorkResetPending = true;
           else resetSessionWork();
           yield* Ref.set(activeSessionSetup, setup);
@@ -5270,26 +5274,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return confirmedRuntimePolicyBySessionId.get(rootSessionId) ?? restrictiveRuntimePolicy();
         };
 
-        const continuationRouteForRootSession = Effect.fnUntraced(function* (
-          rootSessionId: string,
-        ) {
-          const lastRoute = yield* Ref.get(lastTurnRoute);
-          if (lastRoute !== null && lastRoute.nativeSessionId === rootSessionId) {
-            return {
-              threadId: lastRoute.threadId,
-              providerThreadId: lastRoute.providerThreadId,
-            };
-          }
-          const knownThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(rootSessionId);
-          if (knownThread !== undefined && knownThread.appThreadId !== null) {
-            return {
-              threadId: knownThread.appThreadId,
-              providerThreadId: knownThread.id,
-            };
-          }
-          return null;
-        });
-
         // Single route-ownership resolver used for policy, tool metadata, wake, grant recording, and request admission.
         const resolveSessionRoute = Effect.fnUntraced(function* (sessionId: string) {
           const rootSessionId = policySessionIdFor(sessionId);
@@ -5320,11 +5304,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             provisionalRuntimePolicy !== null &&
             (provisionalRuntimePolicy.sessionId === null ||
               provisionalRuntimePolicy.sessionId === rootSessionId);
-          const matchesDetachedSession =
-            rootSessionId === currentSessionId ||
-            rootSessionId === currentLoadingSessionId ||
-            matchesProvisional;
-          if (!matchesDetachedSession) {
+          if (
+            rootSessionId !== currentSessionId &&
+            rootSessionId !== currentLoadingSessionId &&
+            !matchesProvisional
+          ) {
             return {
               _tag: "Unmatched" as const,
               rootSessionId,
@@ -5332,35 +5316,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               turnKey: null,
             };
           }
-          const continuationRoute = yield* continuationRouteForRootSession(rootSessionId);
+          const lastRoute = yield* Ref.get(lastTurnRoute);
           return {
             _tag: "Detached" as const,
             rootSessionId,
             policy: runtimePolicyForRootSession(rootSessionId),
             turnKey: null,
-            continuationRoute,
+            continuationRoute:
+              lastRoute !== null && lastRoute.nativeSessionId === rootSessionId
+                ? { threadId: lastRoute.threadId, providerThreadId: lastRoute.providerThreadId }
+                : null,
           };
-        });
-
-        const verifiedSingleOwnerContext = Effect.gen(function* () {
-          const context = yield* Ref.get(activeTurn);
-          if (context === null) return null;
-          const owners = new Set<string>([context.nativeThreadId]);
-          const ownerFor = (sessionId: string): string =>
-            context.subagentsBySessionId.has(sessionId)
-              ? context.nativeThreadId
-              : policySessionIdFor(sessionId);
-          const currentSessionId = yield* Ref.get(activeSessionId);
-          if (currentSessionId !== null) owners.add(ownerFor(currentSessionId));
-          const currentLoadingSessionId = yield* Ref.get(loadingSessionId);
-          if (currentLoadingSessionId !== null) owners.add(ownerFor(currentLoadingSessionId));
-          for (const sessionId of confirmedRuntimePolicyBySessionId.keys()) {
-            owners.add(ownerFor(sessionId));
-          }
-          for (const sessionId of (yield* Ref.get(providerThreadByNativeSessionId)).keys()) {
-            owners.add(ownerFor(sessionId));
-          }
-          return owners.size === 1 ? context : null;
         });
 
         // Detached requests use the named session's confirmed policy (or provisional during activation).
@@ -5378,11 +5344,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return false;
           }
           const resolved = yield* resolveSessionRoute(sessionId);
+          const lastRoute = yield* Ref.get(lastTurnRoute);
           const targetRoute =
             resolved._tag === "Detached"
               ? resolved.continuationRoute
-              : resolved._tag === "ActiveTurn" && resolved.context.finalized
-                ? yield* continuationRouteForRootSession(resolved.rootSessionId)
+              : resolved._tag === "ActiveTurn" &&
+                  resolved.context.finalized &&
+                  lastRoute?.nativeSessionId === resolved.rootSessionId
+                ? lastRoute
                 : null;
           if (targetRoute === null) return false;
           const pending = yield* continuationPermit.withPermit(
@@ -5801,8 +5770,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (sessionId !== undefined) {
                   const route = yield* resolveSessionRoute(sessionId);
                   if (route._tag === "ActiveTurn") return null;
-                  if (route._tag === "Unmatched") return false;
-                  yield* offerContinuationRun(route.rootSessionId);
+                  if (
+                    route._tag === "Unmatched" ||
+                    route.continuationRoute === null ||
+                    route.rootSessionId === (yield* Ref.get(loadingSessionId))
+                  ) {
+                    return false;
+                  }
+                  const offered = yield* offerContinuationRun(route.rootSessionId);
+                  if (
+                    !offered &&
+                    ((yield* Ref.get(continuationClosed)) ||
+                      !(yield* Ref.get(continuationRequested)))
+                  ) {
+                    return false;
+                  }
                   return turnAttached;
                 }
                 if ((yield* Ref.get(activeTurn)) !== null) return null;
@@ -7490,6 +7472,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               handlerGeneration,
               Effect.succeed(request),
               requestContext.requestId,
+              request.nativeSessionId,
             );
           const clientFileSystem = flavor.clientFileSystem;
           if (clientFileSystem !== undefined) {
@@ -7533,7 +7516,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 return { outcome: { outcome: "cancelled" } } as const;
               }
               const params =
-                initialRoute._tag === "ActiveTurn"
+                initialRoute._tag === "ActiveTurn" &&
+                nativeParams.sessionId === initialRoute.context.nativeThreadId
                   ? withTrackedPermissionToolCall(
                       nativeParams,
                       initialRoute.context.tools.get(nativeParams.toolCall.toolCallId),
@@ -7591,7 +7575,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   // tool already seen under the same id so policy can tell a
                   // read from a write.
                   const knownKind =
-                    route._tag === "ActiveTurn"
+                    route._tag === "ActiveTurn" && params.sessionId === route.context.nativeThreadId
                       ? route.context.tools.get(params.toolCall.toolCallId)?.kind
                       : undefined;
                   const disposition = dispositionFor(
@@ -7739,32 +7723,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 const mcpApprovalDisposition = yield* runRuntimeCallbackAtGeneration(
                   handlerGeneration,
                   Effect.gen(function* () {
+                    let policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
                     if (elicitationSessionId !== undefined) {
                       const route = yield* resolveSessionRoute(elicitationSessionId);
                       if (route._tag === "Unmatched") {
                         return "cancel" as const;
                       }
-                      const disposition = acpMcpToolApprovalElicitationDisposition(
-                        route.policy,
-                        params,
-                        transportRequestId,
-                      );
-                      if (disposition !== "allow") {
-                        return disposition;
-                      }
+                      policy = route.policy;
                     } else {
-                      const singleOwner = yield* verifiedSingleOwnerContext;
-                      if (singleOwner === null) {
-                        return "ask" as const;
-                      }
-                      const disposition = acpMcpToolApprovalElicitationDisposition(
-                        singleOwner.input.runtimePolicy,
-                        params,
-                        transportRequestId,
-                      );
-                      if (disposition !== "allow") {
-                        return disposition;
-                      }
+                      policy = (yield* activeContext).input.runtimePolicy;
+                    }
+                    const disposition = acpMcpToolApprovalElicitationDisposition(
+                      policy,
+                      params,
+                      transportRequestId,
+                    );
+                    if (disposition !== "allow") {
+                      return disposition;
                     }
                     const nativeResponseAcknowledgement = yield* Deferred.make<
                       void,
@@ -8321,16 +8296,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           activated: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           targetItemIdentityVersion: 2 | undefined,
           deferWorkReset = false,
+          onCommitted?: () => void,
         ) {
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
+              yield* setActiveSessionSetup(activated, deferWorkReset);
               itemIdentityVersion = targetItemIdentityVersion;
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
-              yield* setActiveSessionSetup(activated, deferWorkReset);
               yield* Ref.set(activeSelection, null);
               yield* Ref.set(activeInteractionMode, null);
               yield* Ref.set(configuredRuntimeMode, null);
+              onCommitted?.();
             }),
           );
         });
@@ -8338,7 +8315,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           readonly sessionId: string;
           readonly threadId: ThreadId | null;
           readonly targetItemIdentityVersion: 2 | undefined;
-          readonly providerThread?: OrchestrationV2ProviderThread;
           readonly resetSnapshot?: boolean;
           readonly deferWorkReset?: boolean;
           readonly provisionalPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
@@ -8397,23 +8373,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return loaded;
                 }),
               ).pipe(
-                // Commit runs uninterruptibly right after activation succeeds, separate from cleanup.
+                // Commit computes fallible setup before writing active id, setup, and committed together.
                 Effect.tap((activated) =>
-                  Effect.uninterruptible(
-                    Effect.gen(function* () {
-                      yield* commitActivatedSession(
-                        activated,
-                        activation.targetItemIdentityVersion,
-                        activation.deferWorkReset,
-                      );
-                      if (activation.providerThread !== undefined) {
-                        const providerThread = activation.providerThread;
-                        yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                          new Map(current).set(activated.sessionId, providerThread),
-                        );
-                      }
+                  commitActivatedSession(
+                    activated,
+                    activation.targetItemIdentityVersion,
+                    activation.deferWorkReset,
+                    () => {
                       committed = true;
-                    }),
+                    },
                   ),
                 ),
                 // Cleanup always drops the provisional policy and restores pre-activation state only if uncommitted.
@@ -9672,7 +9640,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     sessionId: requestedSessionId,
                     threadId: turnInput.threadId,
                     targetItemIdentityVersion,
-                    providerThread: turnInput.providerThread,
                     deferWorkReset: hasImages,
                     provisionalPolicy: turnInput.runtimePolicy,
                   });
@@ -10371,7 +10338,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       sessionId,
                       threadId: threadInput.providerThread.appThreadId,
                       targetItemIdentityVersion,
-                      providerThread: threadInput.providerThread,
                       resetSnapshot: true,
                       ...(threadInput.runtimePolicy === undefined
                         ? {}
@@ -10390,14 +10356,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       }),
                     );
                   } else {
-                    yield* Effect.uninterruptible(
-                      Effect.gen(function* () {
-                        itemIdentityVersion = targetItemIdentityVersion;
-                        yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                          new Map(current).set(sessionId, threadInput.providerThread),
-                        );
-                      }),
-                    );
+                    yield* Effect.sync(() => {
+                      itemIdentityVersion = targetItemIdentityVersion;
+                    });
                   }
                   const now = yield* DateTime.now;
                   return {
@@ -10929,7 +10890,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       sessionId,
                       threadId: snapshotInput.providerThread.appThreadId,
                       targetItemIdentityVersion,
-                      providerThread: snapshotInput.providerThread,
                       resetSnapshot: true,
                       loadOnly: true,
                     });
