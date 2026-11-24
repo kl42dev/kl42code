@@ -11,6 +11,7 @@ import type {
   ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskOutcomeV1,
+  ThreadTaskQueueOrigin,
   ThreadTaskRequestId,
   ThreadTaskRowSelectionV1,
   ThreadTaskStopTargetV1,
@@ -468,6 +469,18 @@ export type ThreadTaskStopBeforePlanDecision<Receipt> =
       readonly rowKey: ThreadTaskKey;
       readonly destinationEnvironmentId: EnvironmentId;
       readonly matchesEndedWatch?: (watchGeneration: string) => boolean;
+      readonly matchesEndedQueue?: (fence: {
+        readonly runId: RunId;
+        readonly messageId: MessageId;
+        readonly attemptId: RunAttemptId | null;
+        readonly queueGeneration: string;
+        readonly origin: ThreadTaskQueueOrigin;
+      }) => boolean;
+      readonly matchesEndedInitialStart?: (fence: {
+        readonly runId: RunId;
+        readonly attemptId: RunAttemptId;
+        readonly effectId: string;
+      }) => boolean;
     }
   | {
       readonly kind: "execute";
@@ -497,6 +510,10 @@ interface CommitThreadTaskStopPlanInput<Receipt, E> {
     readonly threadId: ThreadId;
     readonly runId: RunId;
   }) => Effect.Effect<Option.Option<string>, E>;
+  readonly getRunStartEffectIds?: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }) => Effect.Effect<ReadonlyArray<string>, E>;
   readonly beforePlan: Effect.Effect<ThreadTaskStopBeforePlanDecision<Receipt>, E>;
   readonly writeReceipt: (input: {
     readonly outcomes: ReadonlyArray<ThreadTaskStopPlannedTargetOutcome>;
@@ -17826,6 +17843,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
       );
 
+  const threadTaskQueueOriginForMessage = (
+    message: OrchestrationV2ConversationMessage | undefined,
+  ): ThreadTaskQueueOrigin =>
+    message?.delegatedCompletion !== undefined
+      ? "delegatedCompletion"
+      : message?.creationSource === "provider" && message.notification !== undefined
+        ? "providerNotification"
+        : message?.scheduledTaskId !== undefined
+          ? "scheduled"
+          : message?.createdBy === "agent"
+            ? "agent"
+            : message?.creationSource === "server"
+              ? "server"
+              : "human";
+
   const terminalRunStatusOutcome = (
     status: OrchestrationV2Run["status"],
   ): ThreadTaskOutcomeV1 | null => {
@@ -18052,28 +18084,73 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             case "run": {
               const targetRunId = locator.runId;
               const run = projection.runs.find((candidate) => candidate.id === targetRunId);
-              if (run !== undefined) {
-                const terminal = terminalRunStatusOutcome(run.status);
-                if (terminal !== null) {
-                  resolvedOutcome = terminal;
-                } else if (
-                  selection.action === "removeQueued" &&
-                  (run.status === "preparing" ||
+              if (run === undefined) break;
+              if (selection.action === "removeQueued" && decision.matchesEndedQueue !== undefined) {
+                const storedQueueGen = yield* input.getRunQueueGeneration({
+                  threadId: input.threadId,
+                  runId: run.id,
+                });
+                const initialAttemptId =
+                  projection.attempts.find(
+                    (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                  )?.id ?? run.activeAttemptId;
+                const queuedMessage = projection.messages.find(
+                  (candidate) => candidate.id === run.userMessageId,
+                );
+                if (
+                  Option.isSome(storedQueueGen) &&
+                  decision.matchesEndedQueue({
+                    runId: run.id,
+                    messageId: run.userMessageId,
+                    attemptId: initialAttemptId,
+                    queueGeneration: storedQueueGen.value,
+                    origin: threadTaskQueueOriginForMessage(queuedMessage),
+                  })
+                ) {
+                  const terminal = terminalRunStatusOutcome(run.status);
+                  if (terminal !== null) {
+                    resolvedOutcome = terminal;
+                  } else if (
+                    run.status === "preparing" ||
                     run.status === "starting" ||
                     run.status === "running" ||
-                    run.status === "waiting")
-                ) {
-                  resolvedOutcome = { state: "ended", terminalStatus: "promoted" };
+                    run.status === "waiting"
+                  ) {
+                    resolvedOutcome = { state: "ended", terminalStatus: "promoted" };
+                  }
+                }
+              } else if (
+                selection.action === "cancelStart" &&
+                decision.matchesEndedInitialStart !== undefined &&
+                input.getRunStartEffectIds !== undefined
+              ) {
+                const terminal = terminalRunStatusOutcome(run.status);
+                const initialAttempt = projection.attempts.find(
+                  (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                );
+                if (terminal !== null && initialAttempt !== undefined) {
+                  const effectIds = yield* input.getRunStartEffectIds({
+                    threadId: input.threadId,
+                    runId: run.id,
+                  });
+                  if (
+                    effectIds.some((effectId) =>
+                      decision.matchesEndedInitialStart!({
+                        runId: run.id,
+                        attemptId: initialAttempt.id,
+                        effectId,
+                      }),
+                    )
+                  ) {
+                    resolvedOutcome = terminal;
+                  }
                 }
               }
               break;
             }
             case "subagent": {
-              const targetTaskId = locator.taskId;
-              const task = projection.subagents.find((candidate) => candidate.id === targetTaskId);
-              if (task !== undefined && isTerminalDelegatedTaskStatus(task.status)) {
-                resolvedOutcome = { state: "ended", terminalStatus: task.status };
-              }
+              // Stored parent subagent records do not carry the observed child fence generation,
+              // so unproved missing-row lookups must stay refused with stale_generation.
               break;
             }
             case "watch": {
@@ -18192,6 +18269,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 });
                 break;
               }
+              const storedQueueGen = yield* input.getRunQueueGeneration({
+                threadId: input.threadId,
+                runId: run.id,
+              });
+              const initialAttemptId =
+                currentProjection.attempts.find(
+                  (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                )?.id ?? run.activeAttemptId;
+              if (
+                run.userMessageId !== fence.messageId ||
+                initialAttemptId !== fence.attemptId ||
+                Option.isNone(storedQueueGen) ||
+                storedQueueGen.value !== fence.queueGeneration
+              ) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
               const terminal = terminalRunStatusOutcome(run.status);
               if (terminal !== null) {
                 outcomes.push({
@@ -18223,16 +18328,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 });
                 break;
               }
-              const storedQueueGen = yield* input.getRunQueueGeneration({
-                threadId: input.threadId,
-                runId: run.id,
-              });
-              if (
-                run.userMessageId !== fence.messageId ||
-                run.activeAttemptId !== fence.attemptId ||
-                Option.isNone(storedQueueGen) ||
-                storedQueueGen.value !== fence.queueGeneration
-              ) {
+              if (run.activeAttemptId !== fence.attemptId) {
                 outcomes.push({
                   ordinal: target.ordinal,
                   rowKey: target.rowKey,
@@ -18775,11 +18871,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               } as const;
             }
 
-            const terminal = terminalRunStatusOutcome(childRun.status);
-            if (terminal !== null) {
-              return { kind: "outcome", outcome: terminal } as const;
-            }
-
             const now = yield* DateTime.now;
             const commandId = CommandId.make(
               `command:tasks-stop:${input.requestId}:delegate:${input.ordinal}`,
@@ -18795,21 +18886,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
             const execution = input.fence.execution;
             if (execution.kind === "queue") {
+              const storedQueueGen = yield* input.getRunQueueGeneration({
+                threadId: childThreadId,
+                runId: childRun.id,
+              });
+              const initialAttemptId =
+                childProjection.attempts.find(
+                  (candidate) => candidate.runId === childRun.id && candidate.attemptOrdinal === 1,
+                )?.id ?? childRun.activeAttemptId;
+              if (
+                initialAttemptId !== execution.attemptId ||
+                Option.isNone(storedQueueGen) ||
+                storedQueueGen.value !== execution.queueGeneration
+              ) {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                } as const;
+              }
+              const terminal = terminalRunStatusOutcome(childRun.status);
+              if (terminal !== null) {
+                return { kind: "outcome", outcome: terminal } as const;
+              }
               if (childRun.status !== "queued") {
                 return {
                   kind: "outcome",
                   outcome: { state: "ended", terminalStatus: "promoted" },
                 } as const;
               }
-              const storedQueueGen = yield* input.getRunQueueGeneration({
-                threadId: childThreadId,
-                runId: childRun.id,
-              });
-              if (
-                childRun.activeAttemptId !== execution.attemptId ||
-                Option.isNone(storedQueueGen) ||
-                storedQueueGen.value !== execution.queueGeneration
-              ) {
+              if (childRun.activeAttemptId !== execution.attemptId) {
                 return {
                   kind: "outcome",
                   outcome: { state: "refused", reason: "stale_generation" },
@@ -18860,6 +18965,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
 
             if (execution.kind === "initialStart") {
+              const terminal = terminalRunStatusOutcome(childRun.status);
+              if (terminal !== null) {
+                const initialAttemptId =
+                  childProjection.attempts.find(
+                    (candidate) =>
+                      candidate.runId === childRun.id && candidate.attemptOrdinal === 1,
+                  )?.id ?? childRun.activeAttemptId;
+                return {
+                  kind: "outcome",
+                  outcome:
+                    initialAttemptId === execution.attemptId
+                      ? terminal
+                      : { state: "refused", reason: "stale_generation" },
+                } as const;
+              }
               const validated = validateInitialStartFence(
                 childProjection,
                 childRun,
@@ -18934,6 +19054,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             // execution.kind === "provider" (interruptDelegatedTurn): validate under both locks,
             // then release both locks before issuing to the provider runtime.
             const handle = execution.handle;
+            const terminal = terminalRunStatusOutcome(childRun.status);
+            if (terminal !== null) {
+              return {
+                kind: "outcome",
+                outcome:
+                  childRun.activeAttemptId === handle.attemptId
+                    ? terminal
+                    : { state: "refused", reason: "stale_generation" },
+              } as const;
+            }
             const providerTurn = childProjection.providerTurns.find(
               (candidate) => candidate.id === handle.providerTurnId,
             );

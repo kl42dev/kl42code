@@ -172,6 +172,10 @@ export interface ThreadTaskStopStoreShape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
   }) => Effect.Effect<Option.Option<string>, ThreadTasksError>;
+  readonly getRunStartEffectIds: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }) => Effect.Effect<ReadonlyArray<string>, ThreadTasksError>;
   readonly getOperation: (
     operationId: ThreadTaskRequestId,
   ) => Effect.Effect<Option.Option<ThreadTaskStopOperationWithTargets>, ThreadTasksError>;
@@ -1013,6 +1017,20 @@ export class ThreadTaskStopStore extends Context.Service<
             `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
             const value = rows[0]?.queue_generation;
             return value !== undefined && value.length > 0 ? Option.some(value) : Option.none();
+          }),
+
+          getRunStartEffectIds: Effect.fn("ThreadTaskStopStore.getRunStartEffectIds")(function* ({
+            threadId,
+            runId,
+          }) {
+            const rows = yield* sql<{ readonly effect_id: string }>`
+              SELECT effect_id
+              FROM orchestration_v2_effect_outbox
+              WHERE thread_id = ${threadId}
+                AND effect_type = 'provider-turn.start'
+                AND json_extract(payload_json, '$.runId') = ${runId}
+            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
+            return rows.map((row) => row.effect_id);
           }),
 
           getOperation: (operationId) =>

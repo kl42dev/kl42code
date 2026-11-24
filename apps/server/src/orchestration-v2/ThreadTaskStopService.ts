@@ -1295,6 +1295,7 @@ export const layer: Layer.Layer<
           threadId: owner.threadId,
           requestId: request.requestId,
           getRunQueueGeneration: store.getRunQueueGeneration,
+          getRunStartEffectIds: store.getRunStartEffectIds,
           beforePlan: Effect.gen(function* (): Effect.fn.Return<
             ThreadTaskStopBeforePlanDecision<ThreadTaskStopSummaryV1>,
             ThreadTasksError
@@ -1405,7 +1406,34 @@ export const layer: Layer.Layer<
                             },
                           }) === selection.expectedGeneration,
                       }
-                    : {}),
+                    : locator.kind === "run" && selection.action === "removeQueued"
+                      ? {
+                          matchesEndedQueue: (fence) =>
+                            computeThreadTaskGeneration({
+                              destinationEnvironmentId: owner.environmentId,
+                              threadId: owner.threadId,
+                              action: "removeQueued",
+                              fence: {
+                                kind: "queue",
+                                ...fence,
+                                held: false,
+                              },
+                            }) === selection.expectedGeneration,
+                        }
+                      : locator.kind === "run" && selection.action === "cancelStart"
+                        ? {
+                            matchesEndedInitialStart: (fence) =>
+                              computeThreadTaskGeneration({
+                                destinationEnvironmentId: owner.environmentId,
+                                threadId: owner.threadId,
+                                action: "cancelStart",
+                                fence: {
+                                  kind: "initialStart",
+                                  ...fence,
+                                },
+                              }) === selection.expectedGeneration,
+                          }
+                        : {}),
                 };
               }
 

@@ -1672,6 +1672,51 @@ describe("ThreadTaskStopService integration", () => {
             (yield* orchestrator.getThreadProjection(tidWin)).runs[0]?.status,
             "interrupted",
           );
+          // Second independent cancelStart with exact proved generation returns truthful ended: interrupted;
+          // a mismatched generation against the same cancelled run returns refused: stale_generation.
+          const secondCancelStart = yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: tidWin },
+            authority: defaultAuthority,
+            request: {
+              threadId: tidWin,
+              requestId: uuid(1210),
+              selection: startCandidate.selection,
+            },
+          });
+          assert.strictEqual(secondCancelStart.receipt.totals.ended, 1);
+          const secondCancelStartPage = yield* taskStop.read({
+            owner: { environmentId: envId, threadId: tidWin },
+            authority: defaultAuthority,
+            request: { threadId: tidWin, page: { kind: "targets", operationId: uuid(1210) } },
+          });
+          if (secondCancelStartPage.kind !== "targets") return assert.fail("expected targets page");
+          assert.deepStrictEqual(secondCancelStartPage.targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "interrupted",
+          });
+          const wrongCancelStart = yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: tidWin },
+            authority: defaultAuthority,
+            request: {
+              threadId: tidWin,
+              requestId: uuid(1211),
+              selection: {
+                ...startCandidate.selection,
+                expectedGeneration: "4".repeat(64) as ThreadTaskGeneration,
+              },
+            },
+          });
+          assert.strictEqual(wrongCancelStart.receipt.totals.refused, 1);
+          const wrongCancelStartPage = yield* taskStop.read({
+            owner: { environmentId: envId, threadId: tidWin },
+            authority: defaultAuthority,
+            request: { threadId: tidWin, page: { kind: "targets", operationId: uuid(1211) } },
+          });
+          if (wrongCancelStartPage.kind !== "targets") return assert.fail("expected targets page");
+          assert.deepStrictEqual(wrongCancelStartPage.targets[0]?.outcome, {
+            state: "refused",
+            reason: "stale_generation",
+          });
           yield* worker.drain();
           assert.strictEqual(yield* Ref.get(startAttempts), 0);
 

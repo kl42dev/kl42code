@@ -2825,7 +2825,55 @@ it.effect(
       });
       assert.strictEqual(removedWithPreHoldGen.receipt.totals.confirmed, 1);
 
-      // Promotion to starting/running yields ended: promoted ("Already started").
+      // A second independent removeQueued with the exact proved generation returns truthful ended: cancelled.
+      const secondRemove = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(207),
+          selection: holdableCandidate.selection,
+        },
+      });
+      assert.strictEqual(secondRemove.receipt.totals.ended, 1);
+      const secondRemovePage = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(207) } },
+      });
+      if (secondRemovePage.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(secondRemovePage.targets[0]?.outcome, {
+        state: "ended",
+        terminalStatus: "cancelled",
+      });
+
+      // A mismatched generation against the same cancelled run MUST return stale_generation, not ended.
+      const wrongGenRemove = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(208),
+          selection: {
+            ...holdableCandidate.selection,
+            expectedGeneration: "1".repeat(64) as ThreadTaskGeneration,
+          },
+        },
+      });
+      assert.strictEqual(wrongGenRemove.receipt.totals.refused, 1);
+      const wrongGenRemovePage = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(208) } },
+      });
+      if (wrongGenRemovePage.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(wrongGenRemovePage.targets[0]?.outcome, {
+        state: "refused",
+        reason: "stale_generation",
+      });
+
+      // Promotion to starting/running yields ended: promoted for the exact current generation,
+      // while a stale pre-edit generation (G1) MUST return refused: stale_generation.
       const editableRunId = editableCandidate.selection.locator.runId;
       const workBeforePromote = yield* buildTasksFixtureWork(threadId);
       const editedCandidate = workBeforePromote.candidates.find(
@@ -2869,6 +2917,213 @@ it.effect(
       assert.deepStrictEqual(promotedPage.targets[0]?.outcome, {
         state: "ended",
         terminalStatus: "promoted",
+      });
+
+      const stalePromotedRes = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(209),
+          selection: editableCandidate.selection,
+        },
+      });
+      assert.strictEqual(stalePromotedRes.receipt.totals.refused, 1);
+      const stalePromotedPage = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(209) } },
+      });
+      if (stalePromotedPage.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(stalePromotedPage.targets[0]?.outcome, {
+        state: "refused",
+        reason: "stale_generation",
+      });
+
+      // Edit at same messageId (G1 -> G2) then cancel G2: stale G1 returns stale_generation,
+      // while a second independent request with G2 still returns truthful ended: cancelled.
+      yield* send(threadId, "editable-then-cancelled", "queue_after_active");
+      const workEditCancel0 = yield* buildTasksFixtureWork(threadId);
+      const editCancelG1 = workEditCancel0.candidates.find(
+        (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+          c.kind === "row" && c.selection.action === "removeQueued",
+      );
+      if (editCancelG1 === undefined || editCancelG1.selection.locator.kind !== "run") {
+        return assert.fail("expected editCancelG1");
+      }
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("edit:before-cancel"),
+        threadId,
+        runId: editCancelG1.selection.locator.runId,
+        text: "edited text before cancel",
+      });
+      const workEditCancel1 = yield* buildTasksFixtureWork(threadId);
+      const editCancelG2 = workEditCancel1.candidates.find(
+        (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+          c.kind === "row" &&
+          c.selection.action === "removeQueued" &&
+          c.selection.locator.kind === "run" &&
+          c.selection.locator.runId === editCancelG1.selection.locator.runId,
+      );
+      if (editCancelG2 === undefined) return assert.fail("expected editCancelG2");
+      const cancelG2 = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: { threadId, requestId: tasksUuid(210), selection: editCancelG2.selection },
+      });
+      assert.strictEqual(cancelG2.receipt.totals.confirmed, 1);
+
+      const staleCancelG1 = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: { threadId, requestId: tasksUuid(211), selection: editCancelG1.selection },
+      });
+      assert.strictEqual(staleCancelG1.receipt.totals.refused, 1);
+      const staleCancelG1Page = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(211) } },
+      });
+      if (staleCancelG1Page.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(staleCancelG1Page.targets[0]?.outcome, {
+        state: "refused",
+        reason: "stale_generation",
+      });
+
+      const secondCancelG2 = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: { threadId, requestId: tasksUuid(212), selection: editCancelG2.selection },
+      });
+      assert.strictEqual(secondCancelG2.receipt.totals.ended, 1);
+      const secondCancelG2Page = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(212) } },
+      });
+      if (secondCancelG2Page.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(secondCancelG2Page.targets[0]?.outcome, {
+        state: "ended",
+        terminalStatus: "cancelled",
+      });
+
+      // Unproved run (interruptTurn/forceStop) and terminal subagent selections MUST return
+      // stale_generation instead of reporting bare-ID terminal status.
+      for (const [reqNum, action] of [
+        [213, "interruptTurn"] as const,
+        [214, "forceStop"] as const,
+      ]) {
+        const unprovedRunRes = yield* taskStop.apply({
+          owner,
+          authority: operator,
+          request: {
+            threadId,
+            requestId: tasksUuid(reqNum),
+            selection: {
+              kind: "row",
+              action,
+              locator: { kind: "run", runId: holdRunId },
+              expectedGeneration: "2".repeat(64) as ThreadTaskGeneration,
+            },
+          },
+        });
+        assert.strictEqual(unprovedRunRes.receipt.totals.refused, 1);
+        const page = yield* taskStop.read({
+          owner,
+          authority: operator,
+          request: { threadId, page: { kind: "targets", operationId: tasksUuid(reqNum) } },
+        });
+        if (page.kind !== "targets") return assert.fail("expected targets page");
+        assert.deepStrictEqual(page.targets[0]?.outcome, {
+          state: "refused",
+          reason: "stale_generation",
+        });
+      }
+
+      const activeRunForDel = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make("delegate:unproved-historical"),
+        parentThreadId: threadId,
+        parentRunId: activeRunForDel.id,
+        parentNodeId: activeRunForDel.rootNodeId!,
+        task: "Finish cleanly",
+        title: "Finish cleanly",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const delTask = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+      const delChildId = delTask.childThreadId!;
+      const delChildRun = (yield* orchestrator.getThreadProjection(delChildId)).runs[0]!;
+      const delNow = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("del-hist-answer"),
+            type: "message.updated",
+            threadId: delChildId,
+            runId: delChildRun.id,
+            occurredAt: delNow,
+            payload: {
+              id: MessageId.make("msg:del-hist-answer"),
+              threadId: delChildId,
+              runId: delChildRun.id,
+              nodeId: null,
+              role: "assistant",
+              text: "Done",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "server",
+              createdAt: delNow,
+              updatedAt: delNow,
+            },
+          },
+          {
+            id: EventId.make("del-hist-run-done"),
+            type: "run.updated",
+            threadId: delChildId,
+            runId: delChildRun.id,
+            occurredAt: delNow,
+            payload: {
+              ...delChildRun,
+              status: "completed",
+              startedAt: delNow,
+              completedAt: delNow,
+            },
+          },
+        ],
+      });
+      yield* orchestrator.recoverDelegatedTasks;
+      const unprovedSubagent = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(215),
+          selection: {
+            kind: "row",
+            action: "removeQueuedDelegate",
+            locator: { kind: "subagent", taskId: delTask.id },
+            expectedGeneration: "3".repeat(64) as ThreadTaskGeneration,
+          },
+        },
+      });
+      assert.strictEqual(unprovedSubagent.receipt.totals.refused, 1);
+      const unprovedSubagentPage = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(215) } },
+      });
+      if (unprovedSubagentPage.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(unprovedSubagentPage.targets[0]?.outcome, {
+        state: "refused",
+        reason: "stale_generation",
       });
     }).pipe(Effect.provide(makeTasksStopLayer())),
 );
