@@ -138,6 +138,16 @@ export interface EventSinkV2Shape {
   readonly releasePiDurableDelivery: (
     input: Parameters<typeof PiDurableDeliveryStore.releaseDelivery>[0],
   ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly piDurableQueueRechecks: Stream.Stream<ThreadId>;
+  readonly pendingPiDurableQueueRechecks: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly revision: number }>,
+    EventSinkV2Error
+  >;
+  readonly consumePiDurableQueueRecheck: (
+    input: Parameters<typeof PiDurableDeliveryStore.consumeQueueRecheck>[0],
+  ) => Effect.Effect<void, EventSinkV2Error>;
   readonly getPiDurableCursor: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getCursor>
   ) => Effect.Effect<
@@ -359,6 +369,7 @@ const layerBase: Layer.Layer<
       },
     );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+    const piDurableQueueRechecks = yield* PubSub.unbounded<ThreadId>();
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
@@ -1342,6 +1353,21 @@ const layerBase: Layer.Layer<
               batch?.publish.push(
                 effectOutbox.signalPiDurableSettlement(input.proof.identity.deliveryId),
               );
+              if (
+                input.handoff !== undefined ||
+                (input.proof.kind === "admission" &&
+                  input.proof.receipt.mode === "steer" &&
+                  input.proof.receipt.entry !== undefined)
+              ) {
+                const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(
+                  input.proof.identity.deliveryId,
+                ).pipe(Effect.mapError(writerError));
+                if (threadId !== undefined) {
+                  batch?.publish.push(
+                    PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+                  );
+                }
+              }
             }
           }
           for (const wait of input.waits ?? []) {
@@ -1416,11 +1442,36 @@ const layerBase: Layer.Layer<
       }),
       releasePiDurableDelivery: (input) =>
         commitThenPublishNow(
-          PiDurableDeliveryStore.releaseDelivery(input).pipe(
-            Effect.provideService(SqlClient.SqlClient, sql),
-          ),
-          (released) => (released ? effectOutbox.notifyAvailable() : Effect.void),
-        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+          Effect.gen(function* () {
+            const released = yield* PiDurableDeliveryStore.releaseDelivery(input);
+            const threadId = released
+              ? yield* PiDurableDeliveryStore.recordQueueRecheck(input.effectId)
+              : undefined;
+            return { released, threadId };
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+          ({ released, threadId }) =>
+            (released ? effectOutbox.notifyAvailable() : Effect.void).pipe(
+              Effect.andThen(
+                threadId === undefined
+                  ? Effect.void
+                  : PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+              ),
+            ),
+        ).pipe(
+          Effect.map(({ released }) => released),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      piDurableQueueRechecks: Stream.fromPubSub(piDurableQueueRechecks),
+      pendingPiDurableQueueRechecks: (threadId) =>
+        PiDurableDeliveryStore.pendingQueueRechecks(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      consumePiDurableQueueRecheck: (input) =>
+        PiDurableDeliveryStore.consumeQueueRecheck(input).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
       getPiDurableWait: (...args) =>
         PiDurableDeliveryStore.getWait(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

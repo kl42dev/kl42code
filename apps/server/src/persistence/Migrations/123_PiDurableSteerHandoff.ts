@@ -1,0 +1,18 @@
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
+
+export default Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_queue_rechecks (
+      thread_id TEXT PRIMARY KEY NOT NULL,
+      revision INTEGER NOT NULL CHECK (revision > 0),
+      consumed_revision INTEGER NOT NULL DEFAULT 0
+        CHECK (consumed_revision >= 0 AND consumed_revision <= revision)
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_pi_durable_pending_rechecks
+    ON orchestration_v2_pi_durable_queue_rechecks(thread_id) WHERE revision > consumed_revision
+  `;
+});

@@ -90,6 +90,7 @@ describe("V2 preview upgrade", () => {
         [114, "AuthTeamHostLinks"],
         [115, "ProviderHostQueueHolds"],
         [116, "PiDurableDeliveryRecovery"],
+        [123, "PiDurableSteerHandoff"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -223,6 +224,7 @@ describe("V2 preview upgrade", () => {
         [114, "AuthTeamHostLinks"],
         [115, "ProviderHostQueueHolds"],
         [116, "PiDurableDeliveryRecovery"],
+        [123, "PiDurableSteerHandoff"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

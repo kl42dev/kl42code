@@ -3900,9 +3900,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const recheckPiDurableQueue = Effect.fn("Orchestrator.recheckPiDurableQueue")(
+    function* (threadId: ThreadId) {
+      const [pending] = yield* eventSink.pendingPiDurableQueueRechecks(threadId);
+      if (pending === undefined) return;
+      yield* startNextQueuedRun(threadId);
+      yield* effectOutbox.notifyAvailable();
+      yield* eventSink.consumePiDurableQueueRecheck(pending);
+    },
+    (effect, threadId) => threadDispatch.withLock(threadId, effect),
+    (effect, threadId) =>
+      Effect.catchCause(effect, (cause) =>
+        Effect.logWarning("Failed to recheck the Pi Durable queue", { threadId, cause }),
+      ),
+  );
+
   const resumeQueuedRuns = Effect.gen(function* () {
     for (const threadId of yield* projectionStore.getRecoveryThreadIds("runtime-mode-changes")) {
       yield* threadDispatch.withLock(threadId, reconcileRuntimeModeChange(threadId));
+    }
+    for (const { threadId } of yield* eventSink.pendingPiDurableQueueRechecks()) {
+      yield* recheckPiDurableQueue(threadId);
     }
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
@@ -17444,6 +17462,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
   // Filter run updates before buffering so blocked queue promotion does not retain unrelated tool bodies.
+  yield* eventSink.piDurableQueueRechecks.pipe(
+    Stream.runForEach(recheckPiDurableQueue),
+    Effect.forkScoped,
+  );
+
   yield* eventSink
     .stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" })
     .pipe(

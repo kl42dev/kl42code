@@ -144,6 +144,52 @@ export const getDelivery = Effect.fn("PiDurableDeliveryStore.getDelivery")(funct
   };
 });
 
+export const recordQueueRecheck = Effect.fn("PiDurableDeliveryStore.recordQueueRecheck")(function* (
+  effectId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ readonly thread_id: string }>`
+    INSERT INTO orchestration_v2_pi_durable_queue_rechecks (thread_id, revision)
+    SELECT changed.thread_id, 1 FROM orchestration_v2_pi_durable_deliveries AS changed
+    WHERE changed.effect_id = ${effectId} AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS fenced
+      WHERE fenced.thread_id = changed.thread_id AND fenced.fence IS NOT NULL
+    )
+    ON CONFLICT(thread_id) DO UPDATE SET revision = revision + 1
+    RETURNING thread_id
+  `;
+  return rows[0] === undefined ? undefined : ThreadId.make(rows[0].thread_id);
+});
+
+export const pendingQueueRechecks = Effect.fn("PiDurableDeliveryStore.pendingQueueRechecks")(
+  function* (threadId?: ThreadId) {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly thread_id: string; readonly revision: number }>`
+      SELECT thread_id, revision FROM orchestration_v2_pi_durable_queue_rechecks
+      WHERE revision > consumed_revision
+      ${threadId === undefined ? sql`` : sql`AND thread_id = ${threadId}`}
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS fenced
+        WHERE fenced.thread_id = orchestration_v2_pi_durable_queue_rechecks.thread_id
+          AND fenced.fence IS NOT NULL
+      )
+      ORDER BY thread_id
+    `.pipe(NodeSqliteClient.readOnly);
+    return rows.map((row) => ({ threadId: ThreadId.make(row.thread_id), revision: row.revision }));
+  },
+);
+
+export const consumeQueueRecheck = Effect.fn("PiDurableDeliveryStore.consumeQueueRecheck")(
+  function* ({ threadId, revision }: { readonly threadId: ThreadId; readonly revision: number }) {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      UPDATE orchestration_v2_pi_durable_queue_rechecks
+      SET consumed_revision = ${revision}
+      WHERE thread_id = ${threadId} AND consumed_revision < ${revision} AND revision >= ${revision}
+    `;
+  },
+);
+
 function parseBinding(nativeId: string | null) {
   if (nativeId === null) return undefined;
   const [storageId, conversation, extra] = nativeId.split("#");

@@ -1095,6 +1095,22 @@ it.effect.each([
               proof: { kind: "absent", fingerprint: saved.decision.digest },
             }),
           );
+          assert.isFalse(
+            yield* sink.releasePiDurableDelivery({
+              ...release,
+              proof: { kind: "absent", fingerprint: saved.decision.digest },
+            }),
+          );
+          yield* orchestrator.resumeQueuedRuns;
+          const sql = yield* SqlClient.SqlClient;
+          assert.deepStrictEqual(
+            yield* sql`
+              SELECT revision, consumed_revision
+              FROM orchestration_v2_pi_durable_queue_rechecks
+              WHERE thread_id = ${parked.threadId}
+            `,
+            [{ revision: 1, consumed_revision: 1 }],
+          );
         }
         if (manualDecision) yield* worker.drain();
         if (loss === "wait-rotated") {

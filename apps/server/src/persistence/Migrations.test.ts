@@ -131,6 +131,7 @@ describe("runMigrations", () => {
               [114, "AuthTeamHostLinks"],
               [115, "ProviderHostQueueHolds"],
               [116, "PiDurableDeliveryRecovery"],
+              [123, "PiDurableSteerHandoff"],
             ],
           );
           assert.deepStrictEqual(
