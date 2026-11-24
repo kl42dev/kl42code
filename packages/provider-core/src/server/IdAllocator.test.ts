@@ -21,6 +21,16 @@ describe("provider-derived IDs", () => {
       "data:image/png;base64,QUJD",
       "sha256:02e31b6c2ad610670182d18320fef87d7f6b1e711f668eb5b8751c233285c351",
     ],
+    [
+      "percent-encoded SVG image",
+      "data:image/svg+xml,%3Csvg%2F%3E",
+      "sha256:18f32d5cd10bb99c98c41a0ddff301d98569028acd506fca256ae17c290bb116",
+    ],
+    [
+      "unencoded SVG data URL (left unhashed by decision)",
+      "data:image/svg+xml,<svg/>",
+      encodeURIComponent("data:image/svg+xml,<svg/>"),
+    ],
   ] as const)("encodes or hashes a native ID with %s", (_label, nativeId, suffix) => {
     const driver = ProviderDriverKind.make("claudeAgent");
     const instance = ProviderInstanceId.make("claude-test");

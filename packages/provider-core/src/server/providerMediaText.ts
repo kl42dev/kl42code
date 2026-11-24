@@ -113,7 +113,7 @@ export function scanProviderMediaText(
           }
         }
       } else {
-        if (RAW_SVG_HEADER.test(match[0])) {
+        if (webSnippet && RAW_SVG_HEADER.test(match[0])) {
           SVG_START.lastIndex = bodyStart;
           if (SVG_START.test(value)) {
             end = rawSvgUrlEnd(value, SVG_START.lastIndex, rawSvgUrlDelimiter(value, match.index));
