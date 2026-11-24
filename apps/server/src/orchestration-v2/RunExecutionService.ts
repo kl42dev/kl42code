@@ -1052,16 +1052,17 @@ export const layer: Layer.Layer<
         } else {
           yield* eventSink.writeWithEffects(finalization);
         }
-        yield* eventSink.afterPiDurableCommit(
-          turnAnalytics
-            .runSettled({
-              runId: input.run.id,
-              status: input.terminal.status,
-              completedAt,
-              childrenRunning: hasOpenSubagentProjection && cascadedSubagentEvents.length === 0,
-            })
-            .pipe(Effect.andThen(input.refreshAfterTurn)),
-        );
+        const afterTurn = turnAnalytics
+          .runSettled({
+            runId: input.run.id,
+            status: input.terminal.status,
+            completedAt,
+            childrenRunning: hasOpenSubagentProjection && cascadedSubagentEvents.length === 0,
+          })
+          .pipe(Effect.andThen(input.refreshAfterTurn));
+        yield* (yield* EventSink.InPiDurableUnit)
+          ? eventSink.afterPiDurableCommit(afterTurn)
+          : afterTurn;
         return true;
       },
     );
