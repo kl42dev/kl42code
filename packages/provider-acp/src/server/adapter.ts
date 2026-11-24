@@ -2470,12 +2470,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               (current): [boolean, Set<string>] =>
                 current.has(key) ? [true, current] : [false, new Set(current).add(key)],
             );
-            if (alreadyMarked) return false;
+            if (alreadyMarked) return;
           }
           yield* Ref.update(compactionMarkers, (current) =>
             new Map(current).set(sessionId, Symbol()),
           );
-          return true;
         });
         const advertisedCommandNames = yield* SubscriptionRef.make(
           new Map<string, { readonly generation: number; readonly names: ReadonlySet<string> }>(),
@@ -2746,25 +2745,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (nextLiveModelId === basis.confirmedModelId) return;
           yield* Ref.set(confirmedContextPolicyBasis, null);
           yield* publishContextPolicyNegotiationIfChanged(sessionId);
-        });
-        const invalidateIdleContextUsage = Effect.fnUntraced(function* (sessionId: string) {
-          yield* deleteContextUsageForSession(sessionId);
-          const knownProviderThread = yield* readProviderThreadForSession(sessionId);
-          if (knownProviderThread === undefined || knownProviderThread.contextUsage === null) {
-            return;
-          }
-          const providerThread: OrchestrationV2ProviderThread = {
-            ...knownProviderThread,
-            contextUsage: null,
-            updatedAt: yield* DateTime.now,
-          };
-          yield* setProviderThreadForSession(sessionId, providerThread);
-          yield* emitProviderEvent({
-            type: "provider_thread.updated",
-            driver,
-            providerThread,
-            sessionScoped: true,
-          });
         });
         const runtimeCallbackPermit = yield* Semaphore.make(1);
         const runtimeTransitionPermit = yield* Semaphore.make(1);
@@ -7559,17 +7539,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 normalized.update.sessionUpdate === "compaction_update" &&
                 normalized.update.status === "completed"
               ) {
-                const newlyMarked = yield* markSessionCompacted(
-                  normalized.sessionId,
-                  normalized.update.compactionId,
-                );
-                if (
-                  negotiatesContextPolicy &&
-                  newlyMarked &&
-                  (yield* Ref.get(activeTurn)) === null
-                ) {
-                  yield* invalidateIdleContextUsage(normalized.sessionId);
-                }
+                yield* markSessionCompacted(normalized.sessionId, normalized.update.compactionId);
               }
               yield* handleSessionUpdate(normalized);
             },

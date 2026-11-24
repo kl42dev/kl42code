@@ -13202,7 +13202,7 @@ describe("ACP context policy negotiation and measurement", () => {
       supported?: boolean;
       advertised?: boolean;
       model?: string;
-      modelOptions?: Parameters<typeof makeInMemoryAcpRuntime>[0]["modelOptions"];
+      modelOptions?: Parameters<typeof makeInMemoryAcpRuntime>[0]["modelOptions"] | null;
       flavor?: Partial<AcpAdapterV2Flavor>;
       hooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
       runtime?: (fake: FakeAcpRuntimeControls) => FakeAcpRuntimeControls["runtime"];
@@ -13220,7 +13220,9 @@ describe("ACP context policy negotiation and measurement", () => {
     const fake = makeInMemoryAcpRuntime({
       initialSessionId: "probe-root",
       initialCommands: options.advertised === false ? ["plan"] : ["compact"],
-      modelOptions: options.modelOptions ?? { currentValue: "default", values: [] },
+      ...(options.modelOptions === null
+        ? {}
+        : { modelOptions: options.modelOptions ?? { currentValue: "default", values: [] } }),
       ...(options.onPrompt === undefined ? {} : { onPrompt: options.onPrompt }),
     });
     const adapter = yield* makeAcpAdapterV2({
@@ -13783,20 +13785,6 @@ describe("ACP context policy negotiation and measurement", () => {
           assert.equal(idleUsage.providerThread.contextUsage?.usedTokens, 77_000);
           assert.isUndefined(idleUsage.providerThread.contextUsage?.policyMeasurement);
           providerThread = idleUsage.providerThread;
-        }
-
-        // Idle compaction_update invalidates cached contextUsage (clears it to null).
-        yield* fake.sendUpdate("sess-usage", {
-          sessionUpdate: "compaction_update",
-          compactionId: "cmp-idle-invalidate",
-          status: "completed",
-        });
-        const idleCompacted = yield* Queue.take(eventQueue);
-        assert.equal(idleCompacted.type, "provider_thread.updated");
-        if (idleCompacted.type === "provider_thread.updated") {
-          assert.isTrue(idleCompacted.sessionScoped);
-          assert.isNull(idleCompacted.providerThread.contextUsage);
-          providerThread = idleCompacted.providerThread;
         }
 
         // Turn 4: failed turn never emits policyMeasurement.
@@ -14518,218 +14506,146 @@ describe("ACP context policy negotiation and measurement", () => {
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
-  it.effect(
-    "preserves legacy idle usage on unsupported flavors and ignores duplicate idle compaction completions",
-    () =>
-      Effect.gen(function* () {
-        const selfInvocation = yield* resolveSelfInvocation();
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          cwd: "/workspace",
-        });
-        const now = yield* DateTime.now;
-
-        // 1. Unsupported flavor (no compactSession / compactViaAdvertisedCommand): idle compaction
-        //    must NOT emit an extra null-usage update or erase legacy display usage.
-        const unsupportedInstanceId = ProviderInstanceId.make("acp-policy-idle-unsupported");
-        const unsupportedSelection: ModelSelection = {
-          instanceId: unsupportedInstanceId,
-          model: "default",
-        };
-        let unsupportedFake!: FakeAcpRuntimeControls;
-        const unsupportedAdapter = yield* makeAcpAdapterV2({
-          instanceId: unsupportedInstanceId,
-          selfInvocation,
-          flavor: {
-            driver: ACP_TEST_DRIVER,
-            capabilities: AcpProviderCapabilitiesV2,
-            makeRuntime: () =>
-              Effect.sync(() => {
-                unsupportedFake = makeInMemoryAcpRuntime({
-                  initialSessionId: "sess-unsupported-idle",
-                  onPrompt: ({ sessionId, sendUpdate }) =>
-                    sendUpdate(sessionId, {
-                      sessionUpdate: "usage_update",
-                      used: 170_000,
-                      size: 200_000,
-                    }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+  it.effect.each([
+    { name: "flavor without compaction negotiation", supported: false, advertised: true },
+    { name: "compact advertised on a thread without a policy", supported: true, advertised: true },
+    { name: "compact absent on a negotiating flavor", supported: true, advertised: false },
+  ])("keeps the baseline turn, Stop and idle trace with $name", (fixture) =>
+    Effect.gen(function* () {
+      const promptStarted = yield* Deferred.make<void>();
+      const cancelled = yield* Deferred.make<void>();
+      let prompts = 0;
+      const probe = yield* openContextPolicyFixture({
+        supported: fixture.supported,
+        advertised: fixture.advertised,
+        modelOptions: null,
+        runtime: ({ runtime }) => ({
+          ...runtime,
+          cancel: Deferred.succeed(cancelled, undefined).pipe(Effect.asVoid),
+        }),
+        onPrompt: ({ sessionId, sendUpdate }) =>
+          Effect.gen(function* () {
+            switch (++prompts) {
+              case 1:
+                yield* sendUpdate(sessionId, contextUsageUpdate(40_000));
+                yield* sendUpdate(sessionId, {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ordinary reply" },
                 });
-                return unsupportedFake.runtime;
-              }),
-          },
-        });
-        const unsupportedThreadId = ThreadId.make("thread-acp-idle-unsupported");
-        const unsupportedSession = yield* unsupportedAdapter.openSession({
-          continuationGeneration: "gen-idle-unsupported",
-          threadId: unsupportedThreadId,
-          providerSessionId: ProviderSessionId.make("ps-acp-idle-unsupported"),
-          modelSelection: unsupportedSelection,
-          runtimePolicy,
-        });
-        const unsupportedEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-        yield* unsupportedSession.events.pipe(
-          Stream.runForEach((event) => Queue.offer(unsupportedEvents, event)),
-          Effect.forkScoped,
-        );
-        const unsupportedThread = yield* unsupportedSession.ensureThread({
-          threadId: unsupportedThreadId,
-          modelSelection: unsupportedSelection,
-          runtimePolicy,
-        });
-        yield* unsupportedSession.startTurn(
-          makeTurnInput({
-            threadId: unsupportedThreadId,
-            providerThread: unsupportedThread,
-            instanceId: unsupportedInstanceId,
-            runtimePolicy,
-            now,
-            ordinal: 1,
-            modelSelection: unsupportedSelection,
-            messageText: "prompt-1",
+                return { stopReason: "end_turn" as const };
+              case 2:
+                yield* Deferred.succeed(promptStarted, undefined);
+                yield* Deferred.await(cancelled);
+                return { stopReason: "cancelled" as const };
+              default:
+                return { stopReason: "end_turn" as const };
+            }
           }),
-        );
-        const unsupportedTurnEvents = yield* collectTurnEvents(unsupportedEvents);
-        const unsupportedFinal = unsupportedTurnEvents
-          .filter(
-            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
-              event.type === "provider_thread.updated",
-          )
-          .at(-1)!.providerThread;
-        assert.equal(unsupportedFinal.contextUsage?.usedTokens, 170_000);
-        assert.isUndefined(unsupportedFinal.contextUsage?.policyMeasurement);
+      });
+      const summarize = (
+        event: ProviderAdapter.ProviderAdapterV2Event,
+      ): ReadonlyArray<string | number | boolean | null> => {
+        switch (event.type) {
+          case "provider_thread.updated":
+            return [
+              event.type,
+              event.sessionScoped ?? false,
+              event.providerThread.status,
+              event.providerThread.contextUsage?.usedTokens ?? null,
+              event.providerThread.contextUsage?.policyMeasurement?.quality ?? null,
+              event.providerThread.contextPolicyNegotiation?.canCompact ?? null,
+            ];
+          case "provider_turn.updated":
+            return [event.type, event.providerTurn.status];
+          case "turn.terminal":
+            return [event.type, event.status];
+          default:
+            return [event.type];
+        }
+      };
+      const usageRow = (used: number | null, sessionScoped = false) => [
+        "provider_thread.updated",
+        sessionScoped,
+        "active",
+        used,
+        null,
+        null,
+      ];
+      const ordinary = yield* probe.run(1, probe.providerThread);
+      assert.deepEqual(ordinary.batch.map(summarize), [
+        ["provider_turn.updated", "running"],
+        usageRow(null),
+        usageRow(40_000),
+        ["node.updated"],
+        ["message.updated"],
+        ["turn_item.updated"],
+        ["node.updated"],
+        ["message.updated"],
+        ["turn_item.updated"],
+        ["provider_turn.updated", "completed"],
+        usageRow(40_000),
+        ["turn.terminal", "completed"],
+      ]);
+      yield* probe.session.startTurn(probe.turn(2, ordinary.finalThread));
+      yield* Deferred.await(promptStarted);
+      const running = yield* Queue.take(probe.events);
+      if (running.type !== "provider_turn.updated") assert.fail("Expected a running turn");
+      yield* probe.session.interruptTurn({
+        providerThread: ordinary.finalThread,
+        providerTurnId: running.providerTurn.id,
+      });
+      const stopped = yield* collectTurnEvents(probe.events);
+      assert.deepEqual([running, ...stopped].map(summarize), [
+        ["provider_turn.updated", "running"],
+        usageRow(40_000),
+        ["provider_turn.updated", "interrupted"],
+        usageRow(40_000),
+        ["turn.terminal", "interrupted"],
+      ]);
+      yield* probe.fake.sendUpdate("probe-root", contextUsageUpdate(50_000));
+      assert.deepEqual(summarize(yield* Queue.take(probe.events)), usageRow(50_000, true));
 
-        yield* unsupportedFake.sendUpdate("sess-unsupported-idle", {
-          sessionUpdate: "compaction_update",
-          compactionId: "cmp-unsupported-1",
-          status: "completed",
-        });
-        yield* unsupportedFake.sendUpdate("sess-unsupported-idle", {
+      const completion = {
+        sessionUpdate: "compaction_update",
+        compactionId: "idle-compaction",
+        status: "completed",
+      } as const;
+      for (const title of ["After compaction", "After duplicate completion"]) {
+        yield* probe.fake.sendUpdate("probe-root", completion);
+        yield* probe.fake.sendUpdate("probe-root", {
           sessionUpdate: "session_info_update",
-          title: "Unsupported barrier",
+          title,
         });
-        const unsupportedNext = yield* Queue.take(unsupportedEvents);
-        assert.equal(unsupportedNext.type, "provider_thread.updated");
-        if (unsupportedNext.type === "provider_thread.updated") {
-          assert.deepEqual(
-            [
-              unsupportedNext.providerThread.nativeMetadata?.title,
-              unsupportedNext.providerThread.contextUsage?.usedTokens,
-            ],
-            ["Unsupported barrier", 170_000],
-          );
-        }
-
-        // 2. Supported flavor: unique idle completion clears 170_000, fresh 35_000 is recorded,
-        //    and replaying the same compactionId must NOT erase 35_000.
-        const supportedInstanceId = ProviderInstanceId.make("acp-policy-idle-dedup");
-        const supportedSelection: ModelSelection = {
-          instanceId: supportedInstanceId,
-          model: "default",
-        };
-        let supportedFake!: FakeAcpRuntimeControls;
-        const supportedAdapter = yield* makeAcpAdapterV2({
-          instanceId: supportedInstanceId,
-          selfInvocation,
-          flavor: {
-            driver: ACP_TEST_DRIVER,
-            capabilities: AcpProviderCapabilitiesV2,
-            compactViaAdvertisedCommand: true,
-            makeRuntime: () =>
-              Effect.sync(() => {
-                supportedFake = makeInMemoryAcpRuntime({
-                  initialSessionId: "sess-supported-idle",
-                  initialCommands: ["compact"],
-                  modelOptions: { currentValue: "default", values: [] },
-                  onPrompt: ({ sessionId, sendUpdate }) =>
-                    sendUpdate(sessionId, {
-                      sessionUpdate: "usage_update",
-                      used: 170_000,
-                      size: 200_000,
-                    }).pipe(Effect.as({ stopReason: "end_turn" as const })),
-                });
-                return supportedFake.runtime;
-              }),
-          },
-        });
-        const supportedThreadId = ThreadId.make("thread-acp-idle-dedup");
-        const supportedSession = yield* supportedAdapter.openSession({
-          continuationGeneration: "gen-idle-dedup",
-          threadId: supportedThreadId,
-          providerSessionId: ProviderSessionId.make("ps-acp-idle-dedup"),
-          modelSelection: supportedSelection,
-          runtimePolicy,
-        });
-        const supportedEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-        yield* supportedSession.events.pipe(
-          Stream.runForEach((event) => Queue.offer(supportedEvents, event)),
-          Effect.forkScoped,
+        const barrier = yield* Queue.take(probe.events);
+        if (barrier.type !== "provider_thread.updated") assert.fail("Expected a metadata update");
+        assert.deepEqual(
+          [barrier.providerThread.nativeMetadata?.title, summarize(barrier)],
+          [title, usageRow(50_000, true)],
         );
-        const supportedThread = yield* supportedSession.ensureThread({
-          threadId: supportedThreadId,
-          modelSelection: supportedSelection,
-          runtimePolicy,
-        });
-        yield* supportedSession.startTurn(
-          makeTurnInput({
-            threadId: supportedThreadId,
-            providerThread: supportedThread,
-            instanceId: supportedInstanceId,
-            runtimePolicy,
-            now,
-            ordinal: 1,
-            modelSelection: supportedSelection,
-            messageText: "prompt-1",
-          }),
-        );
-        yield* collectTurnEvents(supportedEvents);
-
-        // First completion with cmp-dedup-1 clears 170_000.
-        yield* supportedFake.sendUpdate("sess-supported-idle", {
-          sessionUpdate: "compaction_update",
-          compactionId: "cmp-dedup-1",
-          status: "completed",
-        });
-        const cleared = yield* Queue.take(supportedEvents);
-        assert.equal(cleared.type, "provider_thread.updated");
-        if (cleared.type === "provider_thread.updated") {
-          assert.isNull(cleared.providerThread.contextUsage);
-        }
-
-        // Fresh 35_000 usage arrives.
-        yield* supportedFake.sendUpdate("sess-supported-idle", {
-          sessionUpdate: "usage_update",
-          used: 35_000,
-          size: 200_000,
-        });
-        const fresh = yield* Queue.take(supportedEvents);
-        assert.equal(fresh.type, "provider_thread.updated");
-        if (fresh.type === "provider_thread.updated") {
-          assert.equal(fresh.providerThread.contextUsage?.usedTokens, 35_000);
-        }
-
-        // Duplicate completion with the same compactionId must NOT erase 35_000.
-        yield* supportedFake.sendUpdate("sess-supported-idle", {
-          sessionUpdate: "compaction_update",
-          compactionId: "cmp-dedup-1",
-          status: "completed",
-        });
-        yield* supportedFake.sendUpdate("sess-supported-idle", {
-          sessionUpdate: "session_info_update",
-          title: "Dedup barrier",
-        });
-        const afterReplay = yield* Queue.take(supportedEvents);
-        assert.equal(afterReplay.type, "provider_thread.updated");
-        if (afterReplay.type === "provider_thread.updated") {
-          assert.deepEqual(
-            [
-              afterReplay.providerThread.nativeMetadata?.title,
-              afterReplay.providerThread.contextUsage?.usedTokens,
-            ],
-            ["Dedup barrier", 35_000],
-          );
-        }
-      }).pipe(Effect.provide(layerTest), Effect.scoped),
+      }
+      const { providerThread, modelSelection, runtimePolicy } = probe;
+      yield* probe.session.resumeThread({
+        providerThread: {
+          ...providerThread,
+          nativeThreadRef: { ...providerThread.nativeThreadRef!, nativeId: "probe-other" },
+        },
+        modelSelection,
+        runtimePolicy,
+      });
+      const reloaded = yield* probe.session.resumeThread({
+        providerThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      const resumed = yield* probe.run(3, reloaded);
+      assert.deepEqual(resumed.batch.map(summarize), [
+        ["provider_turn.updated", "running"],
+        usageRow(50_000),
+        ["provider_turn.updated", "completed"],
+        usageRow(50_000),
+        ["turn.terminal", "completed"],
+      ]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect(
