@@ -1520,6 +1520,7 @@ const make = Effect.gen(function* () {
     status,
     details,
     discard,
+    hasPendingWork: () => store.hasPendingReserved(),
     runOne,
     recover,
     getDelivery,

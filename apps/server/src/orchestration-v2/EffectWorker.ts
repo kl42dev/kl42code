@@ -940,6 +940,7 @@ export const layerWithOptions = (
           if (
             filter.excludeRestartContinuations !== true &&
             rescue !== undefined &&
+            rescue.hasPendingWork() &&
             (yield* rescue.runOne())
           ) {
             return true;

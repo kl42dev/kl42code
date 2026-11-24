@@ -552,6 +552,7 @@ const layerBase: Layer.Layer<
         if (event.type !== "run.created" && event.type !== "run.updated") continue;
         const run = event.payload;
         if (run.status !== "starting" || run.steerWhenReadyRunId !== undefined) continue;
+        if (!rescueStore.hasStampedPrompts(run.threadId)) continue;
         const messages = yield* projectionStore.getMessagesById(run.threadId, [run.userMessageId]);
         yield* rescueStore.admitPrompt(run, messages.get(run.userMessageId));
       }
@@ -1009,7 +1010,13 @@ const layerBase: Layer.Layer<
           );
           const composerMessageId =
             input.rescueComposerMessageId !== undefined &&
-            (yield* rescueStore.isNewMessage(input.rescueComposerMessageId))
+            (yield* Effect.gen(function* () {
+              const control = yield* rescueStore.readThread(input.threadId);
+              return (
+                control.spentSequence > control.promptSequence &&
+                (yield* rescueStore.isNewMessage(input.rescueComposerMessageId!))
+              );
+            }))
               ? input.rescueComposerMessageId
               : undefined;
           if (input.expectedRescueStop !== undefined) {

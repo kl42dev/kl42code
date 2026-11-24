@@ -1546,6 +1546,7 @@ const layerOrchestratorFixture = (
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
     readonly native?: ProviderAdapter.ProviderContextRescueNative;
     readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
+    readonly databaseLayer?: Layer.Layer<SqlClient.SqlClient>;
   } = {},
 ) => {
   const port = {
@@ -1606,7 +1607,7 @@ const layerOrchestratorFixture = (
       return plan.candidate.method === "soft" ? issue(seed) : seed;
     },
   });
-  const database = Sqlite.layerMemory;
+  const database = options.databaseLayer ?? Sqlite.layerMemory;
   const registry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
   const harness = ProviderReplayHarness.layerWithRegistry(
     { name: "context-rescue-orchestrator" },
@@ -3342,4 +3343,96 @@ effectIt.effect(
         });
       }).pipe(Effect.provide(layerOrchestratorFixture({ native: nativePort })));
     }),
+);
+
+effectIt.effect(
+  "ordinary non-rescue turns and idle EffectWorker ticks execute zero context rescue SQL queries",
+  () => {
+    const rescueSqlQueries: Array<string> = [];
+    const countingDatabase = Layer.effect(
+      SqlClient.SqlClient,
+      Effect.map(
+        SqlClient.SqlClient,
+        (base) =>
+          new Proxy(base, {
+            apply(target, thisArg, argArray) {
+              const strings = argArray[0];
+              if (Array.isArray(strings)) {
+                const text = strings.join("?");
+                if (text.includes("orchestration_v2_context_rescue_")) {
+                  rescueSqlQueries.push(text.replace(/\s+/g, " ").trim());
+                }
+              }
+              return Reflect.apply(target, thisArg, argArray);
+            },
+          }),
+      ),
+    ).pipe(Layer.provide(Sqlite.layerMemory));
+
+    const baseLayer = layerOrchestratorFixture({ databaseLayer: countingDatabase });
+    const workerLayer = Layer.fresh(EffectWorker.layer).pipe(
+      Layer.provide(
+        Layer.mock(EffectWorker.OrchestrationEffectExecutorV2)({
+          execute: () => Effect.void,
+        }),
+      ),
+      Layer.provideMerge(baseLayer),
+    );
+
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+      const { threadId, events } = yield* makeThread("ordinary-zero-sql");
+      yield* sink.write({ events });
+
+      // Idle EffectWorker runOnce must not query orchestration_v2_context_rescue_attempts.
+      rescueSqlQueries.length = 0;
+      expect(yield* worker.runOnce()).toBe(false);
+      expect(rescueSqlQueries).toEqual([]);
+
+      // Clear any startup queries and measure an ordinary authenticated human composer turn.
+      rescueSqlQueries.length = 0;
+      const cmdId = CommandId.make("ordinary-human-turn-1");
+      yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: cmdId,
+          threadId,
+          messageId: MessageId.make("msg-ordinary-1"),
+          text: "Normal message on a thread that never rescued",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(Effect.provideService(AuthenticatedComposerCommand, cmdId));
+      expect(rescueSqlQueries).toEqual([]);
+      // Drain the ordinary turn's provider-turn.start effect, then confirm idle runOnce still hits zero rescue SQL.
+      yield* worker.drain();
+      rescueSqlQueries.length = 0;
+      expect(yield* worker.runOnce()).toBe(false);
+      expect(rescueSqlQueries).toEqual([]);
+
+      // Once a rescue is reserved on another thread, worker.runOnce picks it up and prepares it.
+      const { threadId: rescueThreadId, events: rescueEvents } =
+        yield* makeThread("reserved-wakes");
+      yield* sink.write({ events: rescueEvents });
+      const cut = requiredCut(
+        yield* service.preflight({ threadId: rescueThreadId, route: "fresh" }, human),
+      );
+      yield* service.start(
+        { threadId: rescueThreadId, cut, requestId: CommandId.make("start-reserved-wakes") },
+        human,
+      );
+      expect(yield* worker.runOnce()).toBe(true);
+      expect((yield* service.status({ threadId: rescueThreadId }, human))?.phase).toBe("prepared");
+      // After draining reserved rescues, subsequent idle runOnce again hits zero rescue SQL.
+      rescueSqlQueries.length = 0;
+      expect(yield* worker.runOnce()).toBe(false);
+      expect(rescueSqlQueries).toEqual([]);
+    }).pipe(Effect.provide(workerLayer));
+  },
 );
