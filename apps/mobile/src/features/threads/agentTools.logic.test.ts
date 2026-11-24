@@ -169,8 +169,12 @@ describe("agentTools.logic", () => {
 
     expect(view.provider).not.toBeNull();
     expect(view.provider?.driverLabel).toBe("Claude Code");
-    expect(view.provider?.native.coverageNote).toContain("Partial");
+    expect(view.provider?.native.coverageNote).toContain("Partial · ");
+    expect(view.provider?.native.countLabel).toBe(
+      "12 entries in provider initialization list (may include MCP)",
+    );
     expect(view.provider?.native.knownNames).toEqual(["read", "glob"]);
+    expect(view.provider?.mcp.coverageNote).toContain("Partial · ");
     expect(view.provider?.mcp.rows).toEqual([
       expect.objectContaining({
         id: "mcp:1",
@@ -413,5 +417,55 @@ describe("agentTools.logic", () => {
     expect(view.catalogListTimeLabel).toBeNull();
     expect(view.groups.map((group) => group.id)).toEqual(["browser", "devices"]);
     expect(view.provider?.driverLabel).toBe("Claude Code");
+  });
+
+  it("distinguishes mixed initialization counts from observed native counts and surfaces configured observation times", () => {
+    const ownerSnapshot = threadToolsReadFixtures.ownerWarm.state.snapshot;
+    const configuredTime = 1_700_000_000_000;
+    const configuredView = presentDirectToolsSnapshot(
+      {
+        ...ownerSnapshot,
+        provider: {
+          ...ownerSnapshot.provider,
+          native: {
+            coverage: "observed",
+            observedAt: configuredTime,
+            count: 4,
+            knownNames: ["read", "glob", "grep", "bash"],
+          },
+          mcp: {
+            coverage: "configured",
+            observedAt: configuredTime,
+            servers: ownerSnapshot.provider.mcp.servers,
+          },
+          extensions: {
+            coverage: "configured",
+            observedAt: configuredTime,
+            plugins: ownerSnapshot.provider.extensions.plugins,
+          },
+        },
+      },
+      "en",
+      m,
+    );
+
+    expect(configuredView.provider?.native.countLabel).toBe("4 native tools observed");
+    expect(configuredView.provider?.native.coverageNote).toContain("Observed · ");
+    expect(configuredView.provider?.mcp.coverageNote).toContain("Configured · ");
+    expect(configuredView.provider?.extensions.coverageNote).toContain("Configured · ");
+
+    // Out-of-range provider observedAt degrades locally to base coverage without throwing.
+    const invalidTimeView = presentDirectToolsSnapshot(
+      {
+        ...ownerSnapshot,
+        provider: {
+          ...ownerSnapshot.provider,
+          native: { ...ownerSnapshot.provider.native, observedAt: 8_640_000_000_000_001 },
+        },
+      },
+      "en",
+      m,
+    );
+    expect(invalidTimeView.provider?.native.coverageNote).toBe("Partial");
   });
 });

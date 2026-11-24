@@ -472,8 +472,22 @@ function formatOffSummary(
   return parts.length === 0 ? null : parts.join(", ");
 }
 
+function formatProviderCoverage(
+  coverage: keyof typeof COVERAGE_LABELS,
+  observedAt: number | undefined,
+  locale: string,
+  resolve: MessageResolver,
+): string {
+  const base = resolve(COVERAGE_LABELS[coverage]);
+  const observedTime = observedAt === undefined ? null : tryFormatTimestamp(observedAt, locale);
+  return observedTime === null
+    ? base
+    : resolve(msg("{coverage} · {time}", { coverage: base, time: observedTime }));
+}
+
 function presentOwnerProvider(
   provider: DirectProvider,
+  locale: string,
   resolve: MessageResolver,
 ): PresentedProviderInventory {
   const driverLabel =
@@ -491,8 +505,18 @@ function presentOwnerProvider(
     provider.native.count === undefined
       ? null
       : nativeCoverage === "partial"
-        ? resolve(msg("Partial count: {count}", { count: provider.native.count }))
-        : resolve(msg("{count} reported", { count: provider.native.count }));
+        ? resolve(
+            msg(
+              "{count, plural, one {{count} entry in provider initialization list (may include MCP)} other {{count} entries in provider initialization list (may include MCP)}}",
+              { count: provider.native.count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {{count} native tool observed} other {{count} native tools observed}}",
+              { count: provider.native.count },
+            ),
+          );
 
   const mcpCoverage = provider.mcp.coverage;
   const mcpEmptyLabel =
@@ -516,7 +540,12 @@ function presentOwnerProvider(
     driverLabel,
     deliveryLabel,
     native: {
-      coverageNote: resolve(COVERAGE_LABELS[nativeCoverage]),
+      coverageNote: formatProviderCoverage(
+        nativeCoverage,
+        provider.native.observedAt,
+        locale,
+        resolve,
+      ),
       countLabel: nativeCountLabel,
       knownNames: provider.native.knownNames,
       emptyLabel: nativeEmptyLabel,
@@ -524,7 +553,7 @@ function presentOwnerProvider(
         provider.native.truncated === true ? resolve(msg("Additional items were omitted.")) : null,
     },
     mcp: {
-      coverageNote: resolve(COVERAGE_LABELS[mcpCoverage]),
+      coverageNote: formatProviderCoverage(mcpCoverage, provider.mcp.observedAt, locale, resolve),
       emptyLabel: mcpEmptyLabel,
       truncatedNote:
         provider.mcp.truncated === true ? resolve(msg("Additional servers were omitted.")) : null,
@@ -545,7 +574,12 @@ function presentOwnerProvider(
       })),
     },
     extensions: {
-      coverageNote: resolve(COVERAGE_LABELS[extCoverage]),
+      coverageNote: formatProviderCoverage(
+        extCoverage,
+        provider.extensions.observedAt,
+        locale,
+        resolve,
+      ),
       emptyLabel: extEmptyLabel,
       truncatedNote:
         provider.extensions.truncated === true
@@ -681,7 +715,7 @@ export function presentDirectToolsSnapshot(
         : null,
     provider:
       snapshot.provider.visibility === "owner"
-        ? presentOwnerProvider(snapshot.provider, resolve)
+        ? presentOwnerProvider(snapshot.provider, locale, resolve)
         : null,
   };
 }

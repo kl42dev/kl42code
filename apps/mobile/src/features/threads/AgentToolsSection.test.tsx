@@ -262,6 +262,11 @@ it("renders owner warm inventory, expands groups to show tools, and renders zero
     onRefresh: () => {},
   });
   expect(ownerScreen.container.textContent).toContain("Active T3 tool connection");
+  expect(ownerScreen.container.textContent).toContain(
+    "12 entries in provider initialization list (may include MCP)",
+  );
+  expect(ownerScreen.container.textContent).toContain("Reported familiar names: read, glob");
+  expect(ownerScreen.container.textContent).toContain("Partial · ");
   expect(ownerScreen.container.textContent).toContain("@scope/name:connector");
   expect(ownerScreen.container.textContent).toContain("Server 2");
   expect(ownerScreen.container.textContent).toContain("plugin@marketplace");
