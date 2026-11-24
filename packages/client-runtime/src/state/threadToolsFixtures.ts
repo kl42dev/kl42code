@@ -36,6 +36,8 @@ export interface ThreadToolsOwnerAttribution {
   readonly ownerTitle?: string;
 }
 
+export type ThreadToolsReadErrorReason = ThreadToolsReadError["reason"] | "permission_check_failed";
+
 export type ThreadToolsReadState =
   | { readonly status: "collapsed" | "unsupported" | "forbidden" | "unattributable" }
   | {
@@ -50,7 +52,7 @@ export type ThreadToolsReadState =
     }
   | {
       readonly status: "error";
-      readonly reason: ThreadToolsReadError["reason"];
+      readonly reason: ThreadToolsReadErrorReason;
       readonly previous?: ThreadToolsSnapshot;
       readonly attribution?: ThreadToolsOwnerAttribution;
     }

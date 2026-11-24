@@ -414,6 +414,17 @@ describe("AgentPanel read-only Tools section", () => {
       .element(screen.getByRole("status"))
       .toHaveTextContent("This connection does not have permission to inspect thread tools.");
     await expect.element(screen.getByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+    // Temporary session lookup failure is distinct from forbidden and keeps Retry available.
+    appAtomRegistry.set(mockState.directToolsAtom!, {
+      status: "error",
+      reason: "permission_check_failed",
+    });
+    await expect
+      .element(screen.getByRole("status"))
+      .toHaveTextContent("Could not verify session permissions. Retry to check again.");
+    await expect.element(screen.getByRole("button", { name: "Retry", exact: true })).toBeEnabled();
 
     // Read timeout shows error and preserves focus on Retry across retry attempt.
     appAtomRegistry.set(mockState.directToolsAtom!, threadToolsReadFixtures.readTimeout.state);

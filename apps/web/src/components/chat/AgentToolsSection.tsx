@@ -579,7 +579,10 @@ function DirectToolsDisclosure(props: {
         statusAnnouncement = describeThreadToolsCopy("stale", resolve);
         break;
       case "error":
-        statusAnnouncement = describeThreadToolsCopy("read_error", resolve);
+        statusAnnouncement =
+          state.reason === "permission_check_failed"
+            ? describeThreadToolsError(state.reason, resolve)
+            : describeThreadToolsCopy("read_error", resolve);
         break;
       case "linked":
         statusAnnouncement = null;

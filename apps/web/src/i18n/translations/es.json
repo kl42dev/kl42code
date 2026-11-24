@@ -5130,6 +5130,7 @@
   "a4ad0cd363c1cad2": "Este hilo ya no está disponible.",
   "f959e1fe4eba2b66": "Las herramientas del hilo no están disponibles temporalmente.",
   "3aff487696599cd1": "Se agotó el tiempo de espera al leer las herramientas del hilo.",
+  "4b5f5964dd1f526a": "No se pudieron verificar los permisos de la sesión. Reintenta para comprobar de nuevo.",
   "2f3dc23baf5d803d": "Núcleo",
   "3bf4e7d4ddf89fda": "Delegación y flujos de trabajo de T3",
   "02b3acd543fc2b5c": "Hilos, cola y adjuntos",

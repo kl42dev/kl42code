@@ -5132,6 +5132,7 @@
   "a4ad0cd363c1cad2": "This thread is no longer available.",
   "f959e1fe4eba2b66": "Thread tools are temporarily unavailable.",
   "3aff487696599cd1": "Reading thread tools timed out.",
+  "4b5f5964dd1f526a": "Could not verify session permissions. Retry to check again.",
   "2f3dc23baf5d803d": "Core",
   "3bf4e7d4ddf89fda": "T3 delegation & workflows",
   "02b3acd543fc2b5c": "Threads, queue & attachments",

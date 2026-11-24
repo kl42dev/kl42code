@@ -42,6 +42,7 @@ import {
   type ThreadToolsDirectContext,
 } from "@t3tools/client-runtime/state/thread-tools";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -58,9 +59,11 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { requestThreadToolsRead } from "../rpc/client.ts";
+import { EnvironmentRpcUnavailableError, requestThreadToolsRead } from "../rpc/client.ts";
+import { RemoteEnvironmentAuthUndeclaredStatusError } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
+import { provideSessionRpcPermissionGuard } from "./runtime.ts";
 
 const ENV_A = EnvironmentId.make("tools-owner");
 const ENV_B = EnvironmentId.make("tools-other-host");
@@ -2359,6 +2362,187 @@ describe("threadTools state", () => {
         expect(requestedToolsThreadIds).toEqual([ownerId, ownerId]);
         unmountStrandedTools();
         unmountStrandedDetail();
+      }),
+  );
+
+  it.effect(
+    "keeps temporary session lookup failure fail-closed as a retryable error distinct from forbidden and recovers on the same transport",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const supportedConfig = {
+          environment: {
+            environmentId: ENV_A,
+            label: "Direct Host",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "1.0.0",
+            capabilities: {
+              repositoryIdentity: true,
+              threadToolsReadVersion: 1,
+            } as unknown as ServerConfig["environment"]["capabilities"],
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+
+        const wireCalls: Array<ThreadToolsReadInput> = [];
+        const sessionObj = {
+          client: {
+            [THREAD_TOOLS_READ_METHOD]: (input: ThreadToolsReadInput) => {
+              wireCalls.push(input);
+              return Effect.succeed(ownerWarmSnapshot);
+            },
+          },
+          initialConfig: Effect.succeed(supportedConfig),
+          subscribeServerConfig: () => Stream.never,
+          ready: Effect.void,
+          probe: Effect.void,
+          inboundFrames: Effect.succeed(0),
+          closed: Effect.never,
+        } as unknown as RpcSession;
+
+        const target = {
+          _tag: "BearerConnectionTarget" as const,
+          environmentId: ENV_A,
+          label: "Direct Host",
+        };
+        const stateRef = yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connected",
+          generation: 1,
+        });
+        const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
+          Option.some(sessionObj),
+        );
+        const preparedRef = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+          Option.some({
+            target,
+            environmentId: ENV_A,
+            label: "Direct Host",
+            httpBaseUrl: "https://direct.example.test",
+            socketUrl: "wss://direct.example.test",
+          } as unknown as PreparedConnection),
+        );
+        const supervisor = {
+          target,
+          state: stateRef,
+          session: sessionRef,
+          prepared: preparedRef,
+        } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+        const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_id, effect) =>
+          Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+        const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+          _id,
+          stream,
+        ) => Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            run,
+            followStream,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+        );
+
+        let sessionRefreshes = 0;
+        const transientFailure: AsyncResult.AsyncResult<AuthSessionState, unknown> =
+          AsyncResult.failure(Cause.fail(new Error("Transient session HTTP timeout")));
+        const backingSessionAtom = Atom.make<{
+          readonly value: AsyncResult.AsyncResult<AuthSessionState, unknown>;
+        }>({ value: transientFailure });
+        const sessionStateAtom = Atom.readable(
+          (get) => get(backingSessionAtom).value,
+          () => {
+            sessionRefreshes += 1;
+            registry.set(backingSessionAtom, {
+              value: AsyncResult.waiting(transientFailure),
+            });
+          },
+        );
+
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => sessionStateAtom,
+          threadStructureAtom: () => Atom.make(null),
+          threadShellAtom: () => Atom.make(null),
+        });
+
+        const atom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        const unmount = registry.mount(atom);
+
+        // 1. Transient lookup failure stays fail-closed (0 wire RPCs) and reports a retryable permission_check_failed error, NOT forbidden.
+        const settledOnLookupFailure = yield* AtomRegistry.toStream(registry, atom).pipe(
+          Stream.filter((state) => state.status !== "loading"),
+          Stream.runHead,
+        );
+        expect(settledOnLookupFailure).toEqual(
+          Option.some({ status: "error", reason: "permission_check_failed" }),
+        );
+        expect(wireCalls).toHaveLength(0);
+
+        // 2. Manual Retry refreshes the session-state atom and transitions to loading with 0 wire calls.
+        registry.refresh(atom);
+        expect(sessionRefreshes).toBe(1);
+        expect(registry.get(atom)).toEqual({ status: "loading" });
+        expect(wireCalls).toHaveLength(0);
+
+        // 3. Recovery on the same transport (session returns verified read scope) sends 1 Tools RPC and settles ready.
+        registry.set(backingSessionAtom, {
+          value: AsyncResult.success({
+            authenticated: true,
+            sessionMethod: "bearer",
+            permissions: AuthStandardClientScopes,
+          } as unknown as AuthSessionState),
+        });
+        expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+        );
+        expect(wireCalls).toEqual([{ threadId: THREAD_ID }]);
+
+        // 4. Verified denial (missing orchestration:read) still settles to forbidden with 0 additional wire calls.
+        registry.set(backingSessionAtom, {
+          value: AsyncResult.success({
+            authenticated: true,
+            sessionMethod: "bearer",
+            permissions: [AuthDiagnosticsReadScope],
+          } as unknown as AuthSessionState),
+        });
+        expect(registry.get(atom)).toEqual({ status: "forbidden" });
+        expect(wireCalls).toEqual([{ threadId: THREAD_ID }]);
+
+        // 5. Verified HTTP 403 credential rejection also settles to forbidden with 0 additional wire calls.
+        registry.set(backingSessionAtom, {
+          value: AsyncResult.failure<AuthSessionState, unknown>(
+            Cause.fail(
+              new RemoteEnvironmentAuthUndeclaredStatusError({
+                status: 403,
+                requestUrl: "https://direct.example.test/api/auth/session",
+              }),
+            ),
+          ),
+        });
+        expect(registry.get(atom)).toEqual({ status: "forbidden" });
+        expect(wireCalls).toEqual([{ threadId: THREAD_ID }]);
+        unmount();
+
+        // 6. Direct provideSessionRpcPermissionGuard fails closed with permission_check_failed (not EnvironmentAuthorizationError) on transient failure.
+        const guardSessionAtom = Atom.make(() => transientFailure);
+        const guardExit = yield* Effect.exit(
+          requestThreadToolsRead({ threadId: THREAD_ID }).pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+            provideSessionRpcPermissionGuard(registry, () => guardSessionAtom),
+          ),
+        );
+        expect(guardExit._tag).toBe("Failure");
+        if (guardExit._tag === "Failure") {
+          const failure = Option.getOrNull(Cause.findErrorOption(guardExit.cause));
+          expect(failure).toBeInstanceOf(EnvironmentRpcUnavailableError);
+          expect((failure as { readonly reason?: string } | null)?.reason).toBe(
+            "permission_check_failed",
+          );
+        }
+        expect(wireCalls).toEqual([{ threadId: THREAD_ID }]);
       }),
   );
 

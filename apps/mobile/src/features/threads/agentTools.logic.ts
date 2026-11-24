@@ -1,7 +1,6 @@
 import {
   AuthOrchestrationReadScope,
   type ThreadToolsGroupId,
-  type ThreadToolsReadError,
   type ThreadToolsSnapshot,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
@@ -9,6 +8,7 @@ import {
   formatThreadToolsTimestamp,
   supportsThreadToolsRead,
   type ThreadToolsDirectReadRequest,
+  type ThreadToolsReadErrorReason,
 } from "@t3tools/client-runtime/state/thread-tools";
 import type {
   ThreadToolsCopyKey,
@@ -72,7 +72,8 @@ const ERROR_REASON_LABELS = {
   not_found: msg("This thread could not be found on the environment."),
   unavailable: msg("Thread tools are currently unavailable."),
   timeout: msg("Reading thread tools timed out."),
-} as const satisfies Record<ThreadToolsReadError["reason"], string>;
+  permission_check_failed: msg("Could not verify session permissions. Retry to check again."),
+} as const satisfies Record<ThreadToolsReadErrorReason, string>;
 
 const GROUP_LABELS = {
   core: msg("Core"),
@@ -893,7 +894,10 @@ export function presentThreadToolsState(
             : snapshotBadgeLabel(state.previous, resolve),
         banner: {
           tone: "danger",
-          text: `${resolve(THREAD_TOOLS_COPY.read_error)} ${resolve(ERROR_REASON_LABELS[state.reason])}`,
+          text:
+            state.reason === "permission_check_failed"
+              ? resolve(ERROR_REASON_LABELS[state.reason])
+              : `${resolve(THREAD_TOOLS_COPY.read_error)} ${resolve(ERROR_REASON_LABELS[state.reason])}`,
         },
         retainedSampleNotice:
           state.previous === undefined

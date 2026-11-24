@@ -1,12 +1,12 @@
 import {
   formatThreadToolsTimestamp,
   type ThreadToolsCopyKey,
+  type ThreadToolsReadErrorReason,
 } from "@t3tools/client-runtime/state/thread-tools";
 import {
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ThreadToolsGroupId,
-  type ThreadToolsReadError,
   type ThreadToolsSnapshot,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
@@ -39,10 +39,11 @@ const COPY_MESSAGES: Readonly<Record<ThreadToolsCopyKey, string>> = {
   stale: msg("Showing an earlier sample. Refresh for the latest tools."),
 };
 
-const ERROR_MESSAGES: Readonly<Record<ThreadToolsReadError["reason"], string>> = {
+const ERROR_MESSAGES: Readonly<Record<ThreadToolsReadErrorReason, string>> = {
   not_found: msg("This thread is no longer available."),
   unavailable: msg("Thread tools are temporarily unavailable."),
   timeout: msg("Reading thread tools timed out."),
+  permission_check_failed: msg("Could not verify session permissions. Retry to check again."),
 };
 
 const GROUP_LABELS: Readonly<Record<ThreadToolsGroupId, string>> = {
@@ -455,7 +456,7 @@ export function describeThreadToolsCopy(
 }
 
 export function describeThreadToolsError(
-  reason: ThreadToolsReadError["reason"],
+  reason: ThreadToolsReadErrorReason,
   resolve: MessageResolver = m,
 ): string {
   return resolve(ERROR_MESSAGES[reason]);

@@ -681,5 +681,26 @@ describe("agentTools.logic", () => {
     expect(unavailablePresented.banner?.text).toContain("attribution is unavailable");
     expect(unavailablePresented.snapshotView).toBeNull();
     expect(unavailablePresented.canRefresh).toBe(false);
+
+    // Temporary session lookup failure is retryable and distinct from forbidden.
+    const lookupFailed = presentThreadToolsState(
+      { status: "error", reason: "permission_check_failed" },
+      { locale: "en", resolve: m },
+    );
+    expect(lookupFailed.canRetry).toBe(true);
+    expect(lookupFailed.canRefresh).toBe(false);
+    expect(lookupFailed.banner?.text).toBe(
+      "Could not verify session permissions. Retry to check again.",
+    );
+    expect(
+      describeToolsReadAnnouncement({ status: "error", reason: "permission_check_failed" }, m),
+    ).toBe("Could not verify session permissions. Retry to check again.");
+
+    const forbiddenPresented = presentThreadToolsState(
+      { status: "forbidden" },
+      { locale: "en", resolve: m },
+    );
+    expect(forbiddenPresented.canRetry).toBe(false);
+    expect(forbiddenPresented.banner?.text).not.toBe(lookupFailed.banner?.text);
   });
 });

@@ -4,13 +4,13 @@ import type { QueryPersistence } from "./queryPersistence.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
+import { sessionDeniesScope } from "./session.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
   type AuthSessionState,
   type ClientGuardedRpcTag,
   EnvironmentId,
   type EnvironmentId as EnvironmentIdType,
-  sessionGrantsScope,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -1218,19 +1218,27 @@ export function provideSessionRpcPermissionGuard(
       Effect.gen(function* () {
         yield* AtomRegistry.mount(registry, sessionAtom);
         const settled = yield* AtomRegistry.toStream(registry, sessionAtom).pipe(
-          Stream.filter((result) => result._tag !== "Initial"),
+          Stream.filter((result) => result._tag !== "Initial" && !result.waiting),
           Stream.runHead,
           Effect.timeoutOption(6_000),
         );
-        const session = Option.flatMap(settled, (result) =>
-          Option.flatMap(result, (value) =>
-            value._tag === "Success" ? Option.some(value.value) : Option.none(),
-          ),
-        );
-        const missing = scopes.find(
-          (scope) => Option.isNone(session) || !sessionGrantsScope(session.value, scope),
-        );
-        if (missing !== undefined) return yield* scopeRequiredError(missing);
+        if (Option.isNone(settled) || Option.isNone(settled.value)) {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            reason: "permission_check_failed",
+            message: "Could not verify session permissions before sending the request.",
+          });
+        }
+        const sessionResult = settled.value.value;
+        const denied = scopes.find((scope) => sessionDeniesScope(sessionResult, scope));
+        if (denied !== undefined) return yield* scopeRequiredError(denied);
+        if (sessionResult._tag !== "Success") {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            reason: "permission_check_failed",
+            message: "Could not verify session permissions before sending the request.",
+          });
+        }
       }),
     );
   });

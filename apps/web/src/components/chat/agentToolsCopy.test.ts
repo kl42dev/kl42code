@@ -27,6 +27,9 @@ describe("agentToolsCopy", () => {
       "The setting applies to new calls. The agent may still show an older list.",
     );
     expect(describeThreadToolsError("timeout", m)).toContain("timed out");
+    expect(describeThreadToolsError("permission_check_failed", m)).toBe(
+      "Could not verify session permissions. Retry to check again.",
+    );
 
     const warm = presentThreadToolsSnapshot(ownerWarmSnapshot, "en-US", m);
     expect(warm.attachment.label).toBe("Connected");

@@ -48,6 +48,7 @@ import type {
   TeamHostConnectionState,
 } from "../connection/teamHostConnections.ts";
 import {
+  EnvironmentRpcUnavailableError,
   isAuthorizationFailure,
   isRpcClientError,
   requestThreadToolsRead,
@@ -68,6 +69,7 @@ import {
 import { sessionDeniesScope } from "./session.ts";
 import type {
   ThreadToolsOwnerAttribution,
+  ThreadToolsReadErrorReason,
   ThreadToolsReadKey,
   ThreadToolsReadState,
 } from "./threadToolsFixtures.ts";
@@ -75,6 +77,7 @@ import type {
 export type {
   ThreadToolsCopyKey,
   ThreadToolsOwnerAttribution,
+  ThreadToolsReadErrorReason,
   ThreadToolsReadKey,
   ThreadToolsReadState,
 } from "./threadToolsFixtures.ts";
@@ -162,7 +165,7 @@ export type ThreadWithToolkitPolicySummary = {
 
 export interface ThreadToolsDirectContext {
   readonly capability: "unknown" | "supported" | "unsupported" | "unavailable";
-  readonly grant: "unknown" | "allowed" | "forbidden";
+  readonly grant: "unknown" | "allowed" | "forbidden" | "lookup_failed";
   readonly grantGeneration: number;
   readonly transportConnected?: boolean | undefined;
   readonly target?: ThreadToolsTargetResolution | undefined;
@@ -194,6 +197,7 @@ const decodeReadCapabilities = Schema.decodeUnknownOption(ThreadToolsReadCapabil
 const decodePolicySummary = Schema.decodeUnknownOption(ToolkitPolicySummary);
 const isThreadToolsReadError = Schema.is(ThreadToolsReadError);
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
+const isEnvironmentRpcUnavailableError = Schema.is(EnvironmentRpcUnavailableError);
 const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
 
 class TeamHostToolsUnsupportedError extends Schema.TaggedError<TeamHostToolsUnsupportedError>()(
@@ -727,9 +731,12 @@ function snapshotMatchesSummary(
   );
 }
 
-function mapReadErrorReason(cause: Cause.Cause<unknown>): ThreadToolsReadError["reason"] {
+function mapReadErrorReason(cause: Cause.Cause<unknown>): ThreadToolsReadErrorReason {
   const error = Option.getOrNull(Cause.findErrorOption(cause));
   if (isThreadToolsReadError(error)) return error.reason;
+  if (isEnvironmentRpcUnavailableError(error) && error.reason === "permission_check_failed") {
+    return "permission_check_failed";
+  }
   if (Cause.isTimeoutError(error)) return "timeout";
   if (
     isRpcClientError(error) &&
@@ -815,6 +822,12 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
     threadId: ThreadId,
   ) => Atom.Atom<ThreadToolsDirectContext>;
   readonly read: ThreadToolsReadFn<E>;
+  readonly onRefresh?: (
+    refresh: <A>(atom: Atom.Atom<A>) => void,
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+    context: ThreadToolsDirectContext | undefined,
+  ) => void;
 }) {
   const destinationFamily = Atom.family((destinationKey: string) => {
     const separator = destinationKey.indexOf("\u0000");
@@ -1149,6 +1162,21 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         slot.state = { status: "forbidden" };
         return slot.state;
       }
+      if (context.grant === "lookup_failed") {
+        cancelActiveFiber(slot);
+        slot.hasStartedFetch = false;
+        slot.state = withAttribution(
+          slot.lastSnapshot !== undefined
+            ? {
+                status: "error" as const,
+                reason: "permission_check_failed" as const,
+                previous: slot.lastSnapshot,
+              }
+            : { status: "error" as const, reason: "permission_check_failed" as const },
+          attribution,
+        );
+        return slot.state;
+      }
       if (context.transportConnected === false || context.capability === "unavailable") {
         cancelActiveFiber(slot);
         slot.hasStartedFetch = false;
@@ -1259,6 +1287,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
     return Atom.readable(
       (get) => get(driverAtom),
       (refresh) => {
+        options.onRefresh?.(refresh, environmentId, threadId, slot.currentContext);
         refresh(manualRefreshAtom);
       },
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:read:${destinationKey}`));
@@ -1381,6 +1410,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
           grant = "forbidden";
         } else if (sessionResult._tag === "Initial") {
           grant = "unknown";
+        } else if (sessionResult._tag === "Failure") {
+          grant = sessionResult.waiting ? "unknown" : "lookup_failed";
         } else {
           grant = "allowed";
         }
@@ -1570,6 +1601,11 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
   const atoms = createThreadToolsAtoms({
     contextAtom: (environmentId, threadId) => contextAtom(`${environmentId}\u0000${threadId}`),
     read: options.read ?? defaultRead,
+    onRefresh: (refresh, envId, _threadId, context) => {
+      if (context?.grant === "lookup_failed" || context?.grant === "unknown") {
+        refresh(options.sessionStateAtom(envId));
+      }
+    },
   });
 
   return {
@@ -1654,7 +1690,10 @@ const defaultTeamHostReadThreadTools: TeamHostThreadToolsReader = ({
       if (isAuthErrorCause(cause)) {
         return Effect.succeed({ status: "forbidden" });
       }
-      return Effect.succeed({ status: "error", reason: mapReadErrorReason(cause) });
+      return Effect.succeed({
+        status: "error",
+        reason: mapReadErrorReason(cause) as ThreadToolsReadError["reason"],
+      });
     }),
   );
 
