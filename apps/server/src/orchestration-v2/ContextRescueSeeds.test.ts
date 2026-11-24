@@ -835,6 +835,31 @@ it("Soft retains whole sourced records and validates the verbatim goal and the s
     ),
   ).toBeUndefined();
   expect(planSoft(history, 300)).toBeUndefined();
+
+  // P2-1: wrapper + protected constraints + JSON-escaping overhead must fit within 4,096 bytes
+  // before planning Soft so a billable request cannot be guaranteed to fail validation/delivery.
+  expect(planSoft([record("u1", "user", "G".repeat(4_050))], 6_144)).toBeUndefined();
+  expect(
+    planSoft(
+      [record("c1", "user", "Constraint: keep UTC."), record("u1", "user", "G".repeat(3_900))],
+      6_144,
+    ),
+  ).toBeUndefined();
+  expect(planSoft([record("u1", "user", '"'.repeat(2_100))], 6_144)).toBeUndefined();
+
+  const tightSoft = planSoft([record("u1", "user", "Tight delivery budget.")], 6_144);
+  if (tightSoft === undefined) throw new Error("Expected tight Soft plan.");
+  // UTF-8 length <= 4,096 bytes, but JSON escaping (\n and ") pushes payload past 4,096 bytes.
+  const quoteHeavyFact = 'a"'.repeat(1_850);
+  const tightSummary = validateSoftSummary(
+    tightSoft,
+    JSON.stringify({
+      goal: { sourceId: "u1", text: "Tight delivery budget." },
+      facts: [{ kind: "fact", sourceIds: ["u1"], text: quoteHeavyFact }],
+    }),
+    [],
+  );
+  expect(tightSummary).toBeUndefined();
 });
 
 describe("bounded rescue planning on long and oversized conversations", () => {

@@ -540,6 +540,26 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
     selected.set(message.itemId, row);
     bytes += cost;
   }
+  const omitted = omittedBeforeWindow + (history.length - selected.size);
+  const minConstraintLines: string[] = [];
+  for (let index = 0; index < protectedConstraints.length; index += 8) {
+    const idsChunk = protectedConstraints.slice(index, index + 8).map((message) => message.itemId);
+    minConstraintLines.push(`constraint [${idsChunk.join(", ")}] x`);
+  }
+  const minSummary = [
+    HISTORY_CONTEXT,
+    `Last user goal [${goal.itemId}]\n${goal.text}`,
+    minConstraintLines.join("\n"),
+    `Selected ${selected.size} eligible records. Omitted ${omitted} eligible records.`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  if (
+    minConstraintLines.length > 24 ||
+    rescuePayloadBytes(minSummary) > RESCUE_SUMMARY_TEXT_BYTES
+  ) {
+    return undefined;
+  }
   const prompt = [header, ...history.flatMap((message) => selected.get(message.itemId) ?? [])].join(
     "\n",
   );
@@ -548,7 +568,7 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
     goal,
     protectedConstraintIds: new Set<string>(protectedConstraints.map((message) => message.itemId)),
     sourceIds: new Set<string>(selected.keys()),
-    omitted: omittedBeforeWindow + (history.length - selected.size),
+    omitted,
   };
 }
 
@@ -586,7 +606,7 @@ export function validateSoftSummary(
   ]
     .filter(Boolean)
     .join("\n\n");
-  return Buffer.byteLength(summary) <= RESCUE_SUMMARY_TEXT_BYTES ? summary : undefined;
+  return rescuePayloadBytes(summary) <= RESCUE_SUMMARY_TEXT_BYTES ? summary : undefined;
 }
 
 interface PlanningRequest {
