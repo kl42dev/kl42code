@@ -45,7 +45,8 @@ import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failu
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { makeOmpAdapterV2, ompStaticCapabilities } from "./adapter.ts";
+import { makeOmpAdapterV2, ompStaticCapabilities, ompThreadContextPolicy } from "./adapter.ts";
+import { OmpDriver } from "./driver.ts";
 import { makeOmpRpcConnection, type OmpRpcRecord } from "./rpc.ts";
 
 const layerTest = Layer.mergeAll(
@@ -1138,7 +1139,7 @@ describe("OmpAdapterV2", () => {
           nativeThreadRef: {
             driver: ProviderDriverKind.make("omp"),
             nativeId: canonicalSource,
-            stability: "strong",
+            strength: "strong",
           },
           nativeConversationHeadRef: null,
           status: "idle",
@@ -1151,7 +1152,6 @@ describe("OmpAdapterV2", () => {
           contextUsage: {
             usedTokens: 12_000,
             maxTokens: 120_000,
-            updatedAt: DateTime.formatIso(now),
             policyMeasurement: {
               boundary: {
                 runId: RunId.make("run:source:1"),
@@ -1552,6 +1552,331 @@ describe("OmpAdapterV2", () => {
         });
         assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.each([
+    ["unqualified installed release", { enabled: true, installed: true, version: "19.1.0" }],
+    ["disabled release", { enabled: false, installed: true, version: "19.1.0" }],
+    ["uninstalled release", { enabled: true, installed: false, version: "19.1.0" }],
+    ["null version", { enabled: true, installed: true, version: null }],
+  ] as const)(
+    "declares candidate OMP thread policy statically while withholding assessment for %s",
+    (_label, snapshotOverrides) => {
+      const staticCapabilities = OmpDriver.getStaticCapabilities?.(OmpDriver.defaultConfig());
+      assert.deepEqual(staticCapabilities, ompStaticCapabilities);
+      assert.deepEqual(
+        staticCapabilities?.context?.autoCompaction?.threadPolicy,
+        ompThreadContextPolicy,
+      );
+      const assessed = OmpDriver.assessNativeThreadContextPolicy?.({
+        snapshot: {
+          instanceId: OMP_INSTANCE_ID,
+          driver: ProviderDriverKind.make("omp"),
+          enabled: snapshotOverrides.enabled,
+          installed: snapshotOverrides.installed,
+          version: snapshotOverrides.version,
+          status: snapshotOverrides.installed ? "ready" : "error",
+          auth: { status: "authenticated" },
+          models: [],
+          slashCommands: [],
+          skills: [],
+          checkedAt: "1970-01-01T00:00:00.000Z",
+        },
+        declaration: ompThreadContextPolicy,
+      });
+      assert.isUndefined(assessed);
+    },
+  );
+
+  it.effect(
+    "revalidates OMP policy binding on config_update, model_changed, and retry_fallback_applied",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const point = { unit: "windowShare", basisPoints: 5_000 } as const;
+        const policy = contextThreshold(point, 120_000);
+        setContextWindow(fake, 120_000);
+        fake.setCompactionSettings({ ...contextSettings, thresholdTokens: 60_000 });
+        const { runtime, providerThread } = yield* openContextSession(fake, policy);
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const nextBinding = (
+          predicate: (
+            binding: NonNullable<OrchestrationV2ProviderThread["contextPolicyBinding"]>,
+          ) => boolean,
+        ) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(emitted);
+              if (
+                event.type === "provider_thread.updated" &&
+                event.providerThread.contextPolicyBinding !== undefined &&
+                predicate(event.providerThread.contextPolicyBinding)
+              )
+                return event.providerThread.contextPolicyBinding;
+            }
+          });
+
+        assert.deepEqual(providerThread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 60_000 },
+        });
+
+        // config_update shrinks the active model window -> share recomputes and awaits reopen.
+        setContextWindow(fake, 40_000);
+        yield* fake.emit({
+          type: "config_update",
+          model: { provider: "fixture", id: "large", contextWindow: 40_000 },
+          thinkingLevel: "medium",
+        });
+        const afterConfig = yield* nextBinding(
+          (binding) => binding.basis.windowTokens === 40_000 && binding.result.status === "pending",
+        );
+        assert.deepEqual(afterConfig.result, { status: "pending", reason: "safeSession" });
+
+        // model_changed restores the matching window -> reconfirms applied on the same process.
+        setContextWindow(fake, 120_000);
+        yield* fake.emit({ type: "model_changed" });
+        const afterModelChanged = yield* nextBinding(
+          (binding) =>
+            binding.basis.windowTokens === 120_000 && binding.result.status === "applied",
+        );
+        assert.deepEqual(afterModelChanged.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 60_000 },
+        });
+
+        // retry_fallback_applied moves OMP to another model -> basis window becomes unknown.
+        yield* startTurn(
+          runtime,
+          providerThread,
+          contextSelection.model,
+          [],
+          "Trigger fallback",
+          contextSelection,
+          1,
+          THREAD_ID,
+          false,
+          "default",
+          runtimePolicy.runtimeMode,
+          policy,
+        );
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        setContextWindow(fake, 100_000, "fallback");
+        yield* fake.emit({
+          type: "retry_fallback_applied",
+          from: "fixture/large",
+          to: "fixture/fallback",
+          role: "default",
+        });
+        const afterFallback = yield* nextBinding(
+          (binding) =>
+            binding.result.status === "pending" && binding.result.reason === "unknownWindow",
+        );
+        assert.isUndefined(afterFallback.basis.windowTokens);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("invalidates OMP policy binding on session_identity_changed and rollbackThread", () =>
+    Effect.gen(function* () {
+      // Native session identity change clears the old binding.
+      const identityFake = yield* makeFakeOmp;
+      const policy = contextThreshold({ unit: "tokens", value: 40_000 }, 120_000);
+      setContextWindow(identityFake, 120_000);
+      identityFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
+      const { runtime: identityRuntime, providerThread: identityThread } =
+        yield* openContextSession(identityFake, policy);
+      assert.strictEqual(identityThread.contextPolicyBinding?.result.status, "applied");
+      const identityEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* identityRuntime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(identityEvents, event)),
+        Effect.forkScoped,
+      );
+      identityFake.setNativeSession("rotated-session", "/fake/rotated.jsonl");
+      yield* identityFake.emit({
+        type: "session_identity_changed",
+        sessionId: "rotated-session",
+        sessionFile: "/fake/rotated.jsonl",
+      });
+      const rotated = yield* Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(identityEvents);
+          if (
+            event.type === "provider_thread.updated" &&
+            event.providerThread.nativeThreadRef?.nativeId === "/fake/rotated.jsonl"
+          )
+            return event.providerThread;
+        }
+      });
+      assert.isUndefined(rotated.contextPolicyBinding);
+
+      // Native fork rollback and no-op rollback both clear the binding.
+      const rollbackFake = yield* makeFakeOmp;
+      setContextWindow(rollbackFake, 120_000);
+      rollbackFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
+      const { runtime: rollbackRuntime, providerThread: rollbackThread } =
+        yield* openContextSession(rollbackFake, policy);
+      assert.strictEqual(rollbackThread.contextPolicyBinding?.result.status, "applied");
+      const now = yield* DateTime.now;
+      const turn = {
+        id: ProviderTurnId.make("provider-turn:rollback:1"),
+        providerThreadId: rollbackThread.id,
+        nodeId: NodeId.make("node:rollback:1"),
+        runAttemptId: RunAttemptId.make("run-attempt:rollback:1"),
+        nativeTurnRef: {
+          driver: ProviderDriverKind.make("omp"),
+          nativeId: "entry-1",
+          strength: "weak" as const,
+        },
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+      };
+      const noOp = yield* rollbackRuntime.rollbackThread({
+        providerThread: rollbackThread,
+        target: {
+          type: "provider_turn",
+          checkpointId: CheckpointId.make("checkpoint-noop"),
+          appRunOrdinal: 1,
+          providerTurn: turn,
+        },
+        providerThreadTurns: [turn],
+      });
+      assert.isUndefined(noOp.providerThread.contextPolicyBinding);
+
+      const forkFake = yield* makeFakeOmp;
+      setContextWindow(forkFake, 120_000);
+      forkFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
+      forkFake.setEntries({
+        leafId: "entry-1",
+        entries: [
+          {
+            id: "entry-1",
+            parentId: null,
+            type: "message",
+            message: { role: "user" },
+            timestamp: DateTime.formatIso(now),
+          },
+        ],
+      });
+      const { runtime: forkRuntime, providerThread: forkTargetThread } = yield* openContextSession(
+        forkFake,
+        policy,
+      );
+      assert.strictEqual(forkTargetThread.contextPolicyBinding?.result.status, "applied");
+      forkFake.changeIdentityOn("new_session", "rolled-session", "/fake/rolled.jsonl", false);
+      const rolledBack = yield* forkRuntime.rollbackThread({
+        providerThread: forkTargetThread,
+        target: {
+          type: "thread_start",
+          checkpointId: CheckpointId.make("checkpoint-start"),
+          appRunOrdinal: 0,
+        },
+        providerThreadTurns: [
+          {
+            ...turn,
+            providerThreadId: forkTargetThread.id,
+            nativeTurnRef: {
+              driver: ProviderDriverKind.make("omp"),
+              nativeId: "entry-1",
+              strength: "strong",
+            },
+          },
+        ],
+      });
+      assert.isUndefined(rolledBack.providerThread.contextPolicyBinding);
+      assert.strictEqual(rolledBack.providerThread.nativeThreadRef?.nativeId, "/fake/rolled.jsonl");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps policy binding intact across steerTurn and blocks policy reopen on Stop", () =>
+    Effect.gen(function* () {
+      const files = yield* FileSystem.FileSystem;
+      const fake = yield* makeFakeOmp;
+      const policy = contextThreshold({ unit: "tokens", value: 40_000 }, 120_000);
+      setContextWindow(fake, 120_000);
+      fake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
+      const overlay = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { runtime, providerThread } = yield* openContextSession(fake, policy);
+          const overlayPath = fake.launchArgs[0]!.at(-1)!;
+          assert.isTrue(yield* files.exists(overlayPath));
+          const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          yield* runtime.events.pipe(
+            Stream.runForEach((event) => Queue.offer(emitted, event)),
+            Effect.forkScoped,
+          );
+          yield* startTurn(
+            runtime,
+            providerThread,
+            contextSelection.model,
+            [],
+            "Start active turn",
+            contextSelection,
+            1,
+            THREAD_ID,
+            false,
+            "default",
+            runtimePolicy.runtimeMode,
+            policy,
+          );
+          const turnEvent = yield* Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(emitted);
+              if (event.type === "provider_turn.updated") return event.providerTurn;
+            }
+          });
+          yield* fake.takeRequest("prompt");
+          assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+
+          yield* fake.clearRequests;
+          yield* runtime.steerTurn({
+            threadId: THREAD_ID,
+            runId: RunId.make(`run:${THREAD_ID}:1`),
+            providerThread,
+            providerTurnId: turnEvent.id,
+            message: {
+              messageId: MessageId.make("steer-policy-1"),
+              text: "Adjust mid-turn",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          const steerRequests: string[] = [];
+          while (true) {
+            const req = yield* fake.takeRequest("get_settings", "prompt");
+            steerRequests.push(String(req["type"]));
+            if (req["type"] === "prompt") {
+              assert.strictEqual(req["streamingBehavior"], "steer");
+              break;
+            }
+          }
+          assert.deepEqual(steerRequests, ["prompt"]);
+          assert.deepEqual(
+            (yield* runtime.readThreadSnapshot({ providerThread })).providerThread
+              .contextPolicyBinding?.result,
+            { status: "applied", target: { mode: "threshold", atTokens: 40_000 } },
+          );
+          assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+
+          // Stop sets stopRequested, blocks policy reopen, and terminates cleanly.
+          yield* runtime.interruptTurn({
+            providerThread,
+            providerTurnId: turnEvent.id,
+            requestRuntimeRestart: true,
+          });
+          assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+          return overlayPath;
+        }),
+      );
+      assert.isFalse(yield* files.exists(overlay));
+    }).pipe(Effect.provide(layerTest)),
   );
   it.effect("queries Omp only before reusing an untagged root grant", () =>
     Effect.gen(function* () {

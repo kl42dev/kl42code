@@ -41,6 +41,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -564,6 +565,98 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       expect(capabilities?.usage?.tokens).toBeUndefined();
     }
   });
+
+  it.effect(
+    "withholds OMP native threadContextPolicy from snapshot and adapter until a release is qualified",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const ompDriver = BUILT_IN_DRIVERS.find((driver) => driver.driverKind === "omp");
+        expect(ompDriver).toBeDefined();
+        const staticPolicy = ompDriver!.getStaticCapabilities?.(ompDriver!.defaultConfig())?.context
+          ?.autoCompaction?.threadPolicy;
+        expect(staticPolicy).toMatchObject({
+          mode: "native",
+          thresholds: 1,
+          canDisableRoutine: false,
+          scope: "process",
+          applies: "nextSession",
+        });
+        const spawner = ChildProcessSpawner.make((command) => {
+          const isVersion =
+            command._tag === "StandardCommand" && command.args.includes("--version");
+          if (isVersion) {
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(999_999_999),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout: Stream.succeed(new TextEncoder().encode("19.1.0\n")),
+                stderr: Stream.empty,
+                all: Stream.empty,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }
+          return Effect.fail(new Error("Unexpected non-version process") as never);
+        });
+        const instanceId = ProviderInstanceId.make("omp");
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [ompDriver!],
+          configMap: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("omp"),
+              enabled: true,
+            },
+          },
+        }).pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Environment, { HOME: home }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("Unexpected provider HTTP request")),
+          ),
+        );
+        const instance = (yield* registry.getInstance(instanceId))!;
+        const initial = yield* instance.snapshot.getSnapshot;
+        expect(initial.capabilities?.context?.autoCompaction?.threadPolicy).toBeUndefined();
+        const refreshed = yield* instance.snapshot.refresh;
+        expect(refreshed.enabled).toBe(true);
+        expect(refreshed.installed).toBe(true);
+        expect(refreshed.version).toBe("19.1.0");
+        expect(refreshed.capabilities?.context?.manualCompaction).toBe(true);
+        expect(refreshed.capabilities?.context?.autoCompaction?.mode).toBe("native");
+        expect(refreshed.capabilities?.context?.autoCompaction?.threadPolicy).toBeUndefined();
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toBeUndefined();
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerTest,
+            Layer.mock(SecretResolver.SecretResolver)({}),
+            Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({}),
+            Layer.mock(AntigravityInstallation)({
+              managedDirectory: "unused-managed-installation",
+            }),
+            Layer.mock(OpenCodeRuntime)({
+              createOpenCodeSdkClient: () => {
+                throw new Error("Unexpected OpenCode SDK client");
+              },
+            }),
+            Layer.mock(ModelCatalog)({
+              current: () => Effect.undefined,
+              bundled: () => undefined,
+              refreshInBackground: Effect.void,
+            }),
+          ),
+        ),
+      ),
+  );
 
   it("omits static cost for ACP agents without a cost-reporting fixture", () => {
     for (const driver of BUILT_IN_DRIVERS) {
