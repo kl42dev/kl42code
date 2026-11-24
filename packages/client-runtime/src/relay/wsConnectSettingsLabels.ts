@@ -67,6 +67,16 @@ export function wsConnectIssueText(issue: WsConnectSettingsIssue, m: MFunctionTy
   return m(issueMessages[issue.code]);
 }
 
+export function formatWsConnectAccountLabel({
+  username,
+  displayName,
+}: {
+  readonly username: string;
+  readonly displayName?: string | undefined;
+}) {
+  return displayName ? `${displayName} (${username})` : username;
+}
+
 const libraryDispositions = {
   kept: msg("Kept"),
   transferred: msg("Transferred"),
@@ -149,7 +159,21 @@ export function wsConnectAuditTargetText(target: string, m: MFunctionType) {
     : target;
 }
 
+export function wsConnectAuditActorName(
+  event: Pick<WsConnectAuditEntry, "actorName" | "actorDisplayName">,
+) {
+  return formatWsConnectAccountLabel({
+    username: event.actorName,
+    displayName: event.actorDisplayName,
+  });
+}
+
 export function wsConnectAuditTargetName(event: WsConnectAuditEntry) {
   const { before, after } = event.details;
+  if (event.targetDisplayName) {
+    const username = after?.username ?? before?.username;
+    if (username)
+      return formatWsConnectAccountLabel({ username, displayName: event.targetDisplayName });
+  }
   return after?.username ?? after?.name ?? before?.username ?? before?.name ?? event.targetId;
 }

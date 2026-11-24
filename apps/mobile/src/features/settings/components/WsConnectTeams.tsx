@@ -1,4 +1,5 @@
 import {
+  formatWsConnectAccountLabel,
   formatWsConnectTeamLabel,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
@@ -188,7 +189,7 @@ function TeamRow({
   readonly onAccessLost: () => void;
 }) {
   const gt = useGT();
-  const [appointedUsername, setAppointedUsername] = useState<string | null>(null);
+  const [appointedMemberLabel, setAppointedMemberLabel] = useState<string | null>(null);
   const teamText = formatWsConnectTeamLabel(label);
   const archived = team.archivedAt !== null;
   const request = useWsConnectRequest();
@@ -269,7 +270,7 @@ function TeamRow({
                 recovery: true,
               });
               if (result.status === "ok") {
-                setAppointedUsername(result.value.member.username);
+                setAppointedMemberLabel(formatWsConnectAccountLabel(result.value.member));
                 onChanged();
               }
               return result;
@@ -282,11 +283,11 @@ function TeamRow({
           {gt("A team administrator can rename the team and manage its roster.")}
         </Text>
       ) : null}
-      {appointedUsername ? (
+      {appointedMemberLabel ? (
         <>
-          <TeamMemberAdded username={appointedUsername} team={label} />
+          <TeamMemberAdded memberLabel={appointedMemberLabel} team={label} />
           <Text className="text-sm">
-            {appointedUsername} · {gt("Team administrator")}
+            {appointedMemberLabel} · {gt("Team administrator")}
           </Text>
         </>
       ) : null}
@@ -316,12 +317,12 @@ function TeamRoster({
   const teamText = formatWsConnectTeamLabel(label);
   const m = useMessages();
   const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
-  const [addedUsername, setAddedUsername] = useState<string | null>(null);
+  const [addedMemberLabel, setAddedMemberLabel] = useState<string | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
   const adminCount = members?.filter(isWsConnectEligibleAdmin).length ?? 0;
 
   async function load() {
-    setAddedUsername(null);
+    setAddedMemberLabel(null);
     const result = await run(() => settings.listTeamMembers(team.id));
     if (result.status === "ok") setMembers(result.value.members);
     if (isWsConnectTeamAccessLost(result)) onAccessLost();
@@ -333,7 +334,7 @@ function TeamRoster({
     const result = await settings.putTeamMember(team.id, id, { role: "member", addOnly: true });
     if (result.status === "ok") {
       setMembers((old) => prependWsConnectTeamMember(old ?? [], result.value.member));
-      setAddedUsername(result.value.member.username);
+      setAddedMemberLabel(formatWsConnectAccountLabel(result.value.member));
     }
     if (isWsConnectTeamAccessLost(result)) onAccessLost();
     return result;
@@ -391,7 +392,7 @@ function TeamRoster({
         ) : null}
       </WsConnectActions>
       <WsConnectIssueMessage issue={issue} />
-      {addedUsername ? <TeamMemberAdded username={addedUsername} team={label} /> : null}
+      {addedMemberLabel ? <TeamMemberAdded memberLabel={addedMemberLabel} team={label} /> : null}
       {members ? (
         <WsConnectPagedList
           items={members}
@@ -409,7 +410,7 @@ function TeamRoster({
             return (
               <WsConnectRow key={member.userId}>
                 <Text className="text-sm">
-                  {member.username} ·{" "}
+                  {formatWsConnectAccountLabel(member)} ·{" "}
                   {member.role === "admin" ? gt("Team administrator") : gt("Member")}
                   {!member.enabled ? <> · {gt("Disabled")}</> : null}
                 </Text>
@@ -444,16 +445,16 @@ function TeamRoster({
 }
 
 function TeamMemberAdded({
-  username,
+  memberLabel,
   team,
 }: {
-  readonly username: string;
+  readonly memberLabel: string;
   readonly team: WsConnectTeamLabel;
 }) {
   return (
     <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
       <T>
-        Added <Var>{username}</Var> to{" "}
+        Added <Var>{memberLabel}</Var> to{" "}
         <Var>
           <WsConnectTeamIdentity {...team} />
         </Var>

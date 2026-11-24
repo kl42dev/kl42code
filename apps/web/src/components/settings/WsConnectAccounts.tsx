@@ -1,4 +1,5 @@
 import {
+  formatWsConnectAccountLabel,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
@@ -6,6 +7,7 @@ import {
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
+  WsConnectAccountIdentity,
   WsConnectAdminUser,
   WsConnectInvitation,
   WsConnectIssueInvitationRequest,
@@ -30,6 +32,7 @@ import { Input } from "../ui/input";
 import {
   useWsConnectRequest,
   WsConnectConfirmButton,
+  WsConnectDisplayNameAction,
   WsConnectIssueMessage,
   WsConnectPagedList,
   WsConnectTextAction,
@@ -39,7 +42,13 @@ type Snapshot = WsConnectListInvitationsResponse & {
   readonly users: readonly WsConnectAdminUser[];
 };
 
-export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSettingsSession }) {
+export function WsConnectAccounts({
+  settings,
+  displayNamesAvailable = false,
+}: {
+  readonly settings: WsConnectSettingsSession;
+  readonly displayNamesAvailable?: boolean;
+}) {
   const gt = useGT();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
@@ -92,6 +101,7 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
                 key={user.userId}
                 user={user}
                 lastAdmin={isWsConnectLastEligibleAdmin(user, adminCount)}
+                displayNamesAvailable={displayNamesAvailable}
                 disabled={busy}
                 settings={settings}
                 onChanged={onChanged}
@@ -109,6 +119,7 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
                 key={user.userId}
                 user={user}
                 invitation={byUser.get(user.userId)}
+                displayNamesAvailable={displayNamesAvailable}
                 settings={settings}
                 disabled={busy}
                 onChanged={onChanged}
@@ -120,7 +131,9 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
             renderItem={(invitation) => (
               <li key={invitation.userId} className="space-y-2 py-2">
                 <p className="wrap-anywhere text-sm">
-                  {gt("Password reset for {username}", { username: invitation.username })}
+                  {gt("Password reset for {username}", {
+                    username: formatWsConnectAccountLabel(invitation),
+                  })}
                 </p>
                 <InvitationStatus invitation={invitation} />
                 <InvitationActions
@@ -147,12 +160,14 @@ interface AccountActionsProps {
 function AccountRow({
   user,
   lastAdmin,
+  displayNamesAvailable,
   settings,
   disabled,
   onChanged,
 }: AccountActionsProps & {
   readonly user: WsConnectAdminUser;
   readonly lastAdmin: boolean;
+  readonly displayNamesAvailable: boolean;
 }) {
   const gt = useGT();
   const id = useId();
@@ -176,10 +191,19 @@ function AccountRow({
   return (
     <li className="space-y-2 py-3">
       <p className="wrap-anywhere text-sm">
-        {user.username} · {user.role === "admin" ? gt("Installation administrator") : gt("Member")}{" "}
-        · {user.enabled ? gt("Enabled") : gt("Disabled")}
+        {formatWsConnectAccountLabel(user)} ·{" "}
+        {user.role === "admin" ? gt("Installation administrator") : gt("Member")} ·{" "}
+        {user.enabled ? gt("Enabled") : gt("Disabled")}
       </p>
       <div className="flex flex-wrap gap-2">
+        {displayNamesAvailable ? (
+          <AccountDisplayNameButton
+            user={user}
+            settings={settings}
+            disabled={disabled || busy}
+            onChanged={onChanged}
+          />
+        ) : null}
         <RenameAccountButton
           user={user}
           settings={settings}
@@ -192,8 +216,8 @@ function AccountRow({
           disabled={disabled || busy || lastAdmin}
           aria-label={
             user.enabled
-              ? gt("Disable {username}", { username: user.username })
-              : gt("Enable {username}", { username: user.username })
+              ? gt("Disable {username}", { username: formatWsConnectAccountLabel(user) })
+              : gt("Enable {username}", { username: formatWsConnectAccountLabel(user) })
           }
           aria-describedby={protectedReason ? id : undefined}
           onClick={() => void change(() => settings.setUserEnabled(user.userId, !user.enabled))}
@@ -253,23 +277,23 @@ function AccountRow({
   );
 }
 
-type AccountTarget = Pick<WsConnectAdminUser, "userId" | "username">;
-
 function PendingAccountRow({
   user,
   invitation,
+  displayNamesAvailable,
   settings,
   disabled,
   onChanged,
 }: AccountActionsProps & {
-  readonly user: AccountTarget;
+  readonly user: WsConnectAccountIdentity;
   readonly invitation: WsConnectInvitation | undefined;
+  readonly displayNamesAvailable: boolean;
 }) {
   const gt = useGT();
   return (
     <li className="space-y-2 py-3">
       <p className="wrap-anywhere text-sm">
-        {gt("{username} · Waiting for activation", { username: user.username })}
+        {gt("{username} · Waiting for activation", { username: formatWsConnectAccountLabel(user) })}
       </p>
       <InvitationStatus invitation={invitation} />
       {invitation ? (
@@ -289,6 +313,14 @@ function PendingAccountRow({
         />
       )}
       <div className="flex flex-wrap gap-2">
+        {displayNamesAvailable ? (
+          <AccountDisplayNameButton
+            user={user}
+            settings={settings}
+            disabled={disabled}
+            onChanged={onChanged}
+          />
+        ) : null}
         <RenameAccountButton
           user={user}
           settings={settings}
@@ -349,7 +381,9 @@ function InvitationActions({
         />
         <WsConnectConfirmButton
           label={gt("Revoke invitation")}
-          title={gt("Revoke the invitation for {username}?", { username: invitation.username })}
+          title={gt("Revoke the invitation for {username}?", {
+            username: formatWsConnectAccountLabel(invitation),
+          })}
           description={gt(
             "This code and any password setup started with it will stop working. You can issue a new code later.",
           )}
@@ -362,14 +396,33 @@ function InvitationActions({
   );
 }
 
+function AccountDisplayNameButton({
+  user,
+  settings,
+  disabled,
+  onChanged,
+}: AccountActionsProps & { readonly user: WsConnectAccountIdentity }) {
+  return (
+    <WsConnectDisplayNameAction
+      account={user}
+      disabled={disabled}
+      onSubmit={async (displayName) => {
+        const result = await settings.setUserDisplayName(user.userId, displayName);
+        if (result.status === "ok") onChanged();
+        return result;
+      }}
+    />
+  );
+}
+
 function RenameAccountButton({
   user,
   settings,
   disabled,
   onChanged,
-}: AccountActionsProps & { readonly user: AccountTarget }) {
+}: AccountActionsProps & { readonly user: WsConnectAccountIdentity }) {
   const gt = useGT();
-  const title = gt("Rename {username}", { username: user.username });
+  const title = gt("Rename {username}", { username: formatWsConnectAccountLabel(user) });
   return (
     <WsConnectTextAction
       label={gt("Rename")}
@@ -398,7 +451,7 @@ function CloseAccountButton({
   describedBy,
   onChanged,
 }: AccountActionsProps & {
-  readonly user: AccountTarget;
+  readonly user: WsConnectAccountIdentity;
   readonly describedBy?: string | undefined;
 }) {
   const gt = useGT();
@@ -411,8 +464,10 @@ function CloseAccountButton({
     <>
       <WsConnectConfirmButton
         label={gt("Close account")}
-        ariaLabel={gt("Close account for {username}", { username: user.username })}
-        title={gt("Close {username}’s account?", { username: user.username })}
+        ariaLabel={gt("Close account for {username}", {
+          username: formatWsConnectAccountLabel(user),
+        })}
+        title={gt("Close {username}’s account?", { username: formatWsConnectAccountLabel(user) })}
         description={gt(
           "They can no longer sign in. Their username stays reserved and their Private Library is kept until you decide what to do with it. Closing the account cannot be undone.",
         )}

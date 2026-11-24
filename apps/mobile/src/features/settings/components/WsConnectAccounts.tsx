@@ -1,4 +1,5 @@
 import {
+  formatWsConnectAccountLabel,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
@@ -6,6 +7,7 @@ import {
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
+  WsConnectAccountIdentity,
   WsConnectAdminUser,
   WsConnectInvitation,
   WsConnectIssueInvitationRequest,
@@ -22,6 +24,7 @@ import {
   useWsConnectRequest,
   WsConnectActions,
   WsConnectConfirmButton,
+  WsConnectDisplayNameAction,
   WsConnectField,
   WsConnectIssueMessage,
   WsConnectPagedList,
@@ -34,7 +37,6 @@ import {
 type Snapshot = WsConnectListInvitationsResponse & {
   readonly users: readonly WsConnectAdminUser[];
 };
-type AccountTarget = Pick<WsConnectAdminUser, "userId" | "username">;
 
 interface AccountActions {
   readonly settings: WsConnectSettingsSession;
@@ -42,7 +44,13 @@ interface AccountActions {
   readonly onChanged: () => void;
 }
 
-export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSettingsSession }) {
+export function WsConnectAccounts({
+  settings,
+  displayNamesAvailable = false,
+}: {
+  readonly settings: WsConnectSettingsSession;
+  readonly displayNamesAvailable?: boolean;
+}) {
   const gt = useGT();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const request = useWsConnectRequest();
@@ -94,6 +102,7 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
                 key={user.userId}
                 user={user}
                 lastAdmin={isWsConnectLastEligibleAdmin(user, adminCount)}
+                displayNamesAvailable={displayNamesAvailable}
                 {...actions}
               />
             )}
@@ -109,10 +118,15 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
             renderItem={(user) => (
               <WsConnectRow key={user.userId}>
                 <Text className="text-sm">
-                  {gt("{username} · Waiting for activation", { username: user.username })}
+                  {gt("{username} · Waiting for activation", {
+                    username: formatWsConnectAccountLabel(user),
+                  })}
                 </Text>
                 <InvitationRow user={user} invitation={invitations.get(user.userId)} {...actions} />
                 <WsConnectActions>
+                  {displayNamesAvailable ? (
+                    <AccountDisplayNameButton user={user} {...actions} />
+                  ) : null}
                   <RenameAccountButton user={user} {...actions} />
                   <CloseAccountButton user={user} {...actions} />
                 </WsConnectActions>
@@ -124,7 +138,9 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
             renderItem={(invitation) => (
               <WsConnectRow key={invitation.userId}>
                 <Text className="text-sm">
-                  {gt("Password reset for {username}", { username: invitation.username })}
+                  {gt("Password reset for {username}", {
+                    username: formatWsConnectAccountLabel(invitation),
+                  })}
                 </Text>
                 <InvitationRow user={invitation} invitation={invitation} {...actions} />
               </WsConnectRow>
@@ -139,10 +155,15 @@ export function WsConnectAccounts({ settings }: { readonly settings: WsConnectSe
 function AccountRow({
   user,
   lastAdmin,
+  displayNamesAvailable,
   settings,
   disabled,
   onChanged,
-}: AccountActions & { readonly user: WsConnectAdminUser; readonly lastAdmin: boolean }) {
+}: AccountActions & {
+  readonly user: WsConnectAdminUser;
+  readonly lastAdmin: boolean;
+  readonly displayNamesAvailable: boolean;
+}) {
   const gt = useGT();
   const request = useWsConnectRequest();
   const protectedReason = lastAdmin
@@ -167,10 +188,12 @@ function AccountRow({
   return (
     <WsConnectRow>
       <Text className="text-sm">
-        {user.username} · {user.role === "admin" ? gt("Installation administrator") : gt("Member")}{" "}
-        · {user.enabled ? gt("Enabled") : gt("Disabled")}
+        {formatWsConnectAccountLabel(user)} ·{" "}
+        {user.role === "admin" ? gt("Installation administrator") : gt("Member")} ·{" "}
+        {user.enabled ? gt("Enabled") : gt("Disabled")}
       </Text>
       <WsConnectActions>
+        {displayNamesAvailable ? <AccountDisplayNameButton user={user} {...actions} /> : null}
         <RenameAccountButton user={user} {...actions} />
         <Button
           size="compact"
@@ -229,7 +252,7 @@ function InvitationRow({
   disabled,
   onChanged,
 }: AccountActions & {
-  readonly user: AccountTarget;
+  readonly user: WsConnectAccountIdentity;
   readonly invitation: WsConnectInvitation | undefined;
 }) {
   const gt = useGT();
@@ -261,7 +284,9 @@ function InvitationRow({
         {invitation ? (
           <WsConnectConfirmButton
             label={gt("Revoke invitation")}
-            title={gt("Revoke the invitation for {username}?", { username: user.username })}
+            title={gt("Revoke the invitation for {username}?", {
+              username: formatWsConnectAccountLabel(user),
+            })}
             description={gt(
               "This code and any password setup started with it will stop working. You can issue a new code later.",
             )}
@@ -275,17 +300,36 @@ function InvitationRow({
   );
 }
 
+function AccountDisplayNameButton({
+  user,
+  settings,
+  disabled,
+  onChanged,
+}: AccountActions & { readonly user: WsConnectAccountIdentity }) {
+  return (
+    <WsConnectDisplayNameAction
+      account={user}
+      disabled={disabled}
+      onSubmit={async (displayName) => {
+        const result = await settings.setUserDisplayName(user.userId, displayName);
+        if (result.status === "ok") onChanged();
+        return result;
+      }}
+    />
+  );
+}
+
 function RenameAccountButton({
   user,
   settings,
   disabled,
   onChanged,
-}: AccountActions & { readonly user: AccountTarget }) {
+}: AccountActions & { readonly user: WsConnectAccountIdentity }) {
   const gt = useGT();
   return (
     <WsConnectTextAction
       label={gt("Rename")}
-      title={gt("Rename {username}", { username: user.username })}
+      title={gt("Rename {username}", { username: formatWsConnectAccountLabel(user) })}
       field={gt("Username")}
       initialValue={user.username}
       maxLength={64}
@@ -309,7 +353,7 @@ function CloseAccountButton({
   reason,
   onChanged,
 }: AccountActions & {
-  readonly user: AccountTarget;
+  readonly user: WsConnectAccountIdentity;
   readonly reason?: string | undefined;
 }) {
   const gt = useGT();
@@ -322,7 +366,7 @@ function CloseAccountButton({
     <>
       <WsConnectConfirmButton
         label={gt("Close account")}
-        title={gt("Close {username}’s account?", { username: user.username })}
+        title={gt("Close {username}’s account?", { username: formatWsConnectAccountLabel(user) })}
         description={gt(
           "They can no longer sign in. Their username stays reserved and their Private Library is kept until you decide what to do with it. Closing the account cannot be undone.",
         )}

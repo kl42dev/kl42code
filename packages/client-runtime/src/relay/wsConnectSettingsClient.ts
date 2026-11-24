@@ -18,6 +18,7 @@ import {
 import {
   WS_CONNECT_AUTH_PATHS,
   WS_CONNECT_TEAM_PATHS,
+  WsConnectAccountIdentityResponse,
   WsConnectAuthResponse,
   WsConnectClosedAccountResponse,
   WsConnectCompleteActivationRequest,
@@ -30,6 +31,7 @@ import {
   WsConnectPutTeamMemberRequest,
   WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
+  WsConnectSetDisplayNameRequest,
   WsConnectSetTeamArchiveRequest,
   WsConnectTeamMemberResponse,
   WsConnectTeamResponse,
@@ -148,6 +150,26 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
         input,
         WsConnectUpdateUserRequest,
         WsConnectUserResponse,
+      ),
+    setOwnDisplayName: (token: string, displayName: string) =>
+      write(
+        auth.displayName,
+        "PATCH",
+        200,
+        token,
+        { displayName },
+        WsConnectSetDisplayNameRequest,
+        WsConnectAccountIdentityResponse,
+      ),
+    setUserDisplayName: (token: string, userId: string, displayName: string) =>
+      write(
+        route(auth.userDisplayName, { userId }),
+        "PATCH",
+        200,
+        token,
+        { displayName },
+        WsConnectSetDisplayNameRequest,
+        WsConnectAccountIdentityResponse,
       ),
     closeUser: (token: string, userId: string) =>
       request(

@@ -1,4 +1,7 @@
-import { formatWsConnectTeamLabel } from "@t3tools/client-runtime/relay";
+import {
+  formatWsConnectAccountLabel,
+  formatWsConnectTeamLabel,
+} from "@t3tools/client-runtime/relay";
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
@@ -215,7 +218,9 @@ export function useRegistrySpaceText() {
 export function useRevisionPublisherText() {
   const gt = useGT();
   return (publisher: ConnectRegistryRevisionSummary["publisher"]) =>
-    gt("Published by {publisher}", { publisher: publisher?.username ?? gt("unknown") });
+    gt("Published by {publisher}", {
+      publisher: publisher ? formatWsConnectAccountLabel(publisher) : gt("unknown"),
+    });
 }
 
 export function useTeamAdminReason() {

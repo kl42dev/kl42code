@@ -3,6 +3,7 @@ import {
   type WsConnectTeamLabel,
   isWsConnectTeamAccessLost,
   wsConnectAuditActionText,
+  wsConnectAuditActorName,
   wsConnectAuditFilters,
   wsConnectAuditTargetName,
   wsConnectAuditTargetText,
@@ -131,7 +132,9 @@ function AuditFilters({
   const [draft, setDraft] = useState(emptyDraft);
   const [invalidDate, setInvalidDate] = useState(false);
   const people = new Map(
-    events.flatMap(({ actorId, actorName }) => (actorId ? ([[actorId, actorName]] as const) : [])),
+    events.flatMap((event) =>
+      event.actorId ? ([[event.actorId, wsConnectAuditActorName(event)]] as const) : [],
+    ),
   );
   const field = (key: keyof typeof emptyDraft, value: string) =>
     setDraft((old) => ({ ...old, [key]: value }));
@@ -268,7 +271,7 @@ function AuditRow({
   return (
     <WsConnectRow>
       <Text className="text-sm font-t3-semibold">
-        {event.actorName} · {wsConnectAuditActionText(event.action, m, teamView)}
+        {wsConnectAuditActorName(event)} · {wsConnectAuditActionText(event.action, m, teamView)}
       </Text>
       <Text className="text-sm text-foreground-muted">
         {wsConnectAuditTargetText(event.targetType, m)} · {wsConnectAuditTargetName(event)}

@@ -1,5 +1,6 @@
 import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
+  formatWsConnectAccountLabel,
   wsConnectLibraryDispositionText,
   wsConnectLibraryFilePreview,
   wsConnectLibraryLinkCount,
@@ -71,7 +72,8 @@ export function WsConnectClosedLibraries({
       {list.items?.map((library) => (
         <WsConnectRow key={library.userId}>
           <Text className="text-sm">
-            {library.username} · {wsConnectLibraryDispositionText(library.disposition, m)}
+            {formatWsConnectAccountLabel(library)} ·{" "}
+            {wsConnectLibraryDispositionText(library.disposition, m)}
           </Text>
           <Text className="text-xs text-foreground-muted">
             {gt("Account closed {time}", { time: wsConnectTime(library.closedAt) })}
@@ -83,7 +85,7 @@ export function WsConnectClosedLibraries({
                 selected?.userId === library.userId ? gt("Hide Library") : gt("Review Library")
               }
               accessibilityLabel={gt("Review the Library of {username}", {
-                username: library.username,
+                username: formatWsConnectAccountLabel(library),
               })}
               onPress={() =>
                 setSelectedId(selected?.userId === library.userId ? null : library.userId)
@@ -103,7 +105,7 @@ export function WsConnectClosedLibraries({
       {selected ? (
         <View key={selected.userId} className="gap-3 rounded-xl border border-border-subtle p-3">
           <Text accessibilityRole="header" className="text-sm font-t3-semibold">
-            {gt("{username}’s Library", { username: selected.username })}
+            {gt("{username}’s Library", { username: formatWsConnectAccountLabel(selected) })}
           </Text>
           {!noticeSeen ? (
             <Text className="text-sm text-foreground-muted">

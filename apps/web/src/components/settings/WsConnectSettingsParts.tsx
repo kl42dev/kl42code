@@ -1,4 +1,5 @@
 import {
+  formatWsConnectAccountLabel,
   scheduleWsConnectWait,
   wsConnectCursorReset,
   wsConnectIssueText,
@@ -6,6 +7,10 @@ import {
   type WsConnectSettingsIssue,
   type WsConnectSettingsResult,
 } from "@t3tools/client-runtime/relay";
+import {
+  WS_CONNECT_DISPLAY_NAME_MAX_LENGTH,
+  type WsConnectAccountIdentity,
+} from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
@@ -170,9 +175,41 @@ export function WsConnectConfirmButton({
   );
 }
 
+export function WsConnectDisplayNameAction({
+  account,
+  disabled,
+  onSubmit,
+}: {
+  readonly account: WsConnectAccountIdentity;
+  readonly disabled: boolean;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+}) {
+  const gt = useGT();
+  const title = gt("Edit display name for {account}", {
+    account: formatWsConnectAccountLabel(account),
+  });
+  return (
+    <WsConnectTextAction
+      label={gt("Edit display name")}
+      ariaLabel={title}
+      title={title}
+      field={gt("Display name")}
+      submitLabel={gt("Save")}
+      description={gt("Leave blank to remove the display name.")}
+      initialValue={account.displayName ?? ""}
+      maxLength={WS_CONNECT_DISPLAY_NAME_MAX_LENGTH}
+      allowEmpty
+      disabled={disabled}
+      onSubmit={onSubmit}
+    />
+  );
+}
+
 export function WsConnectTextAction({
   label,
   ariaLabel,
+  submitLabel = label,
+  allowEmpty = false,
   title,
   field,
   initialValue = "",
@@ -183,6 +220,8 @@ export function WsConnectTextAction({
 }: {
   readonly label: string;
   readonly ariaLabel?: string;
+  readonly submitLabel?: string;
+  readonly allowEmpty?: boolean;
   readonly title: string;
   readonly field: string;
   readonly initialValue?: string;
@@ -201,7 +240,8 @@ export function WsConnectTextAction({
       </DialogTrigger>
       {open ? (
         <WsConnectTextForm
-          label={label}
+          label={submitLabel}
+          allowEmpty={allowEmpty}
           title={title}
           field={field}
           initialValue={initialValue}
@@ -217,6 +257,7 @@ export function WsConnectTextAction({
 
 function WsConnectTextForm({
   label,
+  allowEmpty,
   title,
   field,
   initialValue,
@@ -226,6 +267,7 @@ function WsConnectTextForm({
   onDone,
 }: {
   readonly label: string;
+  readonly allowEmpty: boolean;
   readonly title: string;
   readonly field: string;
   readonly initialValue: string;
@@ -238,8 +280,8 @@ function WsConnectTextForm({
   const { busy, issue, run } = useWsConnectRequest();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const value = String(new FormData(event.currentTarget).get("value") ?? "").trim();
-    const result = await run(() => onSubmit(value));
+    const value = String(new FormData(event.currentTarget).get("value") ?? "");
+    const result = await run(() => onSubmit(allowEmpty ? value : value.trim()));
     if (result.status === "ok") onDone();
   }
   return (
@@ -257,7 +299,7 @@ function WsConnectTextForm({
             <span>{field}</span>
             <Input
               name="value"
-              required
+              required={!allowEmpty}
               maxLength={maxLength}
               defaultValue={initialValue}
               disabled={busy}

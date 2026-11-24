@@ -1,5 +1,6 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
+  formatWsConnectAccountLabel,
   teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
@@ -36,7 +37,7 @@ import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
 import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 import { WsConnectSessions } from "./WsConnectSessions";
-import { WsConnectIssueMessage } from "./WsConnectSettingsParts";
+import { WsConnectDisplayNameAction, WsConnectIssueMessage } from "./WsConnectSettingsParts";
 import { WsConnectTeams } from "./WsConnectTeams";
 
 export function WsConnectAccountSettings() {
@@ -247,7 +248,7 @@ function AccountPanel({
         <View key={account.userId} className="gap-4">
           <View className="flex-row flex-wrap items-center justify-between gap-2">
             <Text className="shrink text-sm font-t3-semibold text-foreground">
-              {account.username} ·{" "}
+              {formatWsConnectAccountLabel(account)} ·{" "}
               {account.role === "admin" ? gt("Installation administrator") : gt("Member")}
             </Text>
             <Button
@@ -256,6 +257,13 @@ function AccountPanel({
               onPress={() => void controller.signOut()}
             />
           </View>
+          {capabilities?.accountDisplayNameV1 && settings ? (
+            <WsConnectDisplayNameAction
+              account={account}
+              disabled={busy}
+              onSubmit={settings.setOwnDisplayName}
+            />
+          ) : null}
           {state.notice === "accessChanged" ? (
             <Text
               role="status"
@@ -295,7 +303,10 @@ function AccountPanel({
             <>
               {invitations && settings ? (
                 <View key={`accounts:${settings.key}`} className="gap-4">
-                  <WsConnectAccounts settings={settings} />
+                  <WsConnectAccounts
+                    settings={settings}
+                    displayNamesAvailable={capabilities?.accountDisplayNameV1 === true}
+                  />
                   <WsConnectClosedLibraries
                     settings={settings}
                     teamsAvailable={capabilities?.teamsV1 === true}
@@ -377,7 +388,7 @@ function LegacyUsersPanel({
       {users?.map((user) => (
         <View key={user.userId} className="gap-2 border-b border-border-subtle pb-3">
           <Text className="text-sm text-foreground">
-            {user.username} ·{" "}
+            {formatWsConnectAccountLabel(user)} ·{" "}
             {user.role === "admin" ? gt("Installation administrator") : gt("Member")} ·{" "}
             {user.enabled ? gt("Enabled") : gt("Disabled")}
           </Text>
@@ -389,8 +400,8 @@ function LegacyUsersPanel({
                 label={user.enabled ? gt("Disable") : gt("Enable")}
                 accessibilityLabel={
                   user.enabled
-                    ? gt("Disable {username}", { username: user.username })
-                    : gt("Enable {username}", { username: user.username })
+                    ? gt("Disable {username}", { username: formatWsConnectAccountLabel(user) })
+                    : gt("Enable {username}", { username: formatWsConnectAccountLabel(user) })
                 }
                 onPress={() => void controller.setUserEnabled(user.userId, !user.enabled)}
               />
@@ -399,7 +410,7 @@ function LegacyUsersPanel({
                 disabled={busy}
                 label={gt("Reset password")}
                 accessibilityLabel={gt("Reset password for {username}", {
-                  username: user.username,
+                  username: formatWsConnectAccountLabel(user),
                 })}
                 onPress={() => setResetTarget(resetTarget === user.userId ? null : user.userId)}
               />

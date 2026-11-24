@@ -556,11 +556,17 @@ export function createWsConnectSessionController({
         upsertUser(user);
         if (state().account?.userId !== user.userId || !active || !binding) return;
         if (!user.enabled) return clear({ error: "sessionExpired" });
-        const { userId, username, role } = user;
+        const { enabled: _enabled, ...account } = user;
         applySession(binding.origin, active.token, {
-          account: { userId, username, role },
+          account,
           expiresAt: DateTime.formatIso(DateTime.makeUnsafe(active.expiresAtMillis)),
         });
+      },
+      ({ userId, displayName }) => {
+        const account = state().account;
+        if (account?.userId !== userId) return;
+        const { displayName: _previousName, ...identity } = account;
+        update({ account: { ...identity, ...(displayName === undefined ? {} : { displayName }) } });
       },
       (id) => {
         if (state().account?.userId === id) return clear({});

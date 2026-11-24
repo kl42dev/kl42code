@@ -739,6 +739,62 @@ describe("WS Connect upgraded settings", () => {
     }
   });
 
+  it("applies a display-name update and a clear to the current session without signing in again", async () => {
+    const { controller, fetch, registry, state } = fixture();
+    const displayName = "Ada Lovelace";
+    const { role: _role, ...identity } = admin;
+    fetch
+      .mockResolvedValueOnce(Response.json({ accountAdminV2: true, accountDisplayNameV1: true }))
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ account: { ...identity, displayName } }))
+      .mockResolvedValueOnce(Response.json({ account: identity }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+
+    expect(await settings.setOwnDisplayName(displayName)).toMatchObject({ status: "ok" });
+    expect(state().account).toEqual({ ...admin, displayName });
+    expect(await settings.setUserDisplayName(admin.userId, "")).toMatchObject({ status: "ok" });
+    expect(state().account).toEqual(admin);
+    expect(registry.get(wsConnectInstallationAdminAtom)).toBe(true);
+    expect(
+      fetch.mock.calls
+        .slice(2)
+        .map(([url, init]) => [
+          new URL(String(url)).pathname,
+          init?.method,
+          JSON.parse(String(init?.body)),
+        ]),
+    ).toEqual([
+      ["/v1/ws-connect/auth/display-name", "PATCH", { displayName }],
+      [`/v1/ws-connect/admin/users/${admin.userId}/display-name`, "PATCH", { displayName: "" }],
+    ]);
+  });
+
+  it.each([false, true])(
+    "gates display-name writes before sending HTTP (%s)",
+    async (supported) => {
+      const { controller, fetch, registry } = fixture();
+      fetch
+        .mockResolvedValueOnce(Response.json({ accountDisplayNameV1: supported }))
+        .mockResolvedValueOnce(auth(member, firstToken));
+      await controller.discoverSettings();
+      await controller.signIn(credentials);
+      const settings = registry.get(wsConnectSettingsSessionAtom)!;
+      if (!supported) {
+        expect(await settings.setOwnDisplayName("Ada")).toEqual({
+          status: "error",
+          issue: { code: "featureUnavailable" },
+        });
+      }
+      expect(await settings.setUserDisplayName(admin.userId, "Ada")).toEqual({
+        status: "error",
+        issue: { code: "accessDenied" },
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
   it("cancels an older team read when a rename invalidates the list", async () => {
     const { controller, fetch, registry } = fixture();
     const started = Promise.withResolvers<AbortSignal | null | undefined>();

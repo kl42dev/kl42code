@@ -1,4 +1,5 @@
 import type {
+  WsConnectAccountIdentity,
   WsConnectAdminUser,
   WsConnectCapabilities,
   WsConnectListMyTeamsResponse,
@@ -109,6 +110,7 @@ export function createWsConnectSettingsSession(
   },
   invoke: Invoke,
   onUser: (user: WsConnectAdminUser) => void | Promise<void>,
+  onDisplayName: (account: WsConnectAccountIdentity) => void,
   onClose: (id: string) => void | Promise<void>,
   onSignOutEverywhere: () => Promise<void>,
 ) {
@@ -160,6 +162,20 @@ export function createWsConnectSettingsSession(
       admin(
         (token) => client.updateUser(token, id, input),
         ({ user }) => onUser(user),
+      ),
+    setOwnDisplayName: (displayName: string) =>
+      invoke(
+        "accountDisplayNameV1",
+        false,
+        (token) => client.setOwnDisplayName(token, displayName),
+        ({ account }) => onDisplayName(account),
+      ),
+    setUserDisplayName: (id: string, displayName: string) =>
+      invoke(
+        "accountDisplayNameV1",
+        true,
+        (token) => client.setUserDisplayName(token, id, displayName),
+        ({ account }) => onDisplayName(account),
       ),
     closeUser: (id: string) =>
       admin(

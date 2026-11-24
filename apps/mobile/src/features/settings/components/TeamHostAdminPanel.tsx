@@ -17,9 +17,16 @@ import {
   type TeamHostDisableOutcome,
   type TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
-import { formatWsConnectTeamLabel, type WsConnectTeamLabel } from "@t3tools/client-runtime/relay";
+import {
+  formatWsConnectAccountLabel,
+  formatWsConnectTeamLabel,
+  type WsConnectTeamLabel,
+} from "@t3tools/client-runtime/relay";
 import type { EnvironmentId } from "@t3tools/contracts";
-import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
+import type {
+  WsConnectAccountIdentity,
+  WsConnectAdminUser,
+} from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react-native";
 import { useState, useSyncExternalStore } from "react";
 import { Alert, View } from "react-native";
@@ -1376,7 +1383,7 @@ function Grants({
 }: {
   readonly controller: TeamHostAdminController;
   readonly enrollmentId: string;
-  readonly users: ReadonlyArray<TeamHostGrantTarget & { readonly username: string }> | null;
+  readonly users: ReadonlyArray<TeamHostGrantTarget & WsConnectAccountIdentity> | null;
   readonly onLoadUsers: () => void;
   readonly grants: NonNullable<AdminState["grants"]>;
   readonly ceiling: TeamHostAdminProfile;
@@ -1402,7 +1409,8 @@ function Grants({
           return (
             <View key={user.userId} className="gap-2 border-b border-border-subtle pb-2">
               <Text className="text-sm text-foreground">
-                {user.username} · {profile ? <ProfileLabel profile={profile} /> : gt("No grant")}
+                {formatWsConnectAccountLabel(user)} ·{" "}
+                {profile ? <ProfileLabel profile={profile} /> : gt("No grant")}
                 {!user.enabled ? <> · {gt("Disabled")}</> : null}
               </Text>
               <View className="flex-row flex-wrap gap-2">
