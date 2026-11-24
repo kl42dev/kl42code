@@ -771,6 +771,47 @@ describe("OmpAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("blocks OMP policy reopen while checking a repeat approval dialog", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      setContextWindow(fake, 120_000);
+      fake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
+      const policy = contextThreshold({ unit: "tokens", value: 40_000 }, 120_000);
+      const { runtime } = yield* openContextSession(fake, policy);
+      const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(emitted, event)),
+        Effect.forkScoped,
+      );
+      assert.isTrue(yield* runtime.contextPolicyReopen!.isIdle);
+      yield* fake.emit(confirmation("first"));
+      const firstRequest = yield* Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(emitted);
+          if (
+            event.type === "runtime_request.updated" &&
+            event.runtimeRequest.nativeRequestRef?.nativeId === "first" &&
+            event.runtimeRequest.status === "pending"
+          )
+            return event.runtimeRequest;
+        }
+      });
+      yield* runtime.respondToRuntimeRequest({
+        requestId: firstRequest.id,
+        decision: "acceptForSession",
+      });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "first",
+        confirmed: true,
+      });
+      fake.failNextStats("timeout");
+      yield* fake.emit(confirmation("repeat"));
+      yield* fake.takeRequest("get_session_stats");
+      assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("keeps the previous fitted threshold while native work defers reset", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;

@@ -1308,6 +1308,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             !nativeCompacting &&
             !manualCompacting &&
             pendingPrompts.size === 0 &&
+            checkingApprovals.size === 0 &&
             pendingPromptResponses.length === 0 &&
             heldPrompts.length === 0 &&
             canCheckApproval();
