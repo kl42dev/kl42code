@@ -348,15 +348,24 @@ Claude instances can also compact idle threads for you. See
 ## Inspect a thread's agent
 
 On web and desktop, choose **Agent** from the right panel's add menu or search for **Open agent
-panel** in the command palette. You can assign a shortcut in **Settings → Keybindings**. On mobile,
-choose **Open agent panel** from the thread header. The inspector opens beside the conversation on
-wide screens and in a sheet on narrower screens.
+panel** (or **tools**) in the command palette. You can assign a shortcut in **Settings →
+Keybindings**. On mobile, choose **Open agent panel** from the thread header. The inspector opens
+beside the conversation on wide screens and in a sheet on narrower screens.
 
 **Session** shows the environment, provider account, model, and native session ID. **Context**
 shows the window and last compaction when the provider reports them. **Compact now** sends
 `/compact` to the current session and keeps your draft. **Stats** shows recorded totals and the
 last finished turn. Costs stay in their reported currencies, and T3 labels its own estimates.
 A total marked **At least** excludes finished turns whose costs are unknown.
+
+**Tools** starts collapsed at the bottom of the Agent panel and is read-only. Expand it on a direct
+thread to inspect the thread's T3 tool groups, active tool connection, capability access, catalog
+mode, and—when you are the environment owner—observed provider tools, provider MCP servers, and
+extensions. Choose **Refresh** to take a fresh sample. On a linked thread, **Tools** shows only the
+policy summary included on the linked stream, or marks settings unknown when none is present; open
+the thread on its owning environment for full details. Tool settings apply to new calls—the agent
+may still display an older list—and provider tools, shell commands, and independently configured
+MCP servers keep their own permissions.
 
 ## Active prompts
 
