@@ -33,6 +33,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -221,10 +222,31 @@ export const ThreadConfigureContextPolicyResult = Schema.Struct({
     }),
   ]),
 });
+// Advertise the compact point objects in the tool catalog while decoding with the full ThreadContextPolicy rules.
+const AdvertisedContextPoint = Schema.Record(Schema.String, Schema.Unknown);
+const AdvertisedThreadContextPolicy = Schema.Struct({
+  mode: Schema.Literals(["off", "threshold", "providerDefaults"]),
+  at: Schema.optional(AdvertisedContextPoint),
+  backgroundAt: Schema.optional(AdvertisedContextPoint),
+});
+const ThreadConfigureContextPolicyInput = AdvertisedThreadContextPolicy.pipe(
+  Schema.decodeTo(
+    Schema.Unknown,
+    SchemaTransformation.transform({
+      decode: ({ mode, at, backgroundAt }): unknown => ({
+        mode,
+        ...(at === undefined ? {} : { at }),
+        ...(backgroundAt === undefined ? {} : { backgroundAt }),
+      }),
+      encode: (value) => value as typeof AdvertisedThreadContextPolicy.Type,
+    }),
+  ),
+  Schema.decodeTo(ThreadContextPolicy, SchemaTransformation.passthrough({ strict: false })),
+);
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read thread settings. Edit active prompts or context policy only when asked. `activePromptSkills`: `[]` off, `null` inherits project/env defaults, or skill names (reads omit inherited). `contextPolicy` (own call; never edit provider config): `null` inherits project default, or `providerDefaults`/`off`/`threshold`. `modelSelection`: `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.",
+    "Read settings (threadId defaults here). Edit activePromptSkills or contextPolicy only on request. activePromptSkills: [] off, null inherit project/env, names pin (inherited reads omit). modelSelection from orchestrator_capabilities. Modes stay. Set contextPolicy alone. Null inherits project. Never edit provider config. Threshold needs at: {unit:'tokens',value:N} or {unit:'windowShare',basisPoints:1..9999}. Optional backgroundAt: same unit, lower.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -234,7 +256,7 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
         Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
       ),
     ),
-    contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
+    contextPolicy: Schema.optional(Schema.NullOr(ThreadConfigureContextPolicyInput)),
   }),
   success: Schema.Union([
     threadConfiguration,

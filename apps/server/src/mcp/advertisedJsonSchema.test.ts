@@ -4,6 +4,7 @@ import { Tool } from "effect/ai";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
+import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 
 it("drops JSON noise, merges tagged unions, and keeps null where it is required", () => {
   const Every = Schema.Struct({ ms: Schema.Int });
@@ -58,4 +59,68 @@ it("advertises only string enum values, which Gemini requires", () => {
   collect(advertisedJsonSchema(ThemeToolkit.tools.t3_theme_set));
 
   expect(enumValues.filter((value) => typeof value !== "string")).toEqual([]);
+});
+
+it("advertises the compact contextPolicy parameter while keeping full codec validation", () => {
+  const configure = ThreadToolkit.tools.t3_thread_configure;
+  const advertised = advertisedJsonSchema(configure) as {
+    readonly properties: Readonly<Record<string, unknown>>;
+  };
+  expect(advertised.properties.contextPolicy).toEqual({
+    type: "object",
+    properties: {
+      mode: { type: "string", enum: ["off", "threshold", "providerDefaults"] },
+      at: { type: "object" },
+      backgroundAt: { type: "object" },
+    },
+    required: ["mode"],
+  });
+
+  const decode = Schema.decodeUnknownSync(Schema.toCodecJson(configure.parametersSchema));
+  expect(
+    decode({ contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } } }),
+  ).toEqual({
+    contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+  });
+  expect(
+    decode({
+      contextPolicy: {
+        mode: "threshold",
+        at: { unit: "windowShare", basisPoints: 7_500 },
+        backgroundAt: { unit: "windowShare", basisPoints: 5_000 },
+      },
+    }),
+  ).toEqual({
+    contextPolicy: {
+      mode: "threshold",
+      at: { unit: "windowShare", basisPoints: 7_500 },
+      backgroundAt: { unit: "windowShare", basisPoints: 5_000 },
+    },
+  });
+  expect(decode({ contextPolicy: { mode: "off", at: null, backgroundAt: null } })).toEqual({
+    contextPolicy: { mode: "off" },
+  });
+  expect(decode({ contextPolicy: null, modelSelection: null })).toEqual({ contextPolicy: null });
+
+  for (const invalid of [
+    { contextPolicy: { mode: "threshold" } },
+    { contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 0 } } },
+    { contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 10_000 } } },
+    {
+      contextPolicy: {
+        mode: "threshold",
+        at: { unit: "tokens", value: 100_000 },
+        backgroundAt: { unit: "tokens", value: 100_000 },
+      },
+    },
+    {
+      contextPolicy: {
+        mode: "threshold",
+        at: { unit: "tokens", value: 100_000 },
+        backgroundAt: { unit: "windowShare", basisPoints: 5_000 },
+      },
+    },
+  ]) {
+    expect(() => decode(invalid), JSON.stringify(invalid)).toThrow();
+  }
 });
