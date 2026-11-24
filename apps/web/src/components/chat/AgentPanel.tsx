@@ -1,3 +1,4 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
   linkedAgentPanelNote,
@@ -18,6 +19,7 @@ import { Check, Copy } from "lucide-react";
 import { useEffect, useRef, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { toastManager } from "../ui/toast";
@@ -244,11 +246,13 @@ export function AgentPanel({
   const resolve = useMessages();
   const containerRef = useRef<HTMLDivElement>(null);
   const hadFocusRef = useRef(false);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus to the Agent opener when the panel unmounts while focused
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus to the Agent opener when the panel closes while focused
   useEffect(() => {
     const ref = threadRef;
     return () => {
-      if (hadFocusRef.current || document.activeElement === document.body) {
+      const hostKey = scopedThreadKey(rightPanelHostRef(ref));
+      const panelOpen = useRightPanelStore.getState().byThreadKey[hostKey]?.isOpen === true;
+      if (!panelOpen && (hadFocusRef.current || document.activeElement === document.body)) {
         restoreAgentPanelOpener(ref);
       }
     };

@@ -9,13 +9,14 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
+import { getCommandPaletteOpener } from "../../commandPaletteStore";
 import {
   canReturnFocusTo,
   requestWorkspaceContentFocus,
   requestWorkspaceFocus,
 } from "../../lib/workspaceFocus";
 import {
-  AGENT_TASKS_HEADING_SELECTOR,
+  agentTasksHeadingSelector,
   rightPanelHostRef,
   useRightPanelStore,
 } from "../../rightPanelStore";
@@ -44,14 +45,28 @@ export function restoreAgentPanelOpener(ref: ScopedThreadRef) {
   requestWorkspaceContentFocus();
 }
 
-export function openAgentTasks(ref: ScopedThreadRef) {
+export function openAgentTasks(
+  ref: ScopedThreadRef,
+  options?: { readonly opener?: HTMLElement | null },
+) {
   const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  if (active !== null && active.closest('[data-workspace-area="panel"]') === null) {
-    rememberAgentPanelOpener(ref, active);
+  const candidate =
+    options !== undefined && "opener" in options
+      ? (options.opener ?? null)
+      : (getCommandPaletteOpener() ?? active);
+  if (
+    candidate !== null &&
+    candidate.closest('[data-workspace-area="panel"]') === null &&
+    candidate.closest("[data-command-palette]") === null
+  ) {
+    rememberAgentPanelOpener(ref, candidate);
+  } else if (options !== undefined && "opener" in options && candidate === null) {
+    rememberAgentPanelOpener(ref, null);
   }
   useRightPanelStore.getState().openAgentSection(ref, "tasks");
-  // Overrides the generic panel-area focus request queued by rightPanelStore subscribers.
-  requestWorkspaceFocus({ area: "panel", selector: AGENT_TASKS_HEADING_SELECTOR });
+  // Overrides the generic panel-area focus request queued by rightPanelStore subscribers
+  // using the thread-scoped selector so another panel's Tasks heading cannot satisfy it.
+  requestWorkspaceFocus({ area: "panel", selector: agentTasksHeadingSelector(ref) });
 }
 
 export function useLinkedAgentPanel({

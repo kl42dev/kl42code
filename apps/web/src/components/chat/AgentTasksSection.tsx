@@ -21,9 +21,10 @@ import type {
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, ChevronRightIcon, PlugIcon } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState } from "react";
 
-import { useRightPanelStore } from "../../rightPanelStore";
+import { isWorkspaceElementVisible } from "../../lib/workspaceFocus";
+import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
 import { serverEnvironment } from "../../state/server";
 import {
   reconcileAmbiguousThreadTaskReceipt,
@@ -629,6 +630,7 @@ function AgentTasksSectionBody(props: {
   readonly threadId: ThreadId;
   readonly state: ThreadTasksState;
   readonly readAccess: ThreadTasksReadAccess;
+  readonly headingThreadKey?: string | undefined;
   readonly focusRequestId: number | null;
   readonly onFocusRequestConsumed?: ((requestId: number) => void) | undefined;
   readonly environmentLabel?: string | undefined;
@@ -639,6 +641,7 @@ function AgentTasksSectionBody(props: {
 }) {
   const gt = useGT();
   const resolve = useMessages();
+  const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const focusedRowKeyRef = useRef<ThreadTaskKey | null>(null);
@@ -676,14 +679,16 @@ function AgentTasksSectionBody(props: {
 
   const { focusRequestId, onFocusRequestConsumed } = props;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls and focuses the Tasks heading in response to a one-shot panel focus request
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls and focuses the Tasks heading only when this surface is visible, consuming the one-shot focus request once focus lands
   useEffect(() => {
     if (focusRequestId === null) return;
     const heading = headingRef.current;
-    if (heading === null) return;
+    if (heading === null || !isWorkspaceElementVisible(heading)) return;
     heading.scrollIntoView({ block: "nearest" });
     heading.focus({ preventScroll: true });
-    onFocusRequestConsumed?.(focusRequestId);
+    if (document.activeElement === heading) {
+      onFocusRequestConsumed?.(focusRequestId);
+    }
   }, [focusRequestId, onFocusRequestConsumed]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves focus to the nearest remaining row or heading only when the currently focused row is removed
@@ -792,16 +797,23 @@ function AgentTasksSectionBody(props: {
 
   return (
     <section
-      aria-labelledby="agent-tasks-heading"
+      aria-labelledby={headingId}
       data-agent-tasks-section
       className="space-y-3 border-b border-border px-4 py-4 last:border-b-0"
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <h2
-          id="agent-tasks-heading"
+          id={headingId}
           ref={headingRef}
           tabIndex={-1}
-          data-agent-tasks-heading
+          {...(props.headingThreadKey === undefined
+            ? {}
+            : { "data-agent-tasks-heading": props.headingThreadKey })}
+          onFocus={() => {
+            if (focusRequestId !== null) {
+              onFocusRequestConsumed?.(focusRequestId);
+            }
+          }}
           className="rounded-sm text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           {gt("Tasks")}
@@ -1006,7 +1018,7 @@ export function DirectAgentTasksSection({
   onFocusRequest,
 }: DirectAgentTasksSectionProps) {
   const threadRef = scopeThreadRef(environmentId, threadId);
-  const threadKey = scopedThreadKey(threadRef);
+  const threadKey = scopedThreadKey(rightPanelHostRef(threadRef));
   const focusTarget = useRightPanelStore((store) => store.agentSectionTargetByThreadKey[threadKey]);
   const state = useDirectThreadTasks(environmentId, threadId);
   const readAccess = useThreadTasksReadAccess(environmentId);
@@ -1019,6 +1031,7 @@ export function DirectAgentTasksSection({
       threadId={threadId}
       state={state}
       readAccess={readAccess}
+      headingThreadKey={threadKey}
       focusRequestId={focusTarget?.section === "tasks" ? focusTarget.requestId : null}
       onFocusRequestConsumed={consumeFocus}
       onOpenThread={onOpenThread}

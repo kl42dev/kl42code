@@ -166,7 +166,9 @@ export interface ThreadPanelVisibility {
   popoverOpen: boolean;
 }
 
-export const AGENT_TASKS_HEADING_SELECTOR = "[data-agent-tasks-heading]";
+export function agentTasksHeadingSelector(ref: ScopedThreadRef): string {
+  return `[data-agent-tasks-heading="${CSS.escape(scopedThreadKey(rightPanelHostRef(ref)))}"]`;
+}
 
 export interface AgentSectionTarget {
   readonly section: "tasks";

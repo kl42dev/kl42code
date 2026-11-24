@@ -1915,6 +1915,7 @@ function OpenCommandPaletteDialog(props: {
 
   if (paletteRouteTarget?.kind === "server") {
     const ref = paletteRouteTarget.threadRef;
+    const paletteOpener = getCommandPaletteOpenElement();
     actionItems.push({
       kind: "action",
       value: "action:open-agent-panel",
@@ -1936,7 +1937,7 @@ function OpenCommandPaletteDialog(props: {
       icon: <BotIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "rightPanel.openAgent",
       run: async () => {
-        openAgentTasks(ref);
+        openAgentTasks(ref, { opener: paletteOpener });
       },
     });
   }
