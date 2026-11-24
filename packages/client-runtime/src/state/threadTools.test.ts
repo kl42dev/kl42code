@@ -60,6 +60,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { requestThreadToolsRead } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 
 const ENV_A = EnvironmentId.make("tools-owner");
@@ -1004,6 +1005,184 @@ describe("threadTools state", () => {
         expect(yield* awaitStatus(registry, atom, "forbidden")).toEqual(
           Option.some({ status: "forbidden" }),
         );
+      }),
+  );
+
+  it.effect(
+    "authorizes direct full-scope and read-only sessions through RpcPermissionGuard while rejecting raw unguarded, denied, and legacy reads",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const makeDirectSupervisor = (
+          response: ThreadToolsSnapshot,
+          wireCalls: Array<ThreadToolsReadInput>,
+        ) =>
+          Effect.gen(function* () {
+            const fakeSession = {
+              client: {
+                [THREAD_TOOLS_READ_METHOD]: (input: ThreadToolsReadInput) => {
+                  wireCalls.push(input);
+                  return Effect.succeed(response);
+                },
+              },
+            } as unknown as RpcSession;
+            const target = {
+              _tag: "BearerConnectionTarget" as const,
+              environmentId: ENV_A,
+              label: "Direct Host",
+              origin: "https://direct.example.test",
+            };
+            const stateRef = yield* SubscriptionRef.make<SupervisorConnectionState>({
+              ...AVAILABLE_CONNECTION_STATE,
+              phase: "connected",
+            });
+            const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
+              Option.some(fakeSession),
+            );
+            const preparedRef = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+              Option.none(),
+            );
+            return {
+              target,
+              state: stateRef,
+              session: sessionRef,
+              prepared: preparedRef,
+            } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+          });
+
+        const makeDirectRuntime = (
+          supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"],
+        ) => {
+          const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+            _id,
+            stream,
+          ) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          return Atom.runtime(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+              run,
+              followStream,
+            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          );
+        };
+
+        const supportedConfig = {
+          environment: {
+            environmentId: ENV_A,
+            label: "Direct Host",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "1.0.0",
+            capabilities: {
+              repositoryIdentity: true,
+              threadToolsReadVersion: 1,
+            } as unknown as ServerConfig["environment"]["capabilities"],
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const legacyConfig = {
+          ...supportedConfig,
+          environment: { ...supportedConfig.environment, capabilities: {} },
+        } as unknown as ServerConfig;
+
+        // 1. Raw unguarded direct call fails closed with EnvironmentAuthorizationError and zero wire calls.
+        const rawCalls: Array<ThreadToolsReadInput> = [];
+        const rawSupervisor = yield* makeDirectSupervisor(ownerWarmSnapshot, rawCalls);
+        const rawExit = yield* Effect.exit(
+          requestThreadToolsRead({ threadId: THREAD_ID }).pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, rawSupervisor),
+          ),
+        );
+        expect(rawExit._tag).toBe("Failure");
+        expect(rawCalls).toHaveLength(0);
+
+        const makeDirectSession = (permissions: ReadonlyArray<string>) =>
+          AsyncResult.success({
+            authenticated: true,
+            sessionMethod: "bearer",
+            permissions,
+          } as unknown as AuthSessionState);
+
+        // 2. Full-scope direct session authorizes via RpcPermissionGuard and issues 1 wire request.
+        const ownerCalls: Array<ThreadToolsReadInput> = [];
+        const ownerSupervisor = yield* makeDirectSupervisor(ownerWarmSnapshot, ownerCalls);
+        const ownerTools = createEnvironmentThreadToolsAtoms(makeDirectRuntime(ownerSupervisor), {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(makeDirectSession(AuthStandardClientScopes)),
+          threadStructureAtom: () => Atom.make(null),
+          threadShellAtom: () => Atom.make(null),
+        });
+        const ownerAtom = ownerTools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        const unmountOwner = registry.mount(ownerAtom);
+        expect(yield* awaitStatus(registry, ownerAtom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+        );
+        expect(ownerCalls).toEqual([{ threadId: THREAD_ID }]);
+        unmountOwner();
+
+        // 3. Read-only scoped direct grant authorizes and issues 1 wire request.
+        const scopedCalls: Array<ThreadToolsReadInput> = [];
+        const scopedSupervisor = yield* makeDirectSupervisor(restrictedSnapshot, scopedCalls);
+        const scopedTools = createEnvironmentThreadToolsAtoms(makeDirectRuntime(scopedSupervisor), {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(makeDirectSession([AuthOrchestrationReadScope])),
+          threadStructureAtom: () => Atom.make(null),
+          threadShellAtom: () => Atom.make(null),
+        });
+        const scopedAtom = scopedTools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        const unmountScoped = registry.mount(scopedAtom);
+        expect(yield* awaitStatus(registry, scopedAtom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: restrictedSnapshot }),
+        );
+        expect(scopedCalls).toEqual([{ threadId: THREAD_ID }]);
+        unmountScoped();
+
+        // 4. Missing orchestration:read scope stays forbidden with 0 wire calls.
+        const deniedCalls: Array<ThreadToolsReadInput> = [];
+        const deniedSupervisor = yield* makeDirectSupervisor(ownerWarmSnapshot, deniedCalls);
+        const deniedTools = createEnvironmentThreadToolsAtoms(makeDirectRuntime(deniedSupervisor), {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(makeDirectSession([AuthDiagnosticsReadScope])),
+          threadStructureAtom: () => Atom.make(null),
+          threadShellAtom: () => Atom.make(null),
+        });
+        const deniedAtom = deniedTools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        const unmountDenied = registry.mount(deniedAtom);
+        expect(registry.get(deniedAtom)).toEqual({ status: "forbidden" });
+        expect(deniedCalls).toHaveLength(0);
+        unmountDenied();
+
+        // 5. Legacy server without threadToolsReadVersion stays unsupported with 0 wire calls.
+        const legacyCalls: Array<ThreadToolsReadInput> = [];
+        const legacySupervisor = yield* makeDirectSupervisor(ownerWarmSnapshot, legacyCalls);
+        const legacyTools = createEnvironmentThreadToolsAtoms(makeDirectRuntime(legacySupervisor), {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(legacyConfig),
+          sessionStateAtom: () => Atom.make(makeDirectSession(AuthStandardClientScopes)),
+          threadStructureAtom: () => Atom.make(null),
+          threadShellAtom: () => Atom.make(null),
+        });
+        const legacyAtom = legacyTools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        const unmountLegacy = registry.mount(legacyAtom);
+        expect(registry.get(legacyAtom)).toEqual({ status: "unsupported" });
+        expect(legacyCalls).toHaveLength(0);
+        unmountLegacy();
       }),
   );
 });

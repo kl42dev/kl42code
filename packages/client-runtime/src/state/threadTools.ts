@@ -26,7 +26,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { RpcClientError } from "effect/rpc";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -40,6 +40,7 @@ import {
   environmentSessionGenerationAtom,
   followStreamInEnvironment,
   provideAtomRuntime,
+  provideSessionRpcPermissionGuard,
 } from "./runtime.ts";
 import { sessionDeniesScope } from "./session.ts";
 import type {
@@ -713,6 +714,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       Effect.flatMap((environmentRegistry) =>
         environmentRegistry.run(environmentId, requestThreadToolsRead(input)),
       ),
+      provideSessionRpcPermissionGuard(registry, options.sessionStateAtom),
       provideAtomRuntime(registry, runtime),
     );
 

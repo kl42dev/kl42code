@@ -6,9 +6,11 @@ import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
+  type AuthSessionState,
   type ClientGuardedRpcTag,
   EnvironmentId,
   type EnvironmentId as EnvironmentIdType,
+  sessionGrantsScope,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -35,7 +37,9 @@ import {
   EnvironmentRpcUnavailableError,
   request,
   requestGuarded,
+  requiredRpcScopesForMethod,
   RpcPermissionGuard,
+  scopeRequiredError,
   subscribe,
 } from "../rpc/client.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -1190,4 +1194,46 @@ export function createEnvironmentRpcCommand<
     requiredScopes: permissions.requiredScopes,
     permissionAtom: permissions.permissionAtom,
   };
+}
+
+/**
+ * Installs a session-backed `RpcPermissionGuard` for direct read queries that
+ * do not go through `createEnvironmentRpcCommand`.
+ */
+export function provideSessionRpcPermissionGuard(
+  registry: AtomRegistry.AtomRegistry,
+  sessionStateAtom: (
+    environmentId: EnvironmentIdType,
+  ) => Atom.Atom<AsyncResult.AsyncResult<AuthSessionState, unknown>>,
+) {
+  const authorize = Effect.fn("EnvironmentRpc.authorizeSession")(function* (
+    environmentId: EnvironmentIdType,
+    method: string,
+    payload: unknown,
+  ) {
+    const scopes = requiredRpcScopesForMethod(method, payload);
+    if (scopes.length === 0) return;
+    const sessionAtom = sessionStateAtom(environmentId);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* AtomRegistry.mount(registry, sessionAtom);
+        const settled = yield* AtomRegistry.toStream(registry, sessionAtom).pipe(
+          Stream.filter((result) => result._tag !== "Initial"),
+          Stream.runHead,
+          Effect.timeoutOption(6_000),
+        );
+        const session = Option.flatMap(settled, (result) =>
+          Option.flatMap(result, (value) =>
+            value._tag === "Success" ? Option.some(value.value) : Option.none(),
+          ),
+        );
+        const missing = scopes.find(
+          (scope) => Option.isNone(session) || !sessionGrantsScope(session.value, scope),
+        );
+        if (missing !== undefined) return yield* scopeRequiredError(missing);
+      }),
+    );
+  });
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.provideService(effect, RpcPermissionGuard, { authorize });
 }

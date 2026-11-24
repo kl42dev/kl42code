@@ -8,6 +8,7 @@ import {
 } from "../errors/translatable.ts";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
   THREAD_TOOLS_READ_METHOD,
   ThreadToolsReadError,
@@ -197,6 +198,13 @@ export const getInitialServerConfig = Effect.fn("EnvironmentRpc.getInitialServer
   },
 );
 
+export function requiredRpcScopesForMethod(method: string, input: unknown) {
+  const scopes = clientRpcRequiredScopes(method, input);
+  return scopes.length > 0 || method !== THREAD_TOOLS_READ_METHOD
+    ? scopes
+    : [AuthOrchestrationReadScope];
+}
+
 /** Installed by the shared command boundary. A missing boundary denies protected writes. */
 export class RpcPermissionGuard extends Context.Reference<{
   readonly authorize: (
@@ -207,7 +215,7 @@ export class RpcPermissionGuard extends Context.Reference<{
 }>("@t3tools/client-runtime/rpc/RpcPermissionGuard", {
   defaultValue: () => ({
     authorize: (_environmentId, method, input) => {
-      const scope = clientRpcRequiredScopes(method, input)[0];
+      const scope = requiredRpcScopesForMethod(method, input)[0];
       return scope === undefined ? Effect.void : Effect.fail(scopeRequiredError(scope));
     },
   }),
@@ -217,7 +225,7 @@ const authorizeRequest = Effect.fn("EnvironmentRpc.authorize")(function* (
   method: string,
   input: unknown,
 ) {
-  const required = clientRpcRequiredScopes(method, input);
+  const required = requiredRpcScopesForMethod(method, input);
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   if (supervisor.target._tag === "TeamHostConnectionTarget") {
     const teamRequired =
