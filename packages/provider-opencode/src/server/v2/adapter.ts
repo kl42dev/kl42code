@@ -259,7 +259,7 @@ interface ActiveTurn {
     output: number;
     reasoning: number;
   };
-  readonly openStepsByMessage: Map<string, number>;
+  readonly openStepsByMessage: Map<string, Array<ModelRef>>;
   missingStepStart: boolean;
   missingStepTokens: boolean;
   // A reconnect dropped events, so steps may have ended unseen.
@@ -269,6 +269,7 @@ interface ActiveTurn {
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
   lastStepQuality: "exact" | "lowerBound" | undefined;
+  lastStepModel: ModelRef | undefined;
   readonly attemptId?: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
   readonly contextPolicyAttachment?: ContextPolicyAttachment;
   readonly isCompactionTurn?: boolean;
@@ -1623,9 +1624,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.compactionSucceeded = true;
         turn.lastStep = undefined;
         turn.lastStepQuality = undefined;
+        turn.lastStepModel = undefined;
       } else if (status === "failed") {
         turn.lastStep = undefined;
         turn.lastStepQuality = undefined;
+        turn.lastStepModel = undefined;
       }
       if (status === "completed" && state.providerThread.contextUsage !== null) {
         state.providerThread = {
@@ -1753,6 +1756,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       models: new Set(),
       lastStep: undefined,
       lastStepQuality: undefined,
+      lastStepModel: undefined,
       ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
       ...(options.contextPolicyAttachment === undefined
         ? {}
@@ -2501,6 +2505,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const expectedRef = listedModelRef(turn.input.modelSelection, turn.input.runtimePolicy.cwd);
+      const normalizeVariant = (variant: string | undefined) =>
+        variant === undefined || variant === "default" ? undefined : variant;
+      const stepModel = turn.lastStepModel;
+      const stepModelMatchesBasis =
+        stepModel !== undefined &&
+        expectedRef !== undefined &&
+        stepModel.providerID === expectedRef.providerID &&
+        stepModel.id === expectedRef.id &&
+        normalizeVariant(stepModel.variant) === normalizeVariant(expectedRef.variant);
+      const qualifiedWindow = stepModelMatchesBasis
+        ? windowOf(turn.input.runtimePolicy.cwd, `${stepModel.providerID}/${stepModel.id}`)
+        : undefined;
       const cost =
         turn.missedEvents || turn.openStepsByMessage.size > 0
           ? undefined
@@ -2513,11 +2530,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.attemptId !== undefined &&
         lastStep !== undefined &&
         turn.lastStepQuality !== undefined &&
+        stepModelMatchesBasis &&
         !turn.missedEvents &&
         turn.openStepsByMessage.size === 0 &&
-        window !== undefined &&
-        Number.isSafeInteger(window) &&
-        window > 0 &&
+        qualifiedWindow !== undefined &&
+        Number.isSafeInteger(qualifiedWindow) &&
+        qualifiedWindow > 0 &&
         turn.contextPolicyAttachment !== undefined &&
         turn.contextPolicyAttachment.nativeThreadId === state.sessionId
       ) {
@@ -2532,7 +2550,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           attachment: turn.contextPolicyAttachment,
           basis: {
             modelSelection: turn.input.modelSelection,
-            windowTokens: window,
+            windowTokens: qualifiedWindow,
           },
           quality: turn.lastStepQuality,
           source: "modelStep",
@@ -3149,7 +3167,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return yield* emitCompaction(state, turn, "failed", event.data.error.message);
         case "session.step.started": {
           const messageId = event.data.assistantMessageID;
-          turn.openStepsByMessage.set(messageId, (turn.openStepsByMessage.get(messageId) ?? 0) + 1);
+          const open = turn.openStepsByMessage.get(messageId) ?? [];
+          open.push(event.data.model);
+          turn.openStepsByMessage.set(messageId, open);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
         }
@@ -3157,9 +3177,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.step.failed": {
           const messageId = event.data.assistantMessageID;
           const openSteps = turn.openStepsByMessage.get(messageId);
-          if (openSteps === undefined) turn.missingStepStart = true;
-          else if (openSteps === 1) turn.openStepsByMessage.delete(messageId);
-          else turn.openStepsByMessage.set(messageId, openSteps - 1);
+          const startedModel = openSteps?.shift();
+          if (startedModel === undefined) turn.missingStepStart = true;
+          else if (openSteps!.length === 0) turn.openStepsByMessage.delete(messageId);
 
           const cost = providerReportedTurnCost(event.data.cost);
           turn.costUsd =
@@ -3170,16 +3190,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             if (event.type === "session.step.failed") {
               turn.lastStep = undefined;
               turn.lastStepQuality = undefined;
+              turn.lastStepModel = undefined;
             }
             return;
           }
           turn.steps += 1;
           if (event.type === "session.step.ended") {
             turn.lastStep = tokens;
-            turn.lastStepQuality = "exact";
+            turn.lastStepModel = startedModel;
+            turn.lastStepQuality = startedModel === undefined ? undefined : "exact";
           } else {
             turn.lastStep = undefined;
             turn.lastStepQuality = undefined;
+            turn.lastStepModel = undefined;
           }
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
           turn.usage.cached += tokens.cache.read;

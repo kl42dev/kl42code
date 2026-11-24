@@ -2795,6 +2795,76 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }),
         });
 
+        const normalizeCursorModelId = (id: string, sdkModels: ReadonlyArray<SDKModel>): string => {
+          const trimmed = id.trim();
+          const aliased = trimmed === "auto" ? "default" : trimmed;
+          const match = sdkModels.find(
+            (model) => model.id === aliased || model.aliases?.includes(aliased),
+          );
+          return match?.id ?? aliased;
+        };
+
+        const cursorModelParamsMap = (
+          params: ReadonlyArray<{ readonly id: string; readonly value: string }> | undefined,
+        ): ReadonlyMap<string, string> => {
+          const map = new Map<string, string>();
+          for (const param of params ?? []) {
+            map.set(param.id.trim(), param.value.trim());
+          }
+          return map;
+        };
+
+        const cursorObservedModelsAgree = (
+          left: CursorAgentSdk.CursorContextUsageModel,
+          right: CursorAgentSdk.CursorContextUsageModel,
+          sdkModels: ReadonlyArray<SDKModel>,
+        ): boolean => {
+          if (
+            normalizeCursorModelId(left.id, sdkModels) !==
+            normalizeCursorModelId(right.id, sdkModels)
+          )
+            return false;
+          const leftParams = cursorModelParamsMap(left.params);
+          const rightParams = cursorModelParamsMap(right.params);
+          for (const [id, value] of leftParams) {
+            const other = rightParams.get(id);
+            if (other !== undefined && other !== value) return false;
+          }
+          return true;
+        };
+
+        const cursorActualModelMatchesAdmitted = (
+          admitted: ModelSelection,
+          runModel: CursorAgentSdk.CursorContextUsageModel | undefined,
+          checkpointModel: CursorAgentSdk.CursorContextUsageModel | undefined,
+        ): boolean => {
+          if (runModel === undefined && checkpointModel === undefined) return false;
+          const models = adapterOptions.getModels?.() ?? [];
+          const sdkModels = adapterOptions.getSdkModels?.() ?? [];
+          if (
+            runModel !== undefined &&
+            checkpointModel !== undefined &&
+            !cursorObservedModelsAgree(runModel, checkpointModel, sdkModels)
+          ) {
+            return false;
+          }
+          const actual = runModel ?? checkpointModel!;
+          const expected = cursorSdkModelSelection(admitted, models, sdkModels);
+          if (
+            normalizeCursorModelId(actual.id, sdkModels) !==
+            normalizeCursorModelId(expected.id, sdkModels)
+          ) {
+            return false;
+          }
+          const expectedParams = cursorModelParamsMap(expected.params);
+          const actualParams = cursorModelParamsMap(actual.params);
+          for (const [id, value] of actualParams) {
+            const exp = expectedParams.get(id);
+            if (exp !== undefined && exp !== value) return false;
+          }
+          return true;
+        };
+
         const finalizeTurn = Effect.fnUntraced(function* (input: {
           readonly context: ActiveCursorTurn;
           readonly status: Extract<
@@ -2803,6 +2873,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           >;
           readonly failure?: OrchestrationV2ProviderFailure;
           readonly threadDisposition?: "reusable" | "broken";
+          readonly runModel?: CursorAgentSdk.CursorContextUsageModel;
         }) {
           if (input.context.finalized) {
             return;
@@ -2867,7 +2938,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             checkpointId !== undefined &&
             checkpointKey !== undefined &&
             contextUsage.runId === input.context.run.runId &&
-            !seenCheckpointIds.has(checkpointKey)
+            !seenCheckpointIds.has(checkpointKey) &&
+            cursorActualModelMatchesAdmitted(
+              input.context.input.modelSelection,
+              input.runModel,
+              contextUsage.model,
+            )
           ) {
             seenCheckpointIds.add(checkpointKey);
             nextPolicySampleOrdinal += 1;
@@ -3461,6 +3537,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     yield* finalizeTurn({
                       context,
                       status,
+                      ...(result.model === undefined ? {} : { runModel: result.model }),
                       ...(status === "failed"
                         ? {
                             failure:

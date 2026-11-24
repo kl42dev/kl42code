@@ -1368,7 +1368,14 @@ describe("OpenCodeAdapterV2", () => {
             type: "message.updated",
             properties: {
               sessionID: "root-v1",
-              info: { id: "asst-1", role: "assistant", time: { created: 1 }, parentID: promptId },
+              info: {
+                id: "asst-1",
+                role: "assistant",
+                time: { created: 1 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
             },
           }),
         );
@@ -1431,7 +1438,14 @@ describe("OpenCodeAdapterV2", () => {
             type: "message.updated",
             properties: {
               sessionID: "root-v1",
-              info: { id: "asst-2", role: "assistant", time: { created: 2 }, parentID: promptId },
+              info: {
+                id: "asst-2",
+                role: "assistant",
+                time: { created: 2 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
             },
           }),
         );
@@ -1559,7 +1573,14 @@ describe("OpenCodeAdapterV2", () => {
             type: "message.updated",
             properties: {
               sessionID: "root-v1",
-              info: { id: "asst-5", role: "assistant", time: { created: 5 }, parentID: promptId },
+              info: {
+                id: "asst-5",
+                role: "assistant",
+                time: { created: 5 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
             },
           }),
         );
@@ -1612,6 +1633,62 @@ describe("OpenCodeAdapterV2", () => {
         assert.deepEqual(turn7.compactions, []);
         assert.isUndefined(turn7.providerTurn.tokenUsage);
         assert.isUndefined(turn7.providerThread.contextUsage?.policyMeasurement);
+
+        // 8. Owned assistant reporting a different provider/model declines policy qualification.
+        const fiber8 = yield* startAttached("turn 8 different model");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 8 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-8-other",
+                role: "assistant",
+                time: { created: 8 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-other",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-8",
+                sessionID: "root-v1",
+                messageID: "asst-8-other",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 118_000,
+                  output: 2_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn8 = yield* collectTurn(fiber8);
+        assert.equal(turn8.terminal.status, "completed");
+        assert.equal(turn8.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.isUndefined(turn8.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn8.providerThread.contextUsage?.policyMeasurement);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

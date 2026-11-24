@@ -2314,6 +2314,13 @@ describe("MuseAdapterV2", () => {
 
         // 1. Live session/contextUsage during a running turn updates display only; terminal qualifies it.
         const turn1 = yield* startAttached(1);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 88_000,
+          usage: { inputTokens: 88_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange("run", turn1.nativeId, 10),
+        });
         yield* fake.emit("session/contextUsage", {
           usedTokens: 90_000,
           windowTokens: 200_000,
@@ -2356,6 +2363,13 @@ describe("MuseAdapterV2", () => {
         );
 
         // 2. Late session/contextUsage matching completed root turn with advancing sequence qualifies at sampleOrdinal 2.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 93_000,
+          usage: { inputTokens: 93_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange("run", turn1.nativeId, 11),
+        });
         yield* fake.emit("session/contextUsage", {
           usedTokens: 95_000,
           windowTokens: 200_000,
@@ -2476,6 +2490,135 @@ describe("MuseAdapterV2", () => {
         const turn3Terminal = yield* harness.takeEvent("turn.terminal");
         assert.strictEqual(turn3Terminal.status, "completed");
         assert.isNull(turn3Thread.providerThread.contextUsage);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "declines Muse policy qualification when tokenUsage modelId disagrees, is missing, or session/modelChanged shifts model",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        let providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-model",
+        };
+        const sourceRange = (streamKind: string, streamId: string, sequence: number) => ({
+          first: { id: `evt-${streamId}-${sequence}`, sequence },
+          last: { id: `evt-${streamId}-${sequence}`, sequence },
+          stream: { kind: streamKind, id: streamId },
+        });
+        const startAttached = Effect.fnUntraced(function* (ordinal: number) {
+          const base = yield* turnInput(providerThread, ordinal, harness.policy);
+          const input = { ...base, contextPolicyAttachment: attachment };
+          yield* harness.runtime.startTurn(input);
+          const call = yield* fake.takeCall("turn/start");
+          return { nativeId: call.commandId!, input };
+        });
+
+        // 1. Mismatched modelId in session/tokenUsage for the same durable sourceRange declines qualification.
+        const turn1 = yield* startAttached(1);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: "different-model-b",
+          promptTokens: 88_000,
+          usage: { inputTokens: 88_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange("run", turn1.nativeId, 10),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 90_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange("run", turn1.nativeId, 10),
+        });
+        yield* fake.emit("turn/completed", { turnId: turn1.nativeId, terminal: "completed" });
+        const turn1Done = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread1Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread1Done.providerThread;
+        assert.isUndefined(turn1Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread1Done.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Missing durable tokenUsage modelId declines qualification even when sourceRange matches.
+        const turn2 = yield* startAttached(2);
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 91_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange("run", turn2.nativeId, 10),
+        });
+        yield* fake.emit("turn/completed", { turnId: turn2.nativeId, terminal: "completed" });
+        const turn2Done = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread2Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread2Done.providerThread;
+        assert.isUndefined(turn2Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
+
+        // 3. session/modelChanged shifting to another model while idle invalidates late qualification.
+        const turn3 = yield* startAttached(3);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn3.nativeId,
+          modelId: turn3.input.modelSelection.model,
+          promptTokens: 80_000,
+          usage: { inputTokens: 80_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange("run", turn3.nativeId, 10),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 82_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange("run", turn3.nativeId, 10),
+        });
+        yield* fake.emit("turn/completed", { turnId: turn3.nativeId, terminal: "completed" });
+        yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread3Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread3Done.providerThread;
+        assert.isDefined(thread3Done.providerThread.contextUsage?.policyMeasurement);
+
+        yield* fake.emit("session/modelChanged", {
+          modelId: "different-model-c",
+          providerId: "meta",
+          source: "user",
+          sourceRange: sourceRange("session", nativeSessionId, 11),
+        });
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn3.nativeId,
+          modelId: turn3.input.modelSelection.model,
+          promptTokens: 84_000,
+          usage: { inputTokens: 84_000, outputTokens: 2_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange("run", turn3.nativeId, 11),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 86_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange("run", turn3.nativeId, 11),
+        });
+        const lateAfterChange = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 86_000,
+        );
+        assert.isUndefined(lateAfterChange.providerThread.contextUsage?.policyMeasurement);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

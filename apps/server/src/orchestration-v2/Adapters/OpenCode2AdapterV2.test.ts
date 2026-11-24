@@ -815,6 +815,85 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect(
+    "declines 2.x policy qualification when step model or variant disagrees with admitted selection",
+    () =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2-model",
+        };
+        const { runtime, thread: initialThread } = yield* resumed([
+          // Turn 1: step reports opencode/different-model instead of admitted opencode/big-pickle
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_diff_1",
+            agent: "build",
+            model: { id: "different-model", providerID: "opencode", variant: "default" },
+            started: 1,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_diff_1",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 99_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 2: step reports same model but different variant ("high" vs default)
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_diff_2",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "high" },
+            started: 2,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_diff_2",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 98_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+
+        let currentThread = initialThread;
+        for (const ordinal of [1, 2]) {
+          const collected = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* runtime.startTurn({
+            ...turnInput(currentThread),
+            runId: RunId.make(`run:oc2-model-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt:oc2-model-${ordinal}`),
+            rootNodeId: NodeId.make(`node:oc2-model-${ordinal}`),
+            contextPolicyAttachment: attachment,
+          });
+          const events = Array.from(yield* Fiber.join(collected));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          currentThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          assert.isUndefined(lastTurn.providerTurn.tokenUsage?.policyMeasurement);
+          assert.isUndefined(lastThread.providerThread.contextUsage?.policyMeasurement);
+        }
+      }),
+  );
+
   it.effect("never sends a saved variant the catalog model does not list", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([

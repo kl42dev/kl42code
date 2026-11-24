@@ -6541,6 +6541,18 @@ describe("PiAdapterV2", () => {
         assert(liveUsageTurn.type === "provider_turn.updated");
         assert.isUndefined(liveUsageTurn.providerTurn.tokenUsage?.policyMeasurement);
 
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            stopReason: "stop",
+          },
+        });
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
         yield* fake.emit({ type: "agent_settled" });
         const turn1Done = yield* takeEvent(
           (event) =>
@@ -6637,6 +6649,18 @@ describe("PiAdapterV2", () => {
         yield* runTurn(3, "After compact");
         yield* fake.takeRequest("prompt");
         yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            stopReason: "stop",
+          },
+        });
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
         yield* fake.emit({ type: "agent_settled" });
         const turn3Done = yield* takeEvent(
           (event) =>
@@ -6883,6 +6907,134 @@ describe("PiAdapterV2", () => {
         );
         assert.isUndefined(replacedTurn.providerTurn.tokenUsage?.policyMeasurement);
         assert.isUndefined(replacedThread.providerThread.contextUsage?.policyMeasurement);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "declines Pi policy qualification when settled state or final assistant model disagrees with admitted selection",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const attachment = {
+          providerSessionId: SESSION_ID,
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-pi-model",
+        };
+        const appThread = yield* makeAppThread("default", THREAD_ID);
+        const runWithSelection = (runOrdinal: number, selection: ModelSelection) => {
+          const runId = RunId.make(`run:${THREAD_ID}:p1-2:${runOrdinal}`);
+          return runtime.startTurn({
+            appThread,
+            threadId: THREAD_ID,
+            runId,
+            runOrdinal,
+            providerTurnOrdinal: runOrdinal,
+            attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
+            rootNodeId: NodeId.make(`node:${runId}:root`),
+            providerThread,
+            contextPolicyAttachment: attachment,
+            message: {
+              messageId: MessageId.make(`message:${THREAD_ID}:p1-2:${runOrdinal}`),
+              text: `Turn ${runOrdinal}`,
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: selection,
+            runtimePolicy,
+          });
+        };
+
+        // 1. Final assistant message_end reports a different model than admitted selection.
+        fake.queueEntries({
+          entries: [
+            sessionMessage("m-u1", null, "user", 10),
+            sessionMessage("m-a1", "m-u1", "assistant", 20),
+          ],
+          leafId: "m-a1",
+        });
+        fake.queueStats({
+          sessionFile: FAKE_SESSION_FILE,
+          contextUsage: { tokens: 120_000, contextWindow: 200_000 },
+        });
+        yield* runWithSelection(1, modelSelection("default"));
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "anthropic",
+            model: "model-actual",
+            stopReason: "stop",
+          },
+        });
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const turn1 = yield* takeEvent(
+          (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+        );
+        const thread1 = yield* takeEvent(
+          (e) => e.type === "provider_thread.updated" && e.providerThread.status === "idle",
+        );
+        yield* takeEvent((e) => e.type === "turn.terminal");
+        assert(turn1.type === "provider_turn.updated");
+        assert(thread1.type === "provider_thread.updated");
+        assert.equal(turn1.providerTurn.model, "anthropic/model-actual");
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread1.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Idle get_state reports a different model than requested explicit model.
+        fake.queueEntries({
+          entries: [
+            sessionMessage("m-u1", null, "user", 10),
+            sessionMessage("m-a1", "m-u1", "assistant", 20),
+            sessionMessage("m-u2", "m-a1", "user", 30),
+            sessionMessage("m-a2", "m-u2", "assistant", 40),
+          ],
+          leafId: "m-a2",
+        });
+        fake.queueStats({
+          sessionFile: FAKE_SESSION_FILE,
+          contextUsage: { tokens: 125_000, contextWindow: 200_000 },
+        });
+        yield* runWithSelection(2, modelSelection("anthropic/claude-sonnet"));
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            stopReason: "stop",
+          },
+        });
+        fake.queueState({
+          model: { provider: "openai", id: "gpt-5", contextWindow: 200_000 },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const turn2 = yield* takeEvent(
+          (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+        );
+        yield* takeEvent(
+          (e) => e.type === "provider_thread.updated" && e.providerThread.status === "idle",
+        );
+        yield* takeEvent((e) => e.type === "turn.terminal");
+        assert(turn2.type === "provider_turn.updated");
+        assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

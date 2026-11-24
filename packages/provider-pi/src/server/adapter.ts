@@ -427,6 +427,8 @@ interface ActivePiTurn {
   confirmedIdleSettle: boolean;
   settledSessionFile: string | undefined;
   settledSessionId: string | undefined;
+  settledModelSlug: string | undefined;
+  settledModelContextWindow: number | undefined;
   sessionSwitched: boolean;
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
@@ -445,7 +447,7 @@ interface ActivePiTurn {
   readonly unreadSteers: Array<MessageId>;
   stopTreeRefs?: PiTurnTreeRefs | null;
   /** The provider/model Pi reported on its latest assistant message. */
-  reportedModel?: string;
+  reportedModel?: string | undefined;
 }
 
 interface PiTurnTreeRefs {
@@ -2341,6 +2343,28 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           (turn.settledSessionId === undefined ||
             statsUsage.sessionId === undefined ||
             turn.settledSessionId === statsUsage.sessionId);
+        const requestedModel = turn.turnInput.modelSelection.model;
+        const expectedModelSlug =
+          requestedModel === PI_INHERIT_MODEL_SLUG
+            ? baselineModel === null
+              ? undefined
+              : `${baselineModel.provider}/${baselineModel.modelId}`
+            : requestedModel;
+        const provedModelWindow =
+          turn.settledModelContextWindow ??
+          (expectedModelSlug === undefined
+            ? undefined
+            : modelContextWindows.get(expectedModelSlug));
+        const modelMatchesBasis =
+          expectedModelSlug !== undefined &&
+          turn.settledModelSlug === expectedModelSlug &&
+          turn.reportedModel === expectedModelSlug &&
+          statsUsage?.tokenUsage.maxTokens != null &&
+          statsUsage.tokenUsage.maxTokens > 0 &&
+          (requestedModel === PI_INHERIT_MODEL_SLUG
+            ? provedModelWindow === statsUsage.tokenUsage.maxTokens
+            : turn.settledModelContextWindow === undefined ||
+              turn.settledModelContextWindow === statsUsage.tokenUsage.maxTokens);
         const policyMeasurement: ContextPolicyMeasurement | undefined =
           status === "completed" &&
           !turn.isContinuation &&
@@ -2348,6 +2372,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           turn.sawAgentActivity &&
           turn.confirmedIdleSettle &&
           sessionMatchesAttachment &&
+          modelMatchesBasis &&
           treeRefs !== null &&
           !treeRefs.rewound &&
           treeRefs.advanced &&
@@ -2639,6 +2664,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             turn.confirmedIdleSettle = false;
             turn.settledSessionFile = undefined;
             turn.settledSessionId = undefined;
+            turn.settledModelSlug = undefined;
+            turn.settledModelContextWindow = undefined;
             turn.settleProbeGeneration += 1;
             return;
           }
@@ -2712,6 +2739,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             );
             if (reportedProvider && reportedModelId) {
               turn.reportedModel = `${reportedProvider}/${reportedModelId}`;
+            } else {
+              turn.reportedModel = undefined;
             }
             if (recordString(message, "stopReason") === "error" && turn.failure === null) {
               turn.failure = makeProviderFailure({
@@ -2738,6 +2767,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             turn.confirmedIdleSettle = false;
             turn.settledSessionFile = undefined;
             turn.settledSessionId = undefined;
+            turn.settledModelSlug = undefined;
+            turn.settledModelContextWindow = undefined;
             turn.settleProbeGeneration += 1;
             if (turn.activeCompaction !== null) {
               yield* emitCompaction(turn, turn.activeCompaction, "cancelled");
@@ -3129,6 +3160,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turn.confirmedIdleSettle = true;
               turn.settledSessionFile = recordString(data, "sessionFile");
               turn.settledSessionId = recordString(data, "sessionId");
+              const settledModel = recordField(data, "model");
+              const settledProvider = recordString(settledModel, "provider");
+              const settledModelId = recordString(settledModel, "id");
+              turn.settledModelSlug =
+                settledProvider !== undefined && settledModelId !== undefined
+                  ? `${settledProvider}/${settledModelId}`
+                  : undefined;
+              turn.settledModelContextWindow = nonNegativeInteger(settledModel, "contextWindow");
               adoptLiveSessionFile(state, data);
               yield* finalizeTurn(state);
             }
@@ -3839,6 +3878,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               confirmedIdleSettle: false,
               settledSessionFile: undefined,
               settledSessionId: undefined,
+              settledModelSlug: undefined,
+              settledModelContextWindow: undefined,
               sessionSwitched: false,
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,

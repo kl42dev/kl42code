@@ -155,6 +155,7 @@ export type MuseUserInput = typeof MuseUserInput.Type;
 
 export const MuseTokenUsageEvent = Schema.Struct({
   turnId: NonEmptyString,
+  modelId: Schema.optional(Schema.NullOr(Schema.String)),
   promptTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   usage: MuseUsage,
   sourceRange: Schema.optional(MuseSourceRange),

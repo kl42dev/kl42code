@@ -4,12 +4,13 @@ import * as NodeHttp from "node:http";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import type { InteractionUpdate } from "@cursor/sdk";
+import type { InteractionUpdate, SDKModel } from "@cursor/sdk";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import {
   CheckpointId,
   EnvironmentId,
   MessageId,
+  type ModelSelection,
   NodeId,
   type OrchestrationV2ProviderTurn,
   ProjectId,
@@ -1082,6 +1083,200 @@ describe("CursorAdapterV2", () => {
         Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
       ),
     ),
+  );
+
+  it.effect(
+    "declines Cursor policy qualification when actual run model disagrees with admitted selection or is absent",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-model-match-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-model-match-thread");
+        const providerSessionId = ProviderSessionId.make("cursor-model-match-session");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        let runCounter = 0;
+        let nextResultModel: { id: string } | undefined = { id: "composer-actual" };
+        let nextContextUsage: CursorAgentSdk.CursorContextUsage | undefined;
+
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: workspace },
+          getSdkModels: () => [
+            {
+              id: "claude-sonnet-4-6",
+              name: "Claude Sonnet 4.6",
+              aliases: ["sonnet"],
+            } as unknown as SDKModel,
+          ],
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-model",
+                listMessages: Effect.succeed([]),
+                readContextUsage: Effect.sync(() => nextContextUsage),
+                close: Effect.void,
+                send: () =>
+                  Effect.sync(() => {
+                    runCounter += 1;
+                    const runId = `native-cursor-model-run-${runCounter}`;
+                    const model = nextResultModel;
+                    return {
+                      agentId: "native-cursor-model",
+                      runId,
+                      wait: Effect.succeed({
+                        id: runId,
+                        requestId: `native-request-${runCounter}`,
+                        status: "finished" as const,
+                        ...(model === undefined ? {} : { model }),
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          modelSelection: { instanceId, model: "composer-2.5" },
+          runtimePolicy,
+        });
+        let providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: { instanceId, model: "composer-2.5" },
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const attachment = {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-cursor-model",
+        };
+        const runTurn = Effect.fnUntraced(function* (
+          ordinal: number,
+          selection: ModelSelection,
+          resultModel: { id: string } | undefined,
+          usage: CursorAgentSdk.CursorContextUsage,
+        ) {
+          nextResultModel = resultModel;
+          nextContextUsage = usage;
+          yield* runtime.startTurn({
+            threadId,
+            providerThread,
+            modelSelection: selection,
+            runtimePolicy,
+            runId: RunId.make(`cursor-model-run-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`cursor-model-attempt-${ordinal}`),
+            rootNodeId: NodeId.make(`cursor-model-root-${ordinal}`),
+            appThread: {
+              id: threadId,
+              projectId: ProjectId.make("cursor-model-project"),
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              title: "Cursor model",
+              providerInstanceId: instanceId,
+              modelSelection: selection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            contextPolicyAttachment: attachment,
+            message: {
+              messageId: MessageId.make(`cursor-model-message-${ordinal}`),
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              text: `Turn ${ordinal}`,
+              attachments: [],
+            },
+          });
+          const events = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+          );
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          providerThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          return { providerTurn: lastTurn.providerTurn, providerThread: lastThread.providerThread };
+        });
+
+        // 1. Mismatched actual run model (composer-actual vs requested composer-2.5) declines qualification.
+        const mismatch = yield* runTurn(
+          1,
+          { instanceId, model: "composer-2.5" },
+          { id: "composer-actual" },
+          {
+            usedTokens: 100_000,
+            maxTokens: 240_000,
+            checkpointId: "cp-m1",
+            runId: "native-cursor-model-run-1",
+          },
+        );
+        assert.equal(mismatch.providerTurn.tokenUsage?.usedTokens, 100_000);
+        assert.isUndefined(mismatch.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(mismatch.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Missing model on both wait result and checkpoint RunRecord declines qualification.
+        const missing = yield* runTurn(2, { instanceId, model: "composer-2.5" }, undefined, {
+          usedTokens: 105_000,
+          maxTokens: 240_000,
+          checkpointId: "cp-m2",
+          runId: "native-cursor-model-run-2",
+        });
+        assert.isUndefined(missing.providerTurn.tokenUsage?.policyMeasurement);
+
+        // 3. SDK alias normalization matches requested alias "sonnet" to canonical "claude-sonnet-4-6".
+        const aliased = yield* runTurn(
+          3,
+          { instanceId, model: "sonnet" },
+          { id: "claude-sonnet-4-6" },
+          {
+            usedTokens: 110_000,
+            maxTokens: 200_000,
+            checkpointId: "cp-m3",
+            runId: "native-cursor-model-run-3",
+          },
+        );
+        assert.equal(
+          aliased.providerTurn.tokenUsage?.policyMeasurement?.basis.windowTokens,
+          200_000,
+        );
+        assert.equal(aliased.providerTurn.tokenUsage?.policyMeasurement?.nativeHeadId, "cp-m3");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
   );
 
   it.effect("sends T3 instructions to each Cursor conversation that lacks them", () =>

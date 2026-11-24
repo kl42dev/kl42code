@@ -135,6 +135,11 @@ export interface CursorAgentSdkRun {
   readonly steer?: (text: string) => Effect.Effect<SteerAckOutcome, CursorAgentSdkRunnerError>;
 }
 
+export interface CursorContextUsageModel {
+  readonly id: string;
+  readonly params?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
+}
+
 export interface CursorContextUsage {
   readonly usedTokens: number;
   readonly maxTokens: number;
@@ -142,6 +147,8 @@ export interface CursorContextUsage {
   readonly checkpointId?: string;
   /** Cursor run id that wrote `checkpointId`, only when that run advanced past its start checkpoint. */
   readonly runId?: string;
+  /** Cursor model recorded on the run that wrote `checkpointId`, when available. */
+  readonly model?: CursorContextUsageModel;
 }
 
 // The SDK types a checkpoint as `unknown`; Cursor keeps the conversation's context fill on it.
@@ -1058,6 +1065,7 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
             const checkpointId =
               beforeId !== undefined && beforeId === afterId ? afterId : undefined;
             let runId: string | undefined;
+            let model: CursorContextUsageModel | undefined;
             if (checkpointId !== undefined) {
               let latestRun: RunRecord | undefined;
               let cursor: string | undefined;
@@ -1079,13 +1087,21 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
                 latestRun.latestCheckpointRef.blobId !== latestRun.startCheckpointRef?.blobId
               ) {
                 runId = latestRun.runId;
+                if (latestRun.model !== null) {
+                  model = {
+                    id: latestRun.model.id,
+                    ...(latestRun.model.params === undefined
+                      ? {}
+                      : { params: latestRun.model.params }),
+                  };
+                }
               }
             }
-            return { checkpoint, checkpointId, runId };
+            return { checkpoint, checkpointId, runId, model };
           },
           catch: (cause) => runnerError(cause, "agent.checkpoint.load"),
         }).pipe(
-          Effect.map(({ checkpoint, checkpointId, runId }) => {
+          Effect.map(({ checkpoint, checkpointId, runId, model }) => {
             const usage = Option.getOrUndefined(decodeCursorCheckpoint(checkpoint))?.tokenDetails;
             // An unset protobuf message reads as zeros.
             if (usage === undefined || usage.maxTokens === 0) return undefined;
@@ -1094,6 +1110,7 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
               maxTokens: usage.maxTokens,
               ...(checkpointId === undefined ? {} : { checkpointId }),
               ...(runId === undefined ? {} : { runId }),
+              ...(model === undefined ? {} : { model }),
             };
           }),
         ),
