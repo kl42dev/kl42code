@@ -230,6 +230,7 @@ type CodexNativeContextPolicyValue = "unknown" | CodexConfirmedContextPolicyValu
 interface CodexThreadContextPolicy {
   readonly owner: ThreadId;
   loaded: boolean;
+  loadCount: number;
   nativeBinding: CodexNativeContextPolicyValue;
   window?: ContextPolicyBasis;
   applied?: NonNullable<ContextPolicyBinding["previousApplied"]>;
@@ -2806,6 +2807,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 contextPolicies.set(nativeThreadId, {
                   owner,
                   loaded: false,
+                  loadCount: previous?.loadCount ?? 0,
                   nativeBinding: "unknown",
                   ...(previous?.window === undefined ? {} : { window: previous.window }),
                 });
@@ -2817,6 +2819,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const state: CodexThreadContextPolicy = {
               owner,
               loaded: true,
+              loadCount: (previous?.loadCount ?? 0) + 1,
               nativeBinding: appliedBinding,
             };
             if (previous?.window !== undefined) state.window = previous.window;
@@ -8423,8 +8426,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             );
           }
           state.loaded = true;
+          state.loadCount += 1;
           state.nativeBinding = restore ?? "defaults";
-          if (restore === undefined) delete state.applied;
+          if (restore === undefined && state.applied?.target.mode === "threshold") {
+            delete state.applied;
+          }
         });
 
         const startNativeTurn = Effect.fn("CodexAdapterV2.startNativeTurn")(
@@ -8691,14 +8697,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           request: Effect.Effect<A, E, R>,
         ) =>
           Effect.suspend(() => {
-            const execute = request.pipe(
-              Effect.catchIf(isCodexThreadNotFoundError, () =>
-                withContextPolicyLock(
-                  resumeForIdleRequest(providerThread, threadId),
-                  threadId,
-                ).pipe(Effect.andThen(request)),
-              ),
-            );
+            const execute = Effect.suspend(() => {
+              const loadCountBefore =
+                threadContextPolicyState(threadId, providerThread.appThreadId)?.loadCount ?? 0;
+              return request.pipe(
+                Effect.catchIf(isCodexThreadNotFoundError, () =>
+                  withContextPolicyLock(
+                    Effect.gen(function* () {
+                      const current = threadContextPolicyState(
+                        threadId,
+                        providerThread.appThreadId,
+                      );
+                      if (current?.loaded === true && current.loadCount !== loadCountBefore) return;
+                      yield* resumeForIdleRequest(providerThread, threadId);
+                    }),
+                    threadId,
+                  ).pipe(Effect.andThen(request)),
+                ),
+              );
+            });
             return ensureInitialized.pipe(
               Effect.andThen(
                 Effect.suspend(() =>

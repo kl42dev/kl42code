@@ -1654,6 +1654,9 @@ describe("CodexAdapterV2 native thread context policy", () => {
     let heldUnsubscribe: Deferred.Deferred<string> | undefined;
     let heldClose: Deferred.Deferred<string> | undefined;
     let heldResourceRead: Deferred.Deferred<number> | undefined;
+    let heldResourceNotFound:
+      | Deferred.Deferred<{ readonly id: number; readonly threadId: string }>
+      | undefined;
     const emit = (frame: unknown) =>
       Queue.offer(inbound, new TextEncoder().encode(JSON.stringify(frame) + "\n"));
     const client = yield* CodexClient.make(
@@ -1778,6 +1781,11 @@ describe("CodexAdapterV2 native thread context policy", () => {
                   if (heldResourceRead !== undefined && nativeThreads.has(threadId)) {
                     yield* Deferred.succeed(heldResourceRead, id);
                     heldResourceRead = undefined;
+                    return;
+                  }
+                  if (heldResourceNotFound !== undefined && !nativeThreads.has(threadId)) {
+                    yield* Deferred.succeed(heldResourceNotFound, { id, threadId });
+                    heldResourceNotFound = undefined;
                     return;
                   }
                   yield* emit(
@@ -2030,6 +2038,21 @@ describe("CodexAdapterV2 native thread context policy", () => {
           requested: Deferred.await(requested),
           complete: Deferred.await(requested).pipe(
             Effect.flatMap((id) => emit({ id, result: { contents: [] } })),
+          ),
+        };
+      }),
+      holdResourceNotFound: Effect.gen(function* () {
+        const requested = yield* Deferred.make<{
+          readonly id: number;
+          readonly threadId: string;
+        }>();
+        heldResourceNotFound = requested;
+        return {
+          requested: Deferred.await(requested),
+          complete: Deferred.await(requested).pipe(
+            Effect.flatMap(({ id, threadId }) =>
+              emit({ id, error: { code: -32600, message: `thread not found: ${threadId}` } }),
+            ),
           ),
         };
       }),
@@ -2696,6 +2719,85 @@ describe("CodexAdapterV2 native thread context policy", () => {
         assert.equal(fixture.nativeLimit(resumed), 30_000);
         yield* heldRead.complete;
         yield* Fiber.join(reading);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "skips redundant idle MCP resume once already loaded and preserves confirmed defaults binding",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const defaultsPolicy = admitted("defaults", undefined, 200_000);
+        const thread = yield* fixture.openThread(defaultsPolicy);
+        assert.deepEqual(thread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+
+        // Part A: concurrent resumeThread loads the thread before withLoadedThread recovers from thread-not-found.
+        yield* fixture.runtime.unloadThread!({ providerThread: thread });
+        const heldNotFound = yield* fixture.holdResourceNotFound;
+        const reading = yield* fixture.runtime
+          .mcpApps!.readResource({
+            providerThread: thread,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* heldNotFound.requested;
+
+        const resumed = yield* fixture.runtime.resumeThread({
+          providerThread: thread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: defaultsPolicy,
+        });
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+
+        const resumesBefore = fixture.requests.filter(
+          ({ method }) => method === "thread/resume",
+        ).length;
+        yield* heldNotFound.complete;
+        yield* Fiber.join(reading);
+        assert.lengthOf(
+          fixture.requests.filter(({ method }) => method === "thread/resume"),
+          resumesBefore,
+        );
+
+        fixture.setBusy(true);
+        const pendingAfterRace = yield* fixture.send(
+          resumed,
+          admitted("next-after-race", threshold(30_000), 200_000),
+        );
+        assert.deepEqual(pendingAfterRace.at(-1)?.contextPolicyBinding?.previousApplied, {
+          key: defaultsPolicy.key,
+          threadRevision: defaultsPolicy.threadRevision!,
+          basis: defaultsPolicy.basis,
+          target: { mode: "defaults" },
+        });
+
+        // Part B: direct resumeForIdleRequest on an unloaded thread preserves confirmed defaults.
+        fixture.setBusy(false);
+        yield* fixture.runtime.unloadThread!({ providerThread: resumed });
+        yield* fixture.runtime.mcpApps!.readResource({
+          providerThread: resumed,
+          server: "example",
+          uri: "fixture:resource",
+        });
+        fixture.setBusy(true);
+        const pendingAfterIdleResume = yield* fixture.send(
+          resumed,
+          admitted("next-after-idle", threshold(30_000), 200_000),
+        );
+        assert.deepEqual(pendingAfterIdleResume.at(-1)?.contextPolicyBinding?.previousApplied, {
+          key: defaultsPolicy.key,
+          threadRevision: defaultsPolicy.threadRevision!,
+          basis: defaultsPolicy.basis,
+          target: { mode: "defaults" },
+        });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
