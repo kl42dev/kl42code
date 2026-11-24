@@ -550,6 +550,58 @@ describe("threadTools state", () => {
           Option.some({ status: "stale", snapshot: ownerWarmSnapshot }),
         );
         expect(replies).toHaveLength(2);
+
+        // Advance from ready revision 2 -> committed revision 3, then return two revision 0 replies:
+        // must settle to stale retaining revision 2 (never stuck in loading with Refresh disabled).
+        const readyContextAtom = Atom.make<ThreadToolsDirectContext>({
+          ...baseContext,
+          summary: summaryRev2,
+        });
+        const readyReplies: Array<Deferred.Deferred<ThreadToolsSnapshot>> = [];
+        const readyTools = createThreadToolsAtoms({
+          contextAtom: () => readyContextAtom,
+          read: () => {
+            const deferred = Deferred.makeUnsafe<ThreadToolsSnapshot>();
+            readyReplies.push(deferred);
+            return Deferred.await(deferred);
+          },
+        });
+        const readyAtom = readyTools.directAtom({
+          environmentId: ENV_B,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        yield* AtomRegistry.mount(registry, readyAtom);
+        expect(readyReplies).toHaveLength(1);
+        yield* Deferred.succeed(readyReplies[0]!, revisionTwoSnapshot);
+        expect(yield* awaitStatus(registry, readyAtom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: revisionTwoSnapshot }),
+        );
+
+        registry.set(readyContextAtom, {
+          ...baseContext,
+          summary: { ...summaryRev2, revision: 3 },
+        });
+        expect(readyReplies).toHaveLength(2);
+        yield* Deferred.succeed(readyReplies[1]!, ownerWarmSnapshot);
+        expect(readyReplies).toHaveLength(3);
+        yield* Deferred.succeed(readyReplies[2]!, ownerWarmSnapshot);
+        expect(registry.get(readyAtom)).toEqual({
+          status: "stale",
+          snapshot: revisionTwoSnapshot,
+        });
+
+        // Manual refresh remains usable after settling to stale and can recover to revision 3.
+        const revThreeSnapshot: ThreadToolsSnapshot = {
+          ...revisionTwoSnapshot,
+          policy: { ...revisionTwoSnapshot.policy, revision: 3 },
+        };
+        registry.refresh(readyAtom);
+        expect(readyReplies).toHaveLength(4);
+        yield* Deferred.succeed(readyReplies[3]!, revThreeSnapshot);
+        expect(yield* awaitStatus(registry, readyAtom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: revThreeSnapshot }),
+        );
       }),
   );
 

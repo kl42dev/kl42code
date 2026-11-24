@@ -605,14 +605,13 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
             bumpVersion();
             return;
           }
-          if (
+          const retained =
             slot.lastSnapshot !== undefined &&
             slot.lastSnapshot.policy.revision > snapshot.policy.revision
-          ) {
-            return;
-          }
-          slot.lastSnapshot = snapshot;
-          slot.state = { status: "stale", snapshot };
+              ? slot.lastSnapshot
+              : snapshot;
+          slot.lastSnapshot = retained;
+          slot.state = { status: "stale", snapshot: retained };
           bumpVersion();
           return;
         }
@@ -623,6 +622,8 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
           slot.lastSnapshot !== undefined &&
           snapshot.policy.revision < slot.lastSnapshot.policy.revision
         ) {
+          slot.state = { status: "stale", snapshot: slot.lastSnapshot };
+          bumpVersion();
           return;
         }
 
