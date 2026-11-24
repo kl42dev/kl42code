@@ -23,7 +23,10 @@ import {
   requestInSession,
   subscribe,
 } from "../rpc/client.ts";
-import { applyOrchestrationV2ProjectionEvent } from "../state/orchestrationV2Projection.ts";
+import {
+  applyEffectiveContextPolicyUpdate,
+  applyOrchestrationV2ProjectionEvent,
+} from "../state/orchestrationV2Projection.ts";
 import { applyShellStreamEvent, mergeShellSnapshotProjects } from "../state/shellReducer.ts";
 
 export type TeamHostWorkspacePhase =
@@ -161,12 +164,18 @@ export const teamHostThread = (threadId: ThreadId) =>
   }).pipe(
     Stream.scan(
       (): OrchestrationV2ThreadProjection | null => null,
-      (projection, item) =>
-        item.kind === "snapshot"
-          ? item.projection
-          : item.kind === "event"
-            ? applyOrchestrationV2ProjectionEvent(projection, item.event, { partialTimeline: true })
-            : projection,
+      (projection, item) => {
+        if (item.kind === "snapshot") return item.projection;
+        if (projection === null || item.kind === "unknown-event") return projection;
+        return item.kind === "synchronized"
+          ? applyEffectiveContextPolicyUpdate(projection, item.contextPolicyUpdate)
+          : applyOrchestrationV2ProjectionEvent(
+              projection,
+              item.event,
+              { partialTimeline: true },
+              item.effectiveContextPolicy,
+            );
+      },
     ),
     Stream.changes,
   );

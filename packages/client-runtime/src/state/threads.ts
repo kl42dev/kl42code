@@ -41,7 +41,10 @@ import {
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyEffectiveContextPolicyUpdate,
+  applyOrchestrationV2ProjectionEvent,
+} from "./orchestrationV2Projection.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
@@ -604,7 +607,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               latestLocalTurnOrdinal: current.history.latestLocalTurnOrdinal,
             }
           : undefined;
-      const next = applyOrchestrationV2ProjectionEvent(current.data.value, item.event, partial);
+      const next = applyOrchestrationV2ProjectionEvent(
+        current.data.value,
+        item.event,
+        partial,
+        item.effectiveContextPolicy,
+      );
       if (next === null || next === current.data.value) {
         return [{ _tag: "noop" }, current];
       }
@@ -665,11 +673,33 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   ) {
     if (item.kind === "synchronized") {
       yield* Ref.set(awaitingCompletion, false);
-      yield* SubscriptionRef.update(state, (current) =>
-        Option.isSome(current.data) && current.status !== "deleted" && Option.isNone(current.error)
-          ? { ...current, status: "live" as const, error: Option.none() }
-          : current,
-      );
+      const refreshed = yield* SubscriptionRef.modify(state, (current) => {
+        if (
+          Option.isNone(current.data) ||
+          current.status === "deleted" ||
+          Option.isSome(current.error)
+        ) {
+          return [null, current] as const;
+        }
+        const existing = current.data.value;
+        const projection = applyEffectiveContextPolicyUpdate(existing, item.contextPolicyUpdate);
+        return [
+          projection === existing ? null : { projection, history: current.history },
+          current.status === "live" && projection === existing
+            ? current
+            : { ...current, status: "live" as const, data: Option.some(projection) },
+        ] as const;
+      });
+      if (refreshed !== null && shouldPersistThread(refreshed.projection, refreshed.history)) {
+        yield* queuePersist(
+          snapshotToPersist(
+            yield* SubscriptionRef.get(lastSequence),
+            refreshed.projection,
+            refreshed.history,
+            yield* Ref.get(acceptsBoundedSocketSnapshots),
+          ),
+        );
+      }
       return;
     }
 

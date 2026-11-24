@@ -507,6 +507,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   });
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const writeSemaphore = yield* Semaphore.make(1);
+  const changes = yield* PubSub.unbounded<ServerSettings>();
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
   const updateTestSettings = (
@@ -516,7 +517,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
         Effect.flatMap(normalizeServerSettings),
-        Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
+        Effect.tap((nextSettings) =>
+          Ref.set(currentSettingsRef, nextSettings).pipe(
+            Effect.andThen(PubSub.publish(changes, nextSettings)),
+          ),
+        ),
         Effect.map(resolveTextGenerationProvider),
       ),
     );
@@ -548,8 +553,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
-    streamChanges: Stream.empty,
-    subscribeChanges: Effect.succeed(Stream.empty),
+    streamChanges: Stream.fromPubSub(changes),
+    subscribeChanges: PubSub.subscribe(changes).pipe(
+      Effect.map((subscription) => Stream.fromSubscription(subscription)),
+    ),
   } satisfies ServerSettingsService["Service"];
 });
 
