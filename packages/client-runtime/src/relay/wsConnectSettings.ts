@@ -216,6 +216,8 @@ export function createWsConnectSettingsSession(
       ),
     listTeamMembers: (teamId: string) =>
       invoke("teamsV1", false, (token) => client.listTeamMembers(token, teamId)),
+    listTeamAccounts: (teamId: string) =>
+      invoke("teamAccountsV1", false, (token) => client.listTeamAccounts(token, teamId)),
     putTeamMember: (
       teamId: string,
       userId: string,

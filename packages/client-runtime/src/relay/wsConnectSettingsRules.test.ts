@@ -1,6 +1,7 @@
 import { expect, it } from "vite-plus/test";
 
 import {
+  filterWsConnectTeamAccounts,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
@@ -11,6 +12,27 @@ import {
 const enabledAdmin = { role: "admin", enabled: true } as const;
 const disabledAdmin = { role: "admin", enabled: false } as const;
 const disabledMember = { role: "member", enabled: false } as const;
+
+it.each([
+  ["", ["alreadyTeamMember", "disabled", "closed", null]],
+  ["  OwEn ", [null]],
+  ["  FORMER ", ["closed"]],
+  ["ROWAN", ["alreadyTeamMember"]],
+  ["nobody", []],
+] as const)(
+  "filters team accounts and preserves their selection rules for %j",
+  (query, reasons) => {
+    const accounts = [
+      { userId: "1", username: "rowan", status: "enabled" },
+      { userId: "2", username: "paused", status: "disabled" },
+      { userId: "3", username: "departed", displayName: "Former Colleague", status: "closed" },
+      { userId: "4", username: "owen", displayName: "Owen Lee", status: "enabled" },
+    ] as const;
+    expect(
+      filterWsConnectTeamAccounts(accounts, [{ userId: "1" }], query).map(({ reason }) => reason),
+    ).toEqual(reasons);
+  },
+);
 
 it("protects the only enabled administrator, even with disabled administrators present", () => {
   const people = [enabledAdmin, disabledAdmin, disabledMember];

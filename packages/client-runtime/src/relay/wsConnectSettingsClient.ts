@@ -28,6 +28,7 @@ import {
   WsConnectListAdminTeamsResponse,
   WsConnectListInvitationsResponse,
   WsConnectListSessionsResponse,
+  WsConnectListTeamAccountsResponse,
   WsConnectPutTeamMemberRequest,
   WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
@@ -218,6 +219,8 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
       ),
     listTeamMembers: (token: string, teamId: string) =>
       reads.listTeamMembers(credential(token), teamId),
+    listTeamAccounts: (token: string, teamId: string) =>
+      get(route(teams.accounts, { teamId }), token, WsConnectListTeamAccountsResponse),
     putTeamMember: (
       token: string,
       teamId: string,
