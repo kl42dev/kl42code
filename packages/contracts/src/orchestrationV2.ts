@@ -15,6 +15,7 @@ import {
   ContextHandoffId,
   ContextTransferId,
   EventId,
+  ForwardCompatibleOptional,
   GuestMessageId,
   GuestShareId,
   IsoDateTime,
@@ -41,6 +42,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { ToolkitPolicySummary } from "./threadTools.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
@@ -580,6 +582,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
       }),
     ),
   ),
+  toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
@@ -2498,6 +2501,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
     ),
   ),
   lastTitleRegeneration: Schema.optional(Schema.NullOr(OrchestrationV2LastTitleRegeneration)),
+  toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2ThreadShell = typeof OrchestrationV2ThreadShell.Type;

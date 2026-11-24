@@ -1,7 +1,7 @@
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-import { projectTurnItemForWire } from "./WireProjection.ts";
+import { projectToolkitSummary, projectTurnItemForWire } from "./WireProjection.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -1952,6 +1952,7 @@ export function threadShellFromProjection(
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
     id: projection.thread.id,
+    ...projectToolkitSummary(projection.thread.toolkitPolicySummary),
     projectId: projection.thread.projectId,
     title: projection.thread.title,
     providerInstanceId: projection.thread.providerInstanceId,
@@ -2270,6 +2271,7 @@ function shellFromState(input: {
     createdBy: input.state.thread.createdBy,
     creationSource: input.state.thread.creationSource,
     id: input.state.thread.id,
+    ...projectToolkitSummary(input.state.thread.toolkitPolicySummary),
     projectId: input.state.thread.projectId,
     title: input.state.thread.title,
     providerInstanceId: input.state.thread.providerInstanceId,
