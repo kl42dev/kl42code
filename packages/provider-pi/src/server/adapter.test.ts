@@ -5035,9 +5035,13 @@ describe("PiAdapterV2", () => {
   it.effect("keeps Pi dialogs responsive and preserves grants while a cache check times out", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
-      const { runtime, takeEvent, confirmation, confirm, grant } = yield* openApprovalRuntime(fake);
-      yield* grant();
+      const { runtime, providerThread, takeEvent, confirmation, confirm, grant } =
+        yield* openApprovalRuntime(fake);
+      const stricter = { ...runtimePolicy, runtimeMode: "approval-required" } as const;
+      yield* runtime.resumeThread({ providerThread, runtimePolicy: stricter });
       yield* grant("other-grant", "An independent action.");
+      yield* runtime.resumeThread({ providerThread, runtimePolicy });
+      yield* grant();
       const other = yield* confirm("unrelated", "Unrelated action.");
       assert.isNotNull(other);
       const checking = yield* Deferred.make<void>();
@@ -5064,6 +5068,7 @@ describe("PiAdapterV2", () => {
         id: "unrelated",
         confirmed: false,
       });
+      yield* runtime.resumeThread({ providerThread, runtimePolicy: stricter });
       yield* TestClock.adjust(Duration.millis(1));
       const pending = yield* takeEvent(
         (event) =>
