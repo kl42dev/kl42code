@@ -3919,6 +3919,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     };
     readonly freshQueueOnReopen?: boolean;
     readonly beforeOpen?: (index: number) => Effect.Effect<void>;
+    readonly afterContinuationOffered?: Effect.Effect<void>;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
@@ -4005,6 +4006,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             }).pipe(
               Effect.andThen(Queue.offer(continuationReceipts, request)),
               Effect.andThen(changes.notify),
+              Effect.andThen(options?.afterContinuationOffered ?? Effect.void),
             ),
         },
         queryRunner: {
@@ -16743,7 +16745,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("releases output held for a prompt echo when the stream ends", () =>
+  it.effect.each(["exit", "Stop"] as const)("releases output held for a prompt echo on %s", (end) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarnessWithOptions({
         close: (sdkMessages) => Queue.shutdown(sdkMessages),
@@ -16800,12 +16802,56 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       yield* harness.offerAndWait(
         makeAssistantTextFrame({ uuid: "00000000-0000-4000-8000-000000000703", text: "Two." }),
       );
+      const heldToolId = "toolu-held-prompt-echo";
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "assistant",
+          uuid: "held-prompt-echo-tool",
+          session_id: WAKE_NATIVE_SESSION,
+          parent_tool_use_id: null,
+          message: {
+            id: "msg-held-prompt-echo-tool",
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            content: [
+              { type: "tool_use", id: heldToolId, name: "Read", input: { file_path: "file.txt" } },
+            ],
+          },
+        }),
+      );
       assert.deepEqual(assistantTexts(), ["One."]);
 
-      yield* Queue.shutdown(harness.sdkMessages);
+      if (end === "Stop") {
+        const running = harness.events.find(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.runAttemptId === secondAttempt &&
+            event.providerTurn.status === "running",
+        );
+        assert(running?.type === "provider_turn.updated");
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: running.providerTurn.id,
+        });
+      } else {
+        yield* Queue.shutdown(harness.sdkMessages);
+      }
       yield* harness.awaitTerminal(2);
       assert.deepEqual(assistantTexts(), ["One.", "Two."]);
-      assert.equal(harness.terminalEvents()[1]?.status, "failed");
+      const status = end === "Stop" ? "interrupted" : "failed";
+      assert.deepEqual(
+        harness.terminalEvents().map((event) => event.status),
+        ["completed", status],
+      );
+      assert.deepEqual(
+        harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.nativeItemRef?.nativeId === heldToolId
+            ? [event.turnItem.status]
+            : [],
+        ),
+        [status],
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -23285,52 +23331,177 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(closedWakeTestServices)),
   );
 
-  it.effect("retires a complete wake when switching to a sibling native thread", () =>
+  it.effect.each(["sibling switch", "idle Stop"] as const)(
+    "blocks dispatch of a complete wake retired by %s",
+    (reason) =>
+      Effect.gen(function* () {
+        let allocated = 0;
+        const h = yield* makeClosedWakeHarness({
+          allocateSessionId: Effect.sync(() =>
+            allocated++ === 0 ? WAKE_NATIVE_SESSION : "closed-wake-sibling",
+          ),
+        });
+        const build = h.task("retired-command", "Retired command");
+        yield* h.start(1);
+        yield* h.offerAndWait(build.started);
+        yield* h.settle(1, "Started on the old query.");
+        yield* h.offerAndWait(build.finished("Command finished."));
+        const reply = "Old query reply.";
+        yield* h.offerAndWait(makeResultFrame({ uuid: "retired-wake", result: reply }));
+        const continuation = yield* Queue.take(h.continuationReceipts);
+
+        let providerThread = h.providerThread;
+        let expectedTurns = 1;
+        if (reason === "sibling switch") {
+          providerThread = yield* h.runtime.ensureThread({
+            threadId: h.threadId,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+          });
+          assert.notEqual(
+            providerThread.nativeThreadRef?.nativeId,
+            h.providerThread.nativeThreadRef?.nativeId,
+          );
+          yield* h.start(2, { providerThread });
+          yield* h.offerAndWait(
+            claudeSdkFrame({
+              ...makeResultFrame({ uuid: "sibling-turn", result: "New thread reply." }),
+              session_id: providerThread.nativeThreadRef?.nativeId,
+            }),
+          );
+          yield* h.awaitTerminal(2);
+          expectedTurns = 2;
+        } else {
+          yield* h.runtime.interruptTurn({ providerThread, requestRuntimeRestart: true });
+          yield* Queue.take(h.systemNoticeReceipts);
+        }
+
+        // Without a guard the continuation service dispatches directly.
+        const dispatch = h
+          .start(expectedTurns + 1, { providerThread, continuation })
+          .pipe(Effect.andThen(h.awaitTerminal(expectedTurns + 1)));
+        assert.deepEqual(
+          {
+            dispatched: yield* (
+              continuation.dispatchIfCurrent?.(dispatch) ?? Effect.asSome(dispatch)
+            ),
+            turns: h.terminalEvents().length,
+            queries: h.openedQueries.length,
+            pending: yield* h.hasPendingBackgroundWork,
+            notices: h.notices().map(({ message, runId }) => ({ message, runId })),
+          },
+          {
+            dispatched: Option.none(),
+            turns: expectedTurns,
+            queries: expectedTurns,
+            pending: false,
+            notices: [{ message: reply, runId: null }],
+          },
+        );
+      }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect("reports an incomplete wake after an already offered complete wake", () =>
     Effect.gen(function* () {
-      let allocated = 0;
-      const h = yield* makeClosedWakeHarness({
-        allocateSessionId: Effect.sync(() =>
-          allocated++ === 0 ? WAKE_NATIVE_SESSION : "closed-wake-sibling",
-        ),
-      });
-      const build = h.task("sibling-command", "Sibling command");
+      const h = yield* makeClosedWakeHarness();
       yield* h.start(1);
-      yield* h.offerAndWait(build.started);
-      yield* h.settle(1, "Started on the old thread.");
-      yield* h.offerAndWait(build.finished("Sibling command finished."));
-      yield* h.offerAndWait(
-        makeResultFrame({ uuid: "sibling-wake", result: "Old native thread reply." }),
-      );
+      yield* h.settle(1, "First answer.");
+      yield* h.offerAndWait(wakeResult);
       const continuation = yield* Queue.take(h.continuationReceipts);
-      const sibling = yield* h.runtime.ensureThread({
-        threadId: h.threadId,
-        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
-      });
-      assert.notEqual(
-        sibling.nativeThreadRef?.nativeId,
-        h.providerThread.nativeThreadRef?.nativeId,
-      );
-      yield* h.start(2, { providerThread: sibling });
       yield* h.offerAndWait(
-        claudeSdkFrame({
-          ...makeResultFrame({ uuid: "sibling-turn", result: "New thread reply." }),
-          session_id: sibling.nativeThreadRef?.nativeId,
-        }),
+        makeAssistantTextFrame({ uuid: "partial-tail", text: "Partial second wake." }),
       );
-      yield* h.awaitTerminal(2);
-      yield* h.start(3, { providerThread: sibling, continuation });
+
+      const modelSelection = CLAUDE_TEST_RESTART_MODEL_SELECTION;
+      yield* h.start(2, { modelSelection });
+      yield* h.settle(2, "Replacement answer.");
+      yield* h.start(3, { modelSelection, continuation });
       yield* h.awaitTerminal(3);
-      assert.deepEqual(
-        {
-          pending: yield* h.hasPendingBackgroundWork,
-          notices: h.notices().map(({ message, runId }) => ({ message, runId })),
-        },
-        {
-          pending: false,
-          notices: [{ message: "Old native thread reply.", runId: null }],
-        },
+
+      const replies = h.events.flatMap((event) =>
+        event.type === "message.updated" ? [event.message.text] : [],
       );
+      assert.include(replies, WAKE_RESULT_TEXT);
+      assert.notInclude(replies, "Partial second wake.");
+      assert.deepEqual(
+        h.notices().map(({ message, runId }) => ({ message, runId })),
+        [{ message: "Background task was stopped", runId: null }],
+      );
+      assert.lengthOf(h.continuationRequests, 1);
+      assert.isFalse(yield* h.hasPendingBackgroundWork);
+    }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect.each(["clearIfCurrent", "onRunEndedWithoutStarting"] as const)(
+    "retires a closed wake via %s and offers the next wake",
+    (callback) =>
+      Effect.gen(function* () {
+        const h = yield* makeClosedWakeHarness();
+        yield* h.start(1);
+        yield* h.settle(1, "First answer.");
+        yield* h.offerAndWait(
+          makeResultFrame({ uuid: "first-closed-wake", result: "First wake." }),
+        );
+        const first = yield* Queue.take(h.continuationReceipts);
+        yield* h.offerAndWait(
+          makeResultFrame({ uuid: "second-closed-wake", result: "Second wake." }),
+        );
+
+        const modelSelection = CLAUDE_TEST_RESTART_MODEL_SELECTION;
+        yield* h.start(2, { modelSelection });
+        yield* h.settle(2, "Replacement answer.");
+        yield* first[callback]!();
+        const continuation = yield* Queue.take(h.continuationReceipts);
+        yield* first[callback]!();
+        yield* h.start(3, { modelSelection, continuation });
+        yield* h.awaitTerminal(3);
+
+        assert.deepEqual(
+          h.notices().map(({ message }) => message),
+          callback === "clearIfCurrent" ? ["First wake."] : [],
+        );
+        assert.isTrue(
+          h.events.some(
+            (event) => event.type === "message.updated" && event.message.text === "Second wake.",
+          ),
+        );
+        assert.lengthOf(h.continuationRequests, 2);
+        assert.isFalse(yield* h.hasPendingBackgroundWork);
+      }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
+  it.effect("serializes idle Stop with a closing query settling its wake", () =>
+    Effect.gen(function* () {
+      const releaseOffer = yield* Deferred.make<void>();
+      const h = yield* makeClosedWakeHarness({
+        afterContinuationOffered: Deferred.await(releaseOffer),
+      });
+      yield* h.start(1);
+      yield* h.settle(1, "First answer.");
+      yield* h.offerAndWait(
+        makeAssistantTextFrame({ uuid: "absorbed-on-exit", text: "Absorbed wake." }),
+      );
+      yield* h.start(2);
+      yield* h.settle(2, "Second answer.");
+      yield* Queue.shutdown(h.processQueues[0]!);
+      yield* Queue.take(h.continuationReceipts);
+
+      const stop = yield* h.runtime
+        .interruptTurn({
+          providerThread: h.providerThread,
+          requestRuntimeRestart: true,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      try {
+        assert.isTrue(yield* h.hasPendingBackgroundWork);
+      } finally {
+        yield* Deferred.succeed(releaseOffer, undefined);
+      }
+
+      yield* Fiber.join(stop);
+      const { turnItem } = yield* Queue.take(h.systemNoticeReceipts);
+      assert.equal(turnItem.type === "system_notice" && turnItem.message, "Absorbed wake.");
+      assert.isFalse(yield* h.hasPendingBackgroundWork);
     }).pipe(Effect.provide(closedWakeTestServices)),
   );
 
