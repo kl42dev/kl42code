@@ -4,6 +4,7 @@ import { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelSelection } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -11,7 +12,7 @@ import * as Schema from "effect/Schema";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
-import { processProbeSource } from "../testUtils/processProbe.ts";
+import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import {
   SYNTHETIC_CLAUDE_CAPABLE_MODEL,
   SYNTHETIC_CLAUDE_COLLIDING_ALIAS,
@@ -627,18 +628,29 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
 });
 
 it.layer(layerClaudeTextGenerationTest)("Claude rescue generation", (it) => {
-  it.effect.each(["valid", "tool", "old-binary"] as const)(
-    "runs one isolated process for %s",
-    (scenario) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-rescue-test-" });
-        const invocationLog = path.join(root, "invocations");
-        const binaryPath = writeFakeCli({
-          directory: path.join(root, "bin"),
-          name: "claude",
-          source: `
+  it.effect.each([
+    ["valid", { type: "accepted", text: "Summary" }],
+    ["tool", { type: "accepted" }],
+    ["old-binary", { type: "unknown" }],
+    ["init-tools", { type: "unknown" }],
+    ["init-mcp", { type: "unknown" }],
+    ["init-slash-commands", { type: "unknown" }],
+    ["init-plugins", { type: "unknown" }],
+    ["init-skills", { type: "unknown" }],
+    ["init-model-mismatch", { type: "unknown" }],
+    ["assistant-model-mismatch", { type: "accepted" }],
+    ["output-limit-before-assistant", { type: "unknown" }],
+    ["output-limit-combined", { type: "unknown" }],
+  ] as const)("runs one isolated process for %s", ([scenario, expectedReply]) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-rescue-test-" });
+      const invocationLog = path.join(root, "invocations");
+      const binaryPath = writeFakeCli({
+        directory: path.join(root, "bin"),
+        name: "claude",
+        source: `
             import { appendFileSync, readdirSync } from "node:fs";
             import assert from "node:assert/strict";
             appendFileSync(${JSON.stringify(invocationLog)}, "invoked\\n");
@@ -671,36 +683,161 @@ it.layer(layerClaudeTextGenerationTest)("Claude rescue generation", (it) => {
               process.stderr.write("error: unknown option '--no-session-persistence'");
               process.exit(1);
             }
+            if (scenario === "output-limit-before-assistant") {
+              process.stderr.write("E".repeat(33_000));
+              process.exit(0);
+            }
+            if (scenario === "output-limit-combined") {
+              process.stderr.write("E".repeat(17_000));
+            }
             const write = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
-            write({ type: "system", subtype: "init", model: "claude-fixture", tools: [], mcp_servers: [] });
+            write({
+              type: "system",
+              subtype: "init",
+              model: scenario === "init-model-mismatch" ? "substituted-model" : "claude-fixture",
+              tools: scenario === "init-tools" ? ["Read"] : [],
+              mcp_servers: scenario === "init-mcp" ? [{ name: "corp" }] : [],
+              ...(scenario === "init-slash-commands" ? { slash_commands: ["/help"] } : {}),
+              ...(scenario === "init-plugins" ? { plugins: ["ext"] } : {}),
+              ...(scenario === "init-skills" ? { skills: ["skill"] } : {}),
+              ...(scenario === "output-limit-combined" ? { padding: "P".repeat(17_000) } : {}),
+            });
             write({
               type: "assistant",
               message: {
-                model: "claude-fixture",
+                model: scenario === "assistant-model-mismatch" ? "substituted-model" : "claude-fixture",
                 content: scenario === "tool" ? [{ type: "tool_use", name: "shell" }] : [{ type: "text", text: "Summary" }],
               },
             });
-            write({ type: "result", subtype: "success", is_error: false, result: "Summary" });
+            write({
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: "Summary",
+            });
+          `,
+      });
+      const hostEnv = yield* HostProcess.Environment;
+      const reply = yield* generateClaudeRescueSummary({
+        binaryPath,
+        model: "claude-fixture",
+        environment: { PATH: hostEnv.PATH, SystemRoot: hostEnv.SystemRoot },
+        maxOutputTokens: 1_024,
+        maxInputBytes: 6_144,
+        managedSettingsCompatible: true,
+        prompt: "Synthetic accepted history.",
+      });
+      expect(reply).toEqual(expectedReply);
+      expect(yield* fs.readFileString(invocationLog)).toBe("invoked\n");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "refuses before spawn when managed settings are incompatible or managed-mcp.json exists",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const platform = yield* HostProcess.Platform;
+        const hostEnv = yield* HostProcess.Environment;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-rescue-guard-" });
+        const invocationLog = path.join(root, "invocations");
+        const binaryPath = writeFakeCli({
+          directory: path.join(root, "bin"),
+          name: "claude",
+          source: `
+            import { appendFileSync } from "node:fs";
+            appendFileSync(${JSON.stringify(invocationLog)}, "invoked\\n");
           `,
         });
-        const hostEnv = yield* HostProcess.Environment;
-        const reply = yield* generateClaudeRescueSummary({
+        const baseInput = {
           binaryPath,
           model: "claude-fixture",
           environment: { PATH: hostEnv.PATH, SystemRoot: hostEnv.SystemRoot },
           maxOutputTokens: 1_024,
           maxInputBytes: 6_144,
-          managedSettingsCompatible: true,
           prompt: "Synthetic accepted history.",
+        };
+
+        expect(
+          yield* generateClaudeRescueSummary({ ...baseInput, managedSettingsCompatible: false }),
+        ).toEqual({
+          type: "refused",
+          reason: "pre-issue-refused",
+          transfer: "not-sent",
         });
-        expect(reply).toEqual(
-          scenario === "valid"
-            ? { type: "accepted", text: "Summary" }
-            : scenario === "tool"
-              ? { type: "accepted" }
-              : { type: "unknown" },
-        );
-        expect(yield* fs.readFileString(invocationLog)).toBe("invoked\n");
+        expect(yield* fs.exists(invocationLog)).toBe(false);
+
+        const managedMcpPath =
+          platform === "darwin"
+            ? "/Library/Application Support/ClaudeCode/managed-mcp.json"
+            : platform === "win32"
+              ? "C:\\Program Files\\ClaudeCode\\managed-mcp.json"
+              : "/etc/claude-code/managed-mcp.json";
+        const withManagedMcp = FileSystem.FileSystem.of({
+          ...fs,
+          exists: (targetPath) =>
+            targetPath === managedMcpPath ? Effect.succeed(true) : fs.exists(targetPath),
+        });
+        expect(
+          yield* generateClaudeRescueSummary({
+            ...baseInput,
+            managedSettingsCompatible: true,
+          }).pipe(Effect.provideService(FileSystem.FileSystem, withManagedMcp)),
+        ).toEqual({
+          type: "refused",
+          reason: "pre-issue-refused",
+          transfer: "not-sent",
+        });
+        expect(yield* fs.exists(invocationLog)).toBe(false);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("kills the rescue child process and removes temp directories on interruption", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const hostEnv = yield* HostProcess.Environment;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-rescue-stop-" });
+      const dirsFile = path.join(root, "dirs.json");
+      const probe = yield* makeProcessProbe;
+      const binaryPath = writeFakeCli({
+        directory: path.join(root, "bin"),
+        name: "claude",
+        source: `
+          import { writeFileSync } from "node:fs";
+          writeFileSync(
+            ${JSON.stringify(dirsFile)},
+            JSON.stringify({
+              cwd: process.cwd(),
+              home: process.env.HOME,
+              config: process.env.CLAUDE_CONFIG_DIR,
+            }),
+          );
+          ${processProbeSource(probe.port)}
+          setInterval(() => {}, 60_000);
+        `,
+      });
+      const fiber = yield* generateClaudeRescueSummary({
+        binaryPath,
+        model: "claude-fixture",
+        environment: { PATH: hostEnv.PATH, SystemRoot: hostEnv.SystemRoot },
+        maxOutputTokens: 1_024,
+        maxInputBytes: 6_144,
+        managedSettingsCompatible: true,
+        prompt: "Synthetic accepted history.",
+      }).pipe(Effect.forkChild);
+      yield* probe.started;
+      yield* Fiber.interrupt(fiber);
+      yield* probe.exited;
+      const dirs = JSON.parse(yield* fs.readFileString(dirsFile)) as {
+        cwd: string;
+        home: string;
+        config: string;
+      };
+      expect(yield* fs.exists(dirs.cwd)).toBe(false);
+      expect(yield* fs.exists(dirs.home)).toBe(false);
+      expect(yield* fs.exists(dirs.config)).toBe(false);
+    }).pipe(Effect.scoped),
   );
 });

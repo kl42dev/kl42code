@@ -9,6 +9,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { type ClaudeSettings, TextGenerationError } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -73,6 +74,9 @@ const decodeRescueEvent = Schema.decodeUnknownOption(
         model: Schema.String,
         tools: Schema.Array(Schema.Unknown),
         mcp_servers: Schema.Array(Schema.Unknown),
+        slash_commands: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+        plugins: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+        skills: Schema.optionalKey(Schema.Array(Schema.Unknown)),
       }),
       Schema.Struct({
         type: Schema.Literal("assistant"),
@@ -115,7 +119,11 @@ export const generateClaudeRescueSummary = Effect.fn("ClaudeTextGeneration.gener
   }): Effect.fn.Return<
     RescueSummaryReply,
     never,
-    FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
+    | FileSystem.FileSystem
+    | HostProcess.Platform
+    | Path.Path
+    | ChildProcessSpawner.ChildProcessSpawner
+    | Scope.Scope
   > {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -132,7 +140,8 @@ export const generateClaudeRescueSummary = Effect.fn("ClaudeTextGeneration.gener
       input.maxInputBytes < 1 ||
       input.maxInputBytes > inputLimit ||
       !input.prompt.isWellFormed() ||
-      Buffer.byteLength(input.prompt) > input.maxInputBytes
+      Buffer.byteLength(input.prompt) > input.maxInputBytes ||
+      (yield* hasClaudeManagedMcpConfig())
     )
       return TextGenerationOperations.rescueSummaryNotSent;
 
@@ -220,7 +229,10 @@ export const generateClaudeRescueSummary = Effect.fn("ClaudeTextGeneration.gener
             !accepted &&
             event.model === input.model &&
             event.tools.length === 0 &&
-            event.mcp_servers.length === 0
+            event.mcp_servers.length === 0 &&
+            (event.slash_commands?.length ?? 0) === 0 &&
+            (event.plugins?.length ?? 0) === 0 &&
+            (event.skills?.length ?? 0) === 0
           ) {
             ready = true;
             return Effect.void;
