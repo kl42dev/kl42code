@@ -4,6 +4,8 @@ import {
   type ExecutionEnvironmentCapabilities,
   type ManagedProviderHost,
   type ManagedProviderHostReason,
+  type ManagedProviderRecoveryBlocker,
+  type ManagedProviderRecoveryDetail,
   type ManagedPolicySummary,
   type SecretReference,
   ProviderDriverKind,
@@ -30,7 +32,14 @@ export function showsPiDurableInstance(
   canConfigure: boolean,
   provider: ServerProvider | undefined,
 ) {
-  return canConfigure || provider?.managedHost?.epoch !== undefined;
+  const host = provider?.managedHost;
+  return (
+    canConfigure ||
+    host?.epoch !== undefined ||
+    host?.recovery !== undefined ||
+    host?.removalBlocked === true ||
+    host?.queueHeld === true
+  );
 }
 
 export function canStopManagedHost(host: ManagedProviderHost) {
@@ -40,8 +49,18 @@ export function canStopManagedHost(host: ManagedProviderHost) {
 export function canRemoveManagedProvider(provider: ServerProvider | undefined) {
   return (
     provider?.driver !== PI_DURABLE_DRIVER ||
-    (provider.managedHost !== undefined && provider.managedHost.epoch === undefined)
+    (provider.managedHost !== undefined &&
+      provider.managedHost.epoch === undefined &&
+      provider.managedHost.phase !== "recovery-required" &&
+      provider.managedHost.removalBlocked !== true &&
+      provider.managedHost.recovery === undefined)
   );
+}
+
+export function managedHostRecoveryTarget(host: ManagedProviderHost) {
+  return host.recovery?.state === "blocked" && host.queueHeld !== true
+    ? host.retryTarget
+    : undefined;
 }
 
 const phases = {
@@ -57,6 +76,7 @@ const reasons = {
   "development-disabled": msg("Pi Durable is disabled on this server."),
   "instance-disabled": msg("This provider instance is turned off."),
   "instance-host-must-stop": msg("Stop the host before removing this provider."),
+  "instance-recovery-required": msg("Resolve the agent's recovery before removing this provider."),
   "policy-denied": msg("This environment's policy blocks Pi Durable."),
   "invalid-configuration": msg("Check the model, secret reference and Full access setting."),
   "unsupported-platform": msg("Pi Durable requires a Mac with Apple silicon or 64-bit x86 Linux."),
@@ -81,23 +101,98 @@ const reasons = {
   "stop-stalled": msg("The host has not finished stopping."),
 } satisfies Record<ManagedProviderHostReason, string>;
 
+const recoveryStates = {
+  reconnecting: msg("Reconnecting to the agent"),
+  recovering: msg("Recovering the agent's work"),
+  draining: msg("Finishing work on the previous version"),
+  blocked: phases["recovery-required"],
+} satisfies Record<ManagedProviderRecoveryDetail["state"], string>;
+
+const recoveryBlockers = {
+  ...reasons,
+  "ownership-unverified": msg("T3 is still unable to verify which host owns this work."),
+  "receipt-unverified": msg("T3 could not confirm what the host received or finished."),
+  "linux-teardown-unverified": msg(
+    "Work is held until the previous Linux host's processes are confirmed stopped.",
+  ),
+  "incompatible-server": msg("This agent needs a compatible server to reconnect."),
+  "systemd-user-manager-unavailable": msg("Pi Durable requires a running systemd user manager."),
+  "launchd-gui-domain-unavailable": msg(
+    "Pi Durable requires an active macOS graphical login session.",
+  ),
+  "workspace-unavailable": msg("Restore the workspace to recover this work."),
+  "credential-refused": msg("The model service refused the credential."),
+  "model-error": msg("The model failed and needs attention."),
+  "quota-or-rate-limit": msg("The model service reported a quota or rate limit."),
+  "context-overflow": msg("The context was too large for the model."),
+  "restart-limit": msg("The agent reached its restart limit."),
+  "usage-limit": msg("The provider reached its usage limit."),
+  "nothing-to-answer": msg("The preceding turn had no input the agent could answer."),
+  "worktree-recreate-failure": msg("The worktree could not be restored."),
+  "runtime-mode-above-ceiling": msg(
+    "The requested runtime mode exceeds this environment's policy.",
+  ),
+  "provider-session-open-failure": msg("The provider session could not be opened."),
+  "predecessor-failed": msg("The preceding turn failed for an unclassified reason."),
+  "repeated-failure": msg("Queue held after repeated failure"),
+} satisfies Record<ManagedProviderRecoveryBlocker, string>;
+
+function managedRecoveryPresentation(
+  recovery: ManagedProviderRecoveryDetail,
+  resolve: MFunctionType = mFallback,
+) {
+  return {
+    status: resolve(recoveryStates[recovery.state]),
+    reason: recovery.blocker === undefined ? null : resolve(recoveryBlockers[recovery.blocker]),
+  };
+}
+
+function managedHostCounts(host: ManagedProviderHost, resolve: MFunctionType) {
+  if (
+    host.countsKnown === false ||
+    (host.countsKnown === undefined &&
+      (host.recovery !== undefined || host.phase === "recovery-required"))
+  )
+    return resolve(msg("Work count unknown"));
+  if (host.countsKnown === undefined && host.epoch === undefined) return null;
+  const background = host.backgroundCount;
+  if (host.countsKnown === true && background !== undefined) {
+    return resolve(
+      msg("{active, number} active · {background, number} background · {parked, number} parked", {
+        active: Math.max(0, host.activeCount - background),
+        background,
+        parked: host.parkedCount,
+      }),
+    );
+  }
+  return resolve(
+    msg("{active, number} active · {parked, number} parked", {
+      active: host.activeCount,
+      parked: host.parkedCount,
+    }),
+  );
+}
+
 export function managedHostPresentation(
   host: ManagedProviderHost,
   enabled: boolean,
   resolve: MFunctionType = mFallback,
 ) {
+  const recovery =
+    host.phase !== "stopping" && host.recovery !== undefined
+      ? managedRecoveryPresentation(host.recovery, resolve)
+      : null;
   return {
-    status: resolve(!enabled && host.phase === "running" ? msg("Draining") : phases[host.phase]),
-    reason: host.reason === undefined ? null : resolve(reasons[host.reason]),
-    counts:
-      host.epoch === undefined
-        ? null
-        : resolve(
-            msg("{active, number} active · {parked, number} parked", {
-              active: host.activeCount,
-              parked: host.parkedCount,
-            }),
-          ),
+    status:
+      recovery?.status ??
+      resolve(!enabled && host.phase === "running" ? msg("Draining") : phases[host.phase]),
+    reason: recovery?.reason ?? (host.reason === undefined ? null : resolve(reasons[host.reason])),
+    counts: managedHostCounts(host, resolve),
+    queue: host.queueHeld === true ? resolve(msg("Queue held after Stop")) : null,
+    removal:
+      host.removalBlocked === true
+        ? resolve(msg("Resolve recovery or cancel queued work before removing this provider."))
+        : null,
     versions:
       host.hostVersion === undefined || host.runtimeVersion === undefined
         ? null

@@ -187,7 +187,12 @@ const make = Effect.gen(function* () {
           return publishHost(
             instanceId,
             needsRecovery
-              ? { ...host, phase: "recovery-required", reason: "resume-required" }
+              ? {
+                  ...host,
+                  phase: "recovery-required",
+                  reason: "resume-required",
+                  countsKnown: false,
+                }
               : host,
           );
         }),
@@ -206,7 +211,7 @@ const make = Effect.gen(function* () {
                 instanceId,
                 previous?.epoch === undefined
                   ? emptyManagedHost(reason)
-                  : { ...previous, phase: "recovery-required", reason },
+                  : { ...previous, phase: "recovery-required", reason, countsKnown: false },
               );
             }),
           ),

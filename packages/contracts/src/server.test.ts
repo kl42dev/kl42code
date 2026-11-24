@@ -3,6 +3,7 @@ import * as Struct from "effect/Struct";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { ManagedProviderHost } from "./managedProviderHost.ts";
 import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
@@ -40,6 +41,70 @@ const baseProviderSnapshot = {
 } as const;
 
 describe("ServerProvider", () => {
+  it("preserves the legacy phase, counts and Stop target across recovery snapshots and deltas", () => {
+    const legacyHost = {
+      phase: "recovery-required",
+      activeCount: 4,
+      parkedCount: 1,
+      epoch: "94184713-3664-4f01-8889-a4576eb7acd1",
+      reason: "resume-required",
+    } as const;
+    const before = decodeServerProvider({
+      ...baseProviderSnapshot,
+      driver: "piDurable",
+      instanceId: "pi-durable-fixture",
+      managedHost: legacyHost,
+    });
+    const recovering = decodeServerProvider({
+      ...before,
+      startAvailability: "unavailable",
+      managedHost: {
+        ...legacyHost,
+        recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
+        countsKnown: false,
+        queueHeld: true,
+        removalBlocked: true,
+      },
+    });
+    const legacyDecoder = Schema.decodeUnknownSync(
+      ManagedProviderHost.mapFields(
+        Struct.pick(["phase", "activeCount", "parkedCount", "epoch", "reason"]),
+      ),
+    );
+    expect(legacyDecoder(recovering.managedHost)).toEqual(legacyHost);
+    expect(before.startAvailability).toBeUndefined();
+    expect(before.managedHost?.recovery).toBeUndefined();
+    expect(recovering.managedHost).toMatchObject({
+      recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
+      countsKnown: false,
+      queueHeld: true,
+      removalBlocked: true,
+    });
+    expect(recovering.startAvailability).toBe("unavailable");
+    const decodeDeltas = Schema.decodeUnknownSync(Schema.Array(ServerProviderDelta));
+    const deltas = decodeDeltas(serverProviderDeltas([before], [recovering]));
+    expect(deltas[0]?.models).toBeUndefined();
+    expect(applyServerProviderDeltas([before], deltas)).toEqual([recovering]);
+    expect(
+      applyServerProviderDeltas(
+        [recovering],
+        decodeDeltas(serverProviderDeltas([recovering], [before])),
+      ),
+    ).toEqual([before]);
+    expect(
+      decodeServerProvider({
+        ...recovering,
+        managedHost: { ...legacyHost, recovery: { state: "future-state" }, countsKnown: false },
+      }).managedHost,
+    ).toMatchObject({ ...legacyHost, countsKnown: false });
+    expect(
+      decodeServerProvider({
+        ...recovering,
+        managedHost: { ...legacyHost, recovery: { state: "blocked", blocker: "future-blocker" } },
+      }).managedHost?.recovery?.state,
+    ).toBe("blocked");
+  });
+
   it("keeps gateway readiness optional and readable by a pre-gateway client", () => {
     const snapshot = {
       ...baseProviderSnapshot,

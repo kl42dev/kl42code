@@ -38,6 +38,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -57,6 +58,7 @@ import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSettingsModule from "./serverSettings.ts";
+import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
@@ -4138,6 +4140,48 @@ it.live.skipIf(!hostSupported)(
         assert.isUndefined((yield* remove).providerInstances[instanceId]);
       }).pipe(Effect.provide(settingsLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "checks unresolved Pi Durable work before removing or replacing an epoch-less instance",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("durable-with-unresolved-work");
+      const blocked = yield* Ref.make(true);
+      const recovery = Layer.mock(PiDurableRecovery.PiDurableRecovery)({
+        withInstanceRetirementGuard: (id, write) =>
+          Ref.get(blocked).pipe(
+            Effect.flatMap((held) =>
+              id === instanceId && held
+                ? Effect.fail(
+                    new PiDurableRecovery.PiDurableInstanceRetirementBlocked({ instanceId }),
+                  )
+                : write,
+            ),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance: { driver: ProviderDriverKind.make("piDurable"), enabled: false },
+        });
+        const remove = service.updateProviderInstance({ operation: "remove", instanceId });
+        const replace = service.updateSettings({
+          providerInstances: { [instanceId]: { driver: ProviderDriverKind.make("codex") } },
+        });
+        for (const write of [remove, replace]) {
+          assert.equal((yield* Effect.flip(write)).managedHostReason, "instance-recovery-required");
+        }
+        yield* Ref.set(blocked, false);
+        assert.isUndefined((yield* remove).providerInstances[instanceId]);
+      }).pipe(Effect.provide(layerServerSettings(undefined, true).pipe(Layer.provide(recovery))));
+    }).pipe(
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+    ),
 );
 
 it.live("reloads a symlinked settings file after its target directory is replaced", () =>

@@ -1885,6 +1885,15 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) => `${environmentId}:${input.instanceId}`,
       },
     }),
+    retryProviderHostRecovery: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:retry-provider-host-recovery",
+      tag: WS_METHODS.serverRetryProviderHostRecovery,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.threadId, input.runId, input.attemptId]),
+      },
+    }),
     updateServer,
     stageServerUpdate: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:stage-update",

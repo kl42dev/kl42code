@@ -1970,26 +1970,36 @@ export const layer = Layer.effect(
       const current = providers.map((provider) => {
         if (provider.driver !== PI_DURABLE_DRIVER) return provider;
         const host = hosts.get(provider.instanceId);
-        if (host === undefined || (host.phase === "stopped" && provider.managedHost !== undefined))
+        if (host === undefined) return provider;
+        if (
+          host.phase === "stopped" &&
+          host.queueHeld !== true &&
+          host.removalBlocked !== true &&
+          host.recovery === undefined &&
+          provider.managedHost !== undefined
+        )
           return provider;
-        const admissionClosed = host.phase === "recovery-required" || host.phase === "stopping";
+        const admissionClosed =
+          host.phase === "recovery-required" ||
+          host.phase === "stopping" ||
+          host.recovery !== undefined ||
+          host.queueHeld === true;
         return {
           ...provider,
-          ...(admissionClosed
-            ? {
-                enabled: false,
-                installed: false,
-                status: "error" as const,
-                availability: "unavailable" as const,
-                models: [],
-              }
-            : {}),
+          ...(admissionClosed ? { startAvailability: "unavailable" as const } : {}),
           managedHost: host,
         };
       });
       const known = new Set(current.map(({ instanceId }) => instanceId));
       for (const [instanceId, host] of hosts) {
-        if (known.has(instanceId) || host.epoch === undefined) continue;
+        if (
+          known.has(instanceId) ||
+          (host.epoch === undefined &&
+            host.recovery === undefined &&
+            host.removalBlocked !== true &&
+            host.queueHeld !== true)
+        )
+          continue;
         current.push({
           ...(yield* buildUnavailableProviderSnapshot({
             driverKind: PI_DURABLE_DRIVER,

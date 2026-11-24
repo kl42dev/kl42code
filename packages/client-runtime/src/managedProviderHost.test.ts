@@ -1,5 +1,9 @@
 import {
   ExecutionEnvironmentCapabilities,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  type ManagedProviderHost,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
@@ -9,33 +13,39 @@ import { expect, it } from "vite-plus/test";
 import {
   canConfigurePiDurable,
   canRemoveManagedProvider,
+  canStopManagedHost,
+  managedHostPresentation,
+  managedHostRecoveryTarget,
   showsPiDurableInstance,
 } from "./managedProviderHost.ts";
 
 const decodeCapabilities = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
 
+const provider = {
+  instanceId: ProviderInstanceId.make("durable-fixture"),
+  driver: ProviderDriverKind.make("piDurable"),
+  enabled: false,
+  installed: false,
+  version: null,
+  status: "disabled",
+  auth: { status: "unknown" },
+  checkedAt: "2026-11-23T00:00:00Z",
+  models: [],
+  slashCommands: [],
+  skills: [],
+} satisfies ServerProvider;
+
+const epoch = "94184713-3664-4f01-8889-a4576eb7acd1";
+
 it("hides Pi Durable on older servers and keeps an existing host manageable with development disabled", () => {
   const capabilities = decodeCapabilities({});
-  const provider = {
-    instanceId: ProviderInstanceId.make("durable-fixture"),
-    driver: ProviderDriverKind.make("piDurable"),
-    enabled: false,
-    installed: false,
-    version: null,
-    status: "disabled",
-    auth: { status: "unknown" },
-    checkedAt: "2026-11-23T00:00:00Z",
-    models: [],
-    slashCommands: [],
-    skills: [],
-  } satisfies ServerProvider;
   expect(canConfigurePiDurable(capabilities, undefined)).toBe(false);
   expect(showsPiDurableInstance(false, provider)).toBe(false);
   const host = {
     phase: "running",
     activeCount: 1,
     parkedCount: 0,
-    epoch: "94184713-3664-4f01-8889-a4576eb7acd1",
+    epoch,
   } as const;
   expect(showsPiDurableInstance(false, { ...provider, managedHost: host })).toBe(true);
   expect(canRemoveManagedProvider({ ...provider, managedHost: host })).toBe(false);
@@ -49,4 +59,80 @@ it("hides Pi Durable on older servers and keeps an existing host manageable with
       },
     }),
   ).toBe(true);
+});
+
+it("keeps an epoch-less unresolved host visible and blocks removal until reconciliation", () => {
+  const unresolved = {
+    ...provider,
+    managedHost: {
+      phase: "recovery-required",
+      activeCount: 0,
+      parkedCount: 0,
+      countsKnown: false,
+      recovery: { state: "blocked", blocker: "receipt-unverified" },
+      queueHeld: true,
+      removalBlocked: true,
+    },
+  } as const satisfies ServerProvider;
+  expect(showsPiDurableInstance(false, unresolved)).toBe(true);
+  expect(canStopManagedHost(unresolved.managedHost)).toBe(false);
+  expect(canRemoveManagedProvider(unresolved)).toBe(false);
+  expect(managedHostPresentation(unresolved.managedHost, false)).toMatchObject({
+    status: "Recovery required",
+    counts: "Work count unknown",
+    queue: "Queue held after Stop",
+  });
+  expect(
+    managedHostPresentation({ phase: "stopped", activeCount: 0, parkedCount: 0 }, false).counts,
+  ).toBeNull();
+});
+
+it("keeps Stop available with a verified epoch while refusing to display stale work counts", () => {
+  const host = {
+    phase: "recovery-required",
+    activeCount: 4,
+    parkedCount: 1,
+    epoch,
+    reason: "resume-required",
+    recovery: { state: "reconnecting" },
+    countsKnown: false,
+  } as const satisfies ManagedProviderHost;
+  expect(canStopManagedHost(host)).toBe(true);
+  expect(managedHostPresentation(host, true)).toMatchObject({
+    status: "Reconnecting to the agent",
+    counts: "Work count unknown",
+  });
+  expect(
+    managedHostPresentation(
+      {
+        ...host,
+        phase: "running",
+        recovery: { state: "draining" },
+        countsKnown: true,
+        backgroundCount: 3,
+      },
+      true,
+    ),
+  ).toMatchObject({
+    status: "Finishing work on the previous version",
+    counts: "1 active · 3 background · 1 parked",
+  });
+});
+
+it("only offers recovery retry for the advertised attempt outside a Stop hold", () => {
+  const target = {
+    threadId: ThreadId.make("recovery-thread"),
+    runId: RunId.make("recovery-run"),
+    attemptId: RunAttemptId.make("recovery-attempt"),
+  };
+  const host = {
+    phase: "recovery-required",
+    activeCount: 0,
+    parkedCount: 0,
+    recovery: { state: "blocked", blocker: "credential-unavailable" },
+    retryTarget: target,
+  } as const satisfies ManagedProviderHost;
+  expect(managedHostRecoveryTarget(host)).toEqual(target);
+  expect(managedHostRecoveryTarget({ ...host, recovery: { state: "recovering" } })).toBeUndefined();
+  expect(managedHostRecoveryTarget({ ...host, queueHeld: true })).toBeUndefined();
 });
