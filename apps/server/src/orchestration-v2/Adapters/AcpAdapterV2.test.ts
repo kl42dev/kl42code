@@ -12797,7 +12797,7 @@ describe("AcpAdapterV2", () => {
           let acknowledgeResponse:
             | ((requestId: string) => Effect.Effect<void, never, never>)
             | undefined;
-          const offers: ProviderContinuationRequest[] = [];
+          const offers: ProviderContinuationRequests.ProviderContinuationRequest[] = [];
           let holdNextPrompt = false;
           let promptEntered = yield* Deferred.make<void>();
           let releasePrompt = yield* Deferred.make<void>();
@@ -13036,6 +13036,9 @@ describe("AcpAdapterV2", () => {
             const event = observed.event;
             assert.equal(event.type, "turn_item.updated");
             assert.equal(event.turnItem.type, "user_input_request");
+            if (event.turnItem.type !== "user_input_request") {
+              return yield* Effect.die("Expected user_input_request turn item");
+            }
             assert.equal(event.turnItem.threadId, threadA);
             assert.equal(event.turnItem.questions.length, 1);
             const question = event.turnItem.questions[0]!;

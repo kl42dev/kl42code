@@ -8466,26 +8466,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const activationOptions = acpMcpActivation(mcpContext);
                   prepareTerminalEnvironment(mcpContext, activation.sessionId);
                   yield* Ref.set(loadingSessionId, activation.sessionId);
-                  const loaded = yield* Ref.set(
-                    nativeLoadInFlightSessionId,
-                    activation.sessionId,
-                  ).pipe(
-                    Effect.andThen(
-                      activation.loadOnly
-                        ? runtime.loadSession(activation.sessionId, activationOptions)
-                        : canLoadSession
-                          ? runtime.loadSession(activation.sessionId, activationOptions)
-                          : canResumeSession
-                            ? runtime.resumeSession(activation.sessionId, activationOptions)
-                            : Effect.fail(
-                                new ProviderAdapter.ProviderAdapterProtocolError({
-                                  driver,
-                                  detail: `ACP driver cannot load or resume session ${activation.sessionId}`,
-                                }),
-                              ),
-                    ),
-                    Effect.ensuring(Ref.set(nativeLoadInFlightSessionId, null)),
-                  );
+                  const loaded = yield* Effect.gen(function* () {
+                    yield* Ref.set(nativeLoadInFlightSessionId, activation.sessionId);
+                    return activation.loadOnly
+                      ? yield* runtime.loadSession(activation.sessionId, activationOptions)
+                      : canLoadSession
+                        ? yield* runtime.loadSession(activation.sessionId, activationOptions)
+                        : canResumeSession
+                          ? yield* runtime.resumeSession(activation.sessionId, activationOptions)
+                          : yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                              driver,
+                              detail: `ACP driver cannot load or resume session ${activation.sessionId}`,
+                            });
+                  }).pipe(Effect.ensuring(Ref.set(nativeLoadInFlightSessionId, null)));
                   rememberTerminalEnvironment(
                     loaded.sessionId,
                     yield* readMcpContext(activation.threadId),

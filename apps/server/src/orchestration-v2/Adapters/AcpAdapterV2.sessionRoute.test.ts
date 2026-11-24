@@ -325,6 +325,9 @@ it.effect(
         ),
       );
       assert.equal(pendingEvent.type, "runtime_request.updated");
+      if (pendingEvent.type !== "runtime_request.updated") {
+        return yield* Effect.die("Expected runtime_request.updated");
+      }
       assert.equal(pendingEvent.threadId, forkThreadId);
       yield* Fiber.interrupt(forkPermission);
       yield* fixture.settle(forkSessionId);
@@ -401,19 +404,17 @@ it.effect(
     Effect.gen(function* () {
       const entered = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
-      let holdPhase: "before-reply" | "after-reply" | null = "after-reply";
       let holdPostLoadRead = false;
       const hold = Deferred.succeed(entered, undefined).pipe(
         Effect.andThen(Deferred.await(release)),
       );
       const fixture = yield* open({
-        onLoad: (sid) => {
-          if (sid !== "sess-a") return Effect.void;
-          if (holdPhase === "before-reply") return hold;
-          return Effect.sync(() => {
-            holdPostLoadRead = holdPhase === "after-reply";
-          });
-        },
+        onLoad: (sid) =>
+          sid === "sess-a"
+            ? Effect.sync(() => {
+                holdPostLoadRead = true;
+              })
+            : Effect.void,
         onReadContext: () => {
           if (!holdPostLoadRead) return Effect.void;
           holdPostLoadRead = false;
@@ -469,8 +470,12 @@ it.effect(
         ),
       );
       assert.ok("event" in observed, "request after reload reply must attach to accepted wake");
+      if (!("event" in observed)) return yield* Effect.die("Expected pending approval card");
       const event = Option.getOrThrow(observed.event);
       assert.equal(event.type, "runtime_request.updated");
+      if (event.type !== "runtime_request.updated") {
+        return yield* Effect.die("Expected runtime_request.updated");
+      }
       assert.equal(event.threadId, threadId);
 
       const respond = yield* fixture.runtime
