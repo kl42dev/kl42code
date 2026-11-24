@@ -14,6 +14,7 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { stripUnservedProviderToolPayload } from "../toolOutputImageBytes.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
   dynamicToolTitle,
@@ -4455,7 +4456,12 @@ function claudeWebDisplay(
   const pattern =
     firstStringInputField(toolInput, ["query", "url", "pattern"]) ?? url ?? search?.query;
   const snippet =
-    isFetch && output !== undefined ? (fetch?.result ?? jsonStringifyForTool(output)) : "";
+    isFetch && output !== undefined
+      ? (fetch?.result ??
+        (typeof output === "string"
+          ? output
+          : jsonStringifyForTool(stripUnservedProviderToolPayload(output))))
+      : "";
   const results: ReadonlyArray<OrchestrationV2WebSearchResult> =
     search !== undefined
       ? search.results.flatMap((result) =>

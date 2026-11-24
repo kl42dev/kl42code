@@ -12308,6 +12308,23 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       results: [{ url: "https://acme.test/page", snippet: "Native page [image omitted] details" }],
     },
     {
+      name: "WebFetch strips binary parts before formatting a tool result",
+      tool: "WebFetch",
+      toolInput: { url: "https://acme.test/page" },
+      output: [
+        { type: "text", text: "Page text" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } },
+      ],
+      patterns: ["https://acme.test/page"],
+      results: [
+        {
+          url: "https://acme.test/page",
+          snippet:
+            '[{"type":"text","text":"Page text"},{"type":"image","source":{"type":"base64","media_type":"image/png","sizeBytes":3}}]',
+        },
+      ],
+    },
+    {
       name: "WebSearch cleans the query and results",
       tool: "WebSearch",
       toolInput: { query: `images ${webDisplayImageUrl}` },

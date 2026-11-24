@@ -4405,6 +4405,16 @@ describe("AcpAdapterV2", () => {
                     rawInput: { path: "a.txt" },
                     _meta: { "github.com/copilot": { agentId: "agent-a" } },
                   });
+                  yield* update({
+                    sessionUpdate: "tool_call",
+                    toolCallId: "fetch-a",
+                    title: "Fetch the guide",
+                    kind: "fetch",
+                    status: "completed",
+                    rawInput: { url: "https://example.test/guide" },
+                    rawOutput: "Guide data:image/png;base64,QUNQX0NISUxE",
+                    _meta: { "github.com/copilot": { agentId: "agent-a" } },
+                  });
                   yield* chunk("`a.txt` says", "task-a");
                   yield* agentChunk("`b.txt` has", "agent-b");
                   yield* chunk(" hello.", "task-a");
@@ -4504,6 +4514,13 @@ describe("AcpAdapterV2", () => {
       assert.isFalse(
         items.some((item) => item.threadId === threadId && item.type === "dynamic_tool"),
       );
+      const fetch = items.find(
+        (item) =>
+          item.threadId === tasks.get("task-a")?.childThreadId && item.type === "web_search",
+      );
+      assert.deepEqual(fetch?.type === "web_search" ? fetch.results : undefined, [
+        { url: "https://example.test/guide", snippet: "Guide [image omitted]" },
+      ]);
     }).pipe(Effect.provide(layerTest)),
   );
 

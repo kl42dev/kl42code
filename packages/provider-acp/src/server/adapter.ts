@@ -1561,6 +1561,59 @@ function trimCitationUrl(raw: string): string {
   }
 }
 
+function acpFetchDisplay(toolCall: AcpToolCallState, path = pathFromToolCall(toolCall)) {
+  // Grok's raw wrapper omits the normal text fields while its content blocks carry the page.
+  const snippet =
+    textFromUnknown(toolCall.data.content) ?? textFromUnknown(toolCall.data.rawOutput);
+  return {
+    type: "web_search" as const,
+    ...stripProviderWebDisplay({
+      title: toolCall.title ?? null,
+      ...(path === undefined ? {} : { patterns: [path] }),
+      ...(path === undefined && snippet === undefined
+        ? {}
+        : {
+            results: [
+              {
+                ...(path === undefined ? {} : { url: path }),
+                ...(snippet === undefined ? {} : { snippet }),
+              },
+            ],
+          }),
+    }),
+  };
+}
+
+function acpWebSearchDisplay(toolCall: AcpToolCallState) {
+  const budget = providerMediaTextBudget();
+  const rawTitle = toolCall.data.title;
+  const backendSearch = acpBackendWebSearch(
+    unknownRecord(toolCall.data.rawInput),
+    toolCall.data.rawOutput ?? toolCall.data.content,
+    budget,
+    typeof rawTitle === "string" ? rawTitle : toolCall.title,
+  );
+  if (backendSearch === undefined) return undefined;
+  const label = nonEmptyText(rawTitle, toolCall.title ?? "Web search")
+    .replace(/:\s*$/u, "")
+    // Antigravity titles the call "Running search_web".
+    .replace(/^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu, "Web search");
+  const display = stripProviderWebDisplay(
+    {
+      title: label,
+      ...(backendSearch.query === undefined ? {} : { patterns: [backendSearch.query] }),
+      results: backendSearch.results,
+    },
+    budget,
+  );
+  const query = display.patterns?.[0];
+  return {
+    ...display,
+    title: query === undefined ? display.title : `${display.title}: ${query}`,
+    type: "web_search" as const,
+  };
+}
+
 function providerRequestKind(kind: string | "unknown"): ProviderRequestKind {
   switch (kind) {
     case "execute":
@@ -3578,10 +3631,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const startedAt = context.toolStartedAt.get(key) ?? now;
           context.toolStartedAt.set(key, startedAt);
           const ordinal = resolveSubagentChildOrdinal(subagent, key);
+          const webDisplay =
+            mcpIdentity !== undefined
+              ? undefined
+              : merged.kind === "fetch"
+                ? acpFetchDisplay(merged)
+                : merged.kind === "search"
+                  ? acpWebSearchDisplay(merged)
+                  : undefined;
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver,
-            ...(mcpIdentity === undefined && merged.title != null
+            ...(webDisplay === undefined && mcpIdentity === undefined && merged.title != null
               ? { toolNameMirrorsTitle: true }
               : {}),
             turnItem: {
@@ -3599,25 +3660,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               startedAt,
               completedAt: completedAtForStatus(status, now),
               updatedAt: now,
-              type: "dynamic_tool",
-              ...(mcpIdentity === undefined
-                ? {}
-                : mcpToolPresentation({
-                    serverName: mcpIdentity.server,
-                    toolName: mcpIdentity.tool,
-                    source: unknownRecord(
-                      (
-                        unknownRecord(unknownRecord(merged.data.rawOutput)?.result) ??
-                        unknownRecord(merged.data.rawOutput)
-                      )?._meta,
-                    )?.source,
-                  })),
-              toolName:
-                mcpIdentity === undefined
-                  ? (merged.title ?? merged.kind ?? "Tool")
-                  : `${mcpIdentity.server}.${mcpIdentity.tool}`,
-              input: merged.data.rawInput ?? null,
-              output: merged.data.rawOutput ?? merged.data.content ?? null,
+              ...(webDisplay ?? {
+                type: "dynamic_tool",
+                ...(mcpIdentity === undefined
+                  ? {}
+                  : mcpToolPresentation({
+                      serverName: mcpIdentity.server,
+                      toolName: mcpIdentity.tool,
+                      source: unknownRecord(
+                        (
+                          unknownRecord(unknownRecord(merged.data.rawOutput)?.result) ??
+                          unknownRecord(merged.data.rawOutput)
+                        )?._meta,
+                      )?.source,
+                    })),
+                toolName:
+                  mcpIdentity === undefined
+                    ? (merged.title ?? merged.kind ?? "Tool")
+                    : `${mcpIdentity.server}.${mcpIdentity.tool}`,
+                input: merged.data.rawInput ?? null,
+                output: merged.data.rawOutput ?? merged.data.content ?? null,
+              }),
             },
           });
         });
@@ -4828,38 +4891,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 };
                 break;
               case "search": {
-                const budget = providerMediaTextBudget();
-                const backendSearch = acpBackendWebSearch(
-                  rawInputRecord,
-                  rawOutput,
-                  budget,
-                  typeof toolCall.data.title === "string" ? toolCall.data.title : title,
-                );
-                if (backendSearch !== undefined) {
-                  const label = nonEmptyText(toolCall.data.title, title ?? "Web search")
-                    .replace(/:\s*$/u, "")
-                    // Antigravity titles the call "Running search_web".
-                    .replace(
-                      /^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu,
-                      "Web search",
-                    );
-                  const display = stripProviderWebDisplay(
-                    {
-                      title: label,
-                      ...(backendSearch.query === undefined
-                        ? {}
-                        : { patterns: [backendSearch.query] }),
-                      results: backendSearch.results,
-                    },
-                    budget,
-                  );
-                  const query = display.patterns?.[0];
-                  turnItem = {
-                    ...base,
-                    ...display,
-                    title: query === undefined ? display.title : `${display.title}: ${query}`,
-                    type: "web_search",
-                  };
+                const webDisplay = acpWebSearchDisplay(toolCall);
+                if (webDisplay !== undefined) {
+                  turnItem = { ...base, ...webDisplay };
                   break;
                 }
                 const pathIsQuery = resolvedPathInfo(toolCall)?.fromQuery === true;
@@ -4867,7 +4901,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 const preview =
                   searchText === undefined || status !== "failed"
                     ? searchText
-                    : stripProviderMediaText(searchText, budget);
+                    : stripProviderMediaText(searchText);
                 turnItem = {
                   ...base,
                   title:
@@ -4921,30 +4955,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 };
                 break;
               }
-              case "fetch": {
-                // Grok rawOutput.Content is unreadable by textFromUnknown; bounded content blocks duplicate it.
-                const outputText =
-                  textFromUnknown(toolCall.data.content) ?? textFromUnknown(rawOutput);
-                turnItem = {
-                  ...base,
-                  type: "web_search",
-                  ...stripProviderWebDisplay({
-                    title,
-                    ...(path === undefined
-                      ? {}
-                      : {
-                          patterns: [path],
-                          results: [
-                            {
-                              url: path,
-                              ...(outputText === undefined ? {} : { snippet: outputText }),
-                            },
-                          ],
-                        }),
-                  }),
-                };
+              case "fetch":
+                turnItem = { ...base, ...acpFetchDisplay(toolCall, path) };
                 break;
-              }
               default:
                 if (projectAsCommandExecution) {
                   const exitCode = acpProjectedCommandExitCode(status, rawOutput);

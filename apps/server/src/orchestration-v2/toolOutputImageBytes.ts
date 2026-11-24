@@ -410,6 +410,10 @@ function stripToolOutput(output: unknown, budget: InspectionBudget): unknown {
   return image === null ? strip(output, budget, 0) : stripPreviewBlock(output, budget, 0, image);
 }
 
+export function stripUnservedProviderToolPayload(value: unknown): unknown {
+  return strip(value, inspectionBudget(), 0);
+}
+
 export function stripProviderFailureImageBytes(
   failure: OrchestrationV2ProviderFailure,
   budget = providerMediaTextBudget(),
