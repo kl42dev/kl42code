@@ -51,6 +51,7 @@ import {
   admitNativeCompaction,
   admitNativeInput,
   lookupNativeAdmission,
+  lookupNativeMaintenance,
   nativeThreadId,
   ownsNativeWork,
 } from "./nativeBinding.ts";
@@ -63,6 +64,7 @@ const StorageRecord = Schema.Struct({
   instanceId: Schema.String,
   storageId: Schema.String,
   writer: PiDurableRuntime,
+  creationId: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
 });
 const decodeStorage = Schema.decodeUnknownSync(Schema.fromJsonString(StorageRecord));
 // Each listed version can open earlier listed versions with the same format and writer schema.
@@ -105,6 +107,7 @@ interface BoundAbort {
 
 interface Storage {
   readonly harness: Harness;
+  readonly creationId: string | undefined;
   readonly db: NativeStorage;
   readonly graph: TaskGraphWatch;
   readonly graphListeners: Set<(value: TaskGraph) => void>;
@@ -122,7 +125,7 @@ interface Slot {
   opening?: Promise<Storage> | undefined;
 }
 
-function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
+function prepareDatabase(owner: Owner, storageId: string, create: boolean, creationId?: string) {
   const paths = resolveSessionPaths(owner.paths, storageId, create);
   const writer = owner.record.runtime;
   const bytes = readPrivateFile(paths.metadata, 4096);
@@ -138,6 +141,7 @@ function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
       instanceId: owner.record.instanceId,
       storageId,
       writer,
+      ...(creationId === undefined ? {} : { creationId }),
     };
     writePrivateFile(paths.metadata, JSON.stringify(metadata));
   } else {
@@ -147,6 +151,9 @@ function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
       throw new HostError({ code: "incompatible-storage" });
     }
     if (metadata.instanceId !== owner.record.instanceId || metadata.storageId !== storageId) {
+      throw new HostError({ code: "identity-mismatch" });
+    }
+    if (create && metadata.creationId !== creationId) {
       throw new HostError({ code: "identity-mismatch" });
     }
     const previous = metadata.writer;
@@ -178,6 +185,7 @@ function prepareDatabase(owner: Owner, storageId: string, create: boolean) {
   return {
     database: paths.database,
     creating,
+    creationId: metadata.creationId,
     finishCreation: () =>
       writePrivateFile(paths.metadata, JSON.stringify({ ...metadata, state: "ready" })),
   };
@@ -244,8 +252,13 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     await closeStorage(slot, storage);
   }
 
-  async function openStorage(storageId: string, slot: Slot, create: boolean): Promise<Storage> {
-    const files = prepareDatabase(owner, storageId, create);
+  async function openStorage(
+    storageId: string,
+    slot: Slot,
+    create: boolean,
+    creationId?: string,
+  ): Promise<Storage> {
+    const files = prepareDatabase(owner, storageId, create, creationId);
     const db = await openNodeSqliteStorage(files.database);
     const { settings } = options;
     let harness: Harness | undefined;
@@ -290,6 +303,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       const graph = await harness.watchTaskGraph(context);
       const storage = {
         harness,
+        creationId: files.creationId,
         db,
         graph,
         graphListeners: new Set<(graph: TaskGraph) => void>(),
@@ -326,6 +340,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     create: boolean,
     guard: Guard,
     execution?: PiDurableExecution,
+    creationId?: string,
   ) {
     if (closing) throw new HostError({ code: "stopping" });
     if (runtime.execution !== undefined && !allowsPiDurableExecution(execution?.policy)) {
@@ -336,17 +351,29 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     slots.set(storageId, slot);
     return enqueue(storageId, slot, async () => {
       guard();
-      slot.opening ??= openStorage(storageId, slot, create).catch((cause) => {
+      slot.opening ??= openStorage(storageId, slot, create, creationId).catch((cause) => {
         slot.opening = undefined;
         throw cause;
       });
       const storage = await slot.opening;
       try {
+        if (create && storage.creationId !== creationId) {
+          throw new HostError({ code: "identity-mismatch" });
+        }
         const conversation = await storage.harness.conversation(
           conversationId as ConversationId,
           context,
         );
         if (conversation === undefined) throw new HostError({ code: "binding-missing" });
+        if (creationId !== undefined) {
+          const entry = await conversation.commit(
+            (tx) => tx.latestEntryId(conversation.id),
+            context,
+          );
+          if (entry !== undefined || storage.requiresResume) {
+            throw new HostError({ code: "resume-required" });
+          }
+        }
         guard();
         if (execution !== undefined) {
           await storage.execution?.bind(
@@ -488,8 +515,13 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       );
       return idle.every(Boolean);
     },
-    create: (storageId: string, guard: Guard = unguarded, execution?: PiDurableExecution) =>
-      bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard, execution),
+    create: (
+      storageId: string,
+      guard: Guard = unguarded,
+      execution?: PiDurableExecution,
+      creationId?: string,
+    ) =>
+      bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard, execution, creationId),
     open: (binding: PiDurableBinding, guard: Guard = unguarded, execution?: PiDurableExecution) =>
       bind(binding, false, guard, execution),
     updatePolicy: (
@@ -511,6 +543,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       operation: (
         approvals: NonNullable<ReturnType<CodingExecutionFactory>["approvals"]>,
         session: NativeSession,
+        schedulingPaused: boolean,
       ) => Promise<T>,
       guard: Guard,
     ) =>
@@ -519,7 +552,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         (session, storage) => {
           const approvals = storage.execution?.approvals;
           if (approvals === undefined) throw new HostError({ code: "unsupported-operation" });
-          return operation(approvals, session);
+          return operation(approvals, session, storage.requiresResume);
         },
         guard,
       ),
@@ -790,6 +823,21 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           void finished.promise.then(releaseFence, releaseFence);
           return abort;
         },
+        guard,
+      ),
+    lookupMaintenance: (
+      binding: PiDurableBinding,
+      deliveryId: string,
+      fingerprint: string,
+      guard: Guard = unguarded,
+    ) =>
+      use(
+        binding,
+        ({ conversation }) =>
+          conversation.commit(
+            (tx) => lookupNativeMaintenance(tx, conversation, deliveryId, fingerprint),
+            context,
+          ),
         guard,
       ),
     admitCompaction: (

@@ -11959,6 +11959,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Runtime request ${command.requestId} was not found.`,
         });
       }
+      const durableWait =
+        runtimeRequest.nativeRequestRef?.driver === "piDurable"
+          ? yield* eventSink
+              .getPiDurableWait(command.threadId, command.requestId)
+              .pipe(mapDispatchError(command))
+          : undefined;
+      const piDurableDecision =
+        command.decision === "accept"
+          ? ("approve" as const)
+          : command.decision === "decline"
+            ? ("deny" as const)
+            : undefined;
+      if (
+        durableWait !== undefined &&
+        (piDurableDecision === undefined ||
+          command.feedback !== undefined ||
+          command.answers !== undefined ||
+          runtimeRequest.responseCapability.type !== "live")
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Invalid recorded approval response.",
+        });
+      }
       if (runtimeRequest.status !== "pending") {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -11992,7 +12017,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? runtimeRequest.responseCapability.providerSessionId
           : null;
       const providerSession = context.session;
-      if (providerSessionId !== null && providerSession === undefined) {
+      if (
+        providerSessionId !== null &&
+        providerSession === undefined &&
+        durableWait === undefined
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -12339,6 +12368,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           id: `effect:${command.commandId}:runtime-request.respond:${command.requestId}`,
           commandId: command.commandId,
           threadId: command.threadId,
+          ...(durableWait === undefined || piDurableDecision === undefined
+            ? {}
+            : { piDurableDecision }),
           request: {
             type: "runtime-request.respond",
             providerSessionId,

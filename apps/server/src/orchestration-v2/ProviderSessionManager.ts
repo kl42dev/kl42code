@@ -3146,7 +3146,41 @@ export const layerWithOptions = (
           // Several adapters never end their event stream, and a parked pump retains the whole session.
           Stream.interruptWhen(Deferred.await(sessionClosed)),
           Stream.runForEach((nativeEvent) => {
-            if (shutdownSignal.received) return Effect.void;
+            if (shutdownSignal.received) {
+              if (nativeEvent.type === "pi_durable.unit") nativeEvent.acknowledge("conflict");
+              return Effect.void;
+            }
+            if (nativeEvent.type === "pi_durable.unit") {
+              return Effect.gen(function* () {
+                if ((yield* Ref.get(entry.eventSubscribers)).size === 0) {
+                  nativeEvent.acknowledge("conflict");
+                  return;
+                }
+                const settled = yield* Deferred.make<"committed" | "duplicate" | "conflict">();
+                yield* publishToSubscribers(entry.eventSubscribers, {
+                  type: "event",
+                  event: {
+                    ...nativeEvent,
+                    acknowledge: (result) => {
+                      nativeEvent.acknowledge(result);
+                      Deferred.doneUnsafe(settled, Effect.succeed(result));
+                    },
+                  },
+                });
+                if ((yield* Deferred.await(settled)) !== "committed") return;
+                const terminal = nativeEvent.events.find((item) => item.type === "turn.terminal");
+                yield* observeActivity(
+                  entry.runtime.providerSessionId,
+                  terminal === undefined
+                    ? touchActivity(entry.runtime.providerSessionId, { providerActivity: true })
+                    : markIdle(
+                        entry.runtime.providerSessionId,
+                        terminal.providerThreadId,
+                        terminal.runOrdinal,
+                      ),
+                );
+              }).pipe(Effect.raceFirst(Deferred.await(sessionClosed)));
+            }
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
             if (nativeEvent.type === "command_output.delta") {
               return commandOutput.append(nativeEvent);

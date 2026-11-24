@@ -15,6 +15,7 @@ import {
   type ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as PiDurableDeliveryStore from "./PiDurableDeliveryStore.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -85,6 +86,10 @@ interface ProviderBatchPublication {
   projectedSequence: number | undefined;
   eventCount: number;
 }
+export const InPiDurableUnit = Context.Reference<boolean>(
+  "t3/orchestration-v2/EventSink/InPiDurableUnit",
+  { defaultValue: () => false },
+);
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
@@ -119,6 +124,38 @@ export interface EventSinkV2Shape {
     effect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E | EventSinkV2Error, R>;
 
+  readonly afterPiDurableCommit: (effect: Effect.Effect<void>) => Effect.Effect<void>;
+  readonly commitPiDurableUnit: <E, R>(
+    input: PiDurableDeliveryStore.PiDurableUnitCommit,
+    work: Effect.Effect<unknown, E, R>,
+  ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
+  readonly releasePiDurableDelivery: (
+    input: Parameters<typeof PiDurableDeliveryStore.releaseDelivery>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly getPiDurableCursor: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getCursor>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getCursor>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableDelivery: (
+    effectId: string,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getDelivery>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableWait: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getWait>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getWait>>,
+    EventSinkV2Error
+  >;
+  readonly authorizePiDurableDecision: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.authorizeDecision>
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly settlePiDurableDecision: (
+    input: Parameters<typeof PiDurableDeliveryStore.settleDecision>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
   readonly write: (input: {
     /** Return no events if another thread owns this native session at commit time. */
     readonly unlessNativeThreadOwned?: Pick<
@@ -153,6 +190,7 @@ export interface EventSinkV2Shape {
     readonly expectedStatus: OrchestrationV2Run["status"];
     readonly unlessProviderHostQueueHeld?: ProviderInstanceId;
     readonly cancelProviderStart?: boolean;
+    readonly piDurableSend?: Parameters<typeof PiDurableDeliveryStore.authorizeSend>[0];
     /** Also refuse while this run interrupt request is stored without its result. */
     readonly unlessInterruptRequested?: {
       readonly requestId: OrchestrationV2TurnItem["id"];
@@ -655,6 +693,19 @@ const layerBase: Layer.Layer<
               }
             }
 
+            if (
+              input.piDurableSend !== undefined &&
+              !(yield* PiDurableDeliveryStore.authorizeSend(input.piDurableSend).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+              ))
+            ) {
+              return {
+                committed: false as const,
+                storedEvents: [],
+                outcomes: [],
+                cancelledEffectIds: [],
+              };
+            }
             const normalized = yield* normalizeEvents(
               input.guardPendingUserInputCancellations === true
                 ? yield* guardUserInputCancellations(input.events)
@@ -1212,6 +1263,54 @@ const layerBase: Layer.Layer<
       return result;
     });
 
+    const commitPiDurableUnit: EventSinkV2Shape["commitPiDurableUnit"] = Effect.fn(
+      "orchestrationV2.EventSink.commitPiDurableUnit",
+    )(function* <E, R>(
+      input: PiDurableDeliveryStore.PiDurableUnitCommit,
+      work: Effect.Effect<unknown, E, R>,
+    ) {
+      if (
+        (yield* CurrentProviderBatch) !== undefined ||
+        (input.proof?.kind === "steer-seal" && input.handoff === undefined)
+      ) {
+        return "conflict" as const;
+      }
+      const writerError = (cause: unknown) => new EventSinkWriteError({ eventCount: 0, cause });
+      return yield* withProviderBatch(
+        Effect.gen(function* () {
+          const status = yield* PiDurableDeliveryStore.checkUnit(input).pipe(
+            Effect.mapError(writerError),
+          );
+          if (status !== "ready") return status;
+          yield* work.pipe(Effect.provideService(InPiDurableUnit, true));
+          if (input.handoff !== undefined) {
+            yield* PiDurableDeliveryStore.checkHandoff(input.proof, input.handoff).pipe(
+              Effect.mapError(writerError),
+            );
+          }
+          if (input.proof !== undefined) {
+            const settled = yield* PiDurableDeliveryStore.applyProof(
+              input.boundary.owner,
+              input.proof,
+            ).pipe(Effect.mapError(writerError));
+            if (settled) {
+              const batch = yield* CurrentProviderBatch;
+              batch?.publish.push(
+                effectOutbox.signalPiDurableSettlement(input.proof.identity.deliveryId),
+              );
+            }
+          }
+          for (const wait of input.waits ?? []) {
+            yield* PiDurableDeliveryStore.registerWait(input.boundary, wait).pipe(
+              Effect.mapError(writerError),
+            );
+          }
+          yield* PiDurableDeliveryStore.recordUnit(input).pipe(Effect.mapError(writerError));
+          return "committed" as const;
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+      );
+    });
+
     const coordinator = yield* ProviderCommitBatch.make(
       (work) =>
         withProviderBatch(work).pipe(
@@ -1265,6 +1364,52 @@ const layerBase: Layer.Layer<
       ),
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
+      commitPiDurableUnit,
+      afterPiDurableCommit: Effect.fn("EventSink.afterPiDurableCommit")(function* (effect) {
+        const batch = yield* CurrentProviderBatch;
+        if (batch === undefined || !(yield* InPiDurableUnit)) return yield* effect;
+        batch.publish.push(effect);
+      }),
+      releasePiDurableDelivery: (input) =>
+        commitThenPublishNow(
+          PiDurableDeliveryStore.releaseDelivery(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+          (released) => (released ? effectOutbox.notifyAvailable() : Effect.void),
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      getPiDurableWait: (...args) =>
+        PiDurableDeliveryStore.getWait(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      authorizePiDurableDecision: (...args) =>
+        sql
+          .withTransaction(
+            PiDurableDeliveryStore.authorizeDecision(...args).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ),
+          )
+          .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      settlePiDurableDecision: (input) =>
+        commitThenPublishNow(
+          PiDurableDeliveryStore.settleDecision(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+          (settled) =>
+            settled
+              ? effectOutbox.signalPiDurableSettlement(input.outcome.decision.responseEffectId)
+              : Effect.void,
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      getPiDurableCursor: (...args) =>
+        PiDurableDeliveryStore.getCursor(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableDelivery: (effectId) =>
+        PiDurableDeliveryStore.getDelivery(effectId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
       write: (input) =>
         writeEffect({ ...input, effects: [] }).pipe(
           Effect.mapError(

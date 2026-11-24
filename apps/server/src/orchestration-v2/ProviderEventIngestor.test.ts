@@ -191,6 +191,7 @@ it("accounts for media handling on every adapter event kind", () => {
     "message.updated": "conversation and attachment references",
     "node.updated": "execution metadata",
     "plan.updated": "plan prose",
+    "pi_durable.unit": "private recovery carrier, never serialized to clients",
     "prompt_suggestion.updated": "transient conversation",
     "provider_session.updated": "scrub provider diagnostics and status text",
     "provider_thread.updated": "native identifiers and thread metadata",

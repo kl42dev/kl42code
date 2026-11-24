@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off -- the host fingerprints maintenance requests before their native commit.
-import * as NodeCrypto from "node:crypto";
 import {
   CompactionTask,
   ConversationBusy,
@@ -23,6 +21,7 @@ import {
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
+import { maintenanceFingerprint } from "../protocol/admissionFingerprint.ts";
 import { HostError } from "../protocol/management.ts";
 import { replaceInstructions, type InstructionRevision } from "./instructions.ts";
 
@@ -235,42 +234,44 @@ const StoredMaintenance = Schema.Struct({
 const isStoredMaintenance = Schema.is(StoredMaintenance);
 const MaintenanceEntry = defineEntry<typeof StoredMaintenance.Type>("t3.maintenance");
 
+const maintenanceKey = (deliveryId: string) => `t3:compact:${deliveryId}`;
+
+export async function lookupNativeMaintenance(
+  tx: Tx,
+  conversation: Conversation,
+  deliveryId: string,
+  fingerprint: string,
+) {
+  const existing = await tx.submissionByRequest(conversation.id, maintenanceKey(deliveryId));
+  if (existing === undefined) return null;
+  const row =
+    existing.entry === undefined ? undefined : await tx.entry(MaintenanceEntry, existing.entry);
+  if (row?.conversationId !== conversation.id || !isStoredMaintenance(row.data)) {
+    throw new HostError({ code: "incompatible-storage" });
+  }
+  if (row.data.fingerprint !== fingerprint || row.data.identity.deliveryId !== deliveryId) {
+    throw new HostError({ code: "admission-conflict" });
+  }
+  const { taskId, afterEntry, identity } = row.data;
+  return { taskId, afterEntry, identity, fingerprint };
+}
+
 export async function admitNativeCompaction(
   tx: Tx,
   conversation: Conversation,
   input: PiDurableMaintenanceInput,
   authorize: () => void,
 ) {
-  const { identity, model, instructions } = input;
-  const requestId = `t3:compact:${identity.deliveryId}`;
-  const fingerprint = NodeCrypto.createHash("sha256")
-    .update(
-      JSON.stringify([
-        identity.runId,
-        identity.attemptId,
-        identity.providerTurnId,
-        identity.messageId,
-        model.provider,
-        model.modelId,
-        instructions ?? null,
-      ]),
-    )
-    .digest("hex");
-  const existing = await tx.submissionByRequest(conversation.id, requestId);
-  if (existing !== undefined) {
-    const row =
-      existing.entry === undefined ? undefined : await tx.entry(MaintenanceEntry, existing.entry);
-    if (row?.conversationId !== conversation.id || !isStoredMaintenance(row.data)) {
-      throw new HostError({ code: "incompatible-storage" });
-    }
-    if (
-      row.data.fingerprint !== fingerprint ||
-      row.data.identity.deliveryId !== identity.deliveryId
-    ) {
-      throw new HostError({ code: "admission-conflict" });
-    }
-    return { taskId: row.data.taskId, afterEntry: row.data.afterEntry, admitted: false };
-  }
+  const { identity, instructions } = input;
+  const requestId = maintenanceKey(identity.deliveryId);
+  const fingerprint = maintenanceFingerprint(input);
+  const existing = await lookupNativeMaintenance(
+    tx,
+    conversation,
+    identity.deliveryId,
+    fingerprint,
+  );
+  if (existing !== null) return { ...existing, admitted: false };
   const live = await tx.doc(LiveDoc, conversation.id);
   const inbox = await tx.doc(InboxDoc, conversation.id);
   const doc = await tx.doc(NativeBindings, conversation.id);

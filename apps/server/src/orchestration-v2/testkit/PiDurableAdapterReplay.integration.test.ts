@@ -6,6 +6,8 @@ import {
   ChatImageAttachment,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  RuntimeRequestId,
   MessageId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -15,6 +17,8 @@ import {
 } from "@t3tools/contracts";
 import {
   PiDurableFeedFrame,
+  type PiDurableDecisionV1,
+  type PiDurableWaitV1,
   type PiDurableDeliveryIdentity,
   type PiDurableHistoryQuery,
   type PiDurableSessionCommand,
@@ -35,6 +39,8 @@ import {
   NATIVE_SESSION_OFFER,
   PI_DURABLE_DRIVER,
   makePiDurableSessionRuntime,
+  piDurableWaitId,
+  piDurableActionFingerprint,
   type PiDurablePeer,
 } from "@t3tools/provider-pi-durable/server";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
@@ -46,6 +52,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
@@ -64,6 +71,8 @@ import { makePiDurableCodingSessionRuntime } from "../../provider/piDurableSessi
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import { EffectOutboxV2 } from "../EffectOutbox.ts";
+import { OrchestrationEffectWorkerV2 } from "../EffectWorker.ts";
+import { EventSinkV2 } from "../EventSink.ts";
 import { readReplayFixtureTranscript } from "./ProviderReplayFixtures.ts";
 import {
   layerProviderReplay,
@@ -160,7 +169,7 @@ async function codingTransport(holdFirstResponse = false) {
 }
 
 for (const restrict of [false, true]) {
-  it.live.skipIf(!hostSupported)(
+  it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1")(
     `replays a managed coding turn with live restriction ${restrict}`,
     () =>
       Effect.gen(function* () {
@@ -411,7 +420,18 @@ const epoch = "00000000-0000-4000-8000-000000000001";
 
 function replayPeer(
   transcript: ProviderReplayTranscript,
-  loss: "none" | "reply" | "connection" | "refusal" | "compact" | "reconnect" | "host-stop",
+  loss:
+    | "none"
+    | "reply"
+    | "connection"
+    | "refusal"
+    | "compact"
+    | "reconnect"
+    | "host-stop"
+    | "create-before"
+    | "create-after"
+    | "wait-reply"
+    | "absent",
 ) {
   const frames = transcript.entries.flatMap((entry) =>
     entry.type === "emit_inbound" && isFeed(entry.frame) && entry.frame.kind === "feed"
@@ -420,11 +440,15 @@ function replayPeer(
   );
   const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
   const called: PiDurableDeliveryIdentity[] = [];
+  const creations: Array<Extract<PiDurableSessionCommand, { method: "create" }>["body"]> = [];
   const lookedUp: string[] = [];
   const attachments: string[] = [];
   const historyQueries: PiDurableHistoryQuery[] = [];
   const closed = Promise.withResolvers<void>();
   let disconnected = false;
+  let wait: PiDurableWaitV1 | undefined;
+  let savedDecision: PiDurableDecisionV1 | undefined;
+  const decisionDeliveries: string[] = [];
   let receipt: Extract<PiDurableSessionResult, { method: "submit" }>["receipt"] | undefined;
   let subscriptionId: string | undefined;
   let binding: Extract<PiDurableSessionResult, { method: "create" }>["binding"] | undefined;
@@ -449,13 +473,22 @@ function replayPeer(
               })),
             }
           : frame.body;
-    for (const listener of listeners) listener({ ...frame, body, binding, subscriptionId });
+    const cursor =
+      loss === "wait-reply"
+        ? { ...frame.cursor, sequence: frame.cursor.sequence + 1 }
+        : frame.cursor;
+    for (const listener of listeners) listener({ ...frame, cursor, body, binding, subscriptionId });
   }
 
   function execute(command: PiDurableSessionCommand): PiDurableSessionResult {
     switch (command.method) {
       case "create":
+        creations.push(command.body);
+        if (loss === "create-before" && creations.length === 1)
+          throw new HostError({ code: "timeout" });
         binding = { storageId: command.body.storageId, conversationId: 1 };
+        if (loss === "create-after" && creations.length === 1)
+          throw new HostError({ code: "timeout" });
         return { method: "create", binding, nativeThreadId: `${binding.storageId}#1` };
       case "open":
         assert.deepEqual(command.body.binding, binding);
@@ -515,6 +548,7 @@ function replayPeer(
         assert.isDefined(binding);
         const identity = command.body.input.identity;
         called.push(identity);
+        if (loss === "absent" && called.length === 1) throw new HostError({ code: "timeout" });
         if (loss === "refusal") throw new HostError({ code: "model-unavailable" });
         receipt = {
           id: 9,
@@ -525,7 +559,38 @@ function replayPeer(
           deliveryId: identity.deliveryId,
           identity,
         };
-        if (loss !== "connection" && loss !== "reconnect" && loss !== "host-stop") {
+        if (loss === "wait-reply") {
+          const native = {
+            environmentId: EnvironmentId.make("replay-environment"),
+            instanceId: modelSelection.instanceId,
+            runId: identity.runId,
+            attemptId: identity.attemptId,
+            binding,
+            taskId: 19,
+            signal: "t3.approval:decision",
+          };
+          wait = {
+            ...native,
+            version: 1,
+            requestId: RuntimeRequestId.make("replay-wait-request"),
+            waitId: piDurableWaitId(native),
+            permissionRevision: epoch,
+            actionFingerprint: piDurableActionFingerprint(
+              "fixture-approval-call",
+              "needs_approval",
+            ),
+            subject: "fixture-subject",
+          };
+          const frame = {
+            kind: "feed",
+            cursor: { epoch, sequence: 2 },
+            committedEntry: 0,
+            binding,
+            subscriptionId,
+            body: { type: "fixture-wait", wait },
+          } as const;
+          for (const listener of listeners) listener(frame);
+        } else if (loss !== "connection" && loss !== "reconnect" && loss !== "host-stop") {
           for (const frame of frames) publish(frame, identity);
         }
         if (loss === "reply" || loss === "connection") throw new HostError({ code: "timeout" });
@@ -555,6 +620,21 @@ function replayPeer(
         lookedUp.push(command.body.deliveryId);
         if (loss === "connection") throw new HostError({ code: "unreachable" });
         return { method: "lookup-admission", receipt: receipt ?? null };
+      case "lookup-decision":
+        assert.deepEqual(command.body.wait, wait);
+        return {
+          method: "lookup-decision",
+          outcome:
+            savedDecision === undefined
+              ? { kind: "absent" }
+              : { kind: "receipt", decision: savedDecision, outcome: "applied" },
+        };
+      case "deliver-decision":
+        assert.deepEqual(command.body.wait, wait);
+        assert.equal(command.body.authorityGeneration, 1);
+        decisionDeliveries.push(command.body.decision.decisionId);
+        savedDecision = command.body.decision;
+        throw new HostError({ code: "timeout" });
       case "unsubscribe":
         return { method: "unsubscribe" };
       case "release":
@@ -570,6 +650,7 @@ function replayPeer(
       data: { state: "compatible", version: NATIVE_SESSION_OFFER.data[0]! },
     },
     epoch,
+    generation: 1,
     isClosed: () => false,
     closed: new Promise<void>(() => {}),
     onFeed(listener) {
@@ -625,6 +706,8 @@ function replayPeer(
       closed.resolve();
     },
     called,
+    creations,
+    decisionDeliveries,
     lookedUp,
     attachments,
     historyQueries,
@@ -641,6 +724,10 @@ it.effect.each([
   ["offline-text", "compact"],
   ["offline-text-folded", "reconnect"],
   ["offline-text", "host-stop"],
+  ["offline-text", "create-before"],
+  ["offline-text", "create-after"],
+  ["offline-text", "wait-reply"],
+  ["offline-text", "absent"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
@@ -673,6 +760,8 @@ it.effect.each([
       connect,
       disconnect,
       called,
+      creations,
+      decisionDeliveries,
       lookedUp,
       attachments,
       historyQueries,
@@ -706,6 +795,8 @@ it.effect.each([
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const outbox = yield* EffectOutboxV2;
+      const worker = yield* OrchestrationEffectWorkerV2;
+      const sink = yield* EventSinkV2;
       const checkpoint = (ordinal: number) =>
         orchestrator.streamStoredEvents.pipe(
           Stream.filter(
@@ -718,18 +809,125 @@ it.effect.each([
           Effect.forkScoped({ startImmediately: true }),
         );
       const first = yield* checkpoint(1);
+      const createCut = loss === "create-before" || loss === "create-after";
+      const manualReclaim = createCut || loss === "absent";
+      const capturedTerminal = manualReclaim
+        ? yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) => event.type === "run.updated" && event.payload.status === "waiting",
+            ),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+        : undefined;
+      const pendingWait =
+        loss === "wait-reply"
+          ? yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "runtime-request.updated" && event.payload.status === "pending",
+              ),
+              Stream.runHead,
+              Effect.forkScoped({ startImmediately: true }),
+            )
+          : undefined;
       const compacted = loss === "compact" ? yield* checkpoint(2) : undefined;
       for (const step of fixture.steps) {
         if (step.type !== "dispatch") continue;
         yield* orchestrator.dispatch(step.command);
         if (step.command.type === "message.dispatch" && step.command.text === prompt) {
           const state = yield* orchestrator.getThreadProjection(step.command.threadId);
-          yield* outbox.awaitSettled(
-            `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`,
-          );
+          const effectId = `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`;
+          if (loss === "connection" || manualReclaim) {
+            yield* worker.drain();
+          } else {
+            yield* outbox.awaitSettled(effectId);
+          }
+          if (createCut) {
+            const reserved = yield* sink.getPiDurableDelivery(effectId);
+            assert.isDefined(reserved);
+            assert.equal(reserved.phase, "reserved");
+            assert.equal(reserved.fence, "recovery");
+            assert.lengthOf(called, 0);
+            assert.isTrue(
+              yield* sink.releasePiDurableDelivery({
+                effectId,
+                binding: reserved.binding,
+                owner: { epoch, controllerGeneration: 1 },
+                proof: { kind: "never-authorized" },
+              }),
+            );
+            yield* worker.drain();
+            assert.lengthOf(creations, 2);
+            assert.deepEqual(creations[0], creations[1]);
+            assert.equal((yield* outbox.get(effectId)).pipe(Option.getOrThrow).attemptCount, 2);
+            yield* Fiber.join(capturedTerminal!);
+            yield* worker.drain();
+          }
+          if (loss === "absent") {
+            const lost = yield* sink.getPiDurableDelivery(effectId);
+            assert.isDefined(lost?.owner);
+            assert.isDefined(lost?.envelope);
+            assert.equal(lost.fence, "recovery");
+            assert.isFalse(
+              yield* sink.releasePiDurableDelivery({
+                effectId,
+                binding: lost.binding,
+                previousOwner: lost.owner,
+                owner: lost.owner,
+                proof: { kind: "absent", fingerprint: "0".repeat(64) },
+              }),
+            );
+            assert.isTrue(
+              yield* sink.releasePiDurableDelivery({
+                effectId,
+                binding: lost.binding,
+                previousOwner: lost.owner,
+                owner: lost.owner,
+                proof: { kind: "absent", fingerprint: lost.envelope.fingerprint },
+              }),
+            );
+            yield* worker.drain();
+            assert.lengthOf(creations, 1);
+            assert.deepEqual(called, [called[0], called[0]]);
+            assert.equal((yield* outbox.get(effectId)).pipe(Option.getOrThrow).attemptCount, 2);
+            yield* Fiber.join(capturedTerminal!);
+            yield* worker.drain();
+          }
+          const delivery = yield* sink.getPiDurableDelivery(effectId);
+          assert.equal(delivery?.creation?.creationId, creations[0]?.creationId);
+          assert.isString(creations[0]?.creationId);
+          assert.equal(delivery?.binding.storageId, creations[0]?.storageId);
+          assert.equal(delivery?.attemptId, state.runs[0]!.activeAttemptId);
+          assert.equal(delivery?.envelope?.input.identity.deliveryId, effectId);
+          if (loss === "connection") {
+            assert.equal(delivery?.phase, "may-have-sent");
+            assert.equal(delivery?.fence, "recovery");
+          }
           if (loss === "reconnect") disconnect();
           if (compacted !== undefined) yield* Fiber.join(first);
         }
+      }
+      if (pendingWait !== undefined) {
+        const parked = Option.getOrThrow(yield* Fiber.join(pendingWait)).event;
+        if (parked.type !== "runtime-request.updated") throw new Error("Expected fixture wait");
+        const command = {
+          commandId: CommandId.make("replay-wait-answer"),
+          type: "runtime-request.respond",
+          threadId: parked.threadId,
+          requestId: parked.payload.id,
+          decision: "accept",
+        } as const;
+        yield* orchestrator.dispatch(command);
+        const reply = yield* orchestrator.dispatch(command);
+        assert.isTrue(reply.replayed);
+        const responseEffectId = `effect:${command.commandId}:runtime-request.respond:${command.requestId}`;
+        yield* outbox.awaitSettled(responseEffectId);
+        const saved = yield* sink.getPiDurableWait(parked.threadId, parked.payload.id);
+        assert.equal(saved?.decision?.responseEffectId, responseEffectId);
+        assert.deepEqual(decisionDeliveries, [saved?.decision?.decisionId]);
+        assert.equal((yield* sink.getPiDurableDelivery(responseEffectId))?.phase, "terminal");
+        finishAdmittedTurn();
       }
       if (loss === "host-stop") {
         const threadId = fixture.projectionThreadIds[0]!;
@@ -851,10 +1049,9 @@ it.effect.each([
         return;
       }
       if (compacted !== undefined) yield* Fiber.join(compacted);
-      else if (loss === "none" || loss === "reply" || loss === "reconnect")
-        yield* Fiber.join(first);
+      else if (loss !== "connection" && loss !== "refusal") yield* Fiber.join(first);
       const result = yield* orchestrator.getThreadProjection(fixture.projectionThreadIds[0]!);
-      assert.lengthOf(called, loss === "compact" ? 2 : 1);
+      assert.lengthOf(called, loss === "compact" || loss === "absent" ? 2 : 1);
       assert.include(called[0]!.deliveryId, "provider-turn.start");
       if (loss === "connection") {
         assert.deepEqual(
@@ -911,9 +1108,20 @@ it.effect.each([
           (checkpoint) => checkpoint.appRunOrdinal === 1 && checkpoint.status === "ready",
         ),
       );
-      assert.deepEqual(lookedUp, loss === "reply" ? [called[0]!.deliveryId] : []);
+      assert.deepEqual(
+        lookedUp,
+        loss === "reply" || loss === "absent" ? [called[0]!.deliveryId] : [],
+      );
     }).pipe(
-      Effect.provide(layerProviderReplay(scenario, harness)),
+      Effect.provide(
+        layerProviderReplay(scenario, harness, {
+          runEffectWorker:
+            loss !== "connection" &&
+            loss !== "create-before" &&
+            loss !== "create-after" &&
+            loss !== "absent",
+        }),
+      ),
       provideDeterministicTestRuntime,
     );
   }).pipe(Effect.scoped),

@@ -27,7 +27,7 @@ import {
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
 
-const live = it.live.skipIf(!hostSupported);
+const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
 
 it("fingerprints a native image independently of property order", () => {
   const binding = { storageId: fixtureStorageId, conversationId: 1 };

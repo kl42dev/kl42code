@@ -22,6 +22,7 @@ export interface PiDurablePeer {
   readonly instanceId: ProviderInstanceId;
   readonly agreement: PiDurableAgreement;
   readonly epoch: string;
+  readonly generation?: number;
   readonly closed: Promise<void>;
   readonly isClosed: () => boolean;
   readonly onFeed: (listener: (frame: PiDurableFeedFrame) => void) => () => void;
@@ -50,6 +51,7 @@ export function makePiDurableHostPeer(controller: HostController): PiDurablePeer
     instanceId: controller.instanceId,
     agreement: controller.agreement,
     epoch: controller.epoch,
+    generation: controller.generation,
     closed: controller.closed,
     isClosed: () => closed,
     onFeed: controller.onFeed,

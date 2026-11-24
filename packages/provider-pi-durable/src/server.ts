@@ -28,3 +28,10 @@ export { isPiDurableDriver, PI_DURABLE_DRIVER, runUsesPiDurable } from "./server
 export { makePiDurableHostPeer, type PiDurablePeer } from "./server/hostPeer.ts";
 /** @public */
 export { NATIVE_SESSION_OFFER, TURN_DELIVERY_FEATURE } from "./protocol/session.ts";
+
+export {
+  piDurableDecision,
+  piDurableWaitId,
+  piDurableActionFingerprint,
+  piDurableLinkedStartKey,
+} from "./protocol/admissionFingerprint.ts";

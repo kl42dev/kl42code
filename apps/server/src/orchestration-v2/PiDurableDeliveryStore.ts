@@ -1,0 +1,738 @@
+// @effect-diagnostics nodeBuiltinImport:off -- durable identities and compact proofs use synchronous digests.
+import * as NodeCrypto from "node:crypto";
+import {
+  MessageId,
+  ProviderInstanceId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts";
+import {
+  PiDurableBinding,
+  PiDurableWaitV1,
+  PiDurableDecisionV1,
+  PiDurableDecisionResult,
+  PiDurablePreparedDelivery,
+  PiDurableDeliveryProof,
+  PiDurableUnitBoundary,
+  type PiDurableRecoveryOwner,
+  type PiDurableQueuedFollowUp,
+} from "@t3tools/contracts/piDurableHost";
+import {
+  piDurableDecision,
+  piDurableWaitId,
+  piDurableLinkedStartKey,
+} from "@t3tools/provider-pi-durable/server";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+
+export class PiDurableDeliveryConflict extends Schema.TaggedError<PiDurableDeliveryConflict>()(
+  "PiDurableDeliveryConflict",
+  { effectId: Schema.String },
+) {}
+
+export interface PiDurableClaim {
+  readonly effectId: string;
+  readonly workerId: string;
+  readonly attemptCount: number;
+}
+
+interface DeliveryRow {
+  readonly effect_id: string;
+  readonly operation: "start" | "maintenance" | "steer" | "decision" | "interrupt";
+  readonly thread_id: string;
+  readonly instance_id: string;
+  readonly run_id: string;
+  readonly attempt_id: string;
+  readonly message_id: string | null;
+  readonly storage_id: string;
+  readonly conversation_id: number;
+  readonly creation_id: string | null;
+  readonly phase: "reserved" | "may-have-sent" | "admitted" | "terminal" | "declined";
+  readonly fence: "recovery" | "stop" | "drain" | null;
+  readonly owner_epoch: string | null;
+  readonly controller_generation: number | null;
+  readonly envelope_json: string | null;
+  readonly proof_json: string | null;
+  readonly receipt_revision: number | null;
+}
+
+interface CursorRow {
+  readonly epoch: string;
+  readonly frame_token: string;
+  readonly raw_entry: number;
+  readonly revision: number;
+  readonly anchors_json: string;
+}
+
+export interface PiDurableUnitCommit {
+  readonly boundary: PiDurableUnitBoundary;
+  readonly proof?: PiDurableDeliveryProof;
+  readonly handoff?: PiDurableQueuedFollowUp;
+  readonly terminal?: true;
+  readonly anchors?: Schema.Json;
+  readonly itemAnchors?: ReadonlyArray<{
+    readonly nativeKey: string;
+    readonly anchor: Schema.Json;
+  }>;
+  readonly ownedConversations?: ReadonlyArray<number>;
+  readonly waits?: ReadonlyArray<PiDurableWaitV1>;
+  readonly attachmentIds?: ReadonlyArray<string>;
+}
+
+const EnvelopeJson = Schema.fromJsonString(PiDurablePreparedDelivery);
+const ProofJson = Schema.fromJsonString(PiDurableDeliveryProof);
+const AnchorJson = Schema.fromJsonString(Schema.Json);
+const encodeAnchor = Schema.encodeEffect(AnchorJson);
+const decodeAnchor = Schema.decodeEffect(AnchorJson);
+const encodeEnvelope = Schema.encodeEffect(EnvelopeJson);
+const encodeProof = Schema.encodeEffect(ProofJson);
+const encodeIds = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+const decodeEnvelope = Schema.decodeEffect(EnvelopeJson);
+const decodeProof = Schema.decodeEffect(ProofJson);
+
+function creationDigest(instanceId: string, runId: RunId, attemptId: string, effectId: string) {
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([instanceId, runId, attemptId, effectId]))
+    .digest("hex");
+}
+const isPreparedDelivery = Schema.is(PiDurablePreparedDelivery);
+const isBinding = Schema.is(PiDurableBinding);
+const isBoundary = Schema.is(PiDurableUnitBoundary);
+const isProof = Schema.is(PiDurableDeliveryProof);
+
+const getRow = Effect.fn("PiDurableDeliveryStore.getRow")(function* (effectId: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<DeliveryRow>`
+    SELECT * FROM orchestration_v2_pi_durable_deliveries WHERE effect_id = ${effectId}
+  `.pipe(NodeSqliteClient.readOnly);
+  return rows[0];
+});
+
+export const getDelivery = Effect.fn("PiDurableDeliveryStore.getDelivery")(function* (
+  effectId: string,
+) {
+  const row = yield* getRow(effectId);
+  if (row === undefined) return undefined;
+  return {
+    effectId,
+    operation: row.operation,
+    threadId: ThreadId.make(row.thread_id),
+    instanceId: ProviderInstanceId.make(row.instance_id),
+    runId: RunId.make(row.run_id),
+    attemptId: RunAttemptId.make(row.attempt_id),
+    messageId: row.message_id === null ? null : MessageId.make(row.message_id),
+    binding: { storageId: row.storage_id, conversationId: row.conversation_id },
+    creation:
+      row.creation_id === null
+        ? undefined
+        : { storageId: row.storage_id, creationId: row.creation_id },
+    phase: row.phase,
+    fence: row.fence,
+    owner:
+      row.owner_epoch === null || row.controller_generation === null
+        ? undefined
+        : { epoch: row.owner_epoch, controllerGeneration: row.controller_generation },
+    envelope: row.envelope_json === null ? undefined : yield* decodeEnvelope(row.envelope_json),
+    proof: row.proof_json === null ? undefined : yield* decodeProof(row.proof_json),
+  };
+});
+
+function parseBinding(nativeId: string | null) {
+  if (nativeId === null) return undefined;
+  const [storageId, conversation, extra] = nativeId.split("#");
+  const binding = { storageId, conversationId: Number(conversation) };
+  return extra === undefined &&
+    conversation === String(binding.conversationId) &&
+    isBinding(binding)
+    ? binding
+    : undefined;
+}
+
+export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(function* (input: {
+  readonly effectId: string;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{
+    readonly instance_id: string;
+    readonly attempt_id: string | null;
+    readonly message_id: string;
+    readonly native_id: string | null;
+    readonly fresh_context: number | null;
+  }>`
+    SELECT run.provider_instance_id AS instance_id,
+      json_extract(run.payload_json, '$.activeAttemptId') AS attempt_id,
+      json_extract(run.payload_json, '$.userMessageId') AS message_id,
+      json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') AS native_id,
+      json_extract(run.payload_json, '$.freshContext') AS fresh_context
+    FROM orchestration_v2_projection_runs AS run
+    LEFT JOIN orchestration_v2_projection_provider_threads AS binding
+      ON binding.provider_thread_id = json_extract(run.payload_json, '$.providerThreadId')
+    WHERE run.run_id = ${input.runId} AND run.thread_id = ${input.threadId}
+      AND COALESCE(binding.driver, run.provider_instance_id) = 'piDurable'
+  `;
+  const run = rows[0];
+  if (run === undefined) return;
+  if (run.attempt_id === null)
+    return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
+  const existing = run.fresh_context === 1 ? undefined : parseBinding(run.native_id);
+  if (run.native_id !== null && existing === undefined && run.fresh_context !== 1)
+    return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
+  const binding = existing ?? { storageId: NodeCrypto.randomUUID(), conversationId: 1 };
+  const creationId =
+    existing === undefined
+      ? creationDigest(run.instance_id, input.runId, run.attempt_id, input.effectId)
+      : null;
+  yield* sql`
+    INSERT INTO orchestration_v2_pi_durable_deliveries
+      (effect_id, operation, thread_id, instance_id, run_id, attempt_id, message_id,
+       storage_id, conversation_id, creation_id)
+    VALUES (${input.effectId}, 'start', ${input.threadId}, ${run.instance_id},
+      ${input.runId}, ${run.attempt_id}, ${run.message_id},
+      ${binding.storageId}, ${binding.conversationId}, ${creationId})
+    ON CONFLICT(effect_id) DO NOTHING
+  `;
+});
+
+function matchesOwner(row: DeliveryRow, owner: PiDurableRecoveryOwner) {
+  return (
+    row.owner_epoch === owner.epoch && row.controller_generation === owner.controllerGeneration
+  );
+}
+
+function matchesBinding(row: DeliveryRow, binding: PiDurableBinding) {
+  return row.storage_id === binding.storageId && row.conversation_id === binding.conversationId;
+}
+
+function matchesIdentity(
+  row: DeliveryRow,
+  identity: PiDurablePreparedDelivery["input"]["identity"],
+) {
+  return (
+    row.effect_id === identity.deliveryId &&
+    row.run_id === identity.runId &&
+    row.attempt_id === identity.attemptId &&
+    row.message_id === identity.messageId
+  );
+}
+
+export const authorizeSend = Effect.fn("PiDurableDeliveryStore.authorizeSend")(function* (input: {
+  readonly claim: PiDurableClaim;
+  readonly owner: PiDurableRecoveryOwner;
+  readonly envelope: PiDurablePreparedDelivery;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const { claim, envelope, owner } = input;
+  const row = yield* getRow(claim.effectId);
+  if (
+    row === undefined ||
+    !isPreparedDelivery(envelope) ||
+    row.fence !== null ||
+    row.phase !== "reserved" ||
+    (row.owner_epoch !== null && !matchesOwner(row, owner)) ||
+    (row.operation !== envelope.operation &&
+      !(row.operation === "start" && envelope.operation === "maintenance")) ||
+    !matchesBinding(row, envelope.binding) ||
+    !matchesIdentity(row, envelope.input.identity)
+  )
+    return false;
+  const existing =
+    row.envelope_json === null ? undefined : yield* decodeEnvelope(row.envelope_json);
+  if (
+    existing !== undefined &&
+    (existing.fingerprint !== envelope.fingerprint ||
+      existing.checkpointScopeId !== envelope.checkpointScopeId ||
+      existing.workspace !== envelope.workspace ||
+      existing.permissionRevision !== envelope.permissionRevision)
+  )
+    return false;
+  const encoded = yield* encodeEnvelope(envelope);
+  const updated = yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET operation = ${envelope.operation}, phase = 'may-have-sent',
+      owner_epoch = ${owner.epoch}, controller_generation = ${owner.controllerGeneration},
+      envelope_json = COALESCE(envelope_json, ${encoded})
+    WHERE effect_id = ${claim.effectId}
+      AND EXISTS (
+        SELECT 1 FROM orchestration_v2_effect_outbox AS claimed
+        WHERE claimed.effect_id = ${claim.effectId} AND claimed.status = 'running'
+          AND claimed.lease_owner = ${claim.workerId} AND claimed.attempt_count = ${claim.attemptCount}
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+        WHERE provider_instance_id = ${row.instance_id}
+      )
+    RETURNING effect_id
+  `;
+  if (updated.length === 0) return false;
+  yield* retainAttachments(claim.effectId, envelope.attachmentIds);
+  return true;
+});
+
+export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery")(
+  function* (input: {
+    readonly effectId: string;
+    readonly binding: PiDurableBinding;
+    readonly previousOwner?: PiDurableRecoveryOwner;
+    readonly owner: PiDurableRecoveryOwner;
+    readonly proof:
+      | { readonly kind: "never-authorized" }
+      | { readonly kind: "absent"; readonly fingerprint: string };
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    const row = yield* getRow(input.effectId);
+    if (
+      row === undefined ||
+      !matchesBinding(row, input.binding) ||
+      (row.fence !== "recovery" && row.fence !== "drain") ||
+      (input.previousOwner === undefined
+        ? row.owner_epoch !== null
+        : !matchesOwner(row, input.previousOwner))
+    )
+      return false;
+    if (input.proof.kind === "never-authorized") {
+      if (row.phase !== "reserved" || row.envelope_json !== null) return false;
+    } else {
+      if (row.phase !== "may-have-sent" || row.envelope_json === null) return false;
+      const envelope = yield* decodeEnvelope(row.envelope_json);
+      if (envelope.fingerprint !== input.proof.fingerprint) return false;
+    }
+    const proof = yield* encodeAnchor(input.proof);
+    const rows = yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET fence = NULL, phase = 'reserved', absence_json = ${proof},
+      owner_epoch = ${input.owner.epoch}, controller_generation = ${input.owner.controllerGeneration}
+    WHERE effect_id = ${input.effectId}
+      AND EXISTS (
+        SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_id = ${input.effectId}
+          AND status = 'pending' AND lease_owner IS NULL
+      )
+      AND EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = ${row.run_id}
+          AND thread_id = ${row.thread_id}
+          AND json_extract(payload_json, '$.activeAttemptId') = ${row.attempt_id}
+          AND status IN ('starting', 'running')
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds WHERE provider_instance_id = ${row.instance_id}
+      )
+    RETURNING effect_id
+  `;
+    return rows.length === 1;
+  },
+);
+
+const retainAttachments = Effect.fn("PiDurableDeliveryStore.retainAttachments")(function* (
+  effectId: string,
+  attachmentIds: ReadonlyArray<string>,
+) {
+  if (attachmentIds.length === 0) return;
+  const sql = yield* SqlClient.SqlClient;
+  const encoded = yield* encodeIds(attachmentIds);
+  yield* sql`
+    INSERT OR IGNORE INTO orchestration_v2_pi_durable_attachment_refs (attachment_id, effect_id)
+    SELECT value, ${effectId} FROM json_each(${encoded})
+  `;
+});
+
+export const getCursor = Effect.fn("PiDurableDeliveryStore.getCursor")(function* (
+  effectId: string,
+  binding: PiDurableBinding,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<CursorRow>`
+    SELECT epoch, frame_token, raw_entry, revision, anchors_json
+    FROM orchestration_v2_pi_durable_cursors
+    WHERE effect_id = ${effectId} AND storage_id = ${binding.storageId}
+      AND conversation_id = ${binding.conversationId}
+  `.pipe(NodeSqliteClient.readOnly);
+  const row = rows[0];
+  return row === undefined
+    ? null
+    : {
+        epoch: row.epoch,
+        token: row.frame_token,
+        rawEntry: row.raw_entry,
+        revision: row.revision,
+        anchors: yield* decodeAnchor(row.anchors_json),
+      };
+});
+
+export const checkUnit = Effect.fn("PiDurableDeliveryStore.checkUnit")(function* ({
+  boundary,
+}: PiDurableUnitCommit) {
+  const sql = yield* SqlClient.SqlClient;
+  const { effectId, binding, owner, from, to, sourceId, digest } = boundary;
+  if (!isBoundary(boundary)) return "conflict" as const;
+  const row = yield* getRow(effectId);
+  if (
+    row === undefined ||
+    row.storage_id !== binding.storageId ||
+    !matchesOwner(row, owner) ||
+    (row.phase !== "may-have-sent" && row.phase !== "admitted" && row.phase !== "terminal")
+  ) {
+    return "conflict" as const;
+  }
+  if (!matchesBinding(row, binding)) {
+    const owned = yield* sql`
+      SELECT 1 FROM orchestration_v2_pi_durable_projector_items
+      WHERE effect_id = ${effectId} AND storage_id = ${binding.storageId}
+        AND conversation_id = ${row.conversation_id} AND native_key = ${`owner:${binding.conversationId}`}
+    `;
+    if (owned.length === 0) return "conflict" as const;
+  }
+  const logged = yield* sql<{ readonly digest: string }>`
+    SELECT digest FROM orchestration_v2_pi_durable_consumed_sources
+    WHERE effect_id = ${effectId} AND storage_id = ${binding.storageId}
+      AND conversation_id = ${binding.conversationId} AND source_id = ${sourceId}
+  `;
+  if (logged[0] !== undefined)
+    return logged[0].digest === digest ? ("duplicate" as const) : ("conflict" as const);
+  const cursor = yield* getCursor(effectId, binding);
+  if (
+    (cursor === null
+      ? from !== null
+      : from === null ||
+        cursor.token !== from.token ||
+        cursor.revision !== from.revision ||
+        cursor.rawEntry !== from.rawEntry) ||
+    to.revision !== (cursor?.revision ?? 0) + 1 ||
+    to.rawEntry < (cursor?.rawEntry ?? 0)
+  )
+    return "conflict" as const;
+  const run = yield* sql`
+    SELECT 1 FROM orchestration_v2_projection_runs
+    WHERE run_id = ${row.run_id} AND thread_id = ${row.thread_id}
+      AND provider_instance_id = ${row.instance_id}
+      AND json_extract(payload_json, '$.activeAttemptId') = ${row.attempt_id}
+      AND status IN ('running', 'waiting', 'completed', 'interrupted', 'failed', 'cancelled')
+  `;
+  return run.length === 1 ? ("ready" as const) : ("conflict" as const);
+});
+
+export const checkHandoff = Effect.fn("PiDurableDeliveryStore.checkHandoff")(function* (
+  proof: PiDurableDeliveryProof | undefined,
+  followUp: PiDurableQueuedFollowUp,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const effectId = followUp.steerEffectId;
+  const row = yield* getRow(effectId);
+  if (
+    row === undefined ||
+    proof?.kind !== "steer-seal" ||
+    row.operation !== "steer" ||
+    proof.identity.deliveryId !== effectId ||
+    followUp.linkedStartKey !== proof.linkedStartKey ||
+    !matchesBinding(row, followUp.binding) ||
+    row.message_id !== followUp.messageId
+  ) {
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  const queued = yield* sql`
+    SELECT 1 FROM orchestration_v2_projection_runs AS follow
+    WHERE follow.run_id = ${followUp.runId} AND follow.thread_id = ${row.thread_id}
+      AND follow.provider_instance_id = ${row.instance_id} AND follow.status = 'queued'
+      AND json_extract(follow.payload_json, '$.rootNodeId') = ${followUp.rootNodeId}
+      AND json_extract(follow.payload_json, '$.activeAttemptId') = ${followUp.attemptId}
+      AND json_extract(follow.payload_json, '$.userMessageId') = ${followUp.messageId}
+      AND COALESCE(json_extract(follow.payload_json, '$.queuePosition'), follow.ordinal) = ${followUp.queueOrdinal}
+      AND COALESCE(json_extract(follow.payload_json, '$.queueHeld'), 0) = ${followUp.held ? 1 : 0}
+      AND (
+        ${followUp.held ? 1 : 0} = 1 OR NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds WHERE provider_instance_id = ${row.instance_id}
+        )
+      )
+  `;
+  if (queued.length !== 1) return yield* new PiDurableDeliveryConflict({ effectId });
+});
+
+export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(function* (
+  input: PiDurableUnitCommit,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const { effectId, binding, owner, to, sourceId, digest } = input.boundary;
+  const { storageId, conversationId } = binding;
+  yield* sql`
+    INSERT INTO orchestration_v2_pi_durable_consumed_sources
+      (effect_id, storage_id, conversation_id, source_id, digest)
+    VALUES (${effectId}, ${storageId}, ${conversationId}, ${sourceId}, ${digest})
+  `;
+  const encoded = yield* encodeAnchor(input.anchors ?? null);
+  yield* sql`
+    INSERT INTO orchestration_v2_pi_durable_cursors
+      (effect_id, storage_id, conversation_id, version, epoch, frame_token, raw_entry, revision, anchors_json)
+    VALUES (${effectId}, ${storageId}, ${conversationId}, 1,
+      ${owner.epoch}, ${to.token}, ${to.rawEntry}, ${to.revision},
+      ${encoded})
+    ON CONFLICT(effect_id, storage_id, conversation_id) DO UPDATE SET
+      epoch = excluded.epoch, frame_token = excluded.frame_token, raw_entry = excluded.raw_entry,
+      revision = excluded.revision,
+      anchors_json = ${input.anchors === undefined ? sql`anchors_json` : sql`excluded.anchors_json`}
+  `;
+  for (const update of [
+    ...(input.itemAnchors ?? []),
+    ...(input.ownedConversations ?? []).map((id) => ({ nativeKey: `owner:${id}`, anchor: id })),
+  ]) {
+    const anchor = yield* encodeAnchor(update.anchor);
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_projector_items
+        (effect_id, storage_id, conversation_id, native_key, anchor_json)
+      VALUES (${effectId}, ${storageId}, ${conversationId}, ${update.nativeKey}, ${anchor})
+      ON CONFLICT(effect_id, storage_id, conversation_id, native_key) DO UPDATE SET
+        anchor_json = excluded.anchor_json
+    `;
+  }
+  yield* retainAttachments(effectId, input.attachmentIds ?? []);
+  if (input.terminal === true) {
+    const finalized = yield* sql`
+      UPDATE orchestration_v2_pi_durable_deliveries AS delivery
+      SET phase = 'terminal' WHERE effect_id = ${effectId} AND phase IN ('admitted', 'terminal')
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs AS run
+          JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = delivery.attempt_id
+          WHERE run.run_id = delivery.run_id AND attempt.run_id = run.run_id
+            AND json_extract(run.payload_json, '$.activeAttemptId') = delivery.attempt_id
+            AND (
+              run.status IN ('failed', 'interrupted', 'cancelled', 'completed')
+              OR (run.status = 'waiting' AND attempt.status = 'completed' AND EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox AS checkpoint
+                WHERE checkpoint.effect_id = 'effect:checkpoint.capture:' || run.run_id
+                  AND checkpoint.effect_type = 'checkpoint.capture'
+              ))
+            )
+        )
+      RETURNING effect_id
+    `;
+    if (finalized.length === 0) return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+});
+
+export const applyProof = Effect.fn("PiDurableDeliveryStore.applyProof")(function* (
+  owner: PiDurableRecoveryOwner,
+  proof: PiDurableDeliveryProof,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const effectId = proof.identity.deliveryId;
+  const row = yield* getRow(effectId);
+  if (
+    row === undefined ||
+    !isProof(proof) ||
+    !matchesOwner(row, owner) ||
+    !matchesBinding(row, proof.binding) ||
+    !matchesIdentity(row, proof.identity) ||
+    row.envelope_json === null
+  )
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  const envelope = yield* decodeEnvelope(row.envelope_json);
+  if (
+    proof.fingerprint !== envelope.fingerprint ||
+    proof.identity.providerTurnId !== envelope.input.identity.providerTurnId ||
+    (proof.kind === "maintenance" && row.operation !== "maintenance") ||
+    (proof.kind === "steer-seal" &&
+      (row.operation !== "steer" || proof.linkedStartKey !== piDurableLinkedStartKey(effectId))) ||
+    (proof.kind === "admission" &&
+      (proof.receipt.mode !== envelope.input.mode ||
+        !matchesIdentity(row, proof.receipt.identity) ||
+        proof.receipt.identity.providerTurnId !== proof.identity.providerTurnId ||
+        (proof.receipt.deliveryId !== undefined && proof.receipt.deliveryId !== effectId)))
+  )
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  const encoded = yield* encodeProof(proof);
+  if (row.receipt_revision !== null && row.receipt_revision >= proof.revision) {
+    if (row.receipt_revision === proof.revision && row.proof_json === encoded) return false;
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  if (row.phase !== "may-have-sent" && row.phase !== "admitted") {
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  if (row.phase === "admitted" && proof.kind === "declined") {
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const status = proof.kind === "declined" ? "failed" : "succeeded";
+  const settled = yield* sql`
+    UPDATE orchestration_v2_effect_outbox
+    SET status = ${status}, lease_owner = NULL, completed_at = ${now}, updated_at = ${now}, last_error = NULL
+    WHERE effect_id = ${effectId} AND status IN ('pending', 'running')
+    RETURNING effect_id
+  `;
+  if (settled.length === 0 && row.phase !== "admitted")
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  const phase =
+    proof.kind === "declined" ? "declined" : proof.kind === "steer-seal" ? "terminal" : "admitted";
+  yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET phase = ${phase}, fence = NULL, receipt_revision = ${proof.revision}, proof_json = ${encoded}
+    WHERE effect_id = ${effectId}
+  `;
+  return settled.length === 1;
+});
+
+const WaitJson = Schema.fromJsonString(PiDurableWaitV1);
+const DecisionJson = Schema.fromJsonString(PiDurableDecisionV1);
+const DecisionResultJson = Schema.fromJsonString(PiDurableDecisionResult);
+const encodeWait = Schema.encodeEffect(WaitJson);
+const decodeWait = Schema.decodeEffect(WaitJson);
+const encodeDecision = Schema.encodeEffect(DecisionJson);
+const decodeDecision = Schema.decodeEffect(DecisionJson);
+const encodeDecisionResult = Schema.encodeEffect(DecisionResultJson);
+
+export const registerWait = Effect.fn("PiDurableDeliveryStore.registerWait")(function* (
+  boundary: PiDurableUnitBoundary,
+  wait: PiDurableWaitV1,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const row = yield* getRow(boundary.effectId);
+  if (
+    row === undefined ||
+    !matchesOwner(row, boundary.owner) ||
+    row.run_id !== wait.runId ||
+    row.attempt_id !== wait.attemptId ||
+    row.instance_id !== wait.instanceId ||
+    boundary.binding.storageId !== wait.binding.storageId ||
+    boundary.binding.conversationId !== wait.binding.conversationId ||
+    piDurableWaitId(wait) !== wait.waitId
+  ) {
+    return yield* new PiDurableDeliveryConflict({ effectId: boundary.effectId });
+  }
+  const encoded = yield* encodeWait(wait);
+  const existing = yield* sql<{ readonly wait_json: string; readonly run_effect_id: string }>`
+    SELECT wait_json, run_effect_id FROM orchestration_v2_pi_durable_waits WHERE wait_id = ${wait.waitId}
+  `;
+  if (existing[0]?.wait_json === encoded && existing[0].run_effect_id === boundary.effectId) return;
+  yield* sql`
+    INSERT INTO orchestration_v2_pi_durable_waits (wait_id, request_id, run_effect_id, wait_json)
+    VALUES (${wait.waitId}, ${wait.requestId}, ${boundary.effectId}, ${encoded})
+  `;
+});
+
+export const getWait = Effect.fn("PiDurableDeliveryStore.getWait")(function* (
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{
+    readonly wait_json: string;
+    readonly run_effect_id: string;
+    readonly decision_json: string | null;
+  }>`
+    SELECT wait.wait_json, wait.run_effect_id, wait.decision_json
+    FROM orchestration_v2_pi_durable_waits AS wait
+    JOIN orchestration_v2_pi_durable_deliveries AS delivery ON delivery.effect_id = wait.run_effect_id
+    WHERE wait.request_id = ${requestId} AND delivery.thread_id = ${threadId}
+  `.pipe(NodeSqliteClient.readOnly);
+  if (rows[0] === undefined) return undefined;
+  const { wait_json, run_effect_id, decision_json } = rows[0];
+  return {
+    wait: yield* decodeWait(wait_json),
+    runEffectId: run_effect_id,
+    decision: decision_json === null ? undefined : yield* decodeDecision(decision_json),
+  };
+});
+
+export const reserveDecision = Effect.fn("PiDurableDeliveryStore.reserveDecision")(
+  function* (input: {
+    readonly effectId: string;
+    readonly threadId: ThreadId;
+    readonly requestId: RuntimeRequestId;
+    readonly decision: "approve" | "deny";
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    const recorded = yield* getWait(input.threadId, input.requestId);
+    if (recorded === undefined)
+      return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
+    const { wait } = recorded;
+    const decision = piDurableDecision(wait.waitId, input.effectId, input.decision);
+    if (recorded.decision?.digest === decision.digest) return;
+    if (recorded.decision !== undefined)
+      return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
+    const encoded = yield* encodeDecision(decision);
+    yield* sql`
+    UPDATE orchestration_v2_pi_durable_waits
+    SET response_effect_id = ${input.effectId}, decision_json = ${encoded}
+    WHERE wait_id = ${wait.waitId} AND decision_json IS NULL
+  `;
+    yield* sql`
+    INSERT INTO orchestration_v2_pi_durable_deliveries (
+      effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id, conversation_id
+    ) VALUES (${input.effectId}, 'decision', ${input.threadId}, ${wait.instanceId}, ${wait.runId},
+      ${wait.attemptId}, ${wait.binding.storageId}, ${wait.binding.conversationId})
+  `;
+  },
+);
+
+export const authorizeDecision = Effect.fn("PiDurableDeliveryStore.authorizeDecision")(function* (
+  claim: PiDurableClaim,
+  owner: PiDurableRecoveryOwner,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET phase = 'may-have-sent', owner_epoch = ${owner.epoch},
+      controller_generation = ${owner.controllerGeneration}
+    WHERE effect_id = ${claim.effectId} AND operation = 'decision'
+      AND phase = 'reserved' AND fence IS NULL
+      AND EXISTS (
+        SELECT 1 FROM orchestration_v2_effect_outbox AS claimed
+        WHERE claimed.effect_id = ${claim.effectId} AND claimed.status = 'running'
+          AND claimed.lease_owner = ${claim.workerId} AND claimed.attempt_count = ${claim.attemptCount}
+      )
+      AND EXISTS (
+        SELECT 1 FROM orchestration_v2_pi_durable_waits AS wait
+        JOIN orchestration_v2_pi_durable_deliveries AS parent ON parent.effect_id = wait.run_effect_id
+        WHERE wait.response_effect_id = ${claim.effectId} AND parent.phase = 'admitted'
+          AND parent.owner_epoch = ${owner.epoch} AND parent.controller_generation = ${owner.controllerGeneration}
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+            WHERE provider_instance_id = parent.instance_id
+          )
+      )
+    RETURNING effect_id
+  `;
+  return rows.length === 1;
+});
+
+export const settleDecision = Effect.fn("PiDurableDeliveryStore.settleDecision")(function* (input: {
+  readonly owner: PiDurableRecoveryOwner;
+  readonly outcome: Extract<PiDurableDecisionResult, { kind: "receipt" }>;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const effectId = input.outcome.decision.responseEffectId;
+  const row = yield* getRow(effectId);
+  if (row === undefined || row.operation !== "decision" || !matchesOwner(row, input.owner)) {
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  const wait = yield* sql<{ readonly decision_json: string; readonly receipt_json: string | null }>`
+    SELECT decision_json, receipt_json FROM orchestration_v2_pi_durable_waits WHERE response_effect_id = ${effectId}
+  `;
+  const stored = wait[0];
+  const decision = yield* encodeDecision(input.outcome.decision);
+  const receipt = yield* encodeDecisionResult(input.outcome);
+  if (stored === undefined || stored.decision_json !== decision) {
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  if (stored.receipt_json === receipt) return false;
+  if (row.phase !== "may-have-sent" || stored.receipt_json !== null) {
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  }
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const updated = yield* sql`
+    UPDATE orchestration_v2_effect_outbox
+    SET status = 'succeeded', lease_owner = NULL, completed_at = ${now}, updated_at = ${now}, last_error = NULL
+    WHERE effect_id = ${effectId} AND status IN ('pending', 'running')
+    RETURNING effect_id
+  `;
+  if (updated.length === 0) return yield* new PiDurableDeliveryConflict({ effectId });
+  yield* sql`UPDATE orchestration_v2_pi_durable_waits SET receipt_json = ${receipt} WHERE response_effect_id = ${effectId}`;
+  yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET phase = 'terminal', fence = NULL WHERE effect_id = ${effectId}
+  `;
+  return true;
+});

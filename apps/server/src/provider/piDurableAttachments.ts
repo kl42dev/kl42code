@@ -62,7 +62,13 @@ export const preparePiDurableAttachments = Effect.fn("PiDurableAttachments.prepa
 
 export async function stagePiDurableToolImage(
   peer: PiDurablePeer,
-  input: { threadId: string; binding: PiDurableBinding; entryId: number; imageIndex: number },
+  input: {
+    threadId: string;
+    binding: PiDurableBinding;
+    entryId: number;
+    imageIndex: number;
+    beforeStage?: (attachmentId: ChatImageAttachment["id"]) => Promise<void>;
+  },
   resolveAttachmentPath: (attachment: ChatImageAttachment) => string | null,
 ) {
   const { threadId, binding, entryId, imageIndex } = input;
@@ -71,6 +77,7 @@ export async function stagePiDurableToolImage(
     [peer.instanceId, binding.storageId, binding.conversationId, entryId, imageIndex].join(":"),
   );
   if (attachmentId === null) throw new HostError({ code: "unsafe-path" });
+  await input.beforeStage?.(attachmentId);
   const result = await peer.request({
     method: "stage-tool-image",
     body: { binding, entryId, imageIndex, attachmentId },

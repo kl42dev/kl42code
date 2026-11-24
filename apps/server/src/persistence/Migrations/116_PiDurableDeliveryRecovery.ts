@@ -23,6 +23,7 @@ export default Effect.gen(function* () {
       controller_generation INTEGER,
       envelope_json TEXT,
       proof_json TEXT,
+      absence_json TEXT,
       receipt_revision INTEGER,
       UNIQUE (effect_id, storage_id)
     )
@@ -81,7 +82,8 @@ export default Effect.gen(function* () {
       run_effect_id TEXT NOT NULL,
       wait_json TEXT NOT NULL,
       response_effect_id TEXT UNIQUE,
-      decision_json TEXT
+      decision_json TEXT,
+      receipt_json TEXT
     )
   `;
   yield* sql`

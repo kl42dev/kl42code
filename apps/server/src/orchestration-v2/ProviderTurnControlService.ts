@@ -74,6 +74,12 @@ export function isPermanentImageSteerRefusal(error: ProviderTurnControlError): b
 }
 
 export interface ProviderTurnControlServiceV2Shape {
+  readonly resolvePiDurableTarget: (input: {
+    readonly effectId: string;
+    readonly threadId: ThreadId;
+    readonly runId: string;
+    readonly attemptId: string;
+  }) => ReturnType<EventSink.EventSinkV2Shape["getPiDurableDelivery"]>;
   readonly interrupt: (input: {
     readonly subagent?: {
       readonly id: NodeId;
@@ -275,6 +281,16 @@ export const layer: Layer.Layer<
     });
 
     return ProviderTurnControlServiceV2.of({
+      resolvePiDurableTarget: Effect.fn("ProviderTurnControlService.resolvePiDurableTarget")(
+        function* ({ effectId, threadId, runId, attemptId }) {
+          const delivery = yield* eventSink.getPiDurableDelivery(effectId);
+          return delivery?.threadId === threadId &&
+            delivery.runId === runId &&
+            delivery.attemptId === attemptId
+            ? delivery
+            : undefined;
+        },
+      ),
       applyModelSelection: Effect.fn("ProviderTurnControlService.applyModelSelection")(
         function* (input) {
           const { providerThread, providerTurn } = yield* projections.getRunningTurnContext(

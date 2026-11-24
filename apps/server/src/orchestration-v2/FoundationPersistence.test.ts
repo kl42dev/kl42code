@@ -2975,6 +2975,14 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       yield* insert("pending:", 1, "pending", null);
       yield* insert("running:", 1, "running", null);
 
+      yield* insert("protected-old:", 1, "succeeded", old);
+      yield* sql`
+        INSERT INTO orchestration_v2_pi_durable_deliveries
+          (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id, conversation_id, phase)
+        VALUES ('protected-old:1', 'start', 'thread:prune', 'piDurable', 'original-run', 'original-attempt',
+          '00000000-0000-4000-8000-000000000001', 1, 'terminal')
+      `;
+
       assert.equal(yield* outbox.pruneSettled, 1_203);
 
       const remaining = yield* sql<{ readonly effect_id: string }>`
@@ -2982,7 +2990,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       `;
       assert.deepEqual(
         remaining.map((row) => row.effect_id),
-        ["failed-old:1", "pending:1", "running:1", "succeeded-recent:1"],
+        ["failed-old:1", "pending:1", "protected-old:1", "running:1", "succeeded-recent:1"],
       );
       assert.equal(yield* outbox.pruneSettled, 0);
     }).pipe(Effect.provide(layerIsolatedOutbox)),

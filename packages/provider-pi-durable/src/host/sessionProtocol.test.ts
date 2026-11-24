@@ -19,7 +19,7 @@ import { serveHost } from "./main.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
-const live = it.live.skipIf(!hostSupported);
+const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
 
 async function attach(
   paths: HostPaths,

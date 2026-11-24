@@ -5,6 +5,7 @@ import {
   ChatImageAttachment,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
 } from "./chatAttachment.ts";
+import { EnvironmentId, RuntimeRequestId } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
@@ -113,6 +114,18 @@ export const PiDurableBinding = Schema.Struct({
   conversationId: Positive,
 });
 export type PiDurableBinding = typeof PiDurableBinding.Type;
+
+export const PiDurableCreationReservation = Schema.Struct({
+  storageId: UUID,
+  creationId: Digest,
+});
+export type PiDurableCreationReservation = typeof PiDurableCreationReservation.Type;
+
+export const PiDurableRecoveryOwner = Schema.Struct({
+  epoch: UUID,
+  controllerGeneration: Positive,
+});
+export type PiDurableRecoveryOwner = typeof PiDurableRecoveryOwner.Type;
 
 const DeliveryId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048));
 export const PiDurableDeliveryIdentity = Schema.Struct({
@@ -346,7 +359,25 @@ const FeedCommit = Schema.Struct({
     }),
   ).check(Schema.isMaxLength(48)),
 });
+export const PiDurableWaitV1 = Schema.Struct({
+  version: Schema.Literal(1),
+  waitId: Digest,
+  requestId: RuntimeRequestId,
+  environmentId: EnvironmentId,
+  instanceId: ProviderInstanceId,
+  runId: DeliveryId,
+  attemptId: DeliveryId,
+  binding: PiDurableBinding,
+  taskId: Positive,
+  signal: shortText(256).check(Schema.isMinLength(1)),
+  permissionRevision: UUID,
+  subject: DeliveryId,
+  actionFingerprint: Digest,
+});
+export type PiDurableWaitV1 = typeof PiDurableWaitV1.Type;
+
 const FeedBody = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("fixture-wait"), wait: PiDurableWaitV1 }),
   Schema.Struct({
     type: Schema.Literal("entries"),
     entries: Schema.Array(PiDurableHistoryEntry).check(Schema.isMaxLength(4)),
@@ -530,13 +561,120 @@ const ParkedApproval = Schema.Struct({ ...bindingField, ...PiDurableApprovalInte
 export type PiDurableParkedApproval = typeof ParkedApproval.Type;
 const ApprovalDecision = Schema.Literals(["approve", "deny"]);
 export type PiDurableApprovalDecision = typeof ApprovalDecision.Type;
+export const PiDurableDecisionV1 = Schema.Struct({
+  version: Schema.Literal(1),
+  waitId: Digest,
+  decisionId: Digest,
+  responseEffectId: DeliveryId,
+  decision: ApprovalDecision,
+  digest: Digest,
+});
+export type PiDurableDecisionV1 = typeof PiDurableDecisionV1.Type;
+
+export const PiDurableDecisionDelivery = Schema.Struct({
+  wait: PiDurableWaitV1,
+  decision: PiDurableDecisionV1,
+  authorityGeneration: Positive,
+});
+export type PiDurableDecisionDelivery = typeof PiDurableDecisionDelivery.Type;
+
+export const PiDurableDecisionResult = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("receipt"),
+    decision: PiDurableDecisionV1,
+    outcome: Schema.Literals(["applied", "closed", "revoked"]),
+  }),
+  Schema.Struct({
+    kind: Schema.Literals(["absent", "closed", "revoked", "conflict", "unavailable"]),
+  }),
+]);
+export type PiDurableDecisionResult = typeof PiDurableDecisionResult.Type;
+
+export const PiDurablePreparedDelivery = Schema.Struct({
+  version: Schema.Literal(1),
+  operation: Schema.Literals(["start", "steer", "maintenance"]),
+  binding: PiDurableBinding,
+  input: PiDurableInput,
+  fingerprint: Digest,
+  workspace: shortText(4096).check(Schema.isPattern(/^\//)),
+  checkpointScopeId: DeliveryId,
+  permissionRevision: Digest,
+  instructionRevision: Schema.optionalKey(UUID),
+  attachedMessageDigest: Schema.optionalKey(Digest),
+  attachmentIds: Schema.Array(ChatAttachmentId).check(
+    Schema.isMaxLength(PROVIDER_SEND_TURN_MAX_ATTACHMENTS),
+  ),
+});
+export type PiDurablePreparedDelivery = typeof PiDurablePreparedDelivery.Type;
+
+const deliveryProof = {
+  version: Schema.Literal(1),
+  identity: PiDurableDeliveryIdentity,
+  binding: PiDurableBinding,
+  fingerprint: Digest,
+  revision: Positive,
+};
+export const PiDurableSteerSeal = Schema.Struct({
+  ...deliveryProof,
+  kind: Schema.Literal("steer-seal"),
+  reason: Schema.Literals([
+    "idle",
+    "ended",
+    "foreign-owner",
+    "capacity",
+    "unplaced",
+    "never-authorized",
+  ]),
+  linkedStartKey: DeliveryId,
+});
+export type PiDurableSteerSeal = typeof PiDurableSteerSeal.Type;
+
+export const PiDurableQueuedFollowUp = Schema.Struct({
+  version: Schema.Literal(1),
+  steerEffectId: DeliveryId,
+  linkedStartKey: DeliveryId,
+  binding: PiDurableBinding,
+  runId: DeliveryId,
+  attemptId: DeliveryId,
+  rootNodeId: DeliveryId,
+  messageId: DeliveryId,
+  queueOrdinal: Positive,
+  held: Schema.Boolean,
+});
+export type PiDurableQueuedFollowUp = typeof PiDurableQueuedFollowUp.Type;
+
+export const PiDurableDeliveryProof = Schema.Union([
+  Schema.Struct({ ...deliveryProof, kind: Schema.Literal("admission"), receipt: Admission }),
+  Schema.Struct({
+    ...deliveryProof,
+    kind: Schema.Literal("maintenance"),
+    taskId: Positive,
+    afterEntry: Count,
+  }),
+  Schema.Struct({ ...deliveryProof, kind: Schema.Literal("declined"), reason: Id }),
+  PiDurableSteerSeal,
+]);
+export type PiDurableDeliveryProof = typeof PiDurableDeliveryProof.Type;
+
+export const PiDurableUnitBoundary = Schema.Struct({
+  version: Schema.Literal(1),
+  effectId: DeliveryId,
+  binding: PiDurableBinding,
+  owner: PiDurableRecoveryOwner,
+  sourceId: DeliveryId,
+  digest: Digest,
+  from: Schema.NullOr(Schema.Struct({ token: DeliveryId, rawEntry: Count, revision: Positive })),
+  to: Schema.Struct({ token: DeliveryId, rawEntry: Count, revision: Positive }),
+});
+export type PiDurableUnitBoundary = typeof PiDurableUnitBoundary.Type;
+
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
   fields: Fields,
 ) => Schema.Struct({ method: Schema.Literal(method), body: Schema.Struct(fields) });
 
 export const PiDurableSessionCommand = Schema.Union([
-  command("create", { storageId: UUID, ...execution }),
+  command("create", { storageId: UUID, creationId: Schema.optionalKey(Digest), ...execution }),
   command("open", { ...bindingField, ...execution }),
   command("release", bindingField),
   command("set-model-config", { config: Schema.NullOr(InstanceModelConfig) }),
@@ -549,6 +687,8 @@ export const PiDurableSessionCommand = Schema.Union([
   }),
   command("pending-approvals", bindingField),
   command("resolve-approval", { approval: ParkedApproval, decision: ApprovalDecision }),
+  command("lookup-decision", { wait: PiDurableWaitV1, decision: PiDurableDecisionV1 }),
+  command("deliver-decision", PiDurableDecisionDelivery.fields),
   command("submit", {
     ...bindingField,
     ...modelRevision,
@@ -558,6 +698,7 @@ export const PiDurableSessionCommand = Schema.Union([
     instructionRevision: Schema.optionalKey(UUID),
   }),
   command("lookup-admission", { ...bindingField, deliveryId: DeliveryId, fingerprint: Digest }),
+  command("lookup-maintenance", { ...bindingField, deliveryId: DeliveryId, fingerprint: Digest }),
   command("abort", {
     ...bindingField,
     background: Schema.optionalKey(Schema.Boolean),
@@ -623,8 +764,20 @@ const SessionResult = Schema.Union([
     truncated: Schema.Boolean,
   }),
   result("resolve-approval", { state: Schema.Literals(["delivered", "duplicate", "closed"]) }),
+  result("lookup-decision", { outcome: PiDurableDecisionResult }),
+  result("deliver-decision", { outcome: PiDurableDecisionResult }),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
+  result("lookup-maintenance", {
+    receipt: Schema.NullOr(
+      Schema.Struct({
+        taskId: Positive,
+        afterEntry: Count,
+        identity: PiDurableDeliveryIdentity,
+        fingerprint: Digest,
+      }),
+    ),
+  }),
   result("abort", { confirmed: Schema.optionalKey(Schema.Boolean) }),
   result("compact", { taskId: Positive, afterEntry: Schema.optionalKey(Count) }),
   result("resume", { resumed: Schema.Boolean }),

@@ -134,7 +134,12 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             assertAdmission();
             return {
               method: command.method,
-              ...(await sessions.create(command.body.storageId, guard, command.body.execution)),
+              ...(await sessions.create(
+                command.body.storageId,
+                guard,
+                command.body.execution,
+                command.body.creationId,
+              )),
             };
           case "open":
             return {
@@ -194,6 +199,31 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               ),
             };
           }
+          case "lookup-decision": {
+            const { wait, decision } = command.body;
+            return {
+              method: command.method,
+              outcome: await sessions.withApprovals(
+                wait.binding,
+                (approvals, session) => approvals.lookupDecision(session, wait, decision, guard),
+                guard,
+              ),
+            };
+          }
+          case "deliver-decision": {
+            const { wait, decision, authorityGeneration } = command.body;
+            if (authorityGeneration !== request.generation)
+              throw new HostError({ code: "stale-controller" });
+            return {
+              method: command.method,
+              outcome: await sessions.withApprovals(
+                wait.binding,
+                (approvals, session, paused) =>
+                  approvals.deliverDecision(session, wait, decision, guard, paused),
+                guard,
+              ),
+            };
+          }
           case "submit": {
             const {
               binding,
@@ -228,6 +258,16 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                   command.body.fingerprint,
                   guard,
                 )) ?? null,
+            };
+          case "lookup-maintenance":
+            return {
+              method: command.method,
+              receipt: await sessions.lookupMaintenance(
+                command.body.binding,
+                command.body.deliveryId,
+                command.body.fingerprint,
+                guard,
+              ),
             };
           case "abort": {
             const { binding, background, deliveryId } = command.body;

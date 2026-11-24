@@ -409,6 +409,21 @@ it("keeps the consumer alive for an owned child and clears it after the child's 
   expect(finished.at(-1)).toMatchObject({ type: "background_work.updated", pending: false });
 });
 
+it("stores new ordinal anchors incrementally across durable pages", () => {
+  const { projector } = setup();
+  projector.admit(admitted, at);
+  projector.entries(binding, rows.slice(0, 3), at);
+  const first = projector.takeDurableAnchors(binding);
+  expect(first.anchors.lastEntry).toBe(rows[2]?.id);
+  expect(first.itemAnchors.length).toBeGreaterThan(0);
+  projector.entries(binding, rows.slice(3), at);
+  const second = projector.takeDurableAnchors(binding);
+  expect(second.anchors.lastEntry).toBe(15);
+  expect(second.anchors.nextOrdinal).toBeGreaterThanOrEqual(first.anchors.nextOrdinal);
+  expect(second.itemAnchors.every(({ anchor }) => anchor >= first.anchors.nextOrdinal)).toBe(true);
+  expect(projector.takeDurableAnchors(binding).itemAnchors).toEqual([]);
+});
+
 it("reconciles an epoch reset without changing committed item identities or accepting old frames", () => {
   const { projector, frame } = setup();
   projector.admit(admitted, at);

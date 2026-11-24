@@ -378,25 +378,25 @@ export const layer: Layer.Layer<
           Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
         );
         if ((yield* staleThread) === null) return [];
-        return yield* threadCommands.withLock(
-          childThreadId,
-          Effect.gen(function* () {
-            const thread = yield* staleThread;
-            if (thread === null) return [];
-            const now = yield* DateTime.now;
-            const event = yield* makeDomainEvent(input, {
-              type: "thread.model-selection-updated",
-              threadId: thread.id,
-              payload: {
-                ...thread,
-                modelSelection: reportedSelection(thread),
-                updatedAt: now,
-              },
-              occurredAt: now,
-            });
-            return yield* eventSink.write({ events: [event] }).pipe(retryLockTimeout);
-          }),
-        );
+        const write = Effect.gen(function* () {
+          const thread = yield* staleThread;
+          if (thread === null) return [];
+          const now = yield* DateTime.now;
+          const event = yield* makeDomainEvent(input, {
+            type: "thread.model-selection-updated",
+            threadId: thread.id,
+            payload: {
+              ...thread,
+              modelSelection: reportedSelection(thread),
+              updatedAt: now,
+            },
+            occurredAt: now,
+          });
+          return yield* eventSink.write({ events: [event] }).pipe(retryLockTimeout);
+        });
+        return yield* (yield* EventSink.InPiDurableUnit)
+          ? write
+          : threadCommands.withLock(childThreadId, write);
       },
     );
 
@@ -684,6 +684,7 @@ export const layer: Layer.Layer<
               ];
             }
             case "background_work.updated":
+            case "pi_durable.unit":
               return [];
             case "command_output.delta":
             case "prompt_suggestion.updated":
@@ -700,12 +701,14 @@ export const layer: Layer.Layer<
                 return dismissed;
               }
               const occurredAt = yield* DateTime.now;
-              const reported = (yield* agentScope.oomKilled(input.threadId))
-                ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
-                : input.event.failure;
+              const inDurableUnit = yield* EventSink.InPiDurableUnit;
+              const reported =
+                !inDurableUnit && (yield* agentScope.oomKilled(input.threadId))
+                  ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
+                  : input.event.failure;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
               const endpoint =
-                reported.class === "usage_limit" && reported.resetAt == null
+                !inDurableUnit && reported.class === "usage_limit" && reported.resetAt == null
                   ? (yield* Effect.flatMap(
                       instances.getInstance(input.providerInstanceId),
                       (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
@@ -847,6 +850,7 @@ export const layer: Layer.Layer<
                   if (child.worktreePath === null || child.branch === null) return storedEvents;
                   // Git renames before scanning committed threads. If that scan missed this
                   // creation, HEAD already has the new name, even if the parent moved away.
+                  if (yield* EventSink.InPiDurableUnit) return storedEvents;
                   const branch = yield* git.resolveBranchName(child.worktreePath, "HEAD");
                   if (branch === null || branch === child.branch) return storedEvents;
                   const now = yield* DateTime.now;

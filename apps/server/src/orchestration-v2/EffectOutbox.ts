@@ -31,6 +31,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
+import * as PiDurableDeliveryStore from "./PiDurableDeliveryStore.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -204,6 +205,7 @@ export interface PendingOrchestrationEffectV2 {
   readonly threadId: ThreadId;
   readonly request: OrchestrationEffectRequestV2;
   readonly availableAt?: DateTime.Utc;
+  readonly piDurableDecision?: "approve" | "deny";
 }
 
 export class EffectOutboxError extends Schema.TaggedError<EffectOutboxError>()(
@@ -492,9 +494,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const service: EffectOutboxV2Shape = {
       enqueue: Effect.fn("EffectOutbox.enqueue")(
         function* (effects) {
+          if (effects.length === 0) return;
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
-          yield* Effect.forEach(
+          const persist = Effect.forEach(
             effects,
             (effect) => sql`
               INSERT INTO orchestration_v2_effect_outbox (
@@ -525,7 +528,45 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             `,
             { concurrency: 1, discard: true },
           );
-          // EventSink owns the corresponding post-commit notification.
+          const protectedEffects = effects.filter(
+            (effect) =>
+              effect.request.type === "provider-turn.start" ||
+              effect.piDurableDecision !== undefined,
+          );
+          if (protectedEffects.length === 0) return yield* persist;
+          const withReservations = persist.pipe(
+            Effect.andThen(
+              Effect.forEach(
+                protectedEffects,
+                ({ id, threadId, request, piDurableDecision }) => {
+                  if (request.type === "provider-turn.start") {
+                    return PiDurableDeliveryStore.reserveStart({
+                      effectId: id,
+                      threadId,
+                      runId: request.runId,
+                    }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+                  }
+                  if (
+                    request.type === "runtime-request.respond" &&
+                    piDurableDecision !== undefined
+                  ) {
+                    return PiDurableDeliveryStore.reserveDecision({
+                      effectId: id,
+                      threadId,
+                      requestId: request.requestId,
+                      decision: piDurableDecision,
+                    }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+                  }
+                  return Effect.void;
+                },
+                { discard: true },
+              ),
+            ),
+          );
+          const transaction = yield* Effect.serviceOption(sql.transactionService);
+          yield* Option.isSome(transaction)
+            ? withReservations
+            : sql.withTransaction(withReservations);
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "enqueue", cause })),
       ),
@@ -629,20 +670,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
         yield* signalSettled([effectId]);
       }),
-      reconcileAfterProcessLoss: sql
-        .withTransaction(
-          Effect.gen(function* () {
-            const now = DateTime.formatIso(yield* DateTime.now);
-            yield* sql`
-            UPDATE orchestration_v2_pi_durable_deliveries
-            SET fence = COALESCE(fence, 'recovery')
-            WHERE EXISTS (
-              SELECT 1 FROM orchestration_v2_effect_outbox AS active
-              WHERE active.effect_id = orchestration_v2_pi_durable_deliveries.effect_id
-                AND active.status IN ('pending', 'running')
-            )
-          `;
-            const cancelledRows = yield* sql<{ readonly effect_id: string }>`
+      reconcileAfterProcessLoss: Effect.gen(function* () {
+        const now = DateTime.formatIso(yield* DateTime.now);
+        const reconcile = Effect.fn("EffectOutbox.reconcileAfterProcessLossRows")(function* (
+          includeProtected: boolean,
+        ) {
+          const cancelledRows = yield* sql<{ readonly effect_id: string }>`
             UPDATE orchestration_v2_effect_outbox
             SET status = 'cancelled', lease_owner = NULL, completed_at = ${now}, updated_at = ${now},
               last_error = 'Cancelled because the server process ended before the effect completed.'
@@ -651,23 +684,43 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND NOT ${hasProtectedDelivery}
             RETURNING effect_id
           `;
-            const requeuedRows = yield* sql<{ readonly effect_id: string }>`
+          const requeuedRows = yield* sql<{ readonly effect_id: string }>`
             UPDATE orchestration_v2_effect_outbox
             SET status = 'pending', lease_owner = NULL, available_at = ${now}, updated_at = ${now},
               last_error = 'Requeued after the previous server process ended.'
             WHERE status = 'running'
-              AND (effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)} OR ${hasProtectedDelivery})
+              AND (effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)} OR (${includeProtected ? sql`1 = 1` : sql`1 = 0`} AND ${hasProtectedDelivery}))
             RETURNING effect_id
           `;
-            return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
+          return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
+        });
+        const protectedRows = yield* sql`
+          SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS delivery
+          JOIN orchestration_v2_effect_outbox AS active ON active.effect_id = delivery.effect_id
+          WHERE active.status IN ('pending', 'running')
+          LIMIT 1
+        `.pipe(NodeSqliteClient.readOnly);
+        if (protectedRows.length === 0) return yield* reconcile(false);
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              UPDATE orchestration_v2_pi_durable_deliveries
+              SET fence = COALESCE(fence, 'recovery')
+              WHERE EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox AS active
+                WHERE active.effect_id = orchestration_v2_pi_durable_deliveries.effect_id
+                  AND active.status IN ('pending', 'running')
+              )
+            `;
+            return yield* reconcile(true);
           }),
-        )
-        .pipe(
-          Effect.tap(({ requeued }) => (requeued === 0 ? Effect.void : notifyAvailable(requeued))),
-          Effect.mapError(
-            (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
-          ),
+        );
+      }).pipe(
+        Effect.tap(({ requeued }) => (requeued === 0 ? Effect.void : notifyAvailable(requeued))),
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
         ),
+      ),
       fencePiDurableClaim: Effect.fn("EffectOutbox.fencePiDurableClaim")(
         function* ({ effectId, workerId, attemptCount }) {
           const now = DateTime.formatIso(yield* DateTime.now);

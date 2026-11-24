@@ -252,6 +252,11 @@ it.effect("prunes events the projections cover once the retained day has passed"
     const events = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_attachment_refs (attachment_id, effect_id)
+      VALUES ('staged-tool-image', 'original-effect')
+    `;
     const now = yield* DateTime.now;
     const threadId = ThreadId.make("thread:prune");
     yield* sink.write({ events: [threadCreated(makeThread(threadId, now), now)] });
@@ -287,6 +292,13 @@ it.effect("prunes events the projections cover once the retained day has passed"
       "event:turn-item-compaction:command:3",
     ]);
     assert.equal(yield* events.prunedThroughSequence, markedThrough);
+    assert.deepEqual(
+      yield* projections.getProtectedAttachmentIds(threadId, [
+        "staged-tool-image",
+        "unreferenced-file",
+      ]),
+      ["staged-tool-image"],
+    );
     assert.equal(yield* eventStore.latestSequence(), highWater);
     assert.equal(yield* eventStore.latestSequence({ threadId }), highWater);
     assert.deepEqual(yield* projections.getThreadProjection(threadId), projection);

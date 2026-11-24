@@ -16,13 +16,19 @@ export const NATIVE_SESSIONS_FEATURE = "native-sessions";
 
 export const TURN_DELIVERY_FEATURE = "turn-delivery";
 export const ADMISSION_FINGERPRINTS_FEATURE = "admission-fingerprints";
+export const DURABLE_DELIVERY_FEATURE = "durable-delivery-v1";
 export const NATIVE_SESSION_OFFER: PiDurableVersionOffer = {
   ...V1_OFFER,
   data: [
     {
       major: 1,
       minor: 3,
-      features: [NATIVE_SESSIONS_FEATURE, TURN_DELIVERY_FEATURE, ADMISSION_FINGERPRINTS_FEATURE],
+      features: [
+        NATIVE_SESSIONS_FEATURE,
+        TURN_DELIVERY_FEATURE,
+        ADMISSION_FINGERPRINTS_FEATURE,
+        DURABLE_DELIVERY_FEATURE,
+      ],
     },
   ],
   requiredFeatures: [ADMISSION_FINGERPRINTS_FEATURE],
@@ -48,6 +54,7 @@ export const PI_DURABLE_CODING_OFFER: PiDurableVersionOffer = {
         INSTRUCTIONS_FEATURE,
         BOUND_STOP_ACK_FEATURE,
         ADMISSION_FINGERPRINTS_FEATURE,
+        DURABLE_DELIVERY_FEATURE,
       ],
     },
   ],

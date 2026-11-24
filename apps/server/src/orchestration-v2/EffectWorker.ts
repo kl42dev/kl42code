@@ -123,10 +123,25 @@ export const layerExecutor: Layer.Layer<
       willRetry: boolean,
     ) =>
       providerTurnStart
-        .start({ threadId: effect.threadId, runId, willRetry, deliveryRequestId: effect.id })
+        .start({
+          threadId: effect.threadId,
+          runId,
+          willRetry,
+          deliveryRequestId: effect.id,
+          ...(effect.protectedPiDurable !== true || effect.leaseOwner === null
+            ? {}
+            : {
+                piDurableClaim: {
+                  effectId: effect.id,
+                  workerId: effect.leaseOwner,
+                  attemptCount: effect.attemptCount,
+                },
+              }),
+        })
         .pipe(
           Effect.catchCauseIf(
-            (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              effect.protectedPiDurable !== true && !willRetry && !Cause.hasInterruptsOnly(cause),
             (cause) =>
               Effect.logWarning(
                 "Last run start attempt failed",
@@ -542,6 +557,15 @@ export const layerExecutor: Layer.Layer<
                 threadId: effect.threadId,
                 providerSessionId: effect.request.providerSessionId,
                 requestId: effect.request.requestId,
+                ...(effect.protectedPiDurable !== true || effect.leaseOwner === null
+                  ? {}
+                  : {
+                      piDurableClaim: {
+                        effectId: effect.id,
+                        workerId: effect.leaseOwner,
+                        attemptCount: effect.attemptCount,
+                      },
+                    }),
                 ...(effect.request.decision === undefined
                   ? {}
                   : { decision: effect.request.decision }),
@@ -554,7 +578,7 @@ export const layerExecutor: Layer.Layer<
               })
               .pipe(
                 Effect.tapCause((cause) =>
-                  willRetry || Cause.hasInterruptsOnly(cause)
+                  effect.protectedPiDurable === true || willRetry || Cause.hasInterruptsOnly(cause)
                     ? Effect.void
                     : threads
                         .dispatch({
@@ -698,13 +722,17 @@ export const layerExecutor: Layer.Layer<
             const request = effect.request;
             return Effect.gen(function* () {
               // Another message or answer may share the file, or a stale queued edit may restore it.
-              const referenced = new Set(
-                request.skipReferenced
+              const referenced = new Set([
+                ...(yield* projectionStore.getProtectedAttachmentIds(
+                  effect.threadId,
+                  request.attachmentIds,
+                )),
+                ...(request.skipReferenced
                   ? yield* projectionStore.getThreadAttachmentIds(effect.threadId, {
                       includeShownByLiveFork: true,
                     })
-                  : [],
-              );
+                  : []),
+              ]);
               yield* resourceCleanup.cleanupAttachments(
                 request.attachmentIds.filter((id) => !referenced.has(id)),
               );
@@ -850,40 +878,46 @@ export const layerWithOptions = (
             }),
           ),
         );
+      const fencePiDurable = (effect: EffectOutbox.OrchestrationEffectV2) =>
+        outbox
+          .fencePiDurableClaim({ effectId: effect.id, workerId, attemptCount: effect.attemptCount })
+          .pipe(retryWhileLocked);
       const requeueClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
       ) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void
-          : outbox
-              .retry({
-                effectId: effect.id,
-                workerId,
-                error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
-                delayMs: 0,
-              })
-              .pipe(
-                retryWhileLocked,
-                Effect.flatMap((requeued) =>
-                  requeued
-                    ? Effect.logWarning("Requeued effect after unexpected worker failure", {
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                      })
-                    : Effect.logWarning("Could not requeue effect after worker lost its lease", {
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                      }),
-                ),
-                Effect.catchCause((requeueCause) =>
-                  Effect.logError("Failed to requeue effect after unexpected worker failure", {
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    error: Cause.pretty(requeueCause),
-                  }),
-                ),
-              );
+          : effect.protectedPiDurable === true
+            ? fencePiDurable(effect).pipe(Effect.ignore({ log: true }))
+            : outbox
+                .retry({
+                  effectId: effect.id,
+                  workerId,
+                  error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
+                  delayMs: 0,
+                })
+                .pipe(
+                  retryWhileLocked,
+                  Effect.flatMap((requeued) =>
+                    requeued
+                      ? Effect.logWarning("Requeued effect after unexpected worker failure", {
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                        })
+                      : Effect.logWarning("Could not requeue effect after worker lost its lease", {
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                        }),
+                  ),
+                  Effect.catchCause((requeueCause) =>
+                    Effect.logError("Failed to requeue effect after unexpected worker failure", {
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      error: Cause.pretty(requeueCause),
+                    }),
+                  ),
+                );
       const terminalizeClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
@@ -983,6 +1017,11 @@ export const layerWithOptions = (
             Effect.ensuring(outbox.clearCancellation(effect.id)),
           );
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
+            return true;
+          }
+          if (effect.protectedPiDurable === true) {
+            // Only the checked writer can retire this original effect, even when the executor returned.
+            yield* fencePiDurable(effect);
             return true;
           }
           if (Exit.isSuccess(exit)) {

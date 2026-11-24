@@ -1,14 +1,20 @@
 import {
   defineSignal,
+  defineEntry,
   defineTool,
   hook,
   ToolTask,
   type HookApi,
   type ToolExecutionApi,
   type ToolRegistration,
+  type TaskId,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import {
   PiDurableApprovalIntent,
+  PiDurableDecisionResult,
+  type PiDurableDecisionV1,
+  type PiDurableWaitV1,
   type PiDurableApprovalDecision,
   type PiDurableParkedApproval,
   type PiDurableThreadCapabilities,
@@ -16,6 +22,12 @@ import {
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import {
+  piDurableActionFingerprint,
+  piDurableDecision,
+  piDurableWaitId,
+} from "../protocol/admissionFingerprint.ts";
+import { NativeBindings } from "./nativeBinding.ts";
 import { HostError } from "../protocol/management.ts";
 import type { NativeSession } from "./sessions.ts";
 
@@ -31,6 +43,51 @@ const maxApprovals = 24;
 type Context = Parameters<ToolRegistration["execute"]>[2];
 type ToolApi = Pick<ToolExecutionApi, "conversationId" | "readSignal" | "memo">;
 const decodeIntent = Schema.decodeUnknownOption(PiDurableApprovalIntent);
+
+type DecisionReceipt = Extract<PiDurableDecisionResult, { kind: "receipt" }>;
+const DecisionEntry = defineEntry<DecisionReceipt>("t3.approval-decision-v1");
+const isDecisionResult = Schema.is(PiDurableDecisionResult);
+const result = (
+  kind: "unavailable" | "absent" | "conflict" | "revoked" | "closed",
+): PiDurableDecisionResult => ({ kind });
+
+function validDecision(
+  session: NativeSession,
+  wait: PiDurableWaitV1,
+  decision: PiDurableDecisionV1,
+) {
+  const expected = piDurableDecision(wait.waitId, decision.responseEffectId, decision.decision);
+  return (
+    session.instanceId === wait.instanceId &&
+    session.binding.storageId === wait.binding.storageId &&
+    session.binding.conversationId === wait.binding.conversationId &&
+    wait.signal === `${token.name}:${decisionKey}` &&
+    wait.waitId === piDurableWaitId(wait) &&
+    decision.waitId === wait.waitId &&
+    decision.decisionId === expected.decisionId &&
+    decision.digest === expected.digest
+  );
+}
+
+async function storedDecision(
+  tx: Tx,
+  session: NativeSession,
+  key: string,
+  decision: PiDurableDecisionV1,
+) {
+  const existing = await tx.submissionByRequest(session.conversation.id, key);
+  if (existing === undefined) return undefined;
+  const row =
+    existing.entry === undefined ? undefined : await tx.entry(DecisionEntry, existing.entry);
+  if (
+    row?.conversationId !== session.conversation.id ||
+    !isDecisionResult(row.data) ||
+    row.data.kind !== "receipt" ||
+    row.data.decision.digest !== decision.digest
+  )
+    return result("conflict");
+  return row.data;
+}
 
 function sameAuthority(
   left: Pick<PiDurableApprovalIntent, "threadId" | "authorityId" | "permissionRevision">,
@@ -140,8 +197,81 @@ export function makeOfflineApprovals(threadFor: (id: number) => string | undefin
     });
   }
 
+  async function decisionTransaction(
+    session: NativeSession,
+    wait: PiDurableWaitV1,
+    decision: PiDurableDecisionV1,
+    guard: () => void,
+    send: boolean,
+    paused: boolean,
+  ) {
+    if (!validDecision(session, wait, decision)) return result("conflict");
+    const key = `t3:wait:${wait.waitId}`;
+    return session.conversation.commit(async (tx) => {
+      guard();
+      const previous = await storedDecision(tx, session, key, decision);
+      if (previous !== undefined) return previous;
+      const taskId = wait.taskId as TaskId;
+      const task = await tx.task(taskId);
+      const binding = await tx.doc(NativeBindings, session.conversation.id);
+      const owner = binding.run?.admission.identity;
+      const approval = Option.getOrUndefined(decodeIntent(task?.memos?.[memoKey]));
+      if (
+        task === undefined ||
+        task.conversationId !== session.conversation.id ||
+        task.kind !== ToolTask.definition.name ||
+        approval === undefined ||
+        approval.taskId !== task.id ||
+        owner?.runId !== wait.runId ||
+        owner.attemptId !== wait.attemptId ||
+        approval.permissionRevision !== wait.permissionRevision ||
+        approval.authorityId !== wait.subject ||
+        piDurableActionFingerprint(approval.callId, approval.tool) !== wait.actionFingerprint
+      ) {
+        return result("unavailable");
+      }
+      if (task.abortRequested) return result("closed");
+      if (
+        task.state.status !== "sleeping" ||
+        !task.state.signals?.some(
+          (signal) => signal.signal === token.name && signal.key === decisionKey,
+        )
+      )
+        return result("unavailable");
+      if (!send) return result("absent");
+      if (paused) return result("unavailable");
+      guard();
+      if (!active(session.conversation.id, approval)) return result("revoked");
+      const applied = await tx.signal(taskId, token, decisionKey, decision.decision);
+      if (applied !== "delivered") return result("conflict");
+      const receipt: DecisionReceipt = { kind: "receipt", decision, outcome: "applied" };
+      const entry = await tx.appendEntry(DecisionEntry, session.conversation.id, { data: receipt });
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId: session.conversation.id,
+        requestId: key,
+        entry: entry.id,
+      });
+      return receipt;
+    }, session.context);
+  }
+
   return {
     hook: approvalHook,
+    lookupDecision: (
+      session: NativeSession,
+      wait: PiDurableWaitV1,
+      decision: PiDurableDecisionV1,
+      guard: () => void,
+    ) => decisionTransaction(session, wait, decision, guard, false, false),
+    deliverDecision: (
+      session: NativeSession,
+      wait: PiDurableWaitV1,
+      decision: PiDurableDecisionV1,
+      guard: () => void,
+      paused: boolean,
+    ) => decisionTransaction(session, wait, decision, guard, true, paused),
     tool: defineTool({
       name: fixtureTool,
       description: "A synthetic local socket test tool.",
