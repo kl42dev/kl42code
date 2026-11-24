@@ -204,6 +204,8 @@ export const glyphRows = Buffer.from(
 
 export function glyphOffset(codeUnit: number): number {
   if (codeUnit >= 0x20 && codeUnit <= 0x7e) return (codeUnit - 0x20) * GLYPH_HEIGHT;
+  // A no-break space and a soft hyphen draw like a space and a hyphen, so they go to the sidecar.
+  if (codeUnit === 0xa0 || codeUnit === 0xad) return -1;
   if (codeUnit >= 0xa0 && codeUnit <= 0xff) return (95 + codeUnit - 0xa0) * GLYPH_HEIGHT;
   return -1;
 }

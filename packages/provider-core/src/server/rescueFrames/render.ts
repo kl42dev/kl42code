@@ -9,6 +9,7 @@ import { GLYPH_HEIGHT, GLYPH_WIDTH, glyphOffset, glyphRows } from "./glyphs.ts";
 
 const CELL_WIDTH = 11;
 const CELL_HEIGHT = 16;
+const MIN_FRAME_HEIGHT = 64;
 const LINE_NUMBER_CELLS = 3;
 const LINE_PREFIX_CELLS = LINE_NUMBER_CELLS + 3;
 const SIDECAR_MARKER = "Sidecar";
@@ -299,7 +300,9 @@ export async function renderRescueFrames(
       const number = frames.length + 1;
       const header = `Frame ${number}`;
       const width = Math.max(header.length, ...rows.map((row) => row.text.length)) * CELL_WIDTH;
-      const height = (rows.length + 1) * CELL_HEIGHT;
+      // Vision processors reject frames 32 px tall or less; OMP pads short pages to 64 px.
+      const minHeight = Math.min(MIN_FRAME_HEIGHT, (rowsPerFrame + 1) * CELL_HEIGHT);
+      const height = Math.max(minHeight, (rows.length + 1) * CELL_HEIGHT);
       const rawRoom = Math.min(limits.maxPngBytes, limits.maxTotalPngBytes - totalPngBytes);
       const wireRoom = 3 * Math.floor((limits.maxBase64Bytes - totalBase64Bytes) / 4);
       const maxBytes = Math.min(rawRoom, wireRoom);

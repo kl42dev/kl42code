@@ -47,7 +47,7 @@ describe("renderRescueFrames", () => {
     expect(pngs).toHaveLength(1);
     expect(sidecar).toBe("");
     const image = decodeFrame(pngs[0]);
-    expect([image.width, image.height]).toEqual([154, 32]);
+    expect([image.width, image.height]).toEqual([154, 64]);
     // Independent row masks from the pinned BDF, in fixture input order.
     const expected = [
       "000018244242427e4242420000",
@@ -227,6 +227,37 @@ describe("renderRescueFrames", () => {
       status: "unavailable",
       reason,
     });
+  });
+
+  it("pads a short frame to the 64 px floor unless the caller's limit is tighter", async () => {
+    const lines = Array.from({ length: 96 }, (_, index) => `line ${index + 1}`).join("\n");
+    const { pngs } = rendered(await renderRescueFrames({ records: [record("long", lines)] }));
+    expect(pngs.map((png) => decodeFrame(png).height)).toEqual([1536, 64]);
+    const tight = rendered(
+      await renderRescueFrames({ records: [record("one", "A")], limits: { maxHeight: 32 } }),
+    );
+    expect(decodeFrame(tight.pngs[0]).height).toBe(32);
+  });
+
+  it("sends lines with a no-break space or a soft hyphen to the sidecar", async () => {
+    const { manifest, sidecar } = rendered(
+      await renderRescueFrames({
+        records: [record("latin1", "plain\nno\u00a0break\nsoft\u00adhyphen")],
+      }),
+    );
+    expect(manifest.sidecar.lineNumbers).toEqual([2, 3]);
+    expect(sidecar).toContain("no\u00a0break");
+    expect(sidecar).toContain("soft\u00adhyphen");
+  });
+
+  it.each([
+    { name: "no records", input: { records: [] } },
+    {
+      name: "a limit that is not a positive whole number",
+      input: { records: [record("source", "A")], limits: { maxHeight: Number.NaN } },
+    },
+  ])("fails closed for $name", async ({ input }) => {
+    expect((await renderRescueFrames(input)).status).toBe("unavailable");
   });
 
   it("keeps one encoder active across requests and discards a cancelled archive", async () => {
