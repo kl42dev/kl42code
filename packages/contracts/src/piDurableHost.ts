@@ -665,6 +665,7 @@ export const PiDurableUnitBoundary = Schema.Struct({
   digest: Digest,
   from: Schema.NullOr(Schema.Struct({ token: DeliveryId, rawEntry: Count, revision: Positive })),
   to: Schema.Struct({ token: DeliveryId, rawEntry: Count, revision: Positive }),
+  nativeCursor: Schema.optionalKey(PiDurableFeedCursor),
 });
 export type PiDurableUnitBoundary = typeof PiDurableUnitBoundary.Type;
 

@@ -48,6 +48,7 @@ import { SecretResolver } from "@t3tools/secret-provider-core/server/SecretResol
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -68,7 +69,9 @@ import * as PiDurableRuntimeAvailability from "../../provider/PiDurableRuntimeAv
 import * as PiDurableProviderManagement from "../../provider/PiDurableProviderManagement.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { makePiDurableCodingSessionRuntime } from "../../provider/piDurableSessionRuntime.ts";
+import { stagePiDurableToolImage } from "../../provider/piDurableAttachments.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import { ProjectionStoreV2 } from "../ProjectionStore.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import { EffectOutboxV2 } from "../EffectOutbox.ts";
 import { OrchestrationEffectWorkerV2 } from "../EffectWorker.ts";
@@ -417,6 +420,7 @@ const projection = {
 };
 const isFeed = Schema.is(PiDurableFeedFrame);
 const epoch = "00000000-0000-4000-8000-000000000001";
+type StageToolImage = Extract<PiDurableSessionCommand, { method: "stage-tool-image" }>["body"];
 
 function replayPeer(
   transcript: ProviderReplayTranscript,
@@ -431,7 +435,9 @@ function replayPeer(
     | "create-before"
     | "create-after"
     | "wait-reply"
-    | "absent",
+    | "absent"
+    | "image",
+  verifyImageReservation: (input: StageToolImage, effectId: string) => Promise<void>,
 ) {
   const frames = transcript.entries.flatMap((entry) =>
     entry.type === "emit_inbound" && isFeed(entry.frame) && entry.frame.kind === "feed"
@@ -460,9 +466,27 @@ function replayPeer(
       frame.body.type === "entries"
         ? {
             ...frame.body,
-            entries: frame.body.entries.map((row) =>
-              row.identity === undefined ? row : { ...row, identity },
-            ),
+            entries: [
+              ...(loss === "image" && frame.committedEntry === 11
+                ? ([
+                    {
+                      id: 10,
+                      conversationId: binding.conversationId,
+                      kind: "tool-result",
+                      toolResult: {
+                        id: "read-image",
+                        name: "read",
+                        isError: false,
+                        diagnostics: [],
+                      },
+                      blocks: [{ type: "image", mimeType: "image/png", imageIndex: 0 }],
+                    },
+                  ] as const)
+                : []),
+              ...frame.body.entries.map((row) =>
+                row.identity === undefined ? row : { ...row, identity },
+              ),
+            ],
           }
         : frame.body.type === "commit"
           ? {
@@ -659,7 +683,23 @@ function replayPeer(
         listeners.delete(listener);
       };
     },
-    request: async (command) => execute(command) as never,
+    request: async (command) => {
+      if (command.method !== "stage-tool-image" || loss !== "image")
+        return execute(command) as never;
+      assert.isDefined(receipt);
+      await verifyImageReservation(command.body, receipt.identity.deliveryId);
+      const { attachmentId } = command.body;
+      return {
+        method: "stage-tool-image",
+        attachment: {
+          type: "image",
+          id: attachmentId,
+          name: "fixture.png",
+          mimeType: "image/png",
+          sizeBytes: 24,
+        },
+      } as never;
+    },
   };
   const replacement: PiDurablePeer = {
     ...base,
@@ -728,6 +768,7 @@ it.effect.each([
   ["offline-text", "create-after"],
   ["offline-text", "wait-reply"],
   ["offline-text", "absent"],
+  ["offline-text", "image"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
@@ -756,6 +797,12 @@ it.effect.each([
       },
     }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
 
+    const stageImage = yield* Deferred.make<{
+      input: StageToolImage;
+      effectId: string;
+      ack: PromiseWithResolvers<void>;
+    }>();
+    const stagedImageIds: string[] = [];
     const {
       connect,
       disconnect,
@@ -766,7 +813,16 @@ it.effect.each([
       attachments,
       historyQueries,
       finishAdmittedTurn,
-    } = replayPeer(transcript, loss);
+    } = replayPeer(transcript, loss, (input, effectId) => {
+      const ack = Promise.withResolvers<void>();
+      Deferred.doneUnsafe(stageImage, Effect.succeed({ input, effectId, ack }));
+      return ack.promise;
+    });
+    const execution = {
+      cwd,
+      environment: {},
+      policy: { runtimeMode: "full-access", interactionMode: "default", fullAccessOptIn: true },
+    } as const;
     const harness: OrchestratorV2ProviderReplayHarness = {
       driver: PI_DURABLE_DRIVER,
       decodeTranscript: (input) => Effect.succeed(input),
@@ -783,6 +839,21 @@ it.effect.each([
               instanceId: modelSelection.instanceId,
               peer: connect,
               resolveModel: () => ({ provider: "faux", modelId: "offline" }),
+              ...(loss !== "image"
+                ? {}
+                : {
+                    coding: {
+                      updatePolicy: () => Effect.void,
+                      prepareBinding: () => Effect.succeed(execution),
+                      withModelConfig: (_peer, _policy, use) => use(epoch, execution),
+                      prepareAttachments: ({ text }) => Effect.succeed({ text, attachments: [] }),
+                      stageInstructions: () => Effect.succeed(epoch),
+                      stageToolImage: (peer, image) =>
+                        stagePiDurableToolImage(peer, image, (attachment) =>
+                          resolveAttachmentPath({ attachmentsDir: cwd, attachment }),
+                        ),
+                    },
+                  }),
             }),
         }),
     };
@@ -797,6 +868,34 @@ it.effect.each([
       const outbox = yield* EffectOutboxV2;
       const worker = yield* OrchestrationEffectWorkerV2;
       const sink = yield* EventSinkV2;
+      if (loss === "image") {
+        const projections = yield* ProjectionStoreV2;
+        yield* Effect.forkScoped(
+          Effect.gen(function* () {
+            const { input, effectId, ack } = yield* Deferred.await(stageImage);
+            yield* Effect.gen(function* () {
+              const { attachmentId, binding, entryId, imageIndex } = input;
+              assert.equal(entryId, 10);
+              assert.equal(imageIndex, 0);
+              const cursor = yield* sink.getPiDurableCursor(effectId, binding);
+              assert.equal(cursor?.rawEntry, 8);
+              const reserved = yield* projections.getProtectedAttachmentIds(
+                fixture.projectionThreadIds[0]!,
+                [attachmentId],
+              );
+              assert.deepEqual(reserved, [attachmentId]);
+              stagedImageIds.push(attachmentId);
+            }).pipe(
+              Effect.onExit((exit) =>
+                Effect.sync(() => {
+                  if (Exit.isSuccess(exit)) ack.resolve();
+                  else ack.reject(exit.cause);
+                }),
+              ),
+            );
+          }),
+        );
+      }
       const checkpoint = (ordinal: number) =>
         orchestrator.streamStoredEvents.pipe(
           Stream.filter(
@@ -1092,6 +1191,28 @@ it.effect.each([
       }
       assert.lengthOf(result.providerTurns, loss === "compact" ? 2 : 1);
       assert.equal(result.providerTurns[0]!.status, "completed");
+      if (loss === "none") {
+        const effectId = called[0]!.deliveryId;
+        const delivery = yield* sink.getPiDurableDelivery(effectId);
+        assert.isDefined(delivery);
+        assert.deepInclude(yield* sink.getPiDurableCursor(effectId, delivery.binding), {
+          token: "terminal",
+          nativeCursor: { epoch, sequence: 9 },
+          revision: 9,
+        });
+      }
+      if (loss === "image") {
+        const read = result.turnItems.find(
+          (item) => item.type === "dynamic_tool" && item.toolName === "read",
+        );
+        if (read?.type !== "dynamic_tool") throw new Error("Expected a staged tool result");
+        assert.lengthOf(stagedImageIds, 1);
+        const { attachments } = yield* decodeToolAttachments(read.output);
+        assert.deepEqual(
+          attachments.map(({ id }) => id),
+          stagedImageIds,
+        );
+      }
       if (loss === "reconnect") {
         assert.deepEqual(attachments, [epoch]);
         assert.deepEqual(historyQueries, [
@@ -1110,7 +1231,7 @@ it.effect.each([
       );
       assert.deepEqual(
         lookedUp,
-        loss === "reply" || loss === "absent" ? [called[0]!.deliveryId] : [],
+        loss === "reply" || loss === "absent" || loss === "image" ? [called[0]!.deliveryId] : [],
       );
     }).pipe(
       Effect.provide(

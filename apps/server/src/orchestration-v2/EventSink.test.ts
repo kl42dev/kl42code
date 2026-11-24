@@ -377,6 +377,7 @@ it.effect("rolls back an interrupted durable unit and skips replay of a committe
       digest: "a".repeat(64),
       from: null,
       to: { token: "barrier:1", rawEntry: 18, revision: 1 },
+      nativeCursor: { epoch: owner.epoch, sequence: 12 },
     } as const;
     const write = sink.writeWithEffects({
       events: [
@@ -410,8 +411,14 @@ it.effect("rolls back an interrupted durable unit and skips replay of a committe
     assert.isNull(yield* sink.getPiDurableCursor(effectId, binding));
     assert.deepEqual(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`, []);
 
-    assert.equal(yield* sink.commitPiDurableUnit({ boundary: input }, write), "committed");
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: input, ownedConversations: [2] }, write),
+      "committed",
+    );
     assert.equal((yield* projections.getThread(threadId)).title, "Committed");
+    assert.deepInclude(yield* sink.getPiDurableCursor(effectId, binding), {
+      nativeCursor: input.nativeCursor,
+    });
     assert.deepEqual(yield* sql`SELECT raw_entry FROM orchestration_v2_pi_durable_cursors`, [
       { raw_entry: 18 },
     ]);
@@ -424,6 +431,13 @@ it.effect("rolls back an interrupted durable unit and skips replay of a committe
     );
     assert.equal(
       yield* sink.commitPiDurableUnit(
+        { boundary: { ...input, digest: "c".repeat(64) } },
+        Effect.die("Conflicting replay rewrote the unit"),
+      ),
+      "conflict",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
         {
           boundary: { ...input, owner: { ...owner, controllerGeneration: 2 } },
         },
@@ -431,23 +445,39 @@ it.effect("rolls back an interrupted durable unit and skips replay of a committe
       ),
       "conflict",
     );
+    const { nativeCursor, ...page } = input;
+    const next = {
+      ...page,
+      sourceId: "fixture-page:2",
+      digest: "b".repeat(64),
+      from: input.to,
+      to: { token: "barrier:2", rawEntry: 36, revision: 2 },
+    };
     assert.equal(
       yield* sink.commitPiDurableUnit(
-        {
-          boundary: {
-            ...input,
-            sourceId: "fixture-page:2",
-            digest: "b".repeat(64),
-            from: input.to,
-            to: { token: "barrier:2", rawEntry: 36, revision: 2 },
-          },
-        },
-        Effect.void,
+        { boundary: { ...next, nativeCursor: { ...nativeCursor, sequence: 11 } } },
+        Effect.die("An older feed position rewrote the unit"),
       ),
-      "committed",
+      "conflict",
     );
+    assert.equal(yield* sink.commitPiDurableUnit({ boundary: next }, Effect.void), "committed");
+    assert.deepInclude(yield* sink.getPiDurableCursor(effectId, binding), { nativeCursor });
     assert.deepEqual(yield* sql`SELECT raw_entry FROM orchestration_v2_pi_durable_cursors`, [
       { raw_entry: 36 },
     ]);
+    const child = { ...input, binding: { ...binding, conversationId: 2 } };
+    const grandchild = { ...input, binding: { ...binding, conversationId: 3 } };
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: grandchild }, Effect.void),
+      "conflict",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: child, ownedConversations: [3] }, Effect.void),
+      "committed",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: grandchild }, Effect.void),
+      "committed",
+    );
   }).pipe(Effect.provide(layer)),
 );

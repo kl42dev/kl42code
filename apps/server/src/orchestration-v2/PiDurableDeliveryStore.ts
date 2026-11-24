@@ -63,7 +63,9 @@ interface DeliveryRow {
 
 interface CursorRow {
   readonly epoch: string;
-  readonly frame_token: string;
+  readonly unit_token: string;
+  readonly native_epoch: string | null;
+  readonly native_sequence: number | null;
   readonly raw_entry: number;
   readonly revision: number;
   readonly anchors_json: string;
@@ -347,7 +349,7 @@ export const getCursor = Effect.fn("PiDurableDeliveryStore.getCursor")(function*
 ) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<CursorRow>`
-    SELECT epoch, frame_token, raw_entry, revision, anchors_json
+    SELECT epoch, unit_token, native_epoch, native_sequence, raw_entry, revision, anchors_json
     FROM orchestration_v2_pi_durable_cursors
     WHERE effect_id = ${effectId} AND storage_id = ${binding.storageId}
       AND conversation_id = ${binding.conversationId}
@@ -357,7 +359,11 @@ export const getCursor = Effect.fn("PiDurableDeliveryStore.getCursor")(function*
     ? null
     : {
         epoch: row.epoch,
-        token: row.frame_token,
+        token: row.unit_token,
+        nativeCursor:
+          row.native_epoch === null || row.native_sequence === null
+            ? null
+            : { epoch: row.native_epoch, sequence: row.native_sequence },
         rawEntry: row.raw_entry,
         revision: row.revision,
         anchors: yield* decodeAnchor(row.anchors_json),
@@ -366,24 +372,28 @@ export const getCursor = Effect.fn("PiDurableDeliveryStore.getCursor")(function*
 
 export const checkUnit = Effect.fn("PiDurableDeliveryStore.checkUnit")(function* ({
   boundary,
+  ownedConversations,
 }: PiDurableUnitCommit) {
   const sql = yield* SqlClient.SqlClient;
-  const { effectId, binding, owner, from, to, sourceId, digest } = boundary;
-  if (!isBoundary(boundary)) return "conflict" as const;
+  const { effectId, binding, owner, from, to, sourceId, digest, nativeCursor } = boundary;
+  if (!isBoundary(boundary) || (nativeCursor !== undefined && nativeCursor.epoch !== owner.epoch)) {
+    return "conflict" as const;
+  }
   const row = yield* getRow(effectId);
   if (
     row === undefined ||
     row.storage_id !== binding.storageId ||
     !matchesOwner(row, owner) ||
+    ownedConversations?.includes(row.conversation_id) === true ||
     (row.phase !== "may-have-sent" && row.phase !== "admitted" && row.phase !== "terminal")
   ) {
     return "conflict" as const;
   }
   if (!matchesBinding(row, binding)) {
     const owned = yield* sql`
-      SELECT 1 FROM orchestration_v2_pi_durable_projector_items
+      SELECT 1 FROM orchestration_v2_pi_durable_owned_conversations
       WHERE effect_id = ${effectId} AND storage_id = ${binding.storageId}
-        AND conversation_id = ${row.conversation_id} AND native_key = ${`owner:${binding.conversationId}`}
+        AND conversation_id = ${binding.conversationId}
     `;
     if (owned.length === 0) return "conflict" as const;
   }
@@ -403,7 +413,10 @@ export const checkUnit = Effect.fn("PiDurableDeliveryStore.checkUnit")(function*
         cursor.revision !== from.revision ||
         cursor.rawEntry !== from.rawEntry) ||
     to.revision !== (cursor?.revision ?? 0) + 1 ||
-    to.rawEntry < (cursor?.rawEntry ?? 0)
+    to.rawEntry < (cursor?.rawEntry ?? 0) ||
+    (nativeCursor !== undefined &&
+      cursor?.nativeCursor?.epoch === nativeCursor.epoch &&
+      cursor.nativeCursor.sequence > nativeCursor.sequence)
   )
     return "conflict" as const;
   const run = yield* sql`
@@ -456,7 +469,7 @@ export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(functio
   input: PiDurableUnitCommit,
 ) {
   const sql = yield* SqlClient.SqlClient;
-  const { effectId, binding, owner, to, sourceId, digest } = input.boundary;
+  const { effectId, binding, owner, to, sourceId, digest, nativeCursor } = input.boundary;
   const { storageId, conversationId } = binding;
   yield* sql`
     INSERT INTO orchestration_v2_pi_durable_consumed_sources
@@ -466,19 +479,19 @@ export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(functio
   const encoded = yield* encodeAnchor(input.anchors ?? null);
   yield* sql`
     INSERT INTO orchestration_v2_pi_durable_cursors
-      (effect_id, storage_id, conversation_id, version, epoch, frame_token, raw_entry, revision, anchors_json)
-    VALUES (${effectId}, ${storageId}, ${conversationId}, 1,
-      ${owner.epoch}, ${to.token}, ${to.rawEntry}, ${to.revision},
-      ${encoded})
+      (effect_id, storage_id, conversation_id, version, epoch, unit_token, native_epoch,
+        native_sequence, raw_entry, revision, anchors_json)
+    VALUES (${effectId}, ${storageId}, ${conversationId}, 1, ${owner.epoch}, ${to.token},
+      ${nativeCursor?.epoch ?? null}, ${nativeCursor?.sequence ?? null}, ${to.rawEntry},
+      ${to.revision}, ${encoded})
     ON CONFLICT(effect_id, storage_id, conversation_id) DO UPDATE SET
-      epoch = excluded.epoch, frame_token = excluded.frame_token, raw_entry = excluded.raw_entry,
+      epoch = excluded.epoch, unit_token = excluded.unit_token, raw_entry = excluded.raw_entry,
+      native_epoch = COALESCE(excluded.native_epoch, native_epoch),
+      native_sequence = COALESCE(excluded.native_sequence, native_sequence),
       revision = excluded.revision,
       anchors_json = ${input.anchors === undefined ? sql`anchors_json` : sql`excluded.anchors_json`}
   `;
-  for (const update of [
-    ...(input.itemAnchors ?? []),
-    ...(input.ownedConversations ?? []).map((id) => ({ nativeKey: `owner:${id}`, anchor: id })),
-  ]) {
+  for (const update of input.itemAnchors ?? []) {
     const anchor = yield* encodeAnchor(update.anchor);
     yield* sql`
       INSERT INTO orchestration_v2_pi_durable_projector_items
@@ -487,6 +500,18 @@ export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(functio
       ON CONFLICT(effect_id, storage_id, conversation_id, native_key) DO UPDATE SET
         anchor_json = excluded.anchor_json
     `;
+  }
+  for (const child of input.ownedConversations ?? []) {
+    const rows = yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_owned_conversations
+        (effect_id, storage_id, conversation_id, parent_conversation_id)
+      VALUES (${effectId}, ${storageId}, ${child}, ${conversationId})
+      ON CONFLICT(effect_id, storage_id, conversation_id) DO UPDATE SET
+        parent_conversation_id = excluded.parent_conversation_id
+      WHERE parent_conversation_id = excluded.parent_conversation_id
+      RETURNING conversation_id
+    `;
+    if (rows.length !== 1) return yield* new PiDurableDeliveryConflict({ effectId });
   }
   yield* retainAttachments(effectId, input.attachmentIds ?? []);
   if (input.terminal === true) {

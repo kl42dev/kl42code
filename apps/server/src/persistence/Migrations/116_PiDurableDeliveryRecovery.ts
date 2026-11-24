@@ -48,10 +48,13 @@ export default Effect.gen(function* () {
       conversation_id INTEGER NOT NULL,
       version INTEGER NOT NULL CHECK (version = 1),
       epoch TEXT NOT NULL,
-      frame_token TEXT NOT NULL,
+      unit_token TEXT NOT NULL,
+      native_epoch TEXT,
+      native_sequence INTEGER,
       raw_entry INTEGER NOT NULL,
       revision INTEGER NOT NULL,
       anchors_json TEXT NOT NULL,
+      CHECK ((native_epoch IS NULL) = (native_sequence IS NULL)),
       PRIMARY KEY (effect_id, storage_id, conversation_id)
     ) WITHOUT ROWID
   `;
@@ -73,6 +76,15 @@ export default Effect.gen(function* () {
       native_key TEXT NOT NULL,
       anchor_json TEXT NOT NULL,
       PRIMARY KEY (effect_id, storage_id, conversation_id, native_key)
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_owned_conversations (
+      effect_id TEXT NOT NULL,
+      storage_id TEXT NOT NULL,
+      conversation_id INTEGER NOT NULL CHECK (conversation_id > 0),
+      parent_conversation_id INTEGER NOT NULL CHECK (parent_conversation_id != conversation_id),
+      PRIMARY KEY (effect_id, storage_id, conversation_id)
     ) WITHOUT ROWID
   `;
   yield* sql`

@@ -20,6 +20,7 @@ import {
   type PiDurableDeliveryIdentity,
   type PiDurableExecution,
   type PiDurableExecutionPolicy,
+  type PiDurableFeedCursor,
   type PiDurableFeedFrame,
   type PiDurableHistoryEntry,
   type PiDurableSessionCommand,
@@ -39,7 +40,6 @@ import type {
   PiDurableDeliveryProof,
   PiDurableRecoveryOwner,
   PiDurableUnitBoundary,
-  PiDurableWaitV1,
 } from "@t3tools/contracts/piDurableHost";
 import { DURABLE_DELIVERY_FEATURE } from "../protocol/session.ts";
 import type * as Core from "../../../provider-core/src/server/ProviderAdapter.ts";
@@ -432,9 +432,12 @@ export const makePiDurableSessionRuntime = Object.assign(
       rawEntry: number,
       facts: unknown,
       rows: ReadonlyArray<DurableEvent>,
-      proof?: PiDurableDeliveryProof,
-      waits?: ReadonlyArray<PiDurableWaitV1>,
-      attachmentIds?: ReadonlyArray<ChatImageAttachment["id"]>,
+      {
+        nativeCursor,
+        ...factsForCommit
+      }: Pick<Core.ProviderAdapterV2PiDurableUnit, "proof" | "waits" | "attachmentIds"> & {
+        nativeCursor?: PiDurableFeedCursor;
+      } = {},
     ) {
       const durable = turn.durable;
       if (durable === undefined) {
@@ -463,7 +466,8 @@ export const makePiDurableSessionRuntime = Object.assign(
         )
         .map(({ conversationId }) => conversationId);
       const ack = Promise.withResolvers<"committed" | "duplicate" | "conflict">();
-      const digest = NodeCrypto.createHash("sha256").update(JSON.stringify(facts)).digest("hex");
+      const source = nativeCursor === undefined ? facts : [nativeCursor, rawEntry, facts];
+      const digest = NodeCrypto.createHash("sha256").update(stableStringify(source)).digest("hex");
       const unit = {
         type: "pi_durable.unit",
         threadId: turn.turn.threadId,
@@ -479,12 +483,11 @@ export const makePiDurableSessionRuntime = Object.assign(
           digest,
           from,
           to,
+          ...(nativeCursor === undefined ? {} : { nativeCursor }),
         },
         ...turn.projector.takeDurableAnchors(feed.binding),
         ...(ownedConversations.length === 0 ? {} : { ownedConversations }),
-        ...(proof === undefined ? {} : { proof }),
-        ...(waits === undefined ? {} : { waits }),
-        ...(attachmentIds === undefined ? {} : { attachmentIds }),
+        ...factsForCommit,
         ...(rows.some((row) => row.type === "turn.terminal") ? { terminal: true } : {}),
         events: rows,
         acknowledge: ack.resolve,
@@ -500,6 +503,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         turn.uncertain = true;
         throw new HostError({ code: "resume-required" });
       }
+      if (committed === "duplicate") return;
       durable.cursor.set(conversation, to);
       for (const child of ownedConversations) durable.knownChildren.add(child);
     }
@@ -526,7 +530,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         receipt.afterEntry,
         proof,
         turn.projector.admit(receipt, now),
-        proof,
+        { proof },
       );
     }
 
@@ -570,9 +574,7 @@ export const makePiDurableSessionRuntime = Object.assign(
                           feed.committedEntry,
                           attachmentId,
                           [],
-                          undefined,
-                          undefined,
-                          [attachmentId],
+                          { attachmentIds: [attachmentId] },
                         ),
                     }),
               }),
@@ -696,6 +698,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         snapshot.committedEntry,
         [snapshot.committedEntry, snapshot.receipts, snapshot.graph],
         rows,
+        { nativeCursor: snapshot.cursor },
       );
       feed.nativeSequence = snapshot.cursor.sequence;
       feed.committedEntry = Math.max(feed.committedEntry, snapshot.committedEntry);
@@ -919,8 +922,10 @@ export const makePiDurableSessionRuntime = Object.assign(
             frame.committedEntry,
             body,
             rows,
-            undefined,
-            body.type === "fixture-wait" && rows.length > 0 ? [body.wait] : undefined,
+            {
+              nativeCursor: frame.cursor,
+              ...(body.type === "fixture-wait" && rows.length > 0 ? { waits: [body.wait] } : {}),
+            },
           ),
         );
       }
@@ -1809,7 +1814,7 @@ export const makePiDurableSessionRuntime = Object.assign(
                 reason: delivery.failure.code,
               } satisfies PiDurableDeliveryProof;
               yield* hostRequest(() =>
-                emitUnit(pending, feed, "declined", feed.committedEntry, proof, [], proof),
+                emitUnit(pending, feed, "declined", feed.committedEntry, proof, [], { proof }),
               );
             }
             active = undefined;
@@ -1843,7 +1848,7 @@ export const makePiDurableSessionRuntime = Object.assign(
               afterEntry,
               proof,
               pending.projector.admitMaintenance(admitted.taskId, afterEntry, now),
-              proof,
+              { proof },
             ),
           );
         }
