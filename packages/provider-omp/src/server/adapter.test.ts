@@ -779,10 +779,17 @@ describe("OmpAdapterV2", () => {
       assert.equal(outcome.type, "new approval");
       if (outcome.type !== "new approval") return;
       yield* respond("during", outcome.request.id, "accept");
+      yield* fake.emit({ ...confirmation("fresh"), message: "During preflight" });
+      const fresh = yield* takeUiOutcome("fresh", "get_session_stats");
+      if (fresh.type !== "new approval")
+        assert.fail("Expected a fresh request on the bound session");
+      yield* respond("fresh", fresh.request.id);
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(registration);
       yield* fake.emit(confirmation("after"));
       assert.equal((yield* takeUiOutcome("after")).type, "provider response");
+      yield* fake.emit({ ...confirmation("fresh-repeat"), message: "During preflight" });
+      assert.equal((yield* takeUiOutcome("fresh-repeat")).type, "provider response");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
