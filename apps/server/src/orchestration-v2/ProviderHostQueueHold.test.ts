@@ -1206,6 +1206,69 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each([true, false])(
+  "passes an older hold only when the same failure caused it (%s)",
+  (causal) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "causal-hold-source");
+      yield* orchestrator.dispatch(original);
+      const parent = yield* runFor(original);
+      const { finish } = yield* useFixtureReceipt(
+        parent,
+        yield* claimStart(parent.id),
+        null,
+        true,
+        "failed",
+        "turn_limit",
+      );
+      const older = {
+        ...message(stoppedThread, "causal-hold-older"),
+        dispatchMode: { type: "queue_after_active" },
+      } as const;
+      yield* orchestrator.dispatch(older);
+      const queued = yield* runFor(older);
+      if (!causal) {
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("legacy-hold"),
+              type: "run.updated",
+              threadId: stoppedThread,
+              runId: queued.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...queued, queueHeld: true },
+            },
+          ],
+        });
+      }
+      const held = causal
+        ? yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === queued.id &&
+                event.payload.queueHeld === true,
+            ),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+        : undefined;
+      assert.equal(yield* finish, "committed");
+      if (held !== undefined) yield* Fiber.join(held);
+      const steer = {
+        ...message(stoppedThread, "causal-hold-follow-up"),
+        dispatchMode: { type: "steer_active", targetRunId: parent.id },
+      } as const;
+      yield* orchestrator.dispatch(steer);
+      yield* orchestrator.resumeQueuedRuns;
+      assert.include(yield* runFor(older), { status: "queued", queueHeld: true });
+      assert.equal((yield* runFor(steer)).status, causal ? "starting" : "queued");
+    }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect.each([false, true])(
   "keeps linked Cancel scoped after the start claim (authorized: %s)",
   (authorized) =>

@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
+  type OrchestrationV2Run,
   MessageId,
   NodeId,
   ProviderInstanceId,
@@ -1100,6 +1101,67 @@ export const consumeSelectedStart = Effect.fn("PiDurableDeliveryStore.consumeSel
       SET pending = 0 WHERE command_id = ${selected.commandId}
     `;
     return true;
+  },
+);
+
+export const recordFailureQueueHolds = Effect.fn("PiDurableDeliveryStore.recordFailureQueueHolds")(
+  function* (
+    failure: {
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+      readonly attemptId: RunAttemptId;
+      readonly instanceId: ProviderInstanceId;
+    },
+    held: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const sql = yield* SqlClient.SqlClient;
+    const stopSequence = yield* queueStopSequence(failure.threadId, failure.instanceId);
+    for (const run of held) {
+      if (run.activeAttemptId === null || run.providerInstanceId !== failure.instanceId) continue;
+      yield* sql`
+        INSERT INTO orchestration_v2_pi_durable_failure_queue_holds
+          (thread_id, run_id, attempt_id, predecessor_run_id, predecessor_attempt_id, stop_sequence)
+        SELECT run.thread_id, run.run_id, ${run.activeAttemptId}, ${failure.runId}, ${failure.attemptId}, ${stopSequence}
+        FROM orchestration_v2_projection_runs AS run
+        WHERE run.run_id = ${run.id} AND run.thread_id = ${failure.threadId}
+          AND run.status = 'queued' AND json_extract(run.payload_json, '$.queueHeld') IS NOT 1
+          AND json_extract(run.payload_json, '$.activeAttemptId') = ${run.activeAttemptId}
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS source
+            JOIN orchestration_v2_projection_runs AS failed ON failed.run_id = source.run_id
+            WHERE source.run_id = ${failure.runId} AND source.attempt_id = ${failure.attemptId}
+              AND source.thread_id = run.thread_id AND source.instance_id = ${failure.instanceId}
+              AND source.operation = 'start' AND source.phase = 'terminal' AND source.fence IS NULL
+              AND failed.status = 'failed'
+              AND json_extract(failed.payload_json, '$.activeAttemptId') = source.attempt_id
+          )
+        ON CONFLICT(run_id, attempt_id) DO UPDATE SET
+          predecessor_run_id = excluded.predecessor_run_id, predecessor_attempt_id = excluded.predecessor_attempt_id,
+          stop_sequence = excluded.stop_sequence
+      `;
+    }
+  },
+);
+
+export const findCausalQueueHolds = Effect.fn("PiDurableDeliveryStore.findCausalQueueHolds")(
+  function* (
+    threadId: ThreadId,
+    source: {
+      readonly predecessorRunId: string;
+      readonly predecessorAttemptId: string;
+      readonly stopSequence: number;
+    },
+  ) {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ readonly run_id: string }>`
+    SELECT hold.run_id FROM orchestration_v2_pi_durable_failure_queue_holds AS hold
+    JOIN orchestration_v2_projection_runs AS run
+      ON run.run_id = hold.run_id AND json_extract(run.payload_json, '$.activeAttemptId') = hold.attempt_id
+    WHERE hold.thread_id = ${threadId} AND hold.predecessor_run_id = ${source.predecessorRunId}
+      AND hold.predecessor_attempt_id = ${source.predecessorAttemptId} AND hold.stop_sequence = ${source.stopSequence}
+      AND run.status = 'queued' AND json_extract(run.payload_json, '$.queueHeld') = 1
+  `.pipe(NodeSqliteClient.readOnly);
+    return rows.map((row) => RunId.make(row.run_id));
   },
 );
 

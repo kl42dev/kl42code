@@ -218,6 +218,9 @@ export interface EventSinkV2Shape {
     Effect.Success<ReturnType<typeof PiDurableDeliveryStore.findAutomaticLinkedStarts>>,
     EventSinkV2Error
   >;
+  readonly findPiDurableCausalQueueHolds: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.findCausalQueueHolds>
+  ) => Effect.Effect<ReadonlyArray<RunId>, EventSinkV2Error>;
   readonly claimPiDurableAutomaticLinkedStart: (
     claim: PiDurableDeliveryStore.PiDurableClaim,
   ) => Effect.Effect<boolean, EventSinkV2Error>;
@@ -256,6 +259,9 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeWithEffects: (input: {
+    readonly piDurableFailureHold?: Parameters<
+      typeof PiDurableDeliveryStore.recordFailureQueueHolds
+    >[0];
     readonly piDurableLocalHandoff?: Parameters<
       typeof PiDurableDeliveryStore.sealNeverAuthorizedSteer
     >[0];
@@ -718,6 +724,18 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(events)
               : events,
           );
+          if (input.piDurableFailureHold !== undefined) {
+            yield* PiDurableDeliveryStore.recordFailureQueueHolds(
+              input.piDurableFailureHold,
+              normalized.flatMap((event) =>
+                event.type === "run.updated" &&
+                event.payload.status === "queued" &&
+                event.payload.queueHeld === true
+                  ? [event.payload]
+                  : [],
+              ),
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          }
           const { storedEvents: committed, outcomes } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
@@ -1921,6 +1939,11 @@ const layerBase: Layer.Layer<
         ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       findPiDurableAutomaticLinkedStarts: (threadId) =>
         PiDurableDeliveryStore.findAutomaticLinkedStarts(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      findPiDurableCausalQueueHolds: (...args) =>
+        PiDurableDeliveryStore.findCausalQueueHolds(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),

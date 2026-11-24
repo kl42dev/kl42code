@@ -70,6 +70,21 @@ export default Effect.gen(function* () {
     ) WITHOUT ROWID
   `;
   yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_failure_queue_holds (
+      thread_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      attempt_id TEXT NOT NULL,
+      predecessor_run_id TEXT NOT NULL,
+      predecessor_attempt_id TEXT NOT NULL,
+      stop_sequence INTEGER NOT NULL CHECK (stop_sequence >= 0),
+      PRIMARY KEY (run_id, attempt_id)
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_pi_durable_causal_holds
+    ON orchestration_v2_pi_durable_failure_queue_holds(thread_id, predecessor_run_id, predecessor_attempt_id)
+  `;
+  yield* sql`
     CREATE TABLE orchestration_v2_pi_durable_queue_selections (
       command_id TEXT PRIMARY KEY NOT NULL,
       thread_id TEXT NOT NULL,
