@@ -9,7 +9,6 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionId,
   type EnvironmentId,
-  type OrchestrationV2ConversationMessage,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
@@ -56,7 +55,6 @@ import * as Stream from "effect/Stream";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
-import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
@@ -176,12 +174,19 @@ function isPersistentDynamicToolInput(input: unknown): boolean {
 }
 
 function classifyQueueOrigin(
-  message: OrchestrationV2ConversationMessage | undefined,
+  message: ProjectionStore.ProjectionQueuedMessageSummary | undefined,
 ): ThreadTaskQueueOrigin {
   if (message === undefined) return "server";
-  if (message.delegatedCompletion !== undefined) return "delegatedCompletion";
-  if (isBufferedProviderNotification(message)) return "providerNotification";
-  if (message.scheduledTaskId !== undefined) return "scheduled";
+  if (message.hasDelegatedCompletion) return "delegatedCompletion";
+  if (
+    message.createdBy === "agent" &&
+    message.creationSource === "provider" &&
+    message.hasNotification &&
+    !message.hasDelegatedCompletion
+  ) {
+    return "providerNotification";
+  }
+  if (message.hasScheduledTask) return "scheduled";
   if (message.createdBy === "user") return "human";
   if (message.createdBy === "agent") return "agent";
   return "server";
@@ -407,11 +412,29 @@ const make = Effect.gen(function* () {
     readonly peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>;
     readonly targets?: ReadonlyArray<ThreadTaskLocator>;
   }) {
-    const { owner, authority } = input;
+    const { owner, authority, targets } = input;
     const redact = isTeamHostAudience(authority.audience);
 
+    const activeWorkOptions: ProjectionStore.ProjectionThreadActiveWorkOptions | undefined =
+      targets === undefined
+        ? undefined
+        : {
+            includeRuns: targets.some(
+              (t) => t.kind === "run" || t.kind === "subagent" || t.kind === "registration",
+            ),
+            includeTurnItems: targets.some((t) => t.kind === "run" || t.kind === "registration"),
+            includeRequests: targets.some((t) => t.kind === "run"),
+            includeSubagents: targets.some((t) => t.kind === "subagent"),
+            includeQueuedMessages: targets.some((t) => t.kind === "run"),
+            includeProviderDetails: targets.some(
+              (t) => t.kind === "run" || t.kind === "subagent" || t.kind === "registration",
+            ),
+            includeChildren: targets.some((t) => t.kind === "subagent"),
+          };
+    const needSchedules = targets === undefined || targets.some((t) => t.kind === "schedule");
+
     const activeWork = yield* projections
-      .getThreadActiveWork(owner.threadId)
+      .getThreadActiveWork(owner.threadId, activeWorkOptions)
       .pipe(
         Effect.mapError((error) =>
           error._tag === "ProjectionStoreThreadNotFoundError"
@@ -420,11 +443,20 @@ const make = Effect.gen(function* () {
         ),
       );
 
-    const { liveRuntimes, handles } = yield* peekSessions(
-      owner.threadId,
-      activeWork.providerSessions,
-      activeWork.providerThreads,
-    );
+    const { liveRuntimes, handles } =
+      activeWorkOptions?.includeProviderDetails === false
+        ? {
+            liveRuntimes: new Map<
+              OrchestrationV2ProviderSession["id"],
+              ProviderAdapterV2SessionRuntime
+            >(),
+            handles: [] as ReadonlyArray<ProviderAdapterV2ExactWorkHandle>,
+          }
+        : yield* peekSessions(
+            owner.threadId,
+            activeWork.providerSessions,
+            activeWork.providerThreads,
+          );
 
     const rows: Array<ThreadTasksRowV1> = [];
     const sources: Array<ThreadTasksSourceV1> = [];
@@ -1267,13 +1299,13 @@ const make = Effect.gen(function* () {
         ]);
         const subagentLocator: ThreadTaskLocator = { kind: "subagent", taskId: task.id };
         const subagentFits = locatorFits(subagentLocator);
-        const matchedChildRun = childActivity?.runs.find((run) => run.delegatedTaskId === task.id);
+        const matchedChildRunStatus = childActivity?.runStatusByDelegatedTaskId.get(task.id);
         const delegateStatus: Extract<ThreadTasksRowV1, { readonly kind: "delegate" }>["status"] =
-          matchedChildRun?.status === "queued"
+          matchedChildRunStatus === "queued"
             ? "queued"
-            : matchedChildRun?.status === "starting" || matchedChildRun?.status === "preparing"
+            : matchedChildRunStatus === "starting" || matchedChildRunStatus === "preparing"
               ? "starting"
-              : matchedChildRun?.status === "waiting" || task.status === "waiting"
+              : matchedChildRunStatus === "waiting" || task.status === "waiting"
                 ? "waiting"
                 : "running";
 
@@ -1559,73 +1591,75 @@ const make = Effect.gen(function* () {
     }
 
     // 11. Bound schedules (withheld for Team Host viewer and trusted-operator!)
-    const schedulesSourceKey = threadTasksSha256([
-      "source",
-      "schedules",
-      owner.environmentId,
-      owner.threadId,
-    ]);
-    if (isTeamHostAudience(authority.audience)) {
-      sources.push({
-        key: schedulesSourceKey,
-        kind: "schedules",
-        availability: "permission_denied",
-      });
-    } else {
-      const boundSchedules = yield* scheduledTasks
-        .listForThread(owner.threadId)
-        .pipe(Effect.option);
-      if (Option.isNone(boundSchedules)) {
+    if (needSchedules) {
+      const schedulesSourceKey = threadTasksSha256([
+        "source",
+        "schedules",
+        owner.environmentId,
+        owner.threadId,
+      ]);
+      if (isTeamHostAudience(authority.audience)) {
         sources.push({
           key: schedulesSourceKey,
           kind: "schedules",
-          availability: "incomplete",
+          availability: "permission_denied",
         });
       } else {
-        if (boundSchedules.value.length > 0) {
+        const boundSchedules = yield* scheduledTasks
+          .listForThread(owner.threadId)
+          .pipe(Effect.option);
+        if (Option.isNone(boundSchedules)) {
           sources.push({
             key: schedulesSourceKey,
             kind: "schedules",
-            availability: "complete",
+            availability: "incomplete",
           });
-        }
-        for (const schedule of boundSchedules.value) {
-          const key = threadTasksSha256([
-            "schedule",
-            owner.environmentId,
-            owner.threadId,
-            schedule.id,
-          ]);
-          const scheduleLocator: ThreadTaskLocator = {
-            kind: "schedule",
-            scheduleId: schedule.id,
-          };
-          const scheduleFits = locatorFits(scheduleLocator);
-          scheduleIdByRowKey.set(key, schedule.id);
-          const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
-          const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
-          const scheduleRow: ThreadTasksRowV1 = {
-            key,
-            sourceKey: schedulesSourceKey,
-            kind: "schedule",
-            status,
-            trigger: schedule.trigger,
-            ...(schedule.dispatching ? { dispatching: true } : {}),
-            ...(schedule.nextRunAt !== null ? { nextRunAt: schedule.nextRunAt } : {}),
-            ...(title === undefined ? {} : { title }),
-            control: {
-              kind: "readOnly",
-              reason: !scheduleFits
-                ? "locator_too_long"
-                : status === "expired"
-                  ? "schedule_expired"
-                  : defaultReadOnlyReason(authority, "read_only"),
-            },
-            ...(scheduleFits && authority.audience === "ordinary"
-              ? { navigation: scheduleLocator }
-              : {}),
-          };
-          rows.push(enforceThreadTasksRowBudget(scheduleRow));
+        } else {
+          if (boundSchedules.value.length > 0) {
+            sources.push({
+              key: schedulesSourceKey,
+              kind: "schedules",
+              availability: "complete",
+            });
+          }
+          for (const schedule of boundSchedules.value) {
+            const key = threadTasksSha256([
+              "schedule",
+              owner.environmentId,
+              owner.threadId,
+              schedule.id,
+            ]);
+            const scheduleLocator: ThreadTaskLocator = {
+              kind: "schedule",
+              scheduleId: schedule.id,
+            };
+            const scheduleFits = locatorFits(scheduleLocator);
+            scheduleIdByRowKey.set(key, schedule.id);
+            const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
+            const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
+            const scheduleRow: ThreadTasksRowV1 = {
+              key,
+              sourceKey: schedulesSourceKey,
+              kind: "schedule",
+              status,
+              trigger: schedule.trigger,
+              ...(schedule.dispatching ? { dispatching: true } : {}),
+              ...(schedule.nextRunAt !== null ? { nextRunAt: schedule.nextRunAt } : {}),
+              ...(title === undefined ? {} : { title }),
+              control: {
+                kind: "readOnly",
+                reason: !scheduleFits
+                  ? "locator_too_long"
+                  : status === "expired"
+                    ? "schedule_expired"
+                    : defaultReadOnlyReason(authority, "read_only"),
+              },
+              ...(scheduleFits && authority.audience === "ordinary"
+                ? { navigation: scheduleLocator }
+                : {}),
+            };
+            rows.push(enforceThreadTasksRowBudget(scheduleRow));
+          }
         }
       }
     }
