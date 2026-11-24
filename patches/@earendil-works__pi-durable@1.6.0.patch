@@ -1,0 +1,277 @@
+diff --git a/dist/harness/generation.js b/dist/harness/generation.js
+--- a/dist/harness/generation.js
++++ b/dist/harness/generation.js
+@@ -6,7 +6,7 @@
+ import { defineTask } from "../tasks.js";
+ import { addTools, agentHooks, sectionExtension } from "./agent.js";
+ import { compactionPolicy, createCompaction, estimateContext, selectCut } from "./compaction.js";
+-import { applyBoundary, hasQueuedReset, prepareBoundary, withdrawQueuedInputs } from "./inbox.js";
++import { applyBoundary, hasQueuedReset, InboxDoc, prepareBoundary, withdrawCurrentRunInputs, withdrawQueuedInputs } from "./inbox.js";
+ import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvageable, } from "./live.js";
+ import { PartialChanges } from "./partial-changes.js";
+ import { planSystemEntries, renderSections, replaySections } from "./prompt.js";
+@@ -315,6 +315,9 @@
+             : [];
+         await runtime.commit(async (tx) => {
+             const live = await tx.doc(LiveDoc, conversationId);
++            const inbox = await tx.doc(InboxDoc, conversationId);
++            if (live.run?.taskId === runtime.taskId)
++                withdrawCurrentRunInputs(tx, inbox, live.run.first, "aborted");
+             await convertPartial(tx, live, conversationId);
+             for (const call of unstarted) {
+                 // A call its request did not offer could not have run either way.
+@@ -502,8 +505,9 @@
+     const settings = runtime.settings;
+     const policy = settings.afterFailedRun;
+     if (policy !== "continue")
+-        return { policy };
+-    return { policy, boundary: await prepareBoundary(tx, runtime.conversationId, settings) };
++        return { policy, inbox: await tx.doc(InboxDoc, runtime.conversationId) };
++    const boundary = await prepareBoundary(tx, runtime.conversationId, settings);
++    return { policy, inbox: boundary.inbox, boundary };
+ }
+ /**
+  * End a failed run, settling its inputs with `settlement`, and do with the inputs queued behind it what
+@@ -511,6 +515,8 @@
+  */
+ async function endFailedRun(tx, runtime, live, failure, end) {
+     const conversationId = runtime.conversationId;
++    if (live.run?.taskId === runtime.taskId)
++        withdrawCurrentRunInputs(tx, failure.inbox, live.run.first);
+     endRun(tx, live, runtime.taskId, end);
+     if (failure.policy === "withdraw")
+         await withdrawQueuedInputs(tx, conversationId, "run_failed");
+@@ -758,7 +764,7 @@
+         if (held !== undefined)
+             return held;
+     }
+-    const { users, first } = await applyBoundary(tx, boundary, "final", runtime.now());
++    const { users, first } = await applyBoundary(tx, boundary, "final", runtime.now(), live.run?.taskId === runtime.taskId ? live.run.first : undefined);
+     if (continues !== undefined) {
+         const user = { role: "user", content: continues, timestamp: runtime.now() };
+         await tx.appendEntry(UserEntry, conversationId, { model: [user] });
+@@ -884,7 +890,7 @@
+     await runtime.commit(async (tx) => {
+         const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
+         const live = await tx.doc(LiveDoc, conversationId);
+-        const { users, first } = await applyBoundary(tx, boundary, "final", runtime.now());
++        const { users, first } = await applyBoundary(tx, boundary, "final", runtime.now(), live.run?.taskId === runtime.taskId ? live.run.first : undefined);
+         endRun(tx, live, runtime.taskId, { status: "done", answer });
+         if (users.length > 0)
+             await startRun(tx, conversationId, live, { inputs: users, first });
+@@ -900,6 +906,9 @@
+     const text = `The generation was interrupted ${cutOffCount(task)} in its ${task.state.checkpoint.phase} phase`;
+     await runtime.commit(async (tx) => {
+         const live = await tx.doc(LiveDoc, runtime.conversationId);
++        const inbox = await tx.doc(InboxDoc, runtime.conversationId);
++        if (live.run?.taskId === runtime.taskId)
++            withdrawCurrentRunInputs(tx, inbox, live.run.first);
+         endRun(tx, live, runtime.taskId, { status: "done", answer });
+         const completed = { status: "terminal", outcome: { status: "completed", result: { entryId: answer } } };
+         return endedByCrashes(completed, text);
+@@ -913,7 +922,7 @@
+ function takesContinuation(continuation, boundary) {
+     const items = boundary.inbox.items;
+     return (continuation !== undefined &&
+-        !items.some((item) => item.mode === "steer" || item.mode === "followUp") &&
++        !items.some((item) => (item.mode === "steer" || item.mode === "followUp") && item.currentRunOnly === undefined) &&
+         !hasQueuedReset(items));
+ }
+ /**
+@@ -1016,6 +1025,7 @@
+             await addTools(tx, conversationId, added);
+         const live = await tx.doc(LiveDoc, conversationId);
+         const now = runtime.now();
++        const owner = live.run?.taskId === runtime.taskId ? live.run.first : undefined;
+         // The run's last entry so far: the newest result, or the assistant when no result has an entry.
+         let last = results.reduce((newest, id) => (id > newest ? id : newest), assistant);
+         if (handoff !== undefined) {
+@@ -1024,13 +1034,14 @@
+             const entry = await tx.appendEntry(ResetEntry, conversationId, { head: "self", model: [message] });
+             boundary.head = entry.id;
+             last = entry.id;
++            withdrawCurrentRunInputs(tx, boundary.inbox, owner);
+         }
+         const turns = live.run?.taskId === runtime.taskId ? live.run.turns : 0;
+         const held = afterRun ? holdRun(tx, live, runtime, { reason: "terminate", answer: assistant, last }) : undefined;
+         if (held !== undefined)
+             return held;
+         if (terminate) {
+-            const { users, first } = await applyBoundary(tx, boundary, "final", now);
++            const { users, first } = await applyBoundary(tx, boundary, "final", now, owner);
+             endRun(tx, live, runtime.taskId, { status: "done", answer: assistant });
+             if (users.length > 0)
+                 await startRun(tx, conversationId, live, { inputs: users, first });
+@@ -1039,7 +1050,7 @@
+             // The turn limit ends the run like a failure: `afterFailedRun` decides the queued items, and a continue resumes
+             // it on the round's results. The table was read for the boundary already, before any write.
+             const policy = runtime.settings.afterFailedRun;
+-            const failure = { policy, ...(policy === "continue" ? { boundary } : {}) };
++            const failure = { policy, inbox: boundary.inbox, ...(policy === "continue" ? { boundary } : {}) };
+             await endFailedRun(tx, runtime, live, failure, {
+                 status: "unanswered",
+                 reason: "turn_limit",
+@@ -1047,7 +1058,7 @@
+             });
+         }
+         else {
+-            const { users, first, reset } = await applyBoundary(tx, boundary, "postTools", now);
++            const { users, first, reset } = await applyBoundary(tx, boundary, "postTools", now, owner);
+             if (reset) {
+                 // The queued reset cut the run's context before an answer.
+                 endRun(tx, live, runtime.taskId, { status: "unanswered", reason: "reset" });
+diff --git a/dist/harness/inbox.d.ts b/dist/harness/inbox.d.ts
+--- a/dist/harness/inbox.d.ts
++++ b/dist/harness/inbox.d.ts
+@@ -10,6 +10,7 @@
+     entry?: JsonRepresentation<InputEntry>;
+     /** Submitted with `onAbort: "keep"`: an abort leaves it queued. */
+     onAbort?: "keep";
++    currentRunOnly?: EntryId;
+ }
+ /** `entry` is an `EntryDraft`, stored as plain JSON. */
+  | {
+@@ -54,7 +55,9 @@
+  * targets an entry before the active range, including a range started earlier in this commit, is stale. Selected and
+  * stale items are removed positionally.
+  */
+-export declare function applyBoundary(tx: Tx, boundary: Boundary, at: "postTools" | "final", now: number): Promise<BoundaryResult>;
++export declare function applyBoundary(tx: Tx, boundary: Boundary, at: "postTools" | "final", now: number, owner?: EntryId): Promise<BoundaryResult>;
++export declare const T3_CURRENT_RUN_ONLY: "1.6.0-t3-current-run-only.1";
++export declare function withdrawCurrentRunInputs(tx: Tx, inbox: Draft<InboxState>, owner: EntryId | undefined, reason?: "t3_follow_up" | "aborted"): void;
+ /** Append the entry an input is placed as: `entry`'s kind and data, or `pi.user`, with the user message of `content`. */
+ export declare function appendInput(tx: Tx, conversationId: ConversationId, content: UserInput, entry: InputEntry | undefined, now: number): Promise<EntryRecord>;
+ /** The kind and data of an input's entry as strict JSON, without other fields an untyped caller might pass. */
+diff --git a/dist/harness/inbox.js b/dist/harness/inbox.js
+--- a/dist/harness/inbox.js
++++ b/dist/harness/inbox.js
+@@ -1,6 +1,7 @@
+ import { copyJson } from "@earendil-works/chord/json";
+ import { defineDoc } from "../documents.js";
+ import { UserEntry } from "../entries.js";
++export const T3_CURRENT_RUN_ONLY = "1.6.0-t3-current-run-only.1";
+ export const InboxDoc = defineDoc({
+     kind: "pi.inbox",
+     version: 1,
+@@ -32,13 +33,16 @@
+  * targets an entry before the active range, including a range started earlier in this commit, is stale. Selected and
+  * stale items are removed positionally.
+  */
+-export async function applyBoundary(tx, boundary, at, now) {
++export async function applyBoundary(tx, boundary, at, now, owner) {
+     const { conversationId, inbox } = boundary;
+     const items = inbox.items;
+     const reset = hasQueuedReset(items);
+     const final = at === "final" || reset;
++    if (final)
++        withdrawCurrentRunInputs(tx, inbox, owner);
+     const pick = (mode, queueMode) => {
+-        const indexes = items.flatMap((item, index) => (item.mode === mode ? [index] : []));
++        const indexes = items.flatMap((item, index) => item.mode === mode &&
++            (item.currentRunOnly === undefined || (!final && item.currentRunOnly === owner)) ? [index] : []);
+         return queueMode === "all" ? indexes : indexes.slice(0, 1);
+     };
+     const writes = items.flatMap((item, index) => (item.mode === "write" ? [index] : []));
+@@ -121,9 +125,16 @@
+ export function withdrawQueuedInputs(tx, conversationId, reason) {
+     return withdrawInputs(tx, conversationId, reason, () => true);
+ }
++/** Return only marked inputs owned by this run, even when ordinary inputs are left in the inbox. */
++export function withdrawCurrentRunInputs(tx, inbox, owner, reason = "t3_follow_up") {
++    if (owner !== undefined)
++        settleInboxInputs(tx, inbox.items, reason, (item) => item.currentRunOnly === owner);
++}
+ /** Settle and remove the queued inputs `withdraws` selects, keeping the order of the items that stay. */
+ async function withdrawInputs(tx, conversationId, reason, withdraws) {
+-    const items = (await tx.doc(InboxDoc, conversationId)).items;
++    settleInboxInputs(tx, (await tx.doc(InboxDoc, conversationId)).items, reason, withdraws);
++}
++function settleInboxInputs(tx, items, reason, withdraws) {
+     for (let index = items.length - 1; index >= 0; index--) {
+         const item = items[index];
+         if (item.mode === "write" || !withdraws(item))
+diff --git a/dist/harness/live.js b/dist/harness/live.js
+--- a/dist/harness/live.js
++++ b/dist/harness/live.js
+@@ -1,5 +1,6 @@
+ import { defineDoc } from "../documents.js";
+ import { convertPartial } from "./generation.js";
++import { InboxDoc, withdrawCurrentRunInputs } from "./inbox.js";
+ export const LiveDoc = defineDoc({
+     kind: "pi.live",
+     version: 3,
+@@ -227,6 +228,8 @@
+     const live = await tx.doc(LiveDoc, record.conversationId);
+     if (live.run?.taskId !== record.id)
+         return;
++    const inbox = await tx.doc(InboxDoc, record.conversationId);
++    withdrawCurrentRunInputs(tx, inbox, live.run.first, cutOff ? "aborted" : "t3_follow_up");
+     // The run answered and waited for its `onYield` tasks: it ends with its answer, without a failure.
+     const answered = live.run.yield?.answer;
+     if (answered !== undefined)
+diff --git a/dist/harness/submissions.js b/dist/harness/submissions.js
+--- a/dist/harness/submissions.js
++++ b/dist/harness/submissions.js
+@@ -200,6 +200,13 @@
+         if (run?.trace !== undefined)
+             span.addLink({ context: span.propagation.extract(run.trace) });
+     }
++    if (draft.type === "input" && draft.currentRunOnly !== undefined) {
++        if (!busy)
++            throw new ConversationIdle(conversationId);
++        if (draft.whenBusy !== "steer" || live.run.first !== draft.currentRunOnly ||
++            live.run.afterRun !== undefined || live.run.yield !== undefined)
++            throw new ConversationBusy(conversationId);
++    }
+     if (busy && draft.type === "input" && draft.whenBusy === "reject")
+         throw new ConversationBusy(conversationId);
+     if (!busy && draft.type === "input" && draft.whenIdle === "reject")
+@@ -235,7 +242,11 @@
+             const mode = draft.whenBusy === "steer" ? "steer" : "followUp";
+             const content = value;
+             const entry = draft.entry === undefined ? {} : { entry: pickInputEntry(draft.entry) };
+-            items.push({ id, mode, content, ...entry, ...(draft.onAbort === "keep" ? { onAbort: "keep" } : {}) });
++            items.push({
++                id, mode, content, ...entry,
++                ...(draft.currentRunOnly === undefined ? {} : { currentRunOnly: draft.currentRunOnly }),
++                ...(draft.onAbort === "keep" && draft.currentRunOnly === undefined ? { onAbort: "keep" } : {}),
++            });
+         }
+         if (boundary === undefined)
+             return { id, status: "queued" };
+diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
+--- a/dist/harness/types.d.ts
++++ b/dist/harness/types.d.ts
+@@ -41,6 +41,8 @@
+     readonly type: "input";
+     readonly content: UserInput;
+     readonly whenBusy?: "steer" | "followUp" | "reject";
++    /** T3 protected steer: require the exact active run's first entry through placement. */
++    readonly currentRunOnly?: EntryId;
+     /**
+      * `reject`: an idle conversation (no run) rejects the input with `ConversationIdle` and writes nothing, so the input
+      * never starts a run of its own. With `whenBusy: "steer"` it steers the current run or is refused; a run that
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -7,7 +7,7 @@
+ export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.ts";
+ export { type GenerationCheckpoint, type GenerationInput, type GenerationResult, GenerationTask, } from "./harness/generation.ts";
+ export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.ts";
+-export { InboxDoc, type InboxItem, type InboxState } from "./harness/inbox.ts";
++export { InboxDoc, T3_CURRENT_RUN_ONLY, withdrawCurrentRunInputs, type InboxItem, type InboxState } from "./harness/inbox.ts";
+ export { type CompactionFailure, type CompactionStatus, LiveDoc, type LiveRun, type LiveState, type NestedToolSlot, type NestedToolSummary, type RunFailure, type RunFailureReason, type ToolSlot, } from "./harness/live.ts";
+ export { ProviderDoc, type ProviderState } from "./harness/provider.ts";
+ export { createRegistry } from "./harness/registry.ts";
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -6,7 +6,7 @@
+ export { defineExtension, defineTool, hook, hookTask, section, wrapSection, wrapTool } from "./harness/define.js";
+ export { GenerationTask, } from "./harness/generation.js";
+ export { DEFAULT_HARNESS_IDENTITY, Harness } from "./harness/harness.js";
+-export { InboxDoc } from "./harness/inbox.js";
++export { InboxDoc, T3_CURRENT_RUN_ONLY, withdrawCurrentRunInputs } from "./harness/inbox.js";
+ export { LiveDoc, } from "./harness/live.js";
+ export { ProviderDoc } from "./harness/provider.js";
+ export { createRegistry } from "./harness/registry.js";

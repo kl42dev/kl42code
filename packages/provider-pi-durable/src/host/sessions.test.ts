@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
   CompactionTask,
+  InboxDoc,
   defineEntry,
   type Conversation,
   type SubmissionId,
@@ -731,6 +732,96 @@ live("keeps a steer accepted at the answer boundary in the original delivery cha
     }
   }),
 );
+
+for (const { boundary, reason, requests } of [
+  { boundary: "final answer", reason: "t3_follow_up", requests: 2 },
+  { boundary: "post-tools", reason: undefined, requests: 2 },
+  { boundary: "queued reset", reason: "t3_follow_up", requests: 1 },
+  { boundary: "turn limit", reason: "t3_follow_up", requests: 1 },
+  { boundary: "model error", reason: "t3_follow_up", requests: 1 },
+]) {
+  localStorage(`settles a current-run-only steer at ${boundary}`, () =>
+    Effect.promise(async () => {
+      using home = nativeHome();
+      const entered = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<string>();
+      const runtime = await offlineRuntime([
+        (_context, helpers) => {
+          entered.resolve();
+          if (boundary === "final answer") return answer.promise;
+          return answer.promise.then(() =>
+            boundary === "model error"
+              ? { ...helpers.reply(""), stopReason: "error", errorMessage: "Fixture failure" }
+              : helpers.reply(helpers.call("unoffered_test_tool", {})),
+          );
+        },
+        "Successor model response.",
+      ]);
+      const sessions = makeNativeSessions(nativeStorageOwner(home.input), runtime);
+      try {
+        const { binding } = await sessions.create(fixtureStorageId);
+        if (boundary === "turn limit") {
+          await sessions.withSession(binding, ({ conversation, context }) =>
+            conversation.configure({ maxTurns: 1 }, context),
+          );
+        }
+        const root = await sessions.submit(binding, { ...fixtureInput, model: runtime.model });
+        await entered.promise;
+        const [steer, ordinary] = await sessions.withSession(
+          binding,
+          async ({ conversation, context }) => {
+            const steer = await conversation.commit(async (tx) => {
+              const owner = await tx.submission(root.id as SubmissionId);
+              if (owner?.entry === undefined) throw new Error("Expected a placed root");
+              const input = {
+                type: "input",
+                whenBusy: "steer",
+                currentRunOnly: owner.entry,
+                content: "Protected steer",
+              } as const;
+              return conversation.submit(tx, input);
+            }, context);
+            if (boundary === "queued reset") await conversation.reset(undefined, context);
+            const ordinary =
+              boundary === "final answer"
+                ? await conversation.submit(
+                    { type: "input", whenBusy: "followUp", content: "Ordinary queued input" },
+                    context,
+                  )
+                : undefined;
+            return [steer, ordinary?.id] as const;
+          },
+        );
+        answer.resolve("Root answer.");
+        await sessions.withSession(binding, async (session) => {
+          const { context, conversation } = session;
+          const receipt = await waitForAnswer(session, steer);
+          if (reason === undefined) {
+            const rootReceipt = await waitForAnswer(session, root.id);
+            expect(receipt).toMatchObject({ status: "done", answer: rootReceipt?.answer });
+            expect(receipt?.entry).toBeGreaterThan(rootReceipt?.entry ?? 0);
+          } else {
+            expect(receipt).toMatchObject({ status: "unanswered", reason });
+            expect(receipt?.entry).toBeUndefined();
+          }
+          if (ordinary !== undefined) {
+            expect(await waitForAnswer(session, ordinary)).toMatchObject({ status: "done" });
+          }
+          expect(
+            await conversation.commit(
+              async (tx) => (await tx.doc(InboxDoc, conversation.id)).items.length,
+              context,
+            ),
+          ).toBe(0);
+        });
+        expect(runtime.calls()).toBe(requests);
+      } finally {
+        answer.resolve("Fixture cleanup.");
+        await sessions.interruptAndClose();
+      }
+    }),
+  );
+}
 
 live("does not abort a replacement turn when Stop names a settled delivery", () =>
   Effect.promise(async () => {
