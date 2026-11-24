@@ -722,24 +722,26 @@ const layerBase: Layer.Layer<
               input.commandId,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
+            let cancelledEffectIds: ReadonlyArray<string> = [];
             if (input.cancelProviderStart === true) {
-              yield* PiDurableDeliveryStore.stopUnsentStart({
+              // A rewound run reserves against the current conversation when it leaves the queue.
+              const reason = "The provider host queue is held.";
+              const protectedEffectIds = yield* PiDurableDeliveryStore.cancelUnsentStart({
                 threadId: input.threadId,
                 runId: input.runId,
                 attemptId: input.activeAttemptId,
-                disposition: "hold",
-                reason: "The provider host queue is held.",
+                reason,
               }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              cancelledEffectIds = [
+                ...protectedEffectIds,
+                ...(yield* effectOutbox.cancelUnsettled({
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  effectTypes: ["provider-turn.start"],
+                  reason,
+                })),
+              ];
             }
-            const cancelledEffectIds =
-              input.cancelProviderStart === true
-                ? yield* effectOutbox.cancelUnsettled({
-                    threadId: input.threadId,
-                    runId: input.runId,
-                    effectTypes: ["provider-turn.start"],
-                    reason: "The provider host queue is held.",
-                  })
-                : [];
             return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
           }),
           (result) =>
@@ -1019,23 +1021,21 @@ const layerBase: Layer.Layer<
                   ...cancellation,
                 });
           const cancelled = [...cancelledEffectIds];
-          const cancelsQueuedRun = input.commandType === "queued-run.cancel";
-          if (cancelsQueuedRun || cancellation?.effectTypes.includes("provider-turn.start")) {
+          if (cancellation?.effectTypes.includes("provider-turn.start")) {
             for (const { event } of storedEvents) {
               if (
                 event.type !== "run.updated" ||
-                event.payload.status !== (cancelsQueuedRun ? "cancelled" : "interrupted") ||
+                event.payload.status !== "interrupted" ||
                 event.threadId !== input.threadId ||
                 event.payload.activeAttemptId === null
               )
                 continue;
               cancelled.push(
-                ...(yield* PiDurableDeliveryStore.stopUnsentStart({
+                ...(yield* PiDurableDeliveryStore.cancelUnsentStart({
                   threadId: event.threadId,
                   runId: event.payload.id,
                   attemptId: event.payload.activeAttemptId,
-                  disposition: "cancel",
-                  reason: cancellation?.reason ?? "The queued run was cancelled.",
+                  reason: cancellation.reason,
                 }).pipe(Effect.provideService(SqlClient.SqlClient, sql))),
               );
             }

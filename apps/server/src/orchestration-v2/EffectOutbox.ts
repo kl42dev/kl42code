@@ -563,15 +563,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const withReservations = Effect.gen(function* () {
             for (const effect of effects) {
               const { id, threadId, request, piDurableDecision } = effect;
-              if (
-                request.type === "provider-turn.start" &&
-                (yield* PiDurableDeliveryStore.reserveStart({
+              if (request.type === "provider-turn.start") {
+                yield* PiDurableDeliveryStore.reserveStart({
                   effectId: id,
                   threadId,
                   runId: request.runId,
-                }))
-              )
-                continue;
+                });
+              }
               yield* persist(effect);
               if (request.type === "runtime-request.respond" && piDurableDecision !== undefined) {
                 yield* PiDurableDeliveryStore.reserveDecision({

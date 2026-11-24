@@ -1,43 +1,102 @@
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   MessageId,
   NodeId,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderTurnId,
+  type RunId,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import type {
+  PiDurablePreparedDelivery,
+  PiDurableUnitBoundary,
+} from "@t3tools/contracts/piDurableHost";
 import {
   makePiDurableSessionRuntime,
   PI_DURABLE_DRIVER,
 } from "@t3tools/provider-pi-durable/server";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const instanceId = ProviderInstanceId.make("durable-work");
-const layerRegistry = ProviderAdapterRegistry.layerSingle({
-  instanceId,
-  driver: PI_DURABLE_DRIVER,
-  getCapabilities: () => Effect.succeed(makePiDurableSessionRuntime.capabilities),
-  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-  openSession: () => Effect.die("The outbox is inspected before any provider starts"),
-});
+const codexInstanceId = ProviderInstanceId.make("codex");
+const noProviderOperation = () => Effect.die("Provider activity is recorded by the test fixture");
+const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+  {
+    instanceId,
+    driver: PI_DURABLE_DRIVER,
+    getCapabilities: () => Effect.succeed(makePiDurableSessionRuntime.capabilities),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: ({ providerSessionId, modelSelection }) =>
+      Effect.map(DateTime.now, (now) => ({
+        instanceId,
+        driver: PI_DURABLE_DRIVER,
+        providerSessionId,
+        providerSession: {
+          id: providerSessionId,
+          driver: PI_DURABLE_DRIVER,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: "/fixture",
+          model: modelSelection.model,
+          capabilities: makePiDurableSessionRuntime.capabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+        events: Stream.never,
+        ensureThread: noProviderOperation,
+        resumeThread: noProviderOperation,
+        startTurn: noProviderOperation,
+        steerTurn: noProviderOperation,
+        interruptTurn: noProviderOperation,
+        respondToRuntimeRequest: noProviderOperation,
+        readThreadSnapshot: noProviderOperation,
+        rollbackThread: noProviderOperation,
+        forkThread: noProviderOperation,
+      })),
+  },
+  {
+    instanceId: codexInstanceId,
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: noProviderOperation,
+  },
+]);
 const layerOrchestration = (db: SqlClient.SqlClient) =>
   ProviderReplayHarness.layerWithRegistry({ name: "managed-host-queue-hold" }, layerRegistry, {
     databaseLayer: Layer.succeed(SqlClient.SqlClient, db),
     runEffectWorker: false,
   });
+const layerQueue = ProviderReplayHarness.layerWithRegistry(
+  { name: "managed-host-queue-hold" },
+  layerRegistry,
+  { runEffectWorker: false },
+);
 
 const create = (threadId: ThreadId) =>
   ({
@@ -202,90 +261,513 @@ it.effect("keeps automation behind a held Pi Durable run without an instance hol
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect.each(["pending", "claimed"] as const)(
-  "resumes the original %s start after whole-host Stop",
-  (start) =>
+it.effect.each([
+  ["pending", "queue.resume"],
+  ["claimed", "queue.resume"],
+  ["pending", "queued-run.start"],
+] as const)(
+  "uses the queued start path for a %s start rewound by whole-host Stop and released by %s",
+  ([start, type]) =>
     Effect.gen(function* () {
-      const db = yield* SqlClient.SqlClient;
-      yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const sink = yield* EventSinkV2;
-        const initial = message(stoppedThread, "start-before-host-stop");
-        yield* orchestrator.dispatch(create(stoppedThread));
-        yield* orchestrator.dispatch(initial);
-        const before = (yield* orchestrator.getThreadProjection(stoppedThread)).runs[0]!;
-        assert.equal(before.status, "starting");
-        const original = (yield* outbox.listByCommandId(initial.commandId)).find(
-          ({ request }) => request.type === "provider-turn.start",
-        )!;
-        if (start === "claimed") {
-          const claimed = yield* outbox.claimNext({ workerId: "before-stop" });
-          assert.equal(Option.getOrThrow(claimed).id, original.id);
-        }
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sink = yield* EventSinkV2;
+      const initial = message(stoppedThread, "start-before-host-stop");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch(initial);
+      const before = yield* runFor(initial);
+      assert.equal(before.status, "starting");
+      const original = yield* startEffectFor(initial.commandId);
+      const reserved = yield* sink.getPiDurableDelivery(original.id);
+      assert.isDefined(reserved?.creation);
+      const oldClaim = start === "claimed" ? yield* claimStart(before.id) : undefined;
+      const staleSend =
+        oldClaim === undefined ? undefined : (yield* prepareFixtureStart(before, oldClaim)).grant;
+      const cancellation =
+        oldClaim === undefined
+          ? undefined
+          : yield* outbox
+              .awaitCancellation(oldClaim.id)
+              .pipe(Effect.forkChild({ startImmediately: true }));
 
-        const held = yield* orchestrator.withProviderQueuesHeld(
-          instanceId,
-          Effect.gen(function* () {
-            const queued = (yield* orchestrator.getThreadProjection(stoppedThread)).runs[0]!;
-            assert.deepEqual([queued.status, queued.queueHeld], ["queued", true]);
-            return yield* sink.getPiDurableDelivery(original.id);
-          }),
+      yield* orchestrator.withProviderQueuesHeld(
+        instanceId,
+        Effect.gen(function* () {
+          assert.include(yield* runFor(initial), { status: "queued", queueHeld: true });
+          yield* assertRetiredStart(original.id);
+          assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+        }),
+      );
+      if (cancellation !== undefined) yield* Fiber.join(cancellation);
+      const release = { commandId: CommandId.make("release-rewound-run"), threadId: stoppedThread };
+      yield* orchestrator.dispatch(
+        type === "queue.resume" ? { ...release, type } : { ...release, type, runId: before.id },
+      );
+
+      const resumed = yield* runFor(initial);
+      assert.include(resumed, {
+        status: "starting",
+        activeAttemptId: before.activeAttemptId,
+        ordinal: before.ordinal,
+      });
+      const next = yield* claimStart(before.id);
+      assert.notEqual(next.id, original.id);
+      assert.equal(next.attemptCount, 1);
+      const current = yield* sink.getPiDurableDelivery(next.id);
+      assert.isDefined(current?.creation);
+      assert.equal(current.fence, null);
+      assert.notEqual(current.binding.storageId, reserved.binding.storageId);
+      assert.notEqual(current.creation.creationId, reserved.creation.creationId);
+      if (staleSend !== undefined) {
+        assert.isFalse(
+          (yield* sink.writeIfRunCurrent({
+            threadId: stoppedThread,
+            runId: before.id,
+            activeAttemptId: reserved.attemptId,
+            expectedStatus: "starting",
+            piDurableSend: staleSend,
+            events: [],
+          })).committed,
         );
-        assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
-        yield* orchestrator.dispatch({
-          type: "queue.resume",
-          commandId: CommandId.make("resume-original-host-start"),
-          threadId: stoppedThread,
-        });
-
-        const resumed = (yield* orchestrator.getThreadProjection(stoppedThread)).runs[0]!;
-        assert.equal(resumed.status, "starting");
-        assert.equal(resumed.activeAttemptId, before.activeAttemptId);
-        assert.equal(resumed.ordinal, before.ordinal);
-        assert.equal(held?.fence, "stop");
-        const next = Option.getOrThrow(yield* outbox.claimNext({ workerId: "after-stop" }));
-        assert.equal(next.id, original.id);
-        assert.equal(next.attemptCount, start === "claimed" ? 2 : 1);
-        const current = yield* sink.getPiDurableDelivery(original.id);
-        assert.equal(current?.fence, null);
-        assert.deepEqual(current?.creation, held?.creation);
-      }).pipe(Effect.provide(layerOrchestration(db)));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      }
+    }).pipe(Effect.provide(layerQueue)),
 );
 
 it.effect.each(["thread.stop", "queued-run.cancel"] as const)(
-  "%s retires a never-authorized start in the same commit",
+  "%s leaves the start retired when it stops or cancels the run",
   (action) =>
     Effect.gen(function* () {
-      const db = yield* SqlClient.SqlClient;
-      yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const sink = yield* EventSinkV2;
-        const initial = message(stoppedThread, "start-before-thread-stop");
-        yield* orchestrator.dispatch(create(stoppedThread));
-        yield* orchestrator.dispatch(initial);
-        const original = (yield* outbox.listByCommandId(initial.commandId)).find(
-          ({ request }) => request.type === "provider-turn.start",
-        )!;
-        const command = {
-          commandId: CommandId.make("stop-original-thread-start"),
-          threadId: stoppedThread,
-        };
-        if (action === "queued-run.cancel") {
-          yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
-          const run = (yield* orchestrator.getThreadProjection(stoppedThread)).runs[0]!;
-          yield* orchestrator.dispatch({ ...command, type: action, runId: run.id });
-        } else {
-          yield* orchestrator.dispatch({ ...command, type: action });
-        }
-        assert.equal(
-          (yield* orchestrator.getThreadProjection(stoppedThread)).runs[0]?.status,
-          action === "thread.stop" ? "interrupted" : "cancelled",
-        );
-        assert.equal(Option.getOrThrow(yield* outbox.get(original.id)).status, "cancelled");
-        assert.equal((yield* sink.getPiDurableDelivery(original.id))?.phase, "declined");
-      }).pipe(Effect.provide(layerOrchestration(db)));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const initial = message(stoppedThread, "start-before-thread-stop");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch(initial);
+      const original = yield* startEffectFor(initial.commandId);
+      const command = {
+        commandId: CommandId.make("stop-original-thread-start"),
+        threadId: stoppedThread,
+      };
+      if (action === "queued-run.cancel") {
+        yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+        yield* orchestrator.dispatch({
+          ...command,
+          type: action,
+          runId: (yield* runFor(initial)).id,
+        });
+      } else {
+        yield* orchestrator.dispatch({ ...command, type: action });
+      }
+      assert.equal(
+        (yield* runFor(initial)).status,
+        action === "thread.stop" ? "interrupted" : "cancelled",
+      );
+      yield* assertRetiredStart(original.id);
+    }).pipe(Effect.provide(layerQueue)),
+);
+
+const runFor = Effect.fn("test.runFor")(function* (delivery: ReturnType<typeof message>) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const { runs } = yield* orchestrator.getThreadProjection(delivery.threadId);
+  const run = runs.find(({ userMessageId }) => userMessageId === delivery.messageId);
+  assert.isDefined(run);
+  return run;
+});
+
+const startEffectFor = Effect.fn("test.startEffectFor")(function* (commandId: CommandId) {
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const start = (yield* outbox.listByCommandId(commandId)).find(
+    ({ request }) => request.type === "provider-turn.start",
+  );
+  assert.isDefined(start);
+  return start;
+});
+
+const workerId = "queue-hold-fixture";
+const claimStart = Effect.fn("test.claimStart")(function* (runId: RunId) {
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const availableAt = yield* outbox.nextClaimableAt();
+  const next = yield* outbox.claimNext({ workerId });
+  assert.deepEqual(
+    [Option.isSome(availableAt), Option.isSome(next)],
+    [true, true],
+    "the start must be visible and claimable by the worker",
+  );
+  const claimed = Option.getOrThrow(next);
+  assert.deepEqual(claimed.request, { type: "provider-turn.start", runId });
+  return claimed;
+});
+
+const assertRetiredStart = Effect.fn("test.assertRetiredStart")(function* (effectId: string) {
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const sink = yield* EventSinkV2;
+  assert.include(Option.getOrThrow(yield* outbox.get(effectId)), {
+    status: "cancelled",
+    leaseOwner: null,
+  });
+  assert.include(yield* sink.getPiDurableDelivery(effectId), { phase: "declined", fence: null });
+});
+
+const prepareFixtureStart = Effect.fn("test.prepareFixtureStart")(function* (
+  run: OrchestrationV2Run,
+  effect: EffectOutbox.OrchestrationEffectV2,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const sink = yield* EventSinkV2;
+  const { providerThreads, attempts, nodes } = yield* orchestrator.getThreadProjection(
+    run.threadId,
+  );
+  const thread = providerThreads.find(({ id }) => id === run.providerThreadId)!;
+  const attempt = attempts.find(({ id }) => id === run.activeAttemptId)!;
+  const node = nodes.find(({ id }) => id === run.rootNodeId)!;
+  const reservation = yield* sink.getPiDurableDelivery(effect.id);
+  assert.isDefined(reservation);
+  const { binding } = reservation;
+  const turnId = ProviderTurnId.make(`turn:${run.id}`);
+  const owner = { epoch: "00000000-0000-4000-8000-000000000001", controllerGeneration: 1 };
+  const identity = {
+    deliveryId: effect.id,
+    runId: run.id,
+    attemptId: attempt.id,
+    providerTurnId: turnId,
+    messageId: run.userMessageId,
+  };
+  const envelope: PiDurablePreparedDelivery = {
+    version: 1,
+    operation: "start",
+    binding,
+    input: { mode: "start", identity, text: "Fixture input" },
+    fingerprint: "0".repeat(64),
+    workspace: "/fixture",
+    checkpointScopeId: node.checkpointScopeId!,
+    permissionRevision: "1".repeat(64),
+    attachmentIds: [],
+  };
+  const grant = {
+    claim: { effectId: effect.id, workerId, attemptCount: effect.attemptCount },
+    owner,
+    envelope,
+  };
+  return { thread, attempt, node, grant, turnId };
+});
+
+const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
+  run: OrchestrationV2Run,
+  effect: EffectOutbox.OrchestrationEffectV2,
+  providerSessionId: ProviderSessionId | null = null,
+) {
+  const sink = yield* EventSinkV2;
+  const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(run, effect);
+  const { envelope, owner } = grant;
+  const {
+    binding,
+    fingerprint,
+    input: { identity },
+  } = envelope;
+  const nativeThreadId = `${binding.storageId}#${binding.conversationId}`;
+  const now = yield* DateTime.now;
+  const base = {
+    threadId: run.threadId,
+    runId: run.id,
+    providerInstanceId: instanceId,
+    occurredAt: now,
+  };
+  const lifecycleEvents = (status: "running" | "completed"): OrchestrationV2DomainEvent[] => {
+    const completedAt = status === "completed" ? now : null;
+    return [
+      {
+        ...base,
+        id: EventId.make(`${run.id}:${status}:run`),
+        type: "run.updated",
+        payload: { ...run, status, startedAt: now, completedAt },
+      },
+      {
+        ...base,
+        id: EventId.make(`${run.id}:${status}:attempt`),
+        type: "run-attempt.updated",
+        payload: { ...attempt, nativeThreadId, status, startedAt: now, completedAt },
+      },
+      {
+        ...base,
+        id: EventId.make(`${run.id}:${status}:node`),
+        type: "node.updated",
+        payload: { ...node, status, startedAt: now, completedAt },
+      },
+    ];
+  };
+  assert.isTrue(
+    (yield* sink.writeIfRunCurrent({
+      threadId: run.threadId,
+      runId: run.id,
+      activeAttemptId: attempt.id,
+      expectedStatus: "starting",
+      piDurableSend: grant,
+      events: [
+        ...lifecycleEvents("running"),
+        {
+          ...base,
+          id: EventId.make(`${run.id}:bound`),
+          type: "provider-thread.updated",
+          payload: {
+            ...thread,
+            providerSessionId,
+            nativeThreadRef: {
+              driver: PI_DURABLE_DRIVER,
+              nativeId: nativeThreadId,
+              strength: "strong",
+            },
+            status: "active",
+            firstRunOrdinal: thread.firstRunOrdinal ?? run.ordinal,
+            lastRunOrdinal: run.ordinal,
+            updatedAt: now,
+          },
+        },
+      ],
+    })).committed,
+  );
+  const boundary: PiDurableUnitBoundary = {
+    version: 1,
+    effectId: effect.id,
+    binding,
+    owner,
+    sourceId: "fixture-admission",
+    digest: "2".repeat(64),
+    from: null,
+    to: { token: "admitted", rawEntry: 1, revision: 1 },
+  };
+  const turn = {
+    id: turnId,
+    providerThreadId: thread.id,
+    nodeId: node.id,
+    runAttemptId: attempt.id,
+    nativeTurnRef: null,
+    ordinal: 1,
+    status: "running" as const,
+    startedAt: now,
+    completedAt: null,
+  };
+  assert.equal(
+    yield* sink.commitPiDurableUnit(
+      {
+        boundary,
+        proof: {
+          version: 1,
+          kind: "admission",
+          identity,
+          binding,
+          fingerprint,
+          revision: 1,
+          receipt: { id: 1, identity, mode: "start", status: "placed", entry: 1, afterEntry: 1 },
+        },
+      },
+      sink.write({
+        events: [
+          {
+            ...base,
+            id: EventId.make(`${run.id}:admitted`),
+            type: "provider-turn.updated",
+            payload: turn,
+          },
+        ],
+      }),
+    ),
+    "committed",
+  );
+  const finish = sink.commitPiDurableUnit(
+    {
+      boundary: {
+        ...boundary,
+        sourceId: "fixture-terminal",
+        digest: "3".repeat(64),
+        from: boundary.to,
+        to: { token: "terminal", rawEntry: 2, revision: 2 },
+      },
+      terminal: true,
+    },
+    sink.write({
+      events: [
+        ...lifecycleEvents("completed"),
+        {
+          ...base,
+          id: EventId.make(`${run.id}:finished`),
+          type: "provider-turn.updated",
+          payload: { ...turn, status: "completed", completedAt: now },
+        },
+      ],
+    }),
+  );
+  return { binding, finish };
+});
+
+it.effect.each([[instanceId], [codexInstanceId]] as const)(
+  "claims a fresh %s message after whole-host Stop rewinds the first run",
+  ([nextInstanceId]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const initial = message(stoppedThread, "start-before-stop");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch(initial);
+      const original = yield* startEffectFor(initial.commandId);
+      yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+      assert.include(yield* runFor(initial), { status: "queued", queueHeld: true });
+
+      const fresh = message(stoppedThread, "fresh-after-stop");
+      yield* orchestrator.dispatch({
+        ...fresh,
+        modelSelection: { instanceId: nextInstanceId, model: "fixture/model" },
+      });
+
+      const run = yield* runFor(fresh);
+      assert.include(run, { status: "starting", providerInstanceId: nextInstanceId });
+      const claimed = yield* claimStart(run.id);
+      assert.equal(claimed.protectedPiDurable === true, nextInstanceId === instanceId);
+      assert.include(yield* runFor(initial), {
+        status: "queued",
+        queueHeld: nextInstanceId !== instanceId,
+      });
+      yield* assertRetiredStart(original.id);
+    }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("starts a second queued run first and resumes the rewound run on its new binding", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const initial = message(stoppedThread, "first-start-before-stop");
+    const next = message(stoppedThread, "select-second-queued-run");
+    yield* orchestrator.dispatch(create(stoppedThread));
+    yield* orchestrator.dispatch(initial);
+    const first = yield* runFor(initial);
+    const original = yield* startEffectFor(initial.commandId);
+    const abandoned = yield* sink.getPiDurableDelivery(original.id);
+    assert.isDefined(abandoned?.creation);
+    yield* orchestrator.dispatch({
+      ...next,
+      freshContext: true,
+      dispatchMode: { type: "queue_after_active" },
+    });
+    yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+
+    yield* orchestrator.dispatch({
+      type: "queued-run.start",
+      commandId: CommandId.make("select-second"),
+      threadId: stoppedThread,
+      runId: (yield* runFor(next)).id,
+    });
+    const second = yield* runFor(next);
+    assert.equal(second.status, "starting");
+    assert.include(yield* runFor(initial), { status: "queued", queueHeld: false });
+    const { binding, finish } = yield* useFixtureReceipt(second, yield* claimStart(second.id));
+    assert.notDeepEqual(binding, abandoned.binding);
+    assert.equal(yield* finish, "committed");
+
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      commandId: CommandId.make("resume-first"),
+      threadId: stoppedThread,
+    });
+    const resumed = yield* runFor(initial);
+    assert.include(resumed, {
+      id: first.id,
+      activeAttemptId: first.activeAttemptId,
+      status: "starting",
+      providerThreadId: second.providerThreadId,
+    });
+    assert.isAbove(resumed.ordinal, second.ordinal);
+    const claimed = yield* claimStart(resumed.id);
+    const delivery = yield* sink.getPiDurableDelivery(claimed.id);
+    assert.notEqual(claimed.id, original.id);
+    assert.deepEqual(delivery?.binding, binding);
+    assert.isUndefined(delivery?.creation);
+    yield* assertRetiredStart(original.id);
+  }).pipe(Effect.provide(layerQueue)),
+);
+
+const sendAfterUnsettle = Effect.fn("test.sendAfterUnsettle")(function* () {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  yield* orchestrator.dispatch({
+    type: "thread.unsettle",
+    commandId: CommandId.make("unsettle-after-cancelling-rewound-run"),
+    threadId: stoppedThread,
+    reason: "user",
+  });
+  const fresh = message(stoppedThread, "new-message-after-cancel");
+  yield* orchestrator.dispatch(fresh);
+  const run = yield* runFor(fresh);
+  assert.equal(run.status, "starting");
+  yield* claimStart(run.id);
+});
+
+it.effect.each(["thread.settle", "thread.stop"] as const)(
+  "%s leaves no start outstanding after cancelling a rewound notification",
+  (type) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const initial = message(stoppedThread, "buffered-notification-before-stop");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch({
+        ...initial,
+        createdBy: "agent",
+        creationSource: "provider",
+        dispatchMode: { type: "queue_after_active" },
+        notification: deliveries.delegated.notification,
+      });
+      const original = yield* startEffectFor(initial.commandId);
+      yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+      assert.include(yield* runFor(initial), { status: "queued", queueHeld: true });
+
+      yield* orchestrator.dispatch({
+        type,
+        commandId: CommandId.make("cancel-buffered-run"),
+        threadId: stoppedThread,
+      });
+
+      assert.equal((yield* runFor(initial)).status, "cancelled");
+      yield* assertRetiredStart(original.id);
+      yield* sendAfterUnsettle();
+    }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("promotion to Steer cancels the rewound run without leaving its start outstanding", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const initial = message(stoppedThread, "rewound-before-promotion");
+    yield* orchestrator.dispatch(create(stoppedThread));
+    yield* orchestrator.dispatch(initial);
+    const original = yield* startEffectFor(initial.commandId);
+    yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+
+    const targetMessage = message(stoppedThread, "target-for-promotion");
+    yield* orchestrator.dispatch(targetMessage);
+    const target = yield* runFor(targetMessage);
+    const start = yield* claimStart(target.id);
+    const { providerSessionId } = yield* sessions.open({
+      threadId: stoppedThread,
+      providerSessionId: ProviderSessionId.make("session:promotion"),
+      modelSelection: target.modelSelection,
+      runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+    });
+    const { finish } = yield* useFixtureReceipt(target, start, providerSessionId);
+    const queued = yield* runFor(initial);
+    yield* orchestrator.dispatch({
+      type: "queued-message.promote-to-steer",
+      commandId: CommandId.make("promote-rewound-run"),
+      threadId: stoppedThread,
+      queuedRunId: queued.id,
+      targetRunId: target.id,
+    });
+
+    assert.equal(
+      (yield* orchestrator.getThreadProjection(stoppedThread)).runs.find(
+        ({ id }) => id === queued.id,
+      )?.status,
+      "cancelled",
+    );
+    yield* assertRetiredStart(original.id);
+    const steer = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+    assert.include(steer.request, { type: "provider-turn.steer", messageId: initial.messageId });
+    assert.isTrue(yield* outbox.succeed({ effectId: steer.id, workerId }));
+    assert.equal(yield* finish, "committed");
+    yield* sendAfterUnsettle();
+  }).pipe(Effect.provide(layerQueue)),
 );

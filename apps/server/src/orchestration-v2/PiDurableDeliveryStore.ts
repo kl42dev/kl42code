@@ -167,9 +167,8 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
     readonly message_id: string;
     readonly native_id: string | null;
     readonly fresh_context: number | null;
-    readonly status: string;
   }>`
-    SELECT run.provider_instance_id AS instance_id, run.status,
+    SELECT run.provider_instance_id AS instance_id,
       json_extract(run.payload_json, '$.activeAttemptId') AS attempt_id,
       json_extract(run.payload_json, '$.userMessageId') AS message_id,
       json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') AS native_id,
@@ -181,29 +180,9 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
       AND COALESCE(binding.driver, run.provider_instance_id) = 'piDurable'
   `;
   const run = rows[0];
-  if (run === undefined) return false;
+  if (run === undefined) return;
   if (run.attempt_id === null)
     return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
-  if (run.status === "starting") {
-    const resumed = yield* sql`
-      UPDATE orchestration_v2_pi_durable_deliveries AS delivery
-      SET fence = CASE WHEN EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
-        WHERE provider_instance_id = delivery.instance_id
-      ) THEN 'stop' ELSE NULL END
-      WHERE run_id = ${input.runId} AND thread_id = ${input.threadId}
-        AND instance_id = ${run.instance_id} AND attempt_id = ${run.attempt_id}
-        AND message_id = ${run.message_id} AND operation = 'start' AND phase = 'reserved'
-        AND envelope_json IS NULL AND fence = 'stop'
-        AND EXISTS (
-          SELECT 1 FROM orchestration_v2_effect_outbox AS held
-          WHERE held.effect_id = delivery.effect_id AND held.status = 'pending'
-            AND held.lease_owner IS NULL
-        )
-      RETURNING effect_id
-    `;
-    if (resumed.length === 1) return true;
-  }
   const existing = run.fresh_context === 1 ? undefined : parseBinding(run.native_id);
   if (run.native_id !== null && existing === undefined && run.fresh_context !== 1)
     return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
@@ -221,22 +200,19 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
       ${binding.storageId}, ${binding.conversationId}, ${creationId})
     ON CONFLICT(effect_id) DO NOTHING
   `;
-  return false;
 });
 
-export const stopUnsentStart = Effect.fn("PiDurableDeliveryStore.stopUnsentStart")(
+export const cancelUnsentStart = Effect.fn("PiDurableDeliveryStore.cancelUnsentStart")(
   function* (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly attemptId: RunAttemptId;
-    readonly disposition: "hold" | "cancel";
     readonly reason: string;
   }) {
     const sql = yield* SqlClient.SqlClient;
-    const cancel = input.disposition === "cancel";
     const rows = yield* sql<{ readonly effect_id: string }>`
     UPDATE orchestration_v2_pi_durable_deliveries AS delivery
-    SET phase = ${cancel ? "declined" : "reserved"}, fence = ${cancel ? null : "stop"}
+    SET phase = 'declined', fence = NULL
     WHERE thread_id = ${input.threadId} AND run_id = ${input.runId} AND attempt_id = ${input.attemptId}
       AND operation = 'start' AND phase = 'reserved' AND envelope_json IS NULL
       AND EXISTS (
@@ -250,11 +226,11 @@ export const stopUnsentStart = Effect.fn("PiDurableDeliveryStore.stopUnsentStart
     const now = DateTime.formatIso(yield* DateTime.now);
     yield* sql`
     UPDATE orchestration_v2_effect_outbox
-    SET status = ${cancel ? "cancelled" : "pending"}, lease_owner = NULL,
-      completed_at = ${cancel ? now : null}, updated_at = ${now}, last_error = ${input.reason}
+    SET status = 'cancelled', lease_owner = NULL,
+      completed_at = ${now}, updated_at = ${now}, last_error = ${input.reason}
     WHERE effect_id = ${effectId}
   `;
-    return cancel ? [effectId] : [];
+    return [effectId];
   },
 );
 
