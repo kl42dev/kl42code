@@ -73,6 +73,7 @@ import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import type {
   ChatAttachment,
+  ContextPolicyCapability,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
@@ -198,6 +199,19 @@ const CODEX_CAPACITY_MAX_RETRIES = 5;
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
 export const CODEX_DRIVER_KIND = CODEX_PROVIDER;
 export const CODEX_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CODEX_DRIVER_KIND);
+
+export const codexNativeThreadContextPolicy = {
+  mode: "native",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "nextSession",
+} as const satisfies ContextPolicyCapability;
+
+// Each version needs the installed-binary isolation, precedence and reset checks.
+const verifiedContextPolicyVersions: ReadonlySet<string> = new Set();
+export const isCodexContextPolicyVersionVerified = (version: string) =>
+  verifiedContextPolicyVersions.has(version);
 
 type CodexFileChangeKinds = Readonly<
   Record<string, CodexSchema.V2ItemStartedNotification__PatchChangeKind>

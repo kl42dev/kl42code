@@ -7,7 +7,13 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  ProviderSessionId,
+  type ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -99,6 +105,41 @@ const layerDeps = ServerConfig.layerTest(process.cwd(), {
   ),
 );
 const layerTest = ProviderHostLive.layer.pipe(Layer.provideMerge(layerDeps));
+
+it.each([null, "0.156.1", "0.159.0", "999.0.0"])(
+  "withholds the native thread context policy on unqualified Codex version %s",
+  (version) => {
+    const capabilities = CodexDriver.getStaticCapabilities?.(CodexDriver.defaultConfig());
+    expect(capabilities?.context?.autoCompaction?.mode).toBe("native");
+    expect(capabilities?.context?.manualCompaction).toBe(true);
+    const declaration = capabilities?.context?.autoCompaction?.threadPolicy;
+    if (declaration?.mode !== "native") throw new Error("Missing native Codex policy candidate");
+    expect(declaration).toEqual({
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "nextSession",
+    });
+    const snapshot: ServerProvider = {
+      driver: CodexDriver.driverKind,
+      instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      version,
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated", type: "chatgpt" },
+      endpointStatus: { source: "vendorDefault", hostname: "chatgpt.com" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+    };
+    expect(
+      CodexDriver.assessNativeThreadContextPolicy?.({ snapshot, declaration }),
+    ).toBeUndefined();
+  },
+);
 
 // The `#!/bin/sh` stub below cannot be resolved as an executable on Windows.
 const windowsHost = HostProcess.Platform.defaultValue() === "win32";
