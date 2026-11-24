@@ -224,10 +224,13 @@ type CodexContextPolicyPlan = Pick<
   "key" | "threadRevision" | "basis" | "resolution"
 >;
 
+type CodexConfirmedContextPolicyValue = "defaults" | number;
+type CodexNativeContextPolicyValue = "unknown" | CodexConfirmedContextPolicyValue;
+
 interface CodexThreadContextPolicy {
   readonly owner: ThreadId;
   loaded: boolean;
-  atTokens: number | undefined;
+  nativeBinding: CodexNativeContextPolicyValue;
   window?: ContextPolicyBasis;
   applied?: NonNullable<ContextPolicyBinding["previousApplied"]>;
 }
@@ -268,6 +271,21 @@ function codexContextPolicyLimit(plan: CodexContextPolicyPlan | undefined): numb
   return plan?.resolution.status === "ready" && plan.resolution.target.mode === "threshold"
     ? plan.resolution.target.atTokens
     : undefined;
+}
+
+function observedContextPolicyBasis(
+  state: CodexThreadContextPolicy | undefined,
+): ContextPolicyBasis | undefined {
+  return (
+    state?.window ??
+    (state?.applied?.basis.windowTokens === undefined ? undefined : state.applied.basis)
+  );
+}
+
+function codexDesiredNativeBinding(
+  plan: CodexContextPolicyPlan | undefined,
+): CodexConfirmedContextPolicyValue {
+  return codexContextPolicyLimit(plan) ?? "defaults";
 }
 
 type CodexFileChangeKinds = Readonly<
@@ -2679,9 +2697,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (plan !== undefined) {
             const { resolution, ...identity } = plan;
             const previous =
-              state?.loaded && Equal.equals(state.applied?.basis, identity.basis)
+              state?.loaded &&
+              state.nativeBinding !== "unknown" &&
+              Equal.equals(state.applied?.basis, identity.basis)
                 ? state.applied
                 : undefined;
+            const desiredBinding = codexDesiredNativeBinding(plan);
             let result: ContextPolicyBinding["result"];
             if (failure !== undefined) {
               result = { status: "failed", reason: failure };
@@ -2689,8 +2710,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               result = resolution;
             } else if (
               state?.loaded &&
-              state.atTokens === codexContextPolicyLimit(plan) &&
-              (state.atTokens === undefined ||
+              state.nativeBinding === desiredBinding &&
+              (desiredBinding === "defaults" ||
                 (state.applied !== undefined &&
                   modelSelectionsEqual(
                     state.applied.basis.modelSelection,
@@ -2739,7 +2760,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           function* (
             thread: OrchestrationV2ProviderThread,
             plan: CodexContextPolicyPlan | undefined,
-            appliedLimit: number | undefined,
+            appliedBinding: CodexNativeContextPolicyValue,
             response: { readonly model?: string; readonly modelProvider?: string },
           ) {
             const nativeThreadId = thread.nativeThreadRef?.nativeId;
@@ -2751,23 +2772,35 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return yield* toProtocolError(
                 "Codex returned a native thread owned by another app thread.",
               );
-            const state: CodexThreadContextPolicy = { owner, loaded: true, atTokens: appliedLimit };
-            if (previous?.window !== undefined) state.window = previous.window;
-            contextPolicies.set(nativeThreadId, state);
-            if (appliedLimit !== undefined) {
+            if (typeof appliedBinding === "number") {
               if (
                 plan?.resolution.status !== "ready" ||
                 plan.resolution.target.mode !== "threshold" ||
                 response.model !== plan.basis.modelSelection.model ||
                 response.modelProvider !== "openai"
               ) {
+                contextPolicies.set(nativeThreadId, {
+                  owner,
+                  loaded: false,
+                  nativeBinding: "unknown",
+                  ...(previous?.window === undefined ? {} : { window: previous.window }),
+                });
                 return yield* toProtocolError(
                   "Codex did not confirm the requested context policy model.",
                 );
               }
+            }
+            const state: CodexThreadContextPolicy = {
+              owner,
+              loaded: true,
+              nativeBinding: appliedBinding,
+            };
+            if (previous?.window !== undefined) state.window = previous.window;
+            if (typeof appliedBinding === "number" && plan?.resolution.status === "ready") {
               const { resolution, ...identity } = plan;
               state.applied = { ...identity, target: resolution.target };
             }
+            contextPolicies.set(nativeThreadId, state);
             return withContextPolicyEvidence(thread, plan);
           },
         );
@@ -8233,13 +8266,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const plan = planCodexContextPolicy(
             contextPolicy,
             modelSelection,
-            state?.window ?? state?.applied?.basis,
+            observedContextPolicyBasis(state),
           );
           if (plan === undefined || state === undefined) return providerThread;
           const atTokens = codexContextPolicyLimit(plan);
+          const desiredBinding = codexDesiredNativeBinding(plan);
           const reload =
             !state.loaded ||
-            atTokens !== state.atTokens ||
+            desiredBinding !== state.nativeBinding ||
             (atTokens !== undefined &&
               (state.applied === undefined ||
                 !modelSelectionsEqual(state.applied.basis.modelSelection, modelSelection)));
@@ -8273,11 +8307,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   return yield* toProtocolError(
                     "Codex resumed a different native thread during context policy reload.",
                   );
-                yield* recordContextPolicyLoad(providerThread, plan, atTokens, response);
+                yield* recordContextPolicyLoad(providerThread, plan, desiredBinding, response);
               }).pipe(
                 Effect.tapError(() => {
                   const current = threadContextPolicyState(threadId, turn.threadId);
-                  if (current !== undefined) current.loaded = false;
+                  if (current !== undefined) {
+                    current.loaded = false;
+                    current.nativeBinding = "unknown";
+                    delete current.applied;
+                  }
                   return publishContextPolicyEvidence(providerThread, plan, "bindingFailed");
                 }),
               );
@@ -8313,12 +8351,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             (restore !== undefined &&
               (metadata.model !== basis?.modelSelection.model ||
                 metadata.modelProvider !== "openai"))
-          )
+          ) {
+            state.loaded = false;
+            state.nativeBinding = "unknown";
+            delete state.applied;
             return yield* toProtocolError(
               "Codex did not confirm the native thread for the idle request.",
             );
+          }
           state.loaded = true;
-          state.atTokens = restore;
+          state.nativeBinding = restore ?? "defaults";
           if (restore === undefined) delete state.applied;
         });
 
@@ -8807,7 +8849,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 providerInstanceId: adapterOptions.instanceId,
                 thread: response.thread,
               });
-              return yield* recordContextPolicyLoad(providerThread, plan, atTokens, response);
+              return yield* recordContextPolicyLoad(
+                providerThread,
+                plan,
+                atTokens ?? "defaults",
+                response,
+              );
             },
             (effect, threadInput) =>
               effect.pipe(
@@ -8850,16 +8897,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ? planCodexContextPolicy(
                     threadInput.contextPolicy,
                     modelSelection,
-                    state?.window ?? state?.applied?.basis,
+                    observedContextPolicyBasis(state),
                   )
                 : undefined;
               // A loaded-thread resume can ignore config overrides. The ordinary send owns reload.
               const desiredLimit = codexContextPolicyLimit(plan);
-              const canApplyOnResume =
-                desiredLimit !== undefined &&
+              const unloadedOnResume =
+                nativeContextPolicyVerified &&
+                plan !== undefined &&
                 state?.loaded !== true &&
                 (yield* readNativePolicyStatus(nativeThreadId)) === "notLoaded";
-              const atTokens = canApplyOnResume ? desiredLimit : undefined;
+              const atTokens = unloadedOnResume ? desiredLimit : undefined;
+              const appliedBinding: CodexNativeContextPolicyValue = unloadedOnResume
+                ? (desiredLimit ?? "defaults")
+                : "unknown";
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
                 ...(yield* threadRuntimeParams({
@@ -8918,9 +8969,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const resumed =
                 state?.loaded === true
                   ? withContextPolicyEvidence(resumedThread, plan)
-                  : yield* recordContextPolicyLoad(resumedThread, plan, atTokens, response).pipe(
-                      Effect.onError(() => releaseGoalUpdates(nativeThreadId)),
-                    );
+                  : yield* recordContextPolicyLoad(
+                      resumedThread,
+                      plan,
+                      appliedBinding,
+                      response,
+                    ).pipe(Effect.onError(() => releaseGoalUpdates(nativeThreadId)));
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
@@ -10067,7 +10121,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : { providerTurnId: threadInput.providerTurnId }),
                 },
               });
-              return yield* recordContextPolicyLoad(providerThread, plan, atTokens, response);
+              return yield* recordContextPolicyLoad(
+                providerThread,
+                plan,
+                atTokens ?? "defaults",
+                response,
+              );
             },
             (effect, threadInput) =>
               effect.pipe(

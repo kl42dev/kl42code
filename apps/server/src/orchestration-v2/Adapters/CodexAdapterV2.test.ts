@@ -1632,6 +1632,7 @@ describe("CodexAdapterV2 native thread context policy", () => {
     let nextTurn = 0;
     let busy = false;
     let wrongResumeId = false;
+    let resumeModelOverride: string | undefined;
     let heldClose: Deferred.Deferred<string> | undefined;
     let heldResourceRead: Deferred.Deferred<number> | undefined;
     const emit = (frame: unknown) =>
@@ -1718,7 +1719,10 @@ describe("CodexAdapterV2 native thread context policy", () => {
                         name: null,
                         turns: [],
                       },
-                      model: params.model ?? "gpt-5.4",
+                      model:
+                        method === "thread/resume" && resumeModelOverride !== undefined
+                          ? resumeModelOverride
+                          : (params.model ?? "gpt-5.4"),
                       modelProvider: "openai",
                       cwd: "/workspace",
                       approvalPolicy: "never",
@@ -1905,8 +1909,11 @@ describe("CodexAdapterV2 native thread context policy", () => {
       setBusy: (value: boolean) => {
         busy = value;
       },
-      mismatchNextResume: () => {
-        wrongResumeId = true;
+      mismatchNextResume: (value = true) => {
+        wrongResumeId = value;
+      },
+      setResumeModelOverride: (value: string | undefined) => {
+        resumeModelOverride = value;
       },
       holdClose: Effect.gen(function* () {
         const closed = yield* Deferred.make<string>();
@@ -2180,6 +2187,88 @@ describe("CodexAdapterV2 native thread context policy", () => {
       yield* qualified.runtime.compactThread!(yield* qualified.turnInput(ordinary, off));
       assert.isTrue(qualified.requests.some(({ method }) => method === "thread/compact/start"));
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not confirm defaults on resume while the native thread stays loaded after a failed reload",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const thread = yield* fixture.openThread(admitted("start", threshold(30_000), 200_000));
+        assert.equal(fixture.nativeLimit(thread), 30_000);
+
+        fixture.mismatchNextResume(true);
+        const failed = yield* fixture.runtime
+          .startTurn(
+            yield* fixture.turnInput(thread, admitted("changed", threshold(60_000), 200_000)),
+          )
+          .pipe(Effect.flip);
+        assert.instanceOf(failed, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.equal(fixture.nativeLimit(thread), 60_000);
+        yield* fixture.takeEvents;
+
+        fixture.mismatchNextResume(false);
+        const reset = admitted("reset", undefined);
+        const resumed = yield* fixture.runtime.resumeThread({
+          providerThread: thread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: reset,
+        });
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.isUndefined(resumed.contextPolicyBinding?.previousApplied);
+        assert.equal(fixture.nativeLimit(thread), 60_000);
+
+        const unsubscribesBefore = fixture.requests.filter(
+          ({ method }) => method === "thread/unsubscribe",
+        ).length;
+        const updates = yield* fixture.send(resumed, reset);
+        assert.isAbove(
+          fixture.requests.filter(({ method }) => method === "thread/unsubscribe").length,
+          unsubscribesBefore,
+        );
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(updates.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+
+        // A rejected model confirmation also leaves the loaded native binding unknown until reloaded.
+        fixture.setResumeModelOverride("unexpected-model");
+        const modelMismatch = yield* fixture.runtime
+          .startTurn(
+            yield* fixture.turnInput(resumed, admitted("bad-model", threshold(45_000), 200_000)),
+          )
+          .pipe(Effect.flip);
+        assert.instanceOf(modelMismatch, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.equal(fixture.nativeLimit(thread), 45_000);
+        yield* fixture.takeEvents;
+
+        fixture.setResumeModelOverride(undefined);
+        const resetAfterModelMismatch = admitted("reset-2", undefined);
+        const resumedAfterModelMismatch = yield* fixture.runtime.resumeThread({
+          providerThread: resumed,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: resetAfterModelMismatch,
+        });
+        assert.deepEqual(resumedAfterModelMismatch.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        const updatesAfterModelMismatch = yield* fixture.send(
+          resumedAfterModelMismatch,
+          resetAfterModelMismatch,
+        );
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(updatesAfterModelMismatch.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
 
