@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   classifyThreadTaskStopSummary,
   resolveExactSubagentTaskAction,
+  resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
@@ -14,8 +15,10 @@ import {
   type OrchestrationV2NativeChildWork,
   type ThreadId,
   type ThreadTaskGeneration,
+  type ThreadTaskRequestId,
   type ThreadTaskRowSelectionV1,
   type ThreadTasksRowV1,
+  type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
@@ -147,6 +150,7 @@ export function NativeChildWorkSheet(props: {
             subagentId={props.subagentId}
             supportsTaskActions={useExactStop}
             authorityKey={readAuthorityKey}
+            receipts={tasks.view.receipts}
             taskRow={taskRow}
             taskSelection={taskAction?.selection ?? null}
             legacyStoppable={canSteerAny}
@@ -277,6 +281,7 @@ function NativeChildStopControl(props: {
   readonly subagentId: NodeId;
   readonly supportsTaskActions: boolean;
   readonly authorityKey: string | null;
+  readonly receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>;
   readonly taskRow: ThreadTasksRowV1 | null;
   readonly taskSelection: ThreadTaskRowSelectionV1 | null;
   readonly legacyStoppable: boolean;
@@ -305,7 +310,14 @@ function NativeChildStopControl(props: {
   const lastFeedback = useThreadTaskActionFeedback(
     lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null,
   );
-  const taskFeedback = currentFeedback ?? lastFeedback;
+  const rawTaskFeedback = currentFeedback ?? lastFeedback;
+  const taskFeedback =
+    rawTaskFeedback?.kind === "receipt"
+      ? {
+          ...rawTaskFeedback,
+          receipt: resolveLatestThreadTaskReceipt(props.receipts, rawTaskFeedback.receipt),
+        }
+      : rawTaskFeedback;
   const taskPending = useThreadTaskActionPending(
     currentPendingKey ?? (lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null),
   );

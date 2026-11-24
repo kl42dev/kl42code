@@ -186,8 +186,8 @@ vi.mock("../../state/linkedThread", () => ({
   }),
 }));
 vi.mock("../../state/query", () => ({
-  useEnvironmentQuery: (atom: { page?: unknown } | null) => {
-    mocks.activeReceiptQueries.push(atom?.page ?? null);
+  useEnvironmentQuery: (atom: { page?: unknown; revision?: number } | null) => {
+    mocks.activeReceiptQueries.push(atom ?? null);
     if (atom !== null) mocks.receiptPages.push(atom.page);
     return {
       data: atom === null ? null : mocks.receiptResponse,
@@ -199,7 +199,10 @@ vi.mock("../../state/query", () => ({
 }));
 vi.mock("../../state/threadTasks", () => ({
   threadTasksEnvironment: {
-    receiptPage: (input: { input: { page: unknown } }) => ({ page: input.input.page }),
+    receiptPage: (input: { input: { page: unknown }; revision?: number }) => ({
+      page: input.input.page,
+      revision: input.revision,
+    }),
   },
   useDirectThreadTasks: (target: unknown) => {
     const state = useAtomValue(directStateAtom);
@@ -304,7 +307,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(container.textContent).toContain("Tasks");
     expect(container.textContent).toContain("14");
     expect(container.textContent).toContain(
-      "Stop all holds queued messages without deleting them.",
+      "Waiting messages and queued scheduled runs are held without deleting them; automatic wakes are removed.",
     );
     expect(container.textContent).toContain("3 items are not included in Stop all.");
     expect(container.textContent).toContain("Starting scheduled run…");
@@ -471,10 +474,11 @@ describe("AgentTasksSection fixtures and interactions", () => {
       oldReceiptStillVisible: container.textContent?.includes("1 target changed or was refused"),
       oldTargetStillVisible: container.textContent?.includes("Changed before stop could run"),
       oldTargetQueryStillMounted: mocks.activeReceiptQueries.some(
-        (page) =>
-          page !== null &&
-          typeof page === "object" &&
-          (page as { kind?: string }).kind === "targets",
+        (entry) =>
+          entry !== null &&
+          typeof entry === "object" &&
+          typeof (entry as { page?: { kind?: string } }).page === "object" &&
+          (entry as { page?: { kind?: string } }).page?.kind === "targets",
       ),
       disclosureStillVisible: buttonByLabel("Recent stops") !== undefined,
       localStopAllFeedbackStillVisible: container.textContent?.includes(
@@ -548,7 +552,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
       ),
     );
     expect(container.textContent).not.toContain("Changed before stop could run");
-    expect(mocks.activeReceiptQueries).toEqual([]);
+    expect(mocks.activeReceiptQueries.filter((entry) => entry !== null)).toEqual([]);
   });
 
   it("replays ambiguous requests by requestId and retries definite failures against original generation even after generation B arrives", async () => {
@@ -788,6 +792,173 @@ describe("AgentTasksSection fixtures and interactions", () => {
         (el) => el.getAttribute("data-total") === "25" && el.getAttribute("data-mounted") === "10",
       ),
     ).toBe(true);
+  });
+
+  it("refreshes expanded receipt targets on revision change and updates immediate feedback from newer receipts including vanished rows", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+    const queuedRow = selectThreadTasks(
+      reduceThreadTasksFixture(threadTasksFixtures.local),
+    ).rows.find((row) => row.kind === "queue" && row.control.kind === "row")!;
+    expect(queuedRow.control.kind).toBe("row");
+
+    // 1. Expand a receipt at revision 1, then advance the cut's receipt to revision 2.
+    mocks.receiptResponse = threadTaskStopReceiptFixtures.targets;
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    // Pre-press Stop all note includes target classes and complete hold policy.
+    expect(container.textContent).toContain("Waiting messages and queued scheduled runs are held");
+    expect(container.textContent).toContain("automatic wakes are removed");
+
+    act(() => buttonByLabel("Recent stops")!.click());
+    act(() => buttonByLabel(/Stop all: 1 target changed/)!.click());
+    expect(container.textContent).toContain("Changed before stop could run");
+
+    // Now the cut delivers revision 2 of the same receipt with confirmed disposition.
+    const rev2Receipt = {
+      ...baseReceipt,
+      revision: baseReceipt.revision + 1,
+      settled: true,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 1,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    const rev2Targets: ThreadTaskStopPageV1 = {
+      version: 1,
+      kind: "targets",
+      operationId: baseReceipt.operationId,
+      revision: rev2Receipt.revision,
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: queuedRow.key,
+          action: "holdQueued",
+          outcome: { state: "confirmed", disposition: "held" },
+        },
+      ],
+    };
+    mocks.receiptResponse = rev2Targets;
+    mocks.activeReceiptQueries.length = 0;
+
+    const rev2Frames = threadTasksFixtures.local.frames.map((frame) => {
+      if (frame.kind !== "rows") return frame;
+      return {
+        ...frame,
+        entries: frame.entries.map((entry) =>
+          entry.kind === "receipt" && entry.receipt.operationId === baseReceipt.operationId
+            ? { ...entry, receipt: rev2Receipt }
+            : entry,
+        ),
+      };
+    });
+    act(() =>
+      registry.set(
+        directStateAtom,
+        reduceThreadTasksFixture({ ...threadTasksFixtures.local, frames: rev2Frames }, "fixture"),
+      ),
+    );
+    // Expanded receipt query must include the new revision and display the refreshed target disposition.
+    expect(
+      mocks.activeReceiptQueries.some(
+        (entry) =>
+          entry !== null &&
+          typeof entry === "object" &&
+          (entry as { revision?: number }).revision === rev2Receipt.revision,
+      ),
+    ).toBe(true);
+    expect(container.textContent).toContain("Queue paused");
+    expect(container.textContent).not.toContain("Changed before stop could run");
+
+    // 2. Submit a row action, then the row vanishes while its receipt settles with a typed disposition.
+    const opId = "22222222-2222-4222-8222-222222222222" as never;
+    const initialRowReceipt = {
+      ...baseReceipt,
+      operationId: opId,
+      revision: 1,
+      selectionKind: "row" as const,
+      settled: false,
+      totals: {
+        accepted: 1,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    mocks.applyTaskAction.mockResolvedValue({ kind: "receipt", receipt: initialRowReceipt });
+    await act(async () => buttonByLabel("Remove Scheduled message")!.click());
+
+    // Row disappears from the cut, while cut receives settled revision 2 receipt + target page shows "Removed".
+    const settledRowReceipt = {
+      ...initialRowReceipt,
+      revision: 2,
+      settled: true,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 1,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    mocks.receiptResponse = {
+      version: 1,
+      kind: "targets",
+      operationId: opId,
+      revision: 2,
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: queuedRow.key,
+          action: "removeQueued",
+          outcome: { state: "confirmed", disposition: "removed" },
+        },
+      ],
+    };
+    const vanishedFrames = threadTasksFixtures.local.frames.map((frame) => {
+      if (frame.kind === "reset" || frame.kind === "ready") {
+        return { ...frame, totalCount: frame.totalCount - 1 };
+      }
+      if (frame.kind !== "rows") return frame;
+      const filtered = frame.entries.filter(
+        (entry) => !(entry.kind === "row" && entry.row.key === queuedRow.key),
+      );
+      return {
+        ...frame,
+        entries: [...filtered, { kind: "receipt" as const, receipt: settledRowReceipt }],
+      };
+    });
+    act(() =>
+      registry.set(
+        directStateAtom,
+        reduceThreadTasksFixture(
+          { ...threadTasksFixtures.local, frames: vanishedFrames },
+          "fixture",
+        ),
+      ),
+    );
+    // Even after the row vanishes, immediate feedback updates to the settled typed disposition ("Removed").
+    expect(container.textContent).toContain("Removed");
   });
 });
 

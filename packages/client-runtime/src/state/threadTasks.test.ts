@@ -48,6 +48,7 @@ import {
   reduceThreadTasksFixture,
   resolveExactForceStopTaskAction,
   resolveExactSubagentTaskAction,
+  resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTasks,
@@ -1692,5 +1693,32 @@ describe("Thread Tasks environment atoms", () => {
     expect(
       visible.every((locator) => locator.kind === "subagent" && visibleIds.has(locator.taskId)),
     ).toBe(true);
+  });
+
+  it("classifies all-zero receipts as empty and resolves the newest receipt revision from the live cut", () => {
+    const base = threadTaskStopReceiptFixtures.history.receipts[0]!;
+    const emptyReceipt = {
+      ...base,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    expect(classifyThreadTaskStopSummary(emptyReceipt)).toBe("empty");
+
+    const newer = {
+      ...base,
+      revision: base.revision + 1,
+      settled: true,
+      totals: { ...emptyReceipt.totals, confirmed: 2 },
+    };
+    const receipts = new Map([[base.operationId, newer]]);
+    expect(resolveLatestThreadTaskReceipt(receipts, base)).toBe(newer);
+    expect(resolveLatestThreadTaskReceipt(new Map(), base)).toBe(base);
   });
 });

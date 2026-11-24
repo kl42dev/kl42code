@@ -501,6 +501,7 @@ export function resolveThreadTaskRetryAction(input: {
 
 /** @public */
 export type ThreadTaskStopSummaryStatus =
+  | "empty"
   | "outstanding"
   | "accepted"
   | "failed"
@@ -913,6 +914,15 @@ export function classifyThreadTaskStopSummary(
   receipt: Pick<ThreadTaskStopSummaryV1, "totals">,
 ): ThreadTaskStopSummaryStatus {
   const { totals } = receipt;
+  const total =
+    totals.accepted +
+    totals.outstanding +
+    totals.confirmed +
+    totals.ended +
+    totals.refused +
+    totals.unsupported +
+    totals.failed;
+  if (total === 0) return "empty";
   if (totals.outstanding > 0) return "outstanding";
   if (totals.accepted > 0) return "accepted";
   if (totals.failed > 0) return "failed";
@@ -920,6 +930,15 @@ export function classifyThreadTaskStopSummary(
   if (totals.unsupported > 0) return "unsupported";
   if (totals.ended > 0 && totals.confirmed === 0) return "ended";
   return "confirmed";
+}
+
+/** @public Returns the newest authoritative receipt for an operation from the live cut when available. */
+export function resolveLatestThreadTaskReceipt(
+  receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>,
+  localReceipt: ThreadTaskStopSummaryV1,
+): ThreadTaskStopSummaryV1 {
+  const live = receipts.get(localReceipt.operationId);
+  return live !== undefined && live.revision > localReceipt.revision ? live : localReceipt;
 }
 
 /** @public */
@@ -1580,6 +1599,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
     execute: Effect.fn("threadTasks.receiptPage")(function* (queryInput: {
       readonly request: GetThreadTaskStopInputV1;
       readonly authorityKey: string;
+      readonly revision: number | null;
     }) {
       const supervisor = yield* EnvironmentSupervisor;
       const session = yield* SubscriptionRef.get(supervisor.session);
@@ -1626,13 +1646,18 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       readonly environmentId: EnvironmentId;
       readonly input: GetThreadTaskStopInputV1;
       readonly authorityKey?: string;
+      readonly revision?: number;
     },
     mountScope?: string,
   ) =>
     receiptPageFamily(
       {
         environmentId: target.environmentId,
-        input: { request: target.input, authorityKey: target.authorityKey ?? "" },
+        input: {
+          request: target.input,
+          authorityKey: target.authorityKey ?? "",
+          revision: target.revision ?? null,
+        },
       },
       mountScope,
     );

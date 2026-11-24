@@ -3,6 +3,7 @@ import { StackActions, useNavigation } from "@react-navigation/native";
 import {
   canPageThreadTaskReceipts,
   classifyThreadTaskStopSummary,
+  resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   threadTasksReadAuthorityKey,
@@ -12,6 +13,7 @@ import type {
   EnvironmentId,
   NodeId,
   ThreadId,
+  ThreadTaskKey,
   ThreadTaskRequestId,
   ThreadTaskRowSelectionV1,
   ThreadTaskSelectionV1,
@@ -148,7 +150,21 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const lastStopAllFeedback = useThreadTaskActionFeedback(
     lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null,
   );
-  const stopAllFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
+  const rawStopAllFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
+  const stopAllFeedback =
+    rawStopAllFeedback?.kind === "receipt"
+      ? {
+          ...rawStopAllFeedback,
+          receipt: resolveLatestThreadTaskReceipt(view.receipts, rawStopAllFeedback.receipt),
+        }
+      : rawStopAllFeedback;
+  const [lastRowReceipt, setLastRowReceipt] = useState<{
+    readonly authorityKey: string;
+    readonly rowKey: ThreadTaskKey;
+    readonly title: string;
+    readonly receipt: ThreadTaskStopSummaryV1;
+    readonly selection: ThreadTaskRowSelectionV1;
+  } | null>(null);
   const stopAllRetry = resolveThreadTaskRetryAction({
     capturedSelection: lastStopAllMatchesAuthority
       ? lastStopAll.selection
@@ -258,6 +274,56 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   })();
   const inspectSubagent =
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
+  const activeLastRowReceipt =
+    readAuthorityKey !== null && lastRowReceipt?.authorityKey === readAuthorityKey
+      ? {
+          ...lastRowReceipt,
+          receipt: resolveLatestThreadTaskReceipt(view.receipts, lastRowReceipt.receipt),
+        }
+      : null;
+  const lastRowVanished =
+    activeLastRowReceipt !== null &&
+    !taskListItems.some((item) => item.row.key === activeLastRowReceipt.rowKey);
+  const immediateReceiptForTargets =
+    stopAllFeedback?.kind === "receipt"
+      ? stopAllFeedback.receipt
+      : lastRowVanished
+        ? activeLastRowReceipt.receipt
+        : null;
+  const immediateTargetsPage = useEnvironmentQuery(
+    props.mode === "direct" &&
+      canPageHistory &&
+      readAuthorityKey !== null &&
+      immediateReceiptForTargets !== null
+      ? threadTasksEnvironment.receiptPage({
+          environmentId: props.environmentId,
+          authorityKey: readAuthorityKey,
+          revision: immediateReceiptForTargets.revision,
+          input: {
+            threadId: props.threadId,
+            page: { kind: "targets", operationId: immediateReceiptForTargets.operationId },
+          },
+        })
+      : null,
+  );
+  const immediateTargets =
+    immediateTargetsPage.data?.kind === "targets" &&
+    immediateReceiptForTargets !== null &&
+    immediateTargetsPage.data.operationId === immediateReceiptForTargets.operationId &&
+    immediateTargetsPage.data.revision >= immediateReceiptForTargets.revision
+      ? immediateTargetsPage.data.targets
+      : undefined;
+  const vanishedRowFeedbackText =
+    lastRowVanished && activeLastRowReceipt !== null
+      ? `${activeLastRowReceipt.title}: ${threadTaskReceiptSummaryLabel(
+          activeLastRowReceipt.receipt,
+          messages,
+          {
+            action: activeLastRowReceipt.selection.action,
+            ...(immediateTargets !== undefined ? { targets: immediateTargets } : {}),
+          },
+        )}`
+      : null;
 
   return (
     <View className="gap-3 border-b border-border py-4">
@@ -349,7 +415,15 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
           className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl bg-subtle px-3 py-2"
         >
           <Text className="min-w-0 flex-1 text-xs text-foreground">
-            {threadTaskFeedbackMessage(stopAllFeedback, messages)}
+            {threadTaskFeedbackMessage(
+              stopAllFeedback,
+              messages,
+              stopAllFeedback.kind === "receipt" &&
+                immediateReceiptForTargets?.operationId === stopAllFeedback.receipt.operationId &&
+                immediateTargets !== undefined
+                ? { targets: immediateTargets }
+                : undefined,
+            )}
           </Text>
           {stopAllRetry !== null &&
           props.mode === "direct" &&
@@ -364,6 +438,12 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               <Text className="font-t3-medium text-xs text-primary-text">{gt("Try again")}</Text>
             </Pressable>
           ) : null}
+        </View>
+      ) : null}
+
+      {vanishedRowFeedbackText !== null ? (
+        <View accessibilityLiveRegion="polite" className="rounded-xl bg-subtle px-3 py-2">
+          <Text className="text-xs text-foreground">{vanishedRowFeedbackText}</Text>
         </View>
       ) : null}
 
@@ -455,6 +535,22 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   row={item.row}
                   selection={item.selection}
                   nested={item.nested}
+                  liveReceipt={
+                    activeLastRowReceipt?.rowKey === item.row.key
+                      ? activeLastRowReceipt.receipt
+                      : null
+                  }
+                  onRowReceipt={(submitted) => {
+                    if (readAuthorityKey !== null) {
+                      setLastRowReceipt({
+                        authorityKey: readAuthorityKey,
+                        rowKey: item.row.key,
+                        title: submitted.title,
+                        receipt: submitted.receipt,
+                        selection: submitted.selection,
+                      });
+                    }
+                  }}
                   closeInspectorSheet={closeInspectorSheet}
                   onInspectSubagent={inspectSubagent}
                 />
@@ -575,6 +671,12 @@ function TaskRow(props: {
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly nested: boolean;
+  readonly liveReceipt?: ThreadTaskStopSummaryV1 | null;
+  readonly onRowReceipt?: (submitted: {
+    readonly title: string;
+    readonly receipt: ThreadTaskStopSummaryV1;
+    readonly selection: ThreadTaskRowSelectionV1;
+  }) => void;
   readonly closeInspectorSheet: ((then?: () => void) => void) | null;
   readonly onInspectSubagent?: ((taskId: NodeId) => void) | undefined;
 }) {
@@ -603,7 +705,14 @@ function TaskRow(props: {
   const lastFeedback = useThreadTaskActionFeedback(
     lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null,
   );
-  const localFeedback = currentFeedback ?? lastFeedback;
+  const rawLocalFeedback = currentFeedback ?? lastFeedback;
+  const localFeedback =
+    rawLocalFeedback?.kind === "receipt" &&
+    props.liveReceipt != null &&
+    props.liveReceipt.operationId === rawLocalFeedback.receipt.operationId &&
+    props.liveReceipt.revision >= rawLocalFeedback.receipt.revision
+      ? { ...rawLocalFeedback, receipt: props.liveReceipt }
+      : rawLocalFeedback;
   const pending = useThreadTaskActionPending(
     pendingKey ?? (lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null),
   );
@@ -672,11 +781,14 @@ function TaskRow(props: {
       pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
       selection,
     });
-    await applyTaskAction({
+    const result = await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
     });
+    if (result.kind === "receipt") {
+      props.onRowReceipt?.({ title, receipt: result.receipt, selection });
+    }
   };
 
   const runRetry = async () => {
@@ -694,12 +806,15 @@ function TaskRow(props: {
       pendingKey: threadTaskSelectionPendingKey(props.environmentId, retryAction.selection),
       selection: retryAction.selection,
     });
-    await applyTaskAction({
+    const result = await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: retryAction.selection,
       ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
     });
+    if (result.kind === "receipt") {
+      props.onRowReceipt?.({ title, receipt: result.receipt, selection: retryAction.selection });
+    }
   };
 
   const navigateWithSheetDismiss = (go: () => void) => {
@@ -1041,8 +1156,13 @@ function ReceiptRow(props: {
 }) {
   const gt = useGT();
   const messages = useMessages();
-  const [cursor, setCursor] = useState<string | undefined>(undefined);
-  const [extraTargets, setExtraTargets] = useState<ReadonlyArray<ThreadTaskStopTargetV1>>([]);
+  const [paging, setPaging] = useState<{
+    readonly revision: number;
+    readonly cursor: string | undefined;
+    readonly extraTargets: ReadonlyArray<ThreadTaskStopTargetV1>;
+  }>({ revision: props.receipt.revision, cursor: undefined, extraTargets: [] });
+  const cursor = paging.revision === props.receipt.revision ? paging.cursor : undefined;
+  const extraTargets = paging.revision === props.receipt.revision ? paging.extraTargets : [];
   const canExpand = props.mode === "direct" && props.canPageTargets;
 
   const targetsPage = useEnvironmentQuery(
@@ -1050,6 +1170,7 @@ function ReceiptRow(props: {
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
           authorityKey: props.authorityKey,
+          revision: props.receipt.revision,
           input: {
             threadId: props.threadId,
             page:
@@ -1060,9 +1181,18 @@ function ReceiptRow(props: {
         })
       : null,
   );
-  const pageData = targetsPage.data?.kind === "targets" ? targetsPage.data : null;
+  const pageData =
+    targetsPage.data?.kind === "targets" &&
+    targetsPage.data.operationId === props.receipt.operationId &&
+    targetsPage.data.revision >= props.receipt.revision
+      ? targetsPage.data
+      : null;
   const targets = pageData === null ? extraTargets : [...extraTargets, ...pageData.targets];
-  const summary = threadTaskReceiptSummaryLabel(props.receipt, messages);
+  const summary = threadTaskReceiptSummaryLabel(
+    props.receipt,
+    messages,
+    targets.length > 0 ? { targets } : undefined,
+  );
   const kindLabel = props.receipt.selectionKind === "all" ? gt("Stop all") : gt("Task stop");
 
   const header = (
@@ -1131,8 +1261,11 @@ function ReceiptRow(props: {
               accessibilityLabel={gt("Load more targets")}
               disabled={targetsPage.isPending}
               onPress={() => {
-                setExtraTargets((prev) => [...prev, ...pageData.targets]);
-                setCursor(pageData.cursor);
+                setPaging({
+                  revision: props.receipt.revision,
+                  cursor: pageData.cursor,
+                  extraTargets: [...extraTargets, ...pageData.targets],
+                });
               }}
               className="min-h-[44px] self-start justify-center px-2 active:opacity-70"
             >

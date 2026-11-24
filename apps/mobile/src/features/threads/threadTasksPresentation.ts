@@ -1,7 +1,4 @@
-import {
-  classifyThreadTaskStopSummary,
-  type ThreadTaskActionFeedback,
-} from "@t3tools/client-runtime/state/thread-tasks";
+import type { ThreadTaskActionFeedback } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   ThreadTaskAction,
   ThreadTaskOutcomeV1,
@@ -11,6 +8,7 @@ import type {
   ThreadTasksSourceV1,
   ThreadTasksStopAllV1,
   ThreadTaskStopSummaryV1,
+  ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import * as DateTime from "effect/DateTime";
@@ -449,59 +447,225 @@ export function threadTaskOutcomeLabel(
   }
 }
 
+function singleConfirmedActionLabel(action: ThreadTaskAction, resolve: MessageResolver): string {
+  switch (action) {
+    case "pauseSchedule":
+      return resolve(msg("Schedule paused"));
+    case "resumeSchedule":
+      return resolve(msg("Schedule resumed"));
+    case "unwatch":
+      return resolve(msg("Stopped watching"));
+    case "removeQueued":
+    case "removeQueuedDelegate":
+    case "removeQueuedRemoteDelegate":
+      return resolve(msg("Removed"));
+    case "cancelStart":
+    case "cancelDelegateStart":
+    case "cancelRemoteDelegateStart":
+      return resolve(msg("Cancelled"));
+    case "interruptTurn":
+    case "interruptDelegatedTurn":
+    case "interruptRemoteDelegatedTurn":
+    case "stopNativeChild":
+    case "stopWorkflow":
+    case "stopBackgroundCommand":
+    case "forceStop":
+      return resolve(msg("Stopped"));
+  }
+}
+
 export function threadTaskReceiptSummaryLabel(
   receipt: ThreadTaskStopSummaryV1,
   resolve: MessageResolver = m,
+  options?: {
+    readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
+    readonly action?: ThreadTaskAction;
+  },
 ): string {
-  const status = classifyThreadTaskStopSummary(receipt);
   const { totals } = receipt;
-  switch (status) {
-    case "outstanding":
-      return resolve(
+  const total =
+    totals.accepted +
+    totals.outstanding +
+    totals.confirmed +
+    totals.ended +
+    totals.refused +
+    totals.unsupported +
+    totals.failed;
+  if (total === 0) {
+    return resolve(msg("No targets changed"));
+  }
+  const targets = options?.targets;
+  if (targets !== undefined && targets.length === 1 && total === 1) {
+    return threadTaskOutcomeLabel(targets[0]!.outcome, resolve);
+  }
+
+  const parts: Array<string> = [];
+  if (totals.outstanding > 0) {
+    parts.push(
+      resolve(
         msg(
           "{count, plural, one {1 stop awaiting confirmation} other {{count} stops awaiting confirmation}}",
           { count: totals.outstanding },
         ),
-      );
-    case "accepted":
-      return resolve(
+      ),
+    );
+  }
+  if (totals.accepted > 0) {
+    parts.push(
+      resolve(
         msg("{count, plural, one {1 stop requested} other {{count} stops requested}}", {
           count: totals.accepted,
         }),
+      ),
+    );
+  }
+  if (totals.confirmed > 0) {
+    const confirmedTargets =
+      targets?.filter((target) => target.outcome.state === "confirmed") ?? [];
+    if (confirmedTargets.length > 0) {
+      let stopped = 0;
+      let held = 0;
+      let removed = 0;
+      let paused = 0;
+      let resumed = 0;
+      let unwatched = 0;
+      let detached = 0;
+      for (const target of confirmedTargets) {
+        if (target.outcome.state !== "confirmed") continue;
+        switch (target.outcome.disposition) {
+          case "held":
+            held += 1;
+            break;
+          case "removed":
+            removed += 1;
+            break;
+          case "paused":
+            paused += 1;
+            break;
+          case "resumed":
+            resumed += 1;
+            break;
+          case "unwatched":
+            unwatched += 1;
+            break;
+          case "detached":
+            detached += 1;
+            break;
+          case "interrupted":
+          case "cancelled":
+          case "disposed":
+            stopped += 1;
+            break;
+        }
+      }
+      if (stopped > 0) {
+        parts.push(
+          resolve(
+            msg("{count, plural, one {1 stopped} other {{count} stopped}}", { count: stopped }),
+          ),
+        );
+      }
+      if (held > 0) {
+        parts.push(
+          resolve(msg("{count, plural, one {1 held} other {{count} held}}", { count: held })),
+        );
+      }
+      if (removed > 0) {
+        parts.push(
+          resolve(
+            msg("{count, plural, one {1 removed} other {{count} removed}}", { count: removed }),
+          ),
+        );
+      }
+      if (paused > 0) {
+        parts.push(
+          resolve(msg("{count, plural, one {1 paused} other {{count} paused}}", { count: paused })),
+        );
+      }
+      if (resumed > 0) {
+        parts.push(
+          resolve(
+            msg("{count, plural, one {1 resumed} other {{count} resumed}}", { count: resumed }),
+          ),
+        );
+      }
+      if (unwatched > 0) {
+        parts.push(
+          resolve(
+            msg("{count, plural, one {1 unwatched} other {{count} unwatched}}", {
+              count: unwatched,
+            }),
+          ),
+        );
+      }
+      if (detached > 0) {
+        parts.push(
+          resolve(
+            msg("{count, plural, one {1 detached} other {{count} detached}}", { count: detached }),
+          ),
+        );
+      }
+      const unpagedConfirmed = totals.confirmed - confirmedTargets.length;
+      if (unpagedConfirmed > 0) {
+        parts.push(
+          resolve(
+            msg("{count, plural, one {1 confirmed} other {{count} confirmed}}", {
+              count: unpagedConfirmed,
+            }),
+          ),
+        );
+      }
+    } else if (totals.confirmed === 1 && total === 1 && options?.action !== undefined) {
+      parts.push(singleConfirmedActionLabel(options.action, resolve));
+    } else {
+      parts.push(
+        resolve(
+          msg("{count, plural, one {1 confirmed} other {{count} confirmed}}", {
+            count: totals.confirmed,
+          }),
+        ),
       );
-    case "failed":
-      return resolve(
-        msg("{count, plural, one {1 stop failed} other {{count} stops failed}}", {
-          count: totals.failed,
+    }
+  }
+  if (totals.ended > 0) {
+    parts.push(
+      resolve(
+        msg("{count, plural, one {1 target already ended} other {{count} targets already ended}}", {
+          count: totals.ended,
         }),
-      );
-    case "refused":
-      return resolve(
+      ),
+    );
+  }
+  if (totals.refused > 0) {
+    parts.push(
+      resolve(
         msg(
           "{count, plural, one {1 target changed or was refused} other {{count} targets changed or were refused}}",
           { count: totals.refused },
         ),
-      );
-    case "unsupported":
-      return resolve(
+      ),
+    );
+  }
+  if (totals.unsupported > 0) {
+    parts.push(
+      resolve(
         msg(
           "{count, plural, one {1 target cannot be stopped individually} other {{count} targets cannot be stopped individually}}",
           { count: totals.unsupported },
         ),
-      );
-    case "ended":
-      return resolve(
-        msg("{count, plural, one {1 target already ended} other {{count} targets already ended}}", {
-          count: totals.ended,
-        }),
-      );
-    case "confirmed":
-      return resolve(
-        msg("{count, plural, one {1 target stopped} other {{count} targets stopped}}", {
-          count: Math.max(1, totals.confirmed),
-        }),
-      );
+      ),
+    );
   }
+  if (totals.failed > 0) {
+    parts.push(
+      resolve(
+        msg("{count, plural, one {1 stop failed} other {{count} stops failed}}", {
+          count: totals.failed,
+        }),
+      ),
+    );
+  }
+  return parts.join(" · ");
 }
 
 export function threadTaskErrorReasonLabel(
@@ -530,9 +694,15 @@ export function threadTaskErrorReasonLabel(
 export function threadTaskFeedbackMessage(
   feedback: ThreadTaskActionFeedback,
   resolve: MessageResolver = m,
+  options?: {
+    readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
+  },
 ): string {
   if (feedback.kind === "receipt") {
-    return threadTaskReceiptSummaryLabel(feedback.receipt, resolve);
+    return threadTaskReceiptSummaryLabel(feedback.receipt, resolve, {
+      ...(options?.targets !== undefined ? { targets: options.targets } : {}),
+      ...(feedback.selection?.kind === "row" ? { action: feedback.selection.action } : {}),
+    });
   }
   if (feedback.kind === "ambiguous") {
     return resolve(
@@ -542,22 +712,79 @@ export function threadTaskFeedbackMessage(
   return threadTaskErrorReasonLabel(feedback.reason, resolve);
 }
 
+function stopAllTargetClassLabel(
+  target: ThreadTasksStopAllV1["targets"][number],
+  resolve: MessageResolver,
+): string {
+  switch (target.kind) {
+    case "run":
+      return resolve(
+        msg("{count, plural, one {1 turn} other {{count} turns}}", { count: target.count }),
+      );
+    case "queue":
+      return resolve(
+        msg("{count, plural, one {1 queued item} other {{count} queued items}}", {
+          count: target.count,
+        }),
+      );
+    case "completionWake":
+      return resolve(
+        msg("{count, plural, one {1 automatic wake} other {{count} automatic wakes}}", {
+          count: target.count,
+        }),
+      );
+    case "native":
+      return resolve(
+        msg(
+          "{count, plural, one {1 subagent or workflow} other {{count} subagents or workflows}}",
+          {
+            count: target.count,
+          },
+        ),
+      );
+    case "background":
+      return resolve(
+        msg("{count, plural, one {1 background task} other {{count} background tasks}}", {
+          count: target.count,
+        }),
+      );
+    case "delegate":
+      return resolve(
+        msg("{count, plural, one {1 delegated agent} other {{count} delegated agents}}", {
+          count: target.count,
+        }),
+      );
+    case "watch":
+      return resolve(
+        msg("{count, plural, one {1 pull request watch} other {{count} pull request watches}}", {
+          count: target.count,
+        }),
+      );
+  }
+}
+
 export function threadTasksStopAllPolicyNote(
   stopAll: ThreadTasksStopAllV1,
   resolve: MessageResolver = m,
 ): string {
+  const classes = stopAll.targets.map((target) => stopAllTargetClassLabel(target, resolve));
+  const includesNote = resolve(msg("Includes: {classes}.", { classes: classes.join(", ") }));
   const queueNote =
     stopAll.queuePolicy === "clear"
-      ? resolve(msg("Stop all removes queued messages."))
-      : resolve(msg("Stop all holds queued messages without deleting them."));
-  if (stopAll.excludedCount === 0) return queueNote;
+      ? resolve(msg("Waiting messages, queued scheduled runs, and automatic wakes are removed."))
+      : resolve(
+          msg(
+            "Waiting messages and queued scheduled runs are held without deleting them; automatic wakes are removed.",
+          ),
+        );
+  if (stopAll.excludedCount === 0) return `${includesNote} ${queueNote}`;
   const excluded = resolve(
     msg(
       "{count, plural, one {1 item is not included in Stop all.} other {{count} items are not included in Stop all.}}",
       { count: stopAll.excludedCount },
     ),
   );
-  return `${queueNote} ${excluded}`;
+  return `${includesNote} ${queueNote} ${excluded}`;
 }
 
 export function threadTaskNativeDisposesNestedWorkNote(resolve: MessageResolver = m): string {

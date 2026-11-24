@@ -232,7 +232,7 @@ describe("NativeChildWorkSheet", () => {
     let resolveSteer!: (value: unknown) => void;
     mocks.steer.mockReturnValue(new Promise((resolve) => (resolveSteer = resolve)));
     const receipt = {
-      operationId: "94b1a75a-b872-4f90-ad16-88773835ae6e",
+      operationId: "84b1a75a-b872-4f90-ad16-88773835ae6e",
       revision: 1,
       selectionKind: "row" as const,
       settled: true,
