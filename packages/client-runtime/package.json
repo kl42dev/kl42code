@@ -291,6 +291,14 @@
       "types": "./src/state/orchestration.ts",
       "default": "./src/state/orchestration.ts"
     },
+    "./state/thread-tasks": {
+      "types": "./src/state/threadTasks.ts",
+      "default": "./src/state/threadTasks.ts"
+    },
+    "./state/thread-tasks-fixtures": {
+      "types": "./src/state/threadTasks.test-fixtures.ts",
+      "default": "./src/state/threadTasks.test-fixtures.ts"
+    },
     "./state/thread-stream": {
       "types": "./src/state/threadStream.ts",
       "default": "./src/state/threadStream.ts"
