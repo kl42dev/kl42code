@@ -1,22 +1,73 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  CommandId,
   EnvironmentId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
   THREAD_TASKS_MAX_FRAME_BYTES,
   ThreadId,
   ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
   ThreadTaskStopPageV1,
+  type ThreadTasksError,
   threadTasksJsonBytes,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import {
+  ThreadTaskProviderStopIssuer,
+  ThreadTaskStopService,
+  ThreadTaskStopWorker,
+  computeThreadTaskGeneration,
+  layer as layerThreadTaskStopService,
+  layerWorker as layerThreadTaskStopWorker,
+  planThreadTasksStopAll,
+  type ThreadTaskCandidate,
+  type ThreadTaskStopTerminalEvidence,
+} from "./ThreadTaskStopService.ts";
+import {
+  ThreadTasksService,
+  type ThreadTaskActiveWork,
+  type ThreadTasksAuthority,
+} from "./ThreadTasksService.ts";
 import {
   ThreadTaskStopStore,
   isTerminalThreadTaskOutcome,
@@ -457,5 +508,1688 @@ describe("ThreadTaskStopStore", () => {
           [2, 3],
         );
       }).pipe(Effect.provide(makeStoreLayer())),
+  );
+});
+
+const instanceId = ProviderInstanceId.make("codex");
+const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+const defaultAuthority: ThreadTasksAuthority = {
+  audience: "ordinary",
+  sessionId: AuthSessionId.make("sess:stop-service"),
+  principal: "op-main",
+  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+};
+
+function makeIntegrationHarness(options?: {
+  readonly extraCandidates?: (threadId: ThreadId) => Effect.Effect<
+    {
+      readonly rows: ReadonlyArray<ThreadTaskActiveWork["rows"][number]>;
+      readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
+    },
+    never
+  >;
+  readonly providerIssuer?: ThreadTaskProviderStopIssuer["Service"];
+  readonly includeThreadTasksService?: boolean;
+  readonly readLocalCount?: Ref.Ref<number>;
+  readonly onStartAttempt?: Ref.Ref<number>;
+}) {
+  const layerDatabase = SqlitePersistence.layerMemory;
+  const adapter = {
+    instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () =>
+      (options?.onStartAttempt !== undefined
+        ? Ref.update(options.onStartAttempt, (n) => n + 1)
+        : Effect.void
+      ).pipe(Effect.andThen(Effect.die("provider session not expected to start"))),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+  const replayBase = ProviderReplayHarness.layerWithRegistry(
+    { name: "thread-task-stop-service" },
+    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    { databaseLayer: layerDatabase, runEffectWorker: false },
+  );
+
+  const buildLocalWork = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      if (options?.readLocalCount !== undefined) {
+        yield* Ref.update(options.readLocalCount, (n) => n + 1);
+      }
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const stopStore = yield* ThreadTaskStopStore;
+      const sql = yield* SqlClient.SqlClient;
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const owner = { environmentId: envId, threadId };
+      const candidates: Array<ThreadTaskCandidate> = [];
+      const rows: Array<ThreadTaskActiveWork["rows"][number]> = [];
+      let seq = 1;
+      const mkKey = (n: number) => n.toString(16).padStart(64, "0") as ThreadTaskKey;
+
+      for (const run of projection.runs) {
+        if (run.status === "queued") {
+          const msg = projection.messages.find((m) => m.id === run.userMessageId);
+          const origin =
+            msg?.delegatedCompletion !== undefined
+              ? ("delegatedCompletion" as const)
+              : msg?.creationSource === "provider" && msg.notification !== undefined
+                ? ("providerNotification" as const)
+                : msg?.scheduledTaskId !== undefined
+                  ? ("scheduled" as const)
+                  : msg?.createdBy === "agent"
+                    ? ("agent" as const)
+                    : msg?.creationSource === "server"
+                      ? ("server" as const)
+                      : ("human" as const);
+          const qg = Option.getOrElse(
+            yield* stopStore.getRunQueueGeneration({ threadId, runId: run.id }),
+            () => "",
+          );
+          const fence = {
+            kind: "queue" as const,
+            runId: run.id,
+            messageId: run.userMessageId,
+            attemptId: run.activeAttemptId,
+            queueGeneration: qg,
+            origin,
+            held: run.queueHeld === true,
+          };
+          const expectedGeneration = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId,
+            action: "removeQueued",
+            fence,
+          });
+          const rowKey = mkKey(seq++);
+          const selection = {
+            kind: "row" as const,
+            action: "removeQueued" as const,
+            locator: { kind: "run" as const, runId: run.id },
+            expectedGeneration,
+          };
+          candidates.push({ rowKey, owner, kind: "row", selection, fence });
+          rows.push({
+            key: rowKey,
+            kind: "queue",
+            status: run.queueHeld === true ? "held" : "waiting",
+            origin,
+            ordinal: run.ordinal,
+            ...(run.queuePosition !== undefined ? { queuePosition: run.queuePosition } : {}),
+            requestedAt: run.requestedAt,
+            control: selection,
+          });
+        } else if (run.status === "starting" && run.activeAttemptId !== null) {
+          const pendingEffects = yield* sql<{ readonly effect_id: string }>`
+            SELECT effect_id
+            FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${threadId}
+              AND effect_type = 'provider-turn.start'
+              AND status = 'pending'
+              AND attempt_count = 0
+              AND json_extract(payload_json, '$.runId') = ${run.id}
+          `.pipe(Effect.orElseSucceed(() => []));
+          const effectId = pendingEffects.length === 1 ? pendingEffects[0]?.effect_id : undefined;
+          if (effectId !== undefined) {
+            const fence = {
+              kind: "initialStart" as const,
+              runId: run.id,
+              attemptId: run.activeAttemptId,
+              effectId,
+            };
+            const expectedGeneration = computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId,
+              action: "cancelStart",
+              fence,
+            });
+            const rowKey = mkKey(seq++);
+            const selection = {
+              kind: "row" as const,
+              action: "cancelStart" as const,
+              locator: { kind: "run" as const, runId: run.id },
+              expectedGeneration,
+            };
+            candidates.push({ rowKey, owner, kind: "row", selection, fence });
+            rows.push({
+              key: rowKey,
+              kind: "run",
+              status: "starting",
+              control: selection,
+            });
+          }
+        }
+
+        if (run.delegatedCompletion?.disposition === "open") {
+          const members = projection.subagents
+            .filter((t) => t.origin === "app_owned" && t.runId === run.id)
+            .map((t) => ({
+              taskId: t.id,
+              state: t.completionDelivery?.state ?? ("pending" as const),
+              observedByRunId: t.completionDelivery?.observedByRunId ?? null,
+            }))
+            .toSorted((a, b) => a.taskId.localeCompare(b.taskId));
+          const fence = {
+            kind: "completionCohort" as const,
+            parentRunId: run.id,
+            nextGeneration: run.delegatedCompletion.nextGeneration,
+            deliveryMessageId: run.delegatedCompletion.delivery?.messageId ?? null,
+            members,
+          };
+          const expectedGeneration = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId,
+            action: "closeCompletionCohort",
+            fence,
+          });
+          const rowKey = mkKey(seq++);
+          candidates.push({ rowKey, owner, kind: "completionCohort", expectedGeneration, fence });
+          rows.push({
+            key: rowKey,
+            kind: "completionWake",
+            control: { kind: "readOnly", reason: "phase_unsupported" },
+          });
+        }
+      }
+
+      for (const link of projection.thread.pullRequests ?? []) {
+        if (link.watch?.watchGeneration === undefined) continue;
+        const key = { host: link.host, repository: link.repository, number: link.number };
+        const fence = {
+          kind: "watch" as const,
+          key,
+          watchGeneration: link.watch.watchGeneration,
+        };
+        const expectedGeneration = computeThreadTaskGeneration({
+          destinationEnvironmentId: envId,
+          threadId,
+          action: "unwatch",
+          fence,
+        });
+        const rowKey = mkKey(seq++);
+        const selection = {
+          kind: "row" as const,
+          action: "unwatch" as const,
+          locator: { kind: "watch" as const, ...key },
+          expectedGeneration,
+        };
+        candidates.push({ rowKey, owner, kind: "row", selection, fence });
+        rows.push({ key: rowKey, kind: "watch", control: selection });
+      }
+
+      if (options?.extraCandidates !== undefined) {
+        const extra = yield* options.extraCandidates(threadId);
+        rows.push(...extra.rows);
+        candidates.push(...extra.candidates);
+      }
+
+      return {
+        owner,
+        ownerAvailability: "complete",
+        sources: [],
+        rows,
+        candidates,
+        backgroundOwners: [],
+      } satisfies ThreadTaskActiveWork;
+    });
+
+  const layerTasksFixture =
+    options?.includeThreadTasksService === false
+      ? Layer.empty
+      : Layer.effect(
+          ThreadTasksService,
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const stopStore = yield* ThreadTaskStopStore;
+            const sql = yield* SqlClient.SqlClient;
+            return ThreadTasksService.of({
+              readLocal: ({ owner }) =>
+                buildLocalWork(owner.threadId).pipe(
+                  Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
+                  Effect.provideService(ThreadTaskStopStore, stopStore),
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                  Effect.orDie,
+                ),
+              readSnapshot: () => Effect.die("unused"),
+              subscribe: () => Stream.empty,
+            });
+          }),
+        );
+
+  const layerProviderIssuer =
+    options?.providerIssuer === undefined
+      ? Layer.empty
+      : Layer.succeed(ThreadTaskProviderStopIssuer, options.providerIssuer);
+
+  const layerStopWorker = Layer.fresh(layerThreadTaskStopWorker).pipe(
+    Layer.provide(layerProviderIssuer),
+  );
+  const layerStopService = Layer.fresh(layerThreadTaskStopService).pipe(
+    Layer.provide(Layer.mergeAll(layerTasksFixture, layerProviderIssuer)),
+  );
+  const layerRecovery = Layer.fresh(ProviderRuntimeRecoveryService.layer).pipe(
+    Layer.provide(IdAllocator.layer),
+  );
+  const layerEffectWorkerWithStop = Layer.fresh(EffectWorker.layer).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerStopWorker,
+        Layer.succeed(
+          EffectWorker.OrchestrationEffectExecutorV2,
+          EffectWorker.OrchestrationEffectExecutorV2.of({
+            execute: (effect) =>
+              effect.request.type === "provider-turn.start" && options?.onStartAttempt !== undefined
+                ? Ref.update(options.onStartAttempt, (n) => n + 1)
+                : Effect.void,
+          }),
+        ),
+      ),
+    ),
+  );
+
+  const baseLayer = Layer.mergeAll(
+    layerDatabase,
+    ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+    replayBase,
+  );
+  const overrideLayer = Layer.mergeAll(
+    layerStopService,
+    layerStopWorker,
+    layerEffectWorkerWithStop,
+    layerRecovery,
+    layerTasksFixture,
+  ).pipe(Layer.provide(baseLayer));
+
+  return Layer.merge(baseLayer, overrideLayer).pipe(Layer.provide(NodeCrypto.layer));
+}
+
+const createThread = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create:${threadId}`),
+      threadId,
+      projectId: ProjectId.make("project:tasks-stop"),
+      title: threadId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+  });
+
+const sendMessage = (
+  threadId: ThreadId,
+  text: string,
+  dispatchMode: "start_immediately" | "queue_after_active",
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make(`send:${threadId}:${text}`),
+      threadId,
+      messageId: MessageId.make(`msg:${threadId}:${text}`),
+      text,
+      attachments: [],
+      dispatchMode: { type: dispatchMode },
+      createdBy: "user",
+      creationSource: "web",
+    });
+  });
+
+describe("ThreadTaskStopService integration", () => {
+  it.effect("returns unsupported without writing a receipt when ThreadTasksService is absent", () =>
+    Effect.gen(function* () {
+      const taskStop = yield* ThreadTaskStopService;
+      const store = yield* ThreadTaskStopStore;
+      const tid = ThreadId.make("thread:no-read-service");
+      yield* createThread(tid);
+
+      const reqId = uuid(1001);
+      const err = yield* taskStop
+        .apply({
+          owner: { environmentId: envId, threadId: tid },
+          authority: defaultAuthority,
+          request: {
+            threadId: tid,
+            requestId: reqId,
+            selection: { kind: "all", actionSetStamp: "1".repeat(64) },
+          },
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(err.reason, "unsupported");
+      assert.isTrue(Option.isNone(yield* store.getOperation(reqId)));
+    }).pipe(Effect.provide(makeIntegrationHarness({ includeThreadTasksService: false }))),
+  );
+
+  it.effect(
+    "replays same-ID receipts without re-planning, rejects mismatched replays with request_conflict, and keeps effect-only/refusal commits event-free",
+    () =>
+      Effect.gen(function* () {
+        const readCount = yield* Ref.make(0);
+        const tid = ThreadId.make("thread:replay-and-eventfree");
+        const providerRowKey = "c".repeat(64) as ThreadTaskKey;
+        const providerHandle = {
+          action: "interruptTurn" as const,
+          threadId: tid,
+          providerInstanceId: instanceId,
+          providerSessionId: ProviderSessionId.make("session:1"),
+          providerThreadId: ProviderThreadId.make("pt:1"),
+          runtimeIncarnation: "rt:1",
+          bindingIncarnation: "bind:1",
+          registrationKey: providerRowKey,
+          incarnation: "inc:1",
+          runId: RunId.make("run:synth"),
+          attemptId: RunAttemptId.make("attempt:synth"),
+          providerTurnId: ProviderTurnId.make("turn:synth"),
+          nativeThreadId: "native-thread-1",
+          nativeTurnId: "native-turn-1",
+        };
+        const providerFence = { kind: "provider" as const, handle: providerHandle };
+        const providerGen = computeThreadTaskGeneration({
+          destinationEnvironmentId: envId,
+          threadId: tid,
+          action: "interruptTurn",
+          fence: providerFence,
+        });
+        const providerSelection = {
+          kind: "row" as const,
+          action: "interruptTurn" as const,
+          locator: { kind: "run" as const, runId: RunId.make("run:synth") },
+          expectedGeneration: providerGen,
+        };
+
+        const harness = makeIntegrationHarness({
+          readLocalCount: readCount,
+          extraCandidates: () =>
+            Effect.succeed({
+              rows: [
+                {
+                  key: providerRowKey,
+                  kind: "run" as const,
+                  status: "running" as const,
+                  control: providerSelection,
+                },
+              ],
+              candidates: [
+                {
+                  rowKey: providerRowKey,
+                  owner: { environmentId: envId, threadId: tid },
+                  kind: "row" as const,
+                  selection: providerSelection,
+                  fence: providerFence,
+                },
+              ],
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const taskStop = yield* ThreadTaskStopService;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const owner = { environmentId: envId, threadId: tid };
+
+          yield* createThread(tid);
+          const seq0 = yield* orchestrator.getThreadEventSequence(tid);
+
+          // Effect-only commit (async provider stop): advances ZERO orchestration sequence.
+          const opAsync = uuid(1100);
+          const first = yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: tid, requestId: opAsync, selection: providerSelection },
+          });
+          assert.strictEqual(first.receipt.totals.accepted, 1);
+          assert.strictEqual(yield* orchestrator.getThreadEventSequence(tid), seq0);
+          assert.strictEqual(yield* Ref.get(readCount), 1);
+
+          // Drain worker: with no provider issuer installed, settles unsupported without fallback.
+          yield* worker.drain();
+          assert.strictEqual(yield* orchestrator.getThreadEventSequence(tid), seq0);
+
+          // Exact same-ID replay returns current settled unsupported receipt WITHOUT calling readLocal!
+          const replayed = yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: tid, requestId: opAsync, selection: providerSelection },
+          });
+          assert.isTrue(replayed.receipt.settled);
+          assert.strictEqual(replayed.receipt.totals.unsupported, 1);
+          assert.strictEqual(yield* Ref.get(readCount), 1);
+
+          // Mismatched replays on same UUID fail with request_conflict.
+          const wrongPrincipal = yield* taskStop
+            .apply({
+              owner,
+              authority: { ...defaultAuthority, principal: "other-user" },
+              request: { threadId: tid, requestId: opAsync, selection: providerSelection },
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(wrongPrincipal.reason, "request_conflict");
+
+          const wrongGen = yield* taskStop
+            .apply({
+              owner,
+              authority: defaultAuthority,
+              request: {
+                threadId: tid,
+                requestId: opAsync,
+                selection: { ...providerSelection, expectedGeneration: "9".repeat(64) },
+              },
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(wrongGen.reason, "request_conflict");
+
+          const wrongEnv = yield* taskStop
+            .apply({
+              owner: { environmentId: EnvironmentId.make("env-other"), threadId: tid },
+              authority: defaultAuthority,
+              request: { threadId: tid, requestId: opAsync, selection: providerSelection },
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(wrongEnv.reason, "request_conflict");
+
+          // Receipt-only refusal commits without advancing sequence and replays without re-planning.
+          const opRefused = uuid(1101);
+          const refused = yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: opRefused,
+              selection: { kind: "all", actionSetStamp: "0".repeat(64) },
+            },
+          });
+          assert.strictEqual(refused.receipt.totals.refused, 1);
+          assert.strictEqual(yield* orchestrator.getThreadEventSequence(tid), seq0);
+          const readsAfterRefusal = yield* Ref.get(readCount);
+          const replayedRefusal = yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: opRefused,
+              selection: { kind: "all", actionSetStamp: "0".repeat(64) },
+            },
+          });
+          assert.strictEqual(replayedRefusal.receipt.totals.refused, 1);
+          assert.strictEqual(yield* Ref.get(readCount), readsAfterRefusal);
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "enforces start CAS races: worker claim & retry win, whole-set Stop all rolls back cleanly, and winning CAS blocks worker execution",
+    () =>
+      Effect.gen(function* () {
+        const startAttempts = yield* Ref.make(0);
+        const providerRowKey = "d".repeat(64) as ThreadTaskKey;
+        const tidRollback = ThreadId.make("thread:cas-rollback");
+        const extraHandle = {
+          action: "stopBackgroundCommand" as const,
+          threadId: tidRollback,
+          providerInstanceId: instanceId,
+          providerSessionId: ProviderSessionId.make("session:bg"),
+          providerThreadId: ProviderThreadId.make("pt:bg"),
+          runtimeIncarnation: "rt:bg",
+          bindingIncarnation: "bind:bg",
+          registrationKey: providerRowKey,
+          incarnation: "bg-inc:1",
+          nativeTaskId: "bg-1",
+        };
+        const bgFence = { kind: "provider" as const, handle: extraHandle };
+        const bgGen = computeThreadTaskGeneration({
+          destinationEnvironmentId: envId,
+          threadId: tidRollback,
+          action: "stopBackgroundCommand",
+          fence: bgFence,
+        });
+        const bgSelection = {
+          kind: "row" as const,
+          action: "stopBackgroundCommand" as const,
+          locator: { kind: "registration" as const, registrationKey: providerRowKey },
+          expectedGeneration: bgGen,
+        };
+
+        const harness = makeIntegrationHarness({
+          onStartAttempt: startAttempts,
+          extraCandidates: (threadId) =>
+            threadId === tidRollback
+              ? Effect.succeed({
+                  rows: [
+                    {
+                      key: providerRowKey,
+                      kind: "background" as const,
+                      work: "command" as const,
+                      status: "running" as const,
+                      control: bgSelection,
+                    },
+                  ],
+                  candidates: [
+                    {
+                      rowKey: providerRowKey,
+                      owner: { environmentId: envId, threadId: tidRollback },
+                      kind: "row" as const,
+                      selection: bgSelection,
+                      fence: bgFence,
+                    },
+                  ],
+                })
+              : Effect.succeed({ rows: [], candidates: [] }),
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const taskStop = yield* ThreadTaskStopService;
+          const tasksRead = yield* ThreadTasksService;
+          const stopStore = yield* ThreadTaskStopStore;
+
+          // Case 1: Winning CAS followed by EffectWorker.drain() cancels start and worker does not run it.
+          const tidWin = ThreadId.make("thread:cas-win");
+          yield* createThread(tidWin);
+          yield* sendMessage(tidWin, "start-1", "start_immediately");
+          const winWork = yield* tasksRead.readLocal({
+            owner: { environmentId: envId, threadId: tidWin },
+            authority: defaultAuthority,
+          });
+          const startCandidate = winWork.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "cancelStart",
+          );
+          if (startCandidate === undefined) return assert.fail("expected cancelStart candidate");
+          const winRes = yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: tidWin },
+            authority: defaultAuthority,
+            request: {
+              threadId: tidWin,
+              requestId: uuid(1201),
+              selection: startCandidate.selection,
+            },
+          });
+          assert.strictEqual(winRes.receipt.totals.confirmed, 1);
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(tidWin)).runs[0]?.status,
+            "interrupted",
+          );
+          yield* worker.drain();
+          assert.strictEqual(yield* Ref.get(startAttempts), 0);
+
+          // Case 2: Worker claim wins before cancelStart; retried start (attempt_count = 1) also refuses.
+          const tidLost = ThreadId.make("thread:cas-lost");
+          yield* createThread(tidLost);
+          yield* sendMessage(tidLost, "start-2", "start_immediately");
+          const lostWork = yield* tasksRead.readLocal({
+            owner: { environmentId: envId, threadId: tidLost },
+            authority: defaultAuthority,
+          });
+          const lostStart = lostWork.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "cancelStart",
+          );
+          if (lostStart === undefined || lostStart.fence.kind !== "initialStart") {
+            return assert.fail("expected lostStart");
+          }
+          const claimedStart = yield* outbox.claimNext({ workerId: "racer" });
+          if (Option.isNone(claimedStart)) return assert.fail("expected claimed start");
+          assert.strictEqual(claimedStart.value.id, lostStart.fence.effectId);
+
+          const claimedRefusal = yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: tidLost },
+            authority: defaultAuthority,
+            request: { threadId: tidLost, requestId: uuid(1202), selection: lostStart.selection },
+          });
+          assert.strictEqual(claimedRefusal.receipt.totals.refused, 1);
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(tidLost)).runs[0]?.status,
+            "starting",
+          );
+
+          // Retry leaves status='pending', attempt_count=1 -> still rejected by cancelStart CAS!
+          yield* outbox.retry({
+            effectId: claimedStart.value.id,
+            workerId: "racer",
+            error: "transient",
+            delayMs: 0,
+          });
+          const retriedRefusal = yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: tidLost },
+            authority: defaultAuthority,
+            request: { threadId: tidLost, requestId: uuid(1203), selection: lostStart.selection },
+          });
+          assert.strictEqual(retriedRefusal.receipt.totals.refused, 1);
+          const effectAfterRetry = yield* outbox.get(claimedStart.value.id);
+          if (Option.isNone(effectAfterRetry)) return assert.fail("expected effect");
+          assert.strictEqual(effectAfterRetry.value.status, "pending");
+          assert.strictEqual(effectAfterRetry.value.attemptCount, 1);
+
+          // Case 3: Whole-set Stop all rollback when start CAS misses with queue + watch + cohort + async intent.
+          // Simulate a race where readLocal observes pending start, and right before commit the outbox row is claimed.
+          yield* createThread(tidRollback);
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make("watch:rollback"),
+            threadId: tidRollback,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: 99,
+            watching: true,
+            link: { url: "https://github.com/pingdotgg/t3code/pull/99", source: "agent" },
+          });
+          yield* sendMessage(tidRollback, "start-rb", "start_immediately");
+          yield* sendMessage(tidRollback, "queued-rb", "queue_after_active");
+          const projectionsRb = yield* ProjectionStore.ProjectionStoreV2;
+          const rbStartRun0 = (yield* orchestrator.getThreadProjection(tidRollback)).runs[0]!;
+          yield* projectionsRb.apply({
+            id: EventId.make("cohort:rollback"),
+            type: "run.updated",
+            threadId: tidRollback,
+            runId: rbStartRun0.id,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...rbStartRun0,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 1,
+                delivery: null,
+              },
+            },
+          });
+          const rbWork = yield* tasksRead.readLocal({
+            owner: { environmentId: envId, threadId: tidRollback },
+            authority: defaultAuthority,
+          });
+          const rbPlan = planThreadTasksStopAll({
+            owner: { environmentId: envId, threadId: tidRollback },
+            audience: "ordinary",
+            work: rbWork,
+          });
+          if (rbPlan.kind !== "ready") return assert.fail("expected ready rollback plan");
+          assert.isAtLeast(rbPlan.targets.length, 5); // queued + watch + cohort + cancelStart + async bg
+
+          // Intercept readLocal to claim the start effect right after returning rbWork, racing EventSink!
+          const rbStart = rbWork.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "cancelStart",
+          );
+          if (rbStart === undefined || rbStart.fence.kind !== "initialStart") {
+            return assert.fail("expected rbStart");
+          }
+          const rbStartEffectId = rbStart.fence.effectId;
+          const racingStopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(
+                    ThreadTasksService,
+                    ThreadTasksService.of({
+                      readLocal: () =>
+                        Effect.gen(function* () {
+                          while (true) {
+                            const c = yield* outbox.claimNext({ workerId: "racer-rb" });
+                            if (Option.isNone(c) || c.value.id === rbStartEffectId) {
+                              break;
+                            }
+                          }
+                          return rbWork;
+                        }).pipe(Effect.orDie),
+                      readSnapshot: () => Effect.die("unused"),
+                      subscribe: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+          const rollbackOpId = uuid(1204);
+          const rbRes = yield* racingStopService.apply({
+            owner: { environmentId: envId, threadId: tidRollback },
+            authority: defaultAuthority,
+            request: {
+              threadId: tidRollback,
+              requestId: rollbackOpId,
+              selection: { kind: "all", actionSetStamp: rbPlan.stopAll.actionSetStamp },
+            },
+          });
+          assert.isTrue(rbRes.receipt.settled);
+          assert.strictEqual(rbRes.receipt.totals.confirmed, 0);
+          assert.strictEqual(rbRes.receipt.totals.accepted, 0);
+          assert.strictEqual(rbRes.receipt.totals.refused, rbPlan.targets.length);
+
+          // Verify ENTIRE mutation rolled back: queued run still waiting, watch still active, cohort still open, zero pending async target!
+          const projAfterRollback = yield* orchestrator.getThreadProjection(tidRollback);
+          assert.strictEqual(projAfterRollback.runs[0]?.status, "starting");
+          assert.strictEqual(projAfterRollback.runs[0]?.delegatedCompletion?.disposition, "open");
+          assert.strictEqual(projAfterRollback.runs[1]?.status, "queued");
+          assert.isFalse(projAfterRollback.runs[1]?.queueHeld === true);
+          assert.isDefined(projAfterRollback.thread.pullRequests?.[0]?.watch);
+          assert.isFalse(yield* stopStore.hasWorkForDrain());
+          const rbPage = yield* racingStopService.read({
+            owner: { environmentId: envId, threadId: tidRollback },
+            authority: defaultAuthority,
+            request: {
+              threadId: tidRollback,
+              page: { kind: "targets", operationId: rollbackOpId },
+            },
+          });
+          if (rbPage.kind !== "targets") return assert.fail("expected targets page");
+          assert.isTrue(
+            rbPage.targets.every(
+              (t) => t.outcome.state === "refused" && t.outcome.reason === "stale_action_set",
+            ),
+          );
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "handles concurrent A/B local delegate binding, finished-result preservation, child start CAS refusal, and mixed confirmed+unsupported Stop all",
+    () =>
+      Effect.gen(function* () {
+        const extraRef = yield* Ref.make<{
+          readonly rows: ReadonlyArray<ThreadTaskActiveWork["rows"][number]>;
+          readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
+        }>({ rows: [], candidates: [] });
+
+        const harness = makeIntegrationHarness({
+          extraCandidates: () => Ref.get(extraRef),
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const taskStop = yield* ThreadTaskStopService;
+          const stopStore = yield* ThreadTaskStopStore;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+          const parentId = ThreadId.make("thread:delegate-parent");
+          yield* createThread(parentId);
+          yield* sendMessage(parentId, "parent-active", "start_immediately");
+          const parentProj0 = yield* orchestrator.getThreadProjection(parentId);
+          const parentRun0 = parentProj0.runs[0]!;
+
+          // Delegate task A to child thread; child starts run A (initial launch) and also gets a newer queued run B.
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate:A"),
+            parentThreadId: parentId,
+            parentRunId: parentRun0.id,
+            parentNodeId: parentRun0.rootNodeId!,
+            task: "Task A",
+            title: "Task A",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+          const parentProj1 = yield* orchestrator.getThreadProjection(parentId);
+          const taskA = parentProj1.subagents[0]!;
+          const childId = taskA.childThreadId!;
+          // Queue a follow-up run B on the reused child thread (unrelated to task A!).
+          yield* sendMessage(childId, "child-newer-B", "queue_after_active");
+          const childProj1 = yield* orchestrator.getThreadProjection(childId);
+          const runA = childProj1.runs[0]!;
+          const runB = childProj1.runs[1]!;
+
+          // Subcase 1: child start CAS miss on cancelDelegateStart refuses ONLY that target and keeps parent delivery eligible.
+          const sql = yield* SqlClient.SqlClient;
+          const childStartRows = yield* sql<{ readonly effect_id: string }>`
+            SELECT effect_id FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${childId} AND effect_type = 'provider-turn.start' AND status = 'pending'
+          `;
+          const childStartEffectId = childStartRows[0]!.effect_id;
+          const delegateCancelStartFence = {
+            kind: "localDelegate" as const,
+            taskId: taskA.id,
+            child: { environmentId: envId, threadId: childId },
+            runId: runA.id,
+            messageId: runA.userMessageId,
+            execution: {
+              kind: "initialStart" as const,
+              runId: runA.id,
+              attemptId: runA.activeAttemptId!,
+              effectId: childStartEffectId,
+            },
+          };
+          const cancelStartGen = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId: parentId,
+            action: "cancelDelegateStart",
+            fence: delegateCancelStartFence,
+          });
+          const cancelStartSel = {
+            kind: "row" as const,
+            action: "cancelDelegateStart" as const,
+            locator: { kind: "subagent" as const, taskId: taskA.id },
+            expectedGeneration: cancelStartGen,
+          };
+          yield* Ref.set(extraRef, {
+            rows: [
+              {
+                key: rowKeyA,
+                kind: "delegate",
+                status: "starting",
+                control: cancelStartSel,
+              },
+            ],
+            candidates: [
+              {
+                rowKey: rowKeyA,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: cancelStartSel,
+                fence: delegateCancelStartFence,
+              },
+            ],
+          });
+
+          // Claim child's start effect first so child CAS misses!
+          while (true) {
+            const c = yield* outbox.claimNext({ workerId: "child-racer" });
+            if (Option.isNone(c)) break;
+            if (c.value.id === childStartEffectId) break;
+          }
+          const opChildMiss = uuid(1301);
+          yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opChildMiss, selection: cancelStartSel },
+          });
+          yield* worker.drain();
+          const missPage = yield* taskStop.read({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: defaultAuthority,
+            request: { threadId: parentId, page: { kind: "targets", operationId: opChildMiss } },
+          });
+          if (missPage.kind !== "targets") return assert.fail("expected targets");
+          assert.deepStrictEqual(missPage.targets[0]?.outcome, {
+            state: "refused",
+            reason: "stale_generation",
+          });
+          // Parent task's cancelledRunId stayed unset (parent delivery remains eligible) and run B untouched!
+          const parentAfterMiss = yield* orchestrator.getThreadProjection(parentId);
+          assert.isUndefined(parentAfterMiss.subagents[0]?.cancelledRunId);
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(childId)).runs.find((r) => r.id === runB.id)
+              ?.status,
+            "queued",
+          );
+
+          // Subcase 2: removeQueuedDelegate on a queued delegated task A2 cancels ONLY A2, leaving newer child run B untouched!
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate:A2"),
+            parentThreadId: parentId,
+            parentRunId: parentRun0.id,
+            parentNodeId: parentRun0.rootNodeId!,
+            task: "Task A2",
+            title: "Task A2",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+          const parentProj2 = yield* orchestrator.getThreadProjection(parentId);
+          const taskA2 = parentProj2.subagents.find((s) => s.id !== taskA.id)!;
+          const child2Id = taskA2.childThreadId!;
+          const child2Init = yield* orchestrator.getThreadProjection(child2Id);
+          // Queue a newer run B2 behind runA2 while runA2 is still active, then put runA2 in queued state.
+          const runA2 = child2Init.runs[0]!;
+          yield* sendMessage(child2Id, "child2-newer-B2", "queue_after_active");
+          const child2After = yield* orchestrator.getThreadProjection(child2Id);
+          const runB2 = child2After.runs[1]!;
+          yield* projections.apply({
+            id: EventId.make("requeue:a2"),
+            type: "run.updated",
+            threadId: child2Id,
+            runId: runA2.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...runA2, status: "queued", queuePosition: 1 },
+          });
+          const qgA2 = Option.getOrElse(
+            yield* stopStore.getRunQueueGeneration({ threadId: child2Id, runId: runA2.id }),
+            () => "",
+          );
+          const delegateQueueFence = {
+            kind: "localDelegate" as const,
+            taskId: taskA2.id,
+            child: { environmentId: envId, threadId: child2Id },
+            runId: runA2.id,
+            messageId: runA2.userMessageId,
+            execution: {
+              kind: "queue" as const,
+              runId: runA2.id,
+              messageId: runA2.userMessageId,
+              attemptId: runA2.activeAttemptId,
+              queueGeneration: qgA2,
+              origin: "agent" as const,
+              held: false,
+            },
+          };
+          const removeDelGen = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId: parentId,
+            action: "removeQueuedDelegate",
+            fence: delegateQueueFence,
+          });
+          const removeDelSel = {
+            kind: "row" as const,
+            action: "removeQueuedDelegate" as const,
+            locator: { kind: "subagent" as const, taskId: taskA2.id },
+            expectedGeneration: removeDelGen,
+          };
+          yield* Ref.set(extraRef, {
+            rows: [
+              {
+                key: rowKeyB,
+                kind: "delegate",
+                status: "queued",
+                control: removeDelSel,
+              },
+            ],
+            candidates: [
+              {
+                rowKey: rowKeyB,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: removeDelSel,
+                fence: delegateQueueFence,
+              },
+            ],
+          });
+
+          const opDelQueue = uuid(1302);
+          yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opDelQueue, selection: removeDelSel },
+          });
+          yield* worker.drain();
+          const delQueuePage = yield* taskStop.read({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: defaultAuthority,
+            request: { threadId: parentId, page: { kind: "targets", operationId: opDelQueue } },
+          });
+          if (delQueuePage.kind !== "targets") return assert.fail("expected targets");
+          assert.deepStrictEqual(delQueuePage.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "removed",
+          });
+          const child2Final = yield* orchestrator.getThreadProjection(child2Id);
+          assert.strictEqual(child2Final.runs.find((r) => r.id === runA2.id)?.status, "cancelled");
+          assert.strictEqual(child2Final.runs.find((r) => r.id === runB2.id)?.status, "queued");
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+              (s) => s.id === taskA2.id,
+            )?.cancelledRunId,
+            runA2.id,
+          );
+
+          // Subcase 3: Finished result on parent task A wins (ended: completed) and preserves result!
+          const now = yield* DateTime.now;
+          yield* projections.apply({
+            id: EventId.make("finish:taskA"),
+            type: "subagent.updated",
+            threadId: parentId,
+            runId: parentRun0.id,
+            nodeId: taskA.id,
+            occurredAt: now,
+            payload: {
+              ...taskA,
+              status: "completed",
+              result: "Final preserved answer",
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+          yield* Ref.set(extraRef, {
+            rows: [
+              {
+                key: rowKeyA,
+                kind: "delegate",
+                status: "starting",
+                control: cancelStartSel,
+              },
+            ],
+            candidates: [
+              {
+                rowKey: rowKeyA,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: cancelStartSel,
+                fence: delegateCancelStartFence,
+              },
+            ],
+          });
+          const opFinished = uuid(1303);
+          yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opFinished, selection: cancelStartSel },
+          });
+          yield* worker.drain();
+          const finishedPage = yield* taskStop.read({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: defaultAuthority,
+            request: { threadId: parentId, page: { kind: "targets", operationId: opFinished } },
+          });
+          if (finishedPage.kind !== "targets") return assert.fail("expected targets");
+          assert.deepStrictEqual(finishedPage.targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "completed",
+          });
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+              (s) => s.id === taskA.id,
+            )?.result,
+            "Final preserved answer",
+          );
+
+          // Subcase 4: Mixed confirmed + unsupported results in Stop all.
+          const mixedId = ThreadId.make("thread:mixed-stop-all");
+          yield* createThread(mixedId);
+          yield* sendMessage(mixedId, "active-mixed", "start_immediately");
+          yield* sendMessage(mixedId, "queued-mixed", "queue_after_active");
+          const unsupKey = "e".repeat(64) as ThreadTaskKey;
+          const unsupFence = {
+            kind: "provider" as const,
+            handle: {
+              action: "stopBackgroundCommand" as const,
+              threadId: mixedId,
+              providerInstanceId: instanceId,
+              providerSessionId: ProviderSessionId.make("session:mixed"),
+              providerThreadId: ProviderThreadId.make("pt:mixed"),
+              runtimeIncarnation: "rt:mixed",
+              bindingIncarnation: "bind:mixed",
+              registrationKey: unsupKey,
+              incarnation: "mixed:1",
+              nativeTaskId: "cmd-mixed",
+            },
+          };
+          const unsupGen = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId: mixedId,
+            action: "stopBackgroundCommand",
+            fence: unsupFence,
+          });
+          const unsupSel = {
+            kind: "row" as const,
+            action: "stopBackgroundCommand" as const,
+            locator: { kind: "registration" as const, registrationKey: unsupKey },
+            expectedGeneration: unsupGen,
+          };
+          yield* Ref.set(extraRef, {
+            rows: [
+              {
+                key: unsupKey,
+                kind: "background",
+                work: "command",
+                status: "running",
+                control: unsupSel,
+              },
+            ],
+            candidates: [
+              {
+                rowKey: unsupKey,
+                owner: { environmentId: envId, threadId: mixedId },
+                kind: "row",
+                selection: unsupSel,
+                fence: unsupFence,
+              },
+            ],
+          });
+          const tasksRead = yield* ThreadTasksService;
+          const mixedWork = yield* tasksRead.readLocal({
+            owner: { environmentId: envId, threadId: mixedId },
+            authority: defaultAuthority,
+          });
+          const mixedPlan = planThreadTasksStopAll({
+            owner: { environmentId: envId, threadId: mixedId },
+            audience: "ordinary",
+            work: mixedWork,
+          });
+          if (mixedPlan.kind !== "ready") return assert.fail("expected ready mixed plan");
+          const opMixed = uuid(1304);
+          const mixedInitial = yield* taskStop.apply({
+            owner: { environmentId: envId, threadId: mixedId },
+            authority: defaultAuthority,
+            request: {
+              threadId: mixedId,
+              requestId: opMixed,
+              selection: { kind: "all", actionSetStamp: mixedPlan.stopAll.actionSetStamp },
+            },
+          });
+          assert.isFalse(mixedInitial.receipt.settled);
+          assert.strictEqual(mixedInitial.receipt.totals.accepted, 1);
+          assert.isAtLeast(mixedInitial.receipt.totals.confirmed, 1);
+          yield* worker.drain();
+          const mixedSummary = (yield* taskStop.recent({
+            owner: { environmentId: envId, threadId: mixedId },
+            authority: defaultAuthority,
+          })).find((s) => s.operationId === opMixed);
+          assert.isTrue(mixedSummary?.settled);
+          assert.strictEqual(mixedSummary?.totals.unsupported, 1);
+          assert.isAtLeast(mixedSummary?.totals.confirmed ?? 0, 1);
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "preserves receipts across soft delete while denying access, refusing unissued targets, and allowing previously issued evidence to settle without reviving the thread",
+    () =>
+      Effect.gen(function* () {
+        const evidenceCallbacks = new Map<
+          ThreadTaskRequestId,
+          (evidence: ThreadTaskStopTerminalEvidence) => Effect.Effect<void, ThreadTasksError>
+        >();
+        const issuedEntered = yield* Deferred.make<void>();
+        const tid = ThreadId.make("thread:soft-delete");
+        const keyPending = "1".repeat(64) as ThreadTaskKey;
+        const keyIssued = "2".repeat(64) as ThreadTaskKey;
+        const makeBgCandidate = (k: ThreadTaskKey, inc: string) => {
+          const fence = {
+            kind: "provider" as const,
+            handle: {
+              action: "stopBackgroundCommand" as const,
+              threadId: tid,
+              providerInstanceId: instanceId,
+              providerSessionId: ProviderSessionId.make("session:del"),
+              providerThreadId: ProviderThreadId.make("pt:del"),
+              runtimeIncarnation: "rt:del",
+              bindingIncarnation: "bind:del",
+              registrationKey: k,
+              incarnation: inc,
+              nativeTaskId: inc,
+            },
+          };
+          const expectedGeneration = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId: tid,
+            action: "stopBackgroundCommand",
+            fence,
+          });
+          const selection = {
+            kind: "row" as const,
+            action: "stopBackgroundCommand" as const,
+            locator: { kind: "registration" as const, registrationKey: k },
+            expectedGeneration,
+          };
+          return {
+            row: {
+              key: k,
+              kind: "background" as const,
+              work: "command" as const,
+              status: "running" as const,
+              control: selection,
+            },
+            candidate: {
+              rowKey: k,
+              owner: { environmentId: envId, threadId: tid },
+              kind: "row" as const,
+              selection,
+              fence,
+            } satisfies ThreadTaskCandidate,
+          };
+        };
+        const pendingItem = makeBgCandidate(keyPending, "pending-inc");
+        const issuedItem = makeBgCandidate(keyIssued, "issued-inc");
+
+        const harness = makeIntegrationHarness({
+          extraCandidates: () =>
+            Effect.succeed({
+              rows: [pendingItem.row, issuedItem.row],
+              candidates: [pendingItem.candidate, issuedItem.candidate],
+            }),
+          providerIssuer: {
+            issue: ({ target, recordEvidence }) =>
+              Effect.gen(function* () {
+                evidenceCallbacks.set(target.operationId, recordEvidence);
+                yield* Deferred.succeed(issuedEntered, undefined);
+                return {
+                  state: "outstanding" as const,
+                  reason: "awaiting_provider" as const,
+                  canSend: false,
+                  canSettle: true,
+                };
+              }),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const taskStop = yield* ThreadTaskStopService;
+          const stopStore = yield* ThreadTaskStopStore;
+          const stopWorker = yield* ThreadTaskStopWorker;
+          const owner = { environmentId: envId, threadId: tid };
+
+          yield* createThread(tid);
+          yield* sendMessage(tid, "active", "start_immediately");
+          yield* sendMessage(tid, "queued-for-settled", "queue_after_active");
+          const tasksRead = yield* ThreadTasksService;
+          const work0 = yield* tasksRead.readLocal({ owner, authority: defaultAuthority });
+          const queuedCand = work0.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "removeQueued",
+          );
+          if (queuedCand === undefined) return assert.fail("expected queued candidate");
+
+          // Op 1: settled sync op.
+          const opSettled = uuid(1401);
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: tid, requestId: opSettled, selection: queuedCand.selection },
+          });
+
+          // Op 2: issued async op (run one worker step to issue it before delete).
+          const opIssued = uuid(1402);
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: opIssued,
+              selection: issuedItem.candidate.selection,
+            },
+          });
+          assert.isTrue(yield* stopWorker.runOnce);
+          yield* Deferred.await(issuedEntered);
+
+          // Op 3: unissued pending async op (leave unclaimed before delete).
+          const opUnissued = uuid(1403);
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: opUnissued,
+              selection: pendingItem.candidate.selection,
+            },
+          });
+
+          // Soft-delete the thread.
+          yield* orchestrator.dispatch({
+            type: "thread.delete",
+            commandId: CommandId.make("delete:soft-delete"),
+            threadId: tid,
+          });
+
+          // Receipts survive in SQLite.
+          assert.isTrue(Option.isSome(yield* stopStore.getOperation(opSettled)));
+          assert.isTrue(Option.isSome(yield* stopStore.getOperation(opIssued)));
+          assert.isTrue(Option.isSome(yield* stopStore.getOperation(opUnissued)));
+
+          // Later apply (new AND replay of opSettled), read, and recent ALL reject with thread_not_found!
+          const replayDeleted = yield* taskStop
+            .apply({
+              owner,
+              authority: defaultAuthority,
+              request: { threadId: tid, requestId: opSettled, selection: queuedCand.selection },
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(replayDeleted.reason, "thread_not_found");
+
+          const freshDeleted = yield* taskStop
+            .apply({
+              owner,
+              authority: defaultAuthority,
+              request: { threadId: tid, requestId: uuid(1404), selection: queuedCand.selection },
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(freshDeleted.reason, "thread_not_found");
+
+          const readDeleted = yield* taskStop
+            .read({
+              owner,
+              authority: defaultAuthority,
+              request: { threadId: tid, page: { kind: "history" } },
+            })
+            .pipe(Effect.flip);
+          assert.strictEqual(readDeleted.reason, "thread_not_found");
+
+          const recentDeleted = yield* taskStop
+            .recent({ owner, authority: defaultAuthority })
+            .pipe(Effect.flip);
+          assert.strictEqual(recentDeleted.reason, "thread_not_found");
+
+          // Worker claims unissued op3, refuses thread_deleted, and never retries it.
+          assert.isTrue(yield* stopWorker.runOnce);
+          assert.isFalse(yield* stopWorker.runOnce);
+          const unissuedStored = yield* stopStore.getOperation(opUnissued);
+          if (Option.isNone(unissuedStored)) return assert.fail("expected opUnissued");
+          assert.deepStrictEqual(unissuedStored.value.targets[0]?.outcome, {
+            state: "refused",
+            reason: "thread_deleted",
+          });
+
+          // Previously issued op2 settles via captured evidence callback without reviving the thread!
+          const callback = evidenceCallbacks.get(opIssued);
+          if (callback === undefined) return assert.fail("expected captured evidence callback");
+          yield* callback({ state: "confirmed", disposition: "cancelled" });
+          const issuedStored = yield* stopStore.getOperation(opIssued);
+          if (Option.isNone(issuedStored)) return assert.fail("expected opIssued");
+          assert.isTrue(issuedStored.value.operation.settled);
+          assert.deepStrictEqual(issuedStored.value.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "cancelled",
+          });
+          assert.isFalse(yield* stopStore.isThreadLive(tid));
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "reconciles restart/process loss through ProviderRuntimeRecoveryService without reissuing local provider work and replays uncommitted local T3 child mutations",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeIntegrationHarness();
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const stopWorker = yield* ThreadTaskStopWorker;
+          const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+
+          const parentId = ThreadId.make("thread:recovery-parent");
+          yield* createThread(parentId);
+          yield* sendMessage(parentId, "active", "start_immediately");
+          const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate:recovery"),
+            parentThreadId: parentId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Recoverable delegate",
+            title: "Recoverable delegate",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+          const task = (yield* orchestrator.getThreadProjection(parentId)).subagents[0]!;
+          const childId = task.childThreadId!;
+          const childRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* projections.apply({
+            id: EventId.make("requeue:recovery-child"),
+            type: "run.updated",
+            threadId: childId,
+            runId: childRun.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...childRun, status: "queued", queuePosition: 1 },
+          });
+          const qg = Option.getOrElse(
+            yield* stopStore.getRunQueueGeneration({ threadId: childId, runId: childRun.id }),
+            () => "",
+          );
+
+          const localDelFence = {
+            kind: "localDelegate" as const,
+            taskId: task.id,
+            child: { environmentId: envId, threadId: childId },
+            runId: childRun.id,
+            messageId: childRun.userMessageId,
+            execution: {
+              kind: "queue" as const,
+              runId: childRun.id,
+              messageId: childRun.userMessageId,
+              attemptId: childRun.activeAttemptId,
+              queueGeneration: qg,
+              origin: "agent" as const,
+              held: false,
+            },
+          };
+          const localDelTarget = {
+            candidate: {
+              rowKey: rowKeyA,
+              owner: { environmentId: envId, threadId: parentId },
+              kind: "row" as const,
+              selection: {
+                kind: "row" as const,
+                action: "removeQueuedDelegate" as const,
+                locator: { kind: "subagent" as const, taskId: task.id },
+                expectedGeneration: genA,
+              },
+              fence: localDelFence,
+            },
+            disposition: "apply" as const,
+          };
+
+          const opRec = uuid(1501);
+          yield* stopStore.insertOperation({
+            operationId: opRec,
+            threadId: parentId,
+            operationKind: "tasks",
+            selectionKind: "all",
+            requestMethod: "applyThreadTaskAction",
+            destinationEnvironmentId: envId,
+            principal: "op-main",
+            audience: "ordinary",
+            canonicalRequestDigest: digest,
+            targets: [
+              // 0: unissued local delegate interruptDelegatedTurn -> unissued_runtime_lost
+              {
+                ordinal: 0,
+                rowKey: rowKeyA,
+                action: "interruptDelegatedTurn",
+                targetKind: "local_delegate",
+                outcome: { state: "accepted" },
+              },
+              // 1: claimed provider target -> original_runtime_lost
+              {
+                ordinal: 1,
+                rowKey: rowKeyB,
+                action: "interruptTurn",
+                targetKind: "provider",
+                outcome: { state: "accepted" },
+              },
+              // 2: claimed T3-only local_delegate removeQueuedDelegate -> requeued & replayed!
+              {
+                ordinal: 2,
+                rowKey: rowKeyA,
+                action: "removeQueuedDelegate",
+                targetKind: "local_delegate",
+                outcome: { state: "accepted" },
+                payloadJson: JSON.stringify({
+                  version: 1,
+                  kind: "tasks",
+                  owner: { environmentId: envId, threadId: parentId },
+                  authority: defaultAuthority,
+                  target: localDelTarget,
+                }),
+              },
+            ],
+          });
+
+          // Simulate crash mid-claim: leave ordinal 0 pending, claim ordinals 1 and 2?
+          // Claim order is 0, 1, 2; insert ordinal 0 in a separate op so it stays pending while 1 and 2 are claimed.
+          const c0 = yield* stopStore.claimNextTarget({ workerId: "crashed" });
+          const c1 = yield* stopStore.claimNextTarget({ workerId: "crashed" });
+          const c2 = yield* stopStore.claimNextTarget({ workerId: "crashed" });
+          assert.isTrue(Option.isSome(c0) && Option.isSome(c1) && Option.isSome(c2));
+
+          const opUnissuedDelProvider = uuid(1502);
+          yield* stopStore.insertOperation({
+            operationId: opUnissuedDelProvider,
+            threadId: parentId,
+            operationKind: "tasks",
+            selectionKind: "row",
+            requestMethod: "applyThreadTaskAction",
+            destinationEnvironmentId: envId,
+            principal: "op-main",
+            audience: "ordinary",
+            canonicalRequestDigest: digest,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: rowKeyA,
+                action: "interruptDelegatedTurn",
+                targetKind: "local_delegate",
+                outcome: { state: "accepted" },
+              },
+            ],
+          });
+
+          // Startup recovery reconciles both general outbox and isolated Tasks stop targets.
+          yield* recovery.reconcile("startup");
+
+          const recOp = yield* stopStore.getOperation(opRec);
+          if (Option.isNone(recOp)) return assert.fail("expected opRec");
+          // Claimed interruptDelegatedTurn & claimed provider -> original_runtime_lost (never reissued).
+          assert.deepStrictEqual(recOp.value.targets[0]?.outcome, {
+            state: "outstanding",
+            reason: "original_runtime_lost",
+            canSend: false,
+            canSettle: false,
+          });
+          assert.deepStrictEqual(recOp.value.targets[1]?.outcome, {
+            state: "outstanding",
+            reason: "original_runtime_lost",
+            canSend: false,
+            canSettle: false,
+          });
+          // Claimed T3-only local_delegate removeQueuedDelegate was requeued to pending!
+          assert.strictEqual(recOp.value.targets[2]?.phase, "pending");
+
+          const unissuedDel = yield* stopStore.getOperation(opUnissuedDelProvider);
+          if (Option.isNone(unissuedDel)) return assert.fail("expected opUnissuedDelProvider");
+          assert.deepStrictEqual(unissuedDel.value.targets[0]?.outcome, {
+            state: "failed",
+            reason: "unissued_runtime_lost",
+            retryable: false,
+          });
+
+          // Running stopWorker now replays ONLY ordinal 2 through both locks!
+          assert.isTrue(yield* stopWorker.runOnce);
+          assert.isFalse(yield* stopWorker.runOnce);
+          const afterReplay = yield* stopStore.getOperation(opRec);
+          if (Option.isNone(afterReplay)) return assert.fail("expected afterReplay");
+          assert.deepStrictEqual(afterReplay.value.targets[2]?.outcome, {
+            state: "confirmed",
+            disposition: "removed",
+          });
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(childId)).runs[0]?.status,
+            "cancelled",
+          );
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "downgrade isolation: a pre-119 outbox worker opening a migration-119 database runs unrelated general effects without touching or blocking on Tasks stop targets",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wp2a-downgrade-" });
+          const dbFile = path.join(dir, "statev2.sqlite");
+
+          // Phase 1 (new binary with Migration 119): persist Tasks stop targets AND an unrelated outbox effect.
+          const newLayer = Layer.mergeAll(ThreadTaskStopStore.layer, EffectOutbox.layer).pipe(
+            Layer.provideMerge(NodeSqliteClient.layer({ filename: dbFile })),
+          );
+
+          const opId = uuid(1601);
+          const unrelatedThread = ThreadId.make("thread:downgrade-unrelated");
+          const unrelatedEffectId = "effect:downgrade:title-gen";
+          yield* Effect.gen(function* () {
+            yield* runMigrations();
+            const stopStore = yield* ThreadTaskStopStore;
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+            const sql = yield* SqlClient.SqlClient;
+
+            yield* stopStore.insertOperation({
+              operationId: opId,
+              threadId: unrelatedThread,
+              operationKind: "tasks",
+              selectionKind: "row",
+              requestMethod: "applyThreadTaskAction",
+              destinationEnvironmentId: envId,
+              principal: "op-main",
+              audience: "ordinary",
+              canonicalRequestDigest: digest,
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: rowKeyA,
+                  action: "interruptTurn",
+                  targetKind: "provider",
+                  outcome: { state: "accepted" },
+                },
+              ],
+            });
+
+            yield* outbox.enqueue([
+              {
+                id: unrelatedEffectId,
+                commandId: CommandId.make("cmd:downgrade:title"),
+                threadId: unrelatedThread,
+                request: { type: "thread-title.generate", kind: { type: "regenerate" } },
+              },
+            ]);
+
+            // Zero Tasks rows exist in the legacy outbox table.
+            const outboxRows = yield* sql<{ readonly effect_id: string }>`
+              SELECT effect_id FROM orchestration_v2_effect_outbox
+            `;
+            assert.deepStrictEqual(
+              outboxRows.map((r) => r.effect_id),
+              [unrelatedEffectId],
+            );
+          }).pipe(Effect.provide(newLayer));
+
+          // Phase 2 (simulated pre-119 rollback binary: ONLY EffectOutbox, zero ThreadTaskStopStore/Worker):
+          const rollbackLayer = EffectOutbox.layer.pipe(
+            Layer.provideMerge(NodeSqliteClient.layer({ filename: dbFile })),
+          );
+          yield* Effect.gen(function* () {
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+            const sql = yield* SqlClient.SqlClient;
+
+            yield* outbox.reconcileAfterProcessLoss;
+            const claimed = yield* outbox.claimNext({ workerId: "old-binary-worker" });
+            if (Option.isNone(claimed)) return assert.fail("expected unrelated effect claim");
+            assert.strictEqual(claimed.value.id, unrelatedEffectId);
+            assert.isTrue(
+              yield* outbox.succeed({
+                effectId: claimed.value.id,
+                workerId: "old-binary-worker",
+              }),
+            );
+            assert.isTrue(
+              Option.isNone(yield* outbox.claimNext({ workerId: "old-binary-worker" })),
+            );
+
+            // Tasks stop target rows remain untouched and inert across downgrade.
+            const targetRows = yield* sql<{
+              readonly operation_id: string;
+              readonly phase: string;
+              readonly attempt_count: number;
+            }>`
+              SELECT operation_id, phase, attempt_count
+              FROM orchestration_v2_thread_task_stop_targets
+              WHERE operation_id = ${opId}
+            `;
+            assert.deepStrictEqual(targetRows, [
+              { operation_id: opId, phase: "pending", attempt_count: 0 },
+            ]);
+          }).pipe(Effect.provide(rollbackLayer));
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

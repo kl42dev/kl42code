@@ -1344,4 +1344,113 @@ describe("Tasks RPC authorization", () => {
       });
     }
   });
+
+  it.effect.each([
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: true },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: true },
+  ] as const)(
+    "enforces the server switch point ($stopAllQueuePolicy/$allowTrustedOperatorTasksStopAll) and standalone watch payloads in RpcAuthorization.layer",
+    (policy) =>
+      Effect.gen(function* () {
+        const dispatchMethod = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+        const group = WsRpcGroup.omit(
+          ...[...WsRpcGroup.requests.keys()].filter(
+            (
+              tag,
+            ): tag is Exclude<
+              keyof typeof RPC_REQUIRED_SCOPES,
+              typeof taskMethod | typeof dispatchMethod
+            > => tag !== taskMethod && tag !== dispatchMethod,
+          ),
+        );
+        const makeClientFor = (
+          scopes: ReadonlyArray<
+            typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope
+          >,
+          profile?: "viewer" | "trusted-operator",
+        ) =>
+          RpcTest.makeClient(group).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                group.toLayerHandler(
+                  taskMethod,
+                  () => RpcAuthorization.unsupportedThreadTaskAction,
+                ),
+                group.toLayerHandler(dispatchMethod, () => Effect.succeed({ sequence: 1 })),
+                RpcAuthorization.layer(
+                  scopes,
+                  undefined,
+                  profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
+                  policy,
+                ),
+              ),
+            ),
+          );
+
+        const { threadId } = serverThreadTasksFixtures.localRead.owner;
+        const { requestId } = serverThreadTasksFixtures.peerExact;
+        const ordinaryOperator = yield* makeClientFor([
+          AuthOrchestrationReadScope,
+          AuthOrchestrationOperateScope,
+        ]);
+        const ordinaryReader = yield* makeClientFor([AuthOrchestrationReadScope]);
+        const trustedOperator = yield* makeClientFor(
+          TEAM_HOST_PERMISSIONS["trusted-operator"],
+          "trusted-operator",
+        );
+        const viewer = yield* makeClientFor(TEAM_HOST_PERMISSIONS.viewer, "viewer");
+
+        // Stop all obeys allowTrustedOperatorTasksStopAll for trusted-operator and always admits ordinary operator.
+        const ordinaryAll = yield* ordinaryOperator[taskMethod]({
+          threadId,
+          requestId,
+          selection: stopAll,
+        }).pipe(Effect.flip);
+        expect(ordinaryAll._tag).toBe("ThreadTasksError");
+
+        const trustedAll = yield* trustedOperator[taskMethod]({
+          threadId,
+          requestId,
+          selection: stopAll,
+        }).pipe(Effect.flip);
+        expect(trustedAll._tag).toBe(
+          policy.allowTrustedOperatorTasksStopAll
+            ? "ThreadTasksError"
+            : "EnvironmentAuthorizationError",
+        );
+
+        const viewerAll = yield* viewer[taskMethod]({
+          threadId,
+          requestId,
+          selection: stopAll,
+        }).pipe(Effect.flip);
+        expect(viewerAll._tag).toBe("EnvironmentAuthorizationError");
+
+        // Standalone thread.pull-request.watch distinguishes watching: true and watching: false
+        // and denies both to Team Host profiles and read-only ordinary tokens.
+        for (const watching of [true, false]) {
+          const watchCommand = {
+            type: "thread.pull-request.watch" as const,
+            commandId: CommandId.make(`watch:${watching}`),
+            threadId,
+            host: "github.com",
+            repository: "org/repo",
+            number: 1,
+            watching,
+          };
+          expect(yield* ordinaryOperator[dispatchMethod](watchCommand)).toEqual({ sequence: 1 });
+          expect((yield* ordinaryReader[dispatchMethod](watchCommand).pipe(Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+          expect(
+            (yield* trustedOperator[dispatchMethod](watchCommand).pipe(Effect.flip))._tag,
+          ).toBe("EnvironmentAuthorizationError");
+          expect((yield* viewer[dispatchMethod](watchCommand).pipe(Effect.flip))._tag).toBe(
+            "EnvironmentAuthorizationError",
+          );
+        }
+      }).pipe(Effect.scoped),
+  );
 });

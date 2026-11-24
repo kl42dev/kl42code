@@ -1,7 +1,11 @@
 import { assert, it } from "@effect/vitest";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -15,6 +19,9 @@ import {
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
+  type ThreadTasksPolicy,
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -22,6 +29,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -42,6 +50,20 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import {
+  ThreadTaskStopService,
+  ThreadTasksPolicyService,
+  computeThreadTaskGeneration,
+  layer as layerThreadTaskStopService,
+  planThreadTasksStopAll,
+  type ThreadTaskCandidate,
+} from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import {
+  ThreadTasksService,
+  type ThreadTaskActiveWork,
+  type ThreadTasksAuthority,
+} from "./ThreadTasksService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -2247,4 +2269,605 @@ it.effect.each([
         );
       }).pipe(Effect.provide(layerLive));
     }),
+);
+
+const tasksEnvId = EnvironmentId.make("env:thread-stop-tasks");
+const tasksKey = (n: number) => n.toString(16).padStart(64, "0") as ThreadTaskKey;
+const tasksUuid = (n: number) =>
+  `00000000-0000-4000-8000-${String(n).padStart(12, "0")}` as ThreadTaskRequestId;
+
+const buildTasksFixtureWork = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const stopStore = yield* ThreadTaskStopStore;
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    const owner = { environmentId: tasksEnvId, threadId };
+    const candidates: Array<ThreadTaskCandidate> = [];
+    const rows: Array<ThreadTaskActiveWork["rows"][number]> = [];
+    let keyCounter = 1;
+
+    for (const run of projection.runs) {
+      if (run.status !== "queued") continue;
+      const message = projection.messages.find((m) => m.id === run.userMessageId);
+      const origin =
+        message?.delegatedCompletion !== undefined
+          ? ("delegatedCompletion" as const)
+          : message?.creationSource === "provider" && message.notification !== undefined
+            ? ("providerNotification" as const)
+            : message?.scheduledTaskId !== undefined
+              ? ("scheduled" as const)
+              : message?.createdBy === "agent"
+                ? ("agent" as const)
+                : message?.creationSource === "server"
+                  ? ("server" as const)
+                  : ("human" as const);
+      const qgOpt = yield* stopStore.getRunQueueGeneration({ threadId, runId: run.id });
+      const queueGeneration = Option.getOrElse(qgOpt, () => "");
+      const fence = {
+        kind: "queue" as const,
+        runId: run.id,
+        messageId: run.userMessageId,
+        attemptId: run.activeAttemptId,
+        queueGeneration,
+        origin,
+        held: run.queueHeld === true,
+      };
+      const expectedGeneration = computeThreadTaskGeneration({
+        destinationEnvironmentId: tasksEnvId,
+        threadId,
+        action: "removeQueued",
+        fence,
+      });
+      const rowKey = tasksKey(keyCounter++);
+      const selection = {
+        kind: "row" as const,
+        action: "removeQueued" as const,
+        locator: { kind: "run" as const, runId: run.id },
+        expectedGeneration,
+      };
+      candidates.push({ rowKey, owner, kind: "row", selection, fence });
+      rows.push({
+        key: rowKey,
+        kind: "queue",
+        status: run.queueHeld === true ? "held" : "waiting",
+        origin,
+        ordinal: run.ordinal,
+        ...(run.queuePosition !== undefined ? { queuePosition: run.queuePosition } : {}),
+        requestedAt: run.requestedAt,
+        control: selection,
+      });
+    }
+
+    for (const link of projection.thread.pullRequests ?? []) {
+      if (link.watch?.watchGeneration === undefined) continue;
+      const key = { host: link.host, repository: link.repository, number: link.number };
+      const fence = {
+        kind: "watch" as const,
+        key,
+        watchGeneration: link.watch.watchGeneration,
+      };
+      const expectedGeneration = computeThreadTaskGeneration({
+        destinationEnvironmentId: tasksEnvId,
+        threadId,
+        action: "unwatch",
+        fence,
+      });
+      const rowKey = tasksKey(keyCounter++);
+      const selection = {
+        kind: "row" as const,
+        action: "unwatch" as const,
+        locator: { kind: "watch" as const, ...key },
+        expectedGeneration,
+      };
+      candidates.push({ rowKey, owner, kind: "row", selection, fence });
+      rows.push({
+        key: rowKey,
+        kind: "watch",
+        control: selection,
+      });
+    }
+
+    return {
+      owner,
+      ownerAvailability: "complete",
+      sources: [],
+      rows,
+      candidates,
+      backgroundOwners: [],
+    } satisfies ThreadTaskActiveWork;
+  });
+
+const makeTasksStopLayer = (policy?: ThreadTasksPolicy) => {
+  const layerTasksFixture = Layer.effect(
+    ThreadTasksService,
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const stopStore = yield* ThreadTaskStopStore;
+      return ThreadTasksService.of({
+        readLocal: ({ owner }) =>
+          buildTasksFixtureWork(owner.threadId).pipe(
+            Effect.provideService(Orchestrator.OrchestratorV2, orchestrator),
+            Effect.provideService(ThreadTaskStopStore, stopStore),
+            Effect.orDie,
+          ),
+        readSnapshot: () => Effect.die("unused"),
+        subscribe: () => Stream.empty,
+      });
+    }),
+  );
+  const policyLayer =
+    policy === undefined ? Layer.empty : Layer.succeed(ThreadTasksPolicyService, policy);
+  const overrideLayer = Layer.fresh(layerThreadTaskStopService).pipe(
+    Layer.provide(Layer.mergeAll(layerTasksFixture, policyLayer)),
+    Layer.provide(layerTest),
+  );
+  return Layer.merge(layerTest, overrideLayer);
+};
+
+it.effect.each([
+  { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: false },
+  { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: false },
+  { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: true },
+  { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: true },
+] as const)(
+  "Tasks Stop all resolves $stopAllQueuePolicy/$allowTrustedOperatorTasksStopAll, rejects stale policy stamps, and preserves late provider wakes",
+  (policy) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const taskStop = yield* ThreadTaskStopService;
+      const threadId = ThreadId.make(
+        `thread:tasks-stop-all:${policy.stopAllQueuePolicy}:${policy.allowTrustedOperatorTasksStopAll}`,
+      );
+      const owner = { environmentId: tasksEnvId, threadId };
+      const ordinaryAuthority: ThreadTasksAuthority = {
+        audience: "ordinary",
+        sessionId: AuthSessionId.make("sess:ord"),
+        principal: "ordinary-op",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      };
+      const teamAuthority: ThreadTasksAuthority = {
+        audience: "trusted-operator",
+        sessionId: AuthSessionId.make("sess:team"),
+        principal: "team-op",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      };
+
+      yield* createWatchingThread(threadId, 41);
+      yield* send(threadId, "active", "start_immediately");
+      // Class 2: buffered provider notification
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`notif:${threadId}`),
+        threadId,
+        messageId: MessageId.make(`notif:${threadId}`),
+        text: "Provider notice",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "updated",
+          summary: "Provider notice",
+        },
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // Class 3: scheduled run
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`sched:${threadId}`),
+        threadId,
+        messageId: MessageId.make(`sched:${threadId}`),
+        text: "Scheduled check",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId: ScheduledTaskId.make("sched:1"),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // Class 4: human queued run + already-held human queued run
+      yield* send(threadId, "human-waiting", "queue_after_active");
+      yield* send(threadId, "human-held", "queue_after_active");
+      const beforeHold = yield* orchestrator.getThreadProjection(threadId);
+      const heldRun = beforeHold.runs.at(-1)!;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* projections.apply({
+        id: EventId.make(`hold:${threadId}`),
+        type: "run.updated",
+        threadId,
+        runId: heldRun.id,
+        occurredAt: yield* DateTime.now,
+        payload: { ...heldRun, queueHeld: true },
+      });
+
+      const work = yield* buildTasksFixtureWork(threadId);
+
+      // Verify Team Host trusted-operator plan obeys policy switch point and always holds.
+      const teamPlan = planThreadTasksStopAll({
+        owner,
+        audience: "trusted-operator",
+        work,
+        policy,
+      });
+      if (!policy.allowTrustedOperatorTasksStopAll) {
+        assert.strictEqual(teamPlan.kind, "denied");
+        const deniedRes = yield* taskStop.apply({
+          owner,
+          authority: teamAuthority,
+          request: {
+            threadId,
+            requestId: tasksUuid(101),
+            selection: { kind: "all", actionSetStamp: "0".repeat(64) },
+          },
+        });
+        assert.strictEqual(deniedRes.receipt.totals.refused, 1);
+      } else {
+        if (teamPlan.kind !== "ready") return assert.fail("expected ready team plan");
+        assert.strictEqual(teamPlan.queuePolicy, "hold");
+        // Team Host Stop all excludes PR watches and already-held durable entries.
+        assert.isFalse(
+          teamPlan.targets.some(
+            (t) => t.candidate.kind === "row" && t.candidate.selection.action === "unwatch",
+          ),
+        );
+        assert.isFalse(
+          teamPlan.targets.some(
+            (t) =>
+              t.candidate.kind === "row" &&
+              t.candidate.fence.kind === "queue" &&
+              t.candidate.fence.runId === heldRun.id,
+          ),
+        );
+      }
+
+      // A stamp computed under the opposite queue policy must be rejected as stale_action_set.
+      const oppositePolicy: ThreadTasksPolicy = {
+        ...policy,
+        stopAllQueuePolicy: policy.stopAllQueuePolicy === "hold" ? "clear" : "hold",
+      };
+      const oppositePlan = planThreadTasksStopAll({
+        owner,
+        audience: "ordinary",
+        work,
+        policy: oppositePolicy,
+      });
+      if (oppositePlan.kind !== "ready") return assert.fail("expected opposite plan");
+      const stalePolicyRes = yield* taskStop.apply({
+        owner,
+        authority: ordinaryAuthority,
+        request: {
+          threadId,
+          requestId: tasksUuid(102),
+          selection: { kind: "all", actionSetStamp: oppositePlan.stopAll.actionSetStamp },
+        },
+      });
+      assert.strictEqual(stalePolicyRes.receipt.totals.refused, 1);
+
+      // Execute Stop all under the active policy.
+      const activePlan = planThreadTasksStopAll({
+        owner,
+        audience: "ordinary",
+        work,
+        policy,
+      });
+      if (activePlan.kind !== "ready") return assert.fail("expected active plan");
+      const applied = yield* taskStop.apply({
+        owner,
+        authority: ordinaryAuthority,
+        request: {
+          threadId,
+          requestId: tasksUuid(103),
+          selection: { kind: "all", actionSetStamp: activePlan.stopAll.actionSetStamp },
+        },
+      });
+      assert.isTrue(applied.receipt.settled);
+      assert.strictEqual(applied.receipt.totals.confirmed, activePlan.targets.length);
+
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      // Watch was unwatched.
+      assert.isUndefined(after.thread.pullRequests?.[0]?.watch);
+      assert.isDefined(after.thread.pullRequests?.[0]?.endedWatch);
+      // Buffered provider notice (class 2) was cancelled under both policies.
+      const notifRun = after.runs.find(
+        (r) => r.userMessageId === MessageId.make(`notif:${threadId}`),
+      );
+      assert.strictEqual(notifRun?.status, "cancelled");
+
+      const schedRun = after.runs.find(
+        (r) => r.userMessageId === MessageId.make(`sched:${threadId}`),
+      );
+      const humanRun = after.runs.find(
+        (r) => r.userMessageId === MessageId.make(`message:${threadId}:human-waiting`),
+      );
+      const afterHeld = after.runs.find((r) => r.id === heldRun.id);
+      if (policy.stopAllQueuePolicy === "hold") {
+        assert.strictEqual(schedRun?.status, "queued");
+        assert.isTrue(schedRun?.queueHeld);
+        assert.strictEqual(humanRun?.status, "queued");
+        assert.isTrue(humanRun?.queueHeld);
+        assert.strictEqual(afterHeld?.status, "queued");
+        assert.isTrue(afterHeld?.queueHeld);
+      } else {
+        assert.strictEqual(schedRun?.status, "cancelled");
+        assert.strictEqual(humanRun?.status, "cancelled");
+        assert.strictEqual(afterHeld?.status, "cancelled");
+      }
+
+      // A late provider wake arriving after Stop all is outside the observed set and still queues.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`late-wake:${threadId}`),
+        threadId,
+        messageId: MessageId.make(`late-wake:${threadId}`),
+        text: "Late provider wake",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "Late provider wake",
+        },
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const withLateWake = yield* orchestrator.getThreadProjection(threadId);
+      const lateRun = withLateWake.runs.find(
+        (r) => r.userMessageId === MessageId.make(`late-wake:${threadId}`),
+      );
+      assert.strictEqual(lateRun?.status, "queued");
+    }).pipe(Effect.provide(makeTasksStopLayer(policy))),
+);
+
+it.effect(
+  "Tasks enforces watch replacement generations, queue promotion, same-ID edits, hold/Resume preservation, and scope refusal",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const taskStop = yield* ThreadTaskStopService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:tasks-fences");
+      const owner = { environmentId: tasksEnvId, threadId };
+      const operator: ThreadTasksAuthority = {
+        audience: "ordinary",
+        sessionId: AuthSessionId.make("sess:fences"),
+        principal: "op-fences",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      };
+      const readerOnly: ThreadTasksAuthority = {
+        ...operator,
+        principal: "reader-only",
+        scopes: [AuthOrchestrationReadScope],
+      };
+
+      yield* createWatchingThread(threadId, 77);
+      const work1 = yield* buildTasksFixtureWork(threadId);
+      const watchCandidate1 = work1.candidates.find(
+        (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+          c.kind === "row" && c.selection.action === "unwatch",
+      );
+      if (watchCandidate1 === undefined || watchCandidate1.fence.kind !== "watch") {
+        return assert.fail("expected watch candidate");
+      }
+      const oldWatchGen = watchCandidate1.fence.watchGeneration;
+
+      // Scope refusal: read-only scope cannot unwatch; emits zero events.
+      const seqBeforeRefusal = yield* orchestrator.getThreadEventSequence(threadId);
+      const denied = yield* taskStop.apply({
+        owner,
+        authority: readerOnly,
+        request: {
+          threadId,
+          requestId: tasksUuid(200),
+          selection: watchCandidate1.selection,
+        },
+      });
+      assert.strictEqual(denied.receipt.totals.refused, 1);
+      assert.strictEqual(yield* orchestrator.getThreadEventSequence(threadId), seqBeforeRefusal);
+
+      // Exact Unwatch succeeds and moves watch to endedWatch.
+      const unwatched = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(201),
+          selection: watchCandidate1.selection,
+        },
+      });
+      assert.strictEqual(unwatched.receipt.totals.confirmed, 1);
+
+      // Re-watch produces a fresh watchGeneration; old sync & old Tasks Unwatch are rejected.
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("watch:replacement:77"),
+        threadId,
+        ...pullRequest(77),
+        watching: true,
+        link: { url: "https://github.com/pingdotgg/t3code/pull/77", source: "agent" },
+      });
+      const replaced = yield* orchestrator.getThreadProjection(threadId);
+      const newWatch = replaced.thread.pullRequests?.[0]?.watch;
+      assert.isDefined(newWatch?.watchGeneration);
+      assert.notStrictEqual(newWatch?.watchGeneration, oldWatchGen);
+
+      // Late PR sync stamped with old watchGeneration is rejected and keeps replacement intact.
+      const staleSyncErr = yield* orchestrator
+        .dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make("sync:stale-old-gen"),
+          threadId,
+          ...pullRequest(77),
+          startedAt: newWatch!.startedAt,
+          watchGeneration: oldWatchGen,
+          watch: null,
+        })
+        .pipe(Effect.flip);
+      assert.strictEqual(staleSyncErr._tag, "OrchestratorDispatchError");
+      assert.strictEqual(
+        (yield* orchestrator.getThreadProjection(threadId)).thread.pullRequests?.[0]?.watch
+          ?.watchGeneration,
+        newWatch?.watchGeneration,
+      );
+
+      // Stale Tasks Unwatch with old generation is refused without touching replacement watch.
+      const staleUnwatch = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(202),
+          selection: watchCandidate1.selection,
+        },
+      });
+      assert.strictEqual(staleUnwatch.receipt.totals.refused, 1);
+      assert.strictEqual(
+        (yield* orchestrator.getThreadProjection(threadId)).thread.pullRequests?.[0]?.watch
+          ?.watchGeneration,
+        newWatch?.watchGeneration,
+      );
+
+      // Queued message edit at the same messageId rotates queue_generation -> old Remove refused.
+      yield* send(threadId, "first-active", "start_immediately");
+      yield* send(threadId, "editable-queued", "queue_after_active");
+      yield* send(threadId, "holdable-queued", "queue_after_active");
+      const workQueued = yield* buildTasksFixtureWork(threadId);
+      const queuedRows = workQueued.candidates.filter(
+        (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+          c.kind === "row" && c.selection.action === "removeQueued",
+      );
+      assert.strictEqual(queuedRows.length, 2);
+      const editableCandidate = queuedRows[0]!;
+      const holdableCandidate = queuedRows[1]!;
+      if (
+        editableCandidate.selection.locator.kind !== "run" ||
+        holdableCandidate.selection.locator.kind !== "run"
+      ) {
+        return assert.fail("expected run locators");
+      }
+
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("edit:same-id"),
+        threadId,
+        runId: editableCandidate.selection.locator.runId,
+        text: "edited text at same message id",
+      });
+      const staleAfterEdit = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(203),
+          selection: editableCandidate.selection,
+        },
+      });
+      assert.strictEqual(staleAfterEdit.receipt.totals.refused, 1);
+      const pageEdit = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(203) } },
+      });
+      if (pageEdit.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(pageEdit.targets[0]?.outcome, {
+        state: "refused",
+        reason: "stale_generation",
+      });
+
+      // Hold preserves individual removeQueued generation but invalidates aggregate Stop all stamp.
+      const preHoldStopAll = planThreadTasksStopAll({
+        owner,
+        audience: "ordinary",
+        work: yield* buildTasksFixtureWork(threadId),
+      });
+      if (preHoldStopAll.kind !== "ready") return assert.fail("expected preHoldStopAll");
+      const holdRunId = holdableCandidate.selection.locator.runId;
+      const holdRunObj = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (r) => r.id === holdRunId,
+      )!;
+      yield* projections.apply({
+        id: EventId.make("hold:preserve-gen"),
+        type: "run.updated",
+        threadId,
+        runId: holdRunId,
+        occurredAt: yield* DateTime.now,
+        payload: { ...holdRunObj, queueHeld: true },
+      });
+      // Pre-hold aggregate stamp is now stale.
+      const stalePostHoldAll = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(204),
+          selection: { kind: "all", actionSetStamp: preHoldStopAll.stopAll.actionSetStamp },
+        },
+      });
+      assert.strictEqual(stalePostHoldAll.receipt.totals.refused, 1);
+
+      // Resume queue releases hold cleanly; pre-hold individual generation STILL removes the row!
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume:holdable"),
+        threadId,
+      });
+      assert.isFalse(
+        (yield* orchestrator.getThreadProjection(threadId)).runs.find((r) => r.id === holdRunId)
+          ?.queueHeld === true,
+      );
+      const removedWithPreHoldGen = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(205),
+          selection: holdableCandidate.selection,
+        },
+      });
+      assert.strictEqual(removedWithPreHoldGen.receipt.totals.confirmed, 1);
+
+      // Promotion to starting/running yields ended: promoted ("Already started").
+      const editableRunId = editableCandidate.selection.locator.runId;
+      const workBeforePromote = yield* buildTasksFixtureWork(threadId);
+      const editedCandidate = workBeforePromote.candidates.find(
+        (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+          c.kind === "row" &&
+          c.selection.action === "removeQueued" &&
+          c.selection.locator.kind === "run" &&
+          c.selection.locator.runId === editableRunId,
+      );
+      if (editedCandidate === undefined || editedCandidate.selection.locator.kind !== "run") {
+        return assert.fail("expected edited candidate");
+      }
+      const promotedRunId = editedCandidate.selection.locator.runId;
+      const promotedRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (r) => r.id === promotedRunId,
+      )!;
+      yield* projections.apply({
+        id: EventId.make("promote:editable"),
+        type: "run.updated",
+        threadId,
+        runId: promotedRun.id,
+        occurredAt: yield* DateTime.now,
+        payload: { ...promotedRun, status: "running", queuePosition: null },
+      });
+      const promotedRes = yield* taskStop.apply({
+        owner,
+        authority: operator,
+        request: {
+          threadId,
+          requestId: tasksUuid(206),
+          selection: editedCandidate.selection,
+        },
+      });
+      assert.strictEqual(promotedRes.receipt.totals.ended, 1);
+      const promotedPage = yield* taskStop.read({
+        owner,
+        authority: operator,
+        request: { threadId, page: { kind: "targets", operationId: tasksUuid(206) } },
+      });
+      if (promotedPage.kind !== "targets") return assert.fail("expected targets page");
+      assert.deepStrictEqual(promotedPage.targets[0]?.outcome, {
+        state: "ended",
+        terminalStatus: "promoted",
+      });
+    }).pipe(Effect.provide(makeTasksStopLayer())),
 );
