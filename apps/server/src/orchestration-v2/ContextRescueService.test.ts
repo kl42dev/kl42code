@@ -40,6 +40,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
@@ -3636,4 +3637,187 @@ effectIt.effect(
         }),
       ),
     ),
+);
+
+effectIt.effect.each([
+  "refused-not-sent",
+  "unknown",
+  "binding-conflict",
+  "seed-unavailable",
+  "release-unissued",
+] as const)(
+  "non-Stop rescue re-holds project queueHeld onto queued runs admitted meanwhile (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      const store = yield* Store.ContextRescueStore;
+      const sink = yield* EventSink.EventSinkV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const { threadId, events } = yield* makeThread(`non-stop-rehold-${scenario}`);
+      yield* sink.write({ events });
+      const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start(
+        { threadId, cut, requestId: CommandId.make(`start-rehold-${scenario}`) },
+        human,
+      );
+      expect(yield* service.runOne()).toBe(true);
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`resume-rehold-${scenario}`),
+        threadId,
+      });
+      yield* orchestrator.dispatch({
+        ...prompt,
+        commandId: CommandId.make(`first-rehold-${scenario}`),
+        messageId: MessageId.make(`first-msg-${scenario}`),
+        threadId,
+        dispatchMode: { type: "start_immediately" },
+      });
+      // Queue a follow-up while Run 1 holds the claim and rescue.queueHeld is false.
+      yield* orchestrator.dispatch({
+        ...prompt,
+        commandId: CommandId.make(`queued-rehold-${scenario}`),
+        messageId: MessageId.make(`queued-msg-${scenario}`),
+        threadId,
+        dispatchMode: { type: "queue_after_active" },
+      });
+
+      const before = yield* projections.getThreadRecords(threadId, [
+        "runs",
+        "attempts",
+        "providerThreads",
+      ]);
+      const run1 = before.runs.find((run) => run.status === "starting")!;
+      const run2 = before.runs.find((run) => run.status === "queued")!;
+      const attempt1 = before.attempts.find((attempt) => attempt.runId === run1.id)!;
+      const pt = before.providerThreads.find((row) => row.id === run1.providerThreadId)!;
+      expect(run2.queueHeld === true).toBe(false);
+
+      const now = yield* DateTime.now;
+      const runningWrite = yield* sink.writeIfRunCurrent({
+        threadId,
+        runId: run1.id,
+        activeAttemptId: attempt1.id,
+        expectedStatus: "starting",
+        events: [
+          {
+            id: EventId.make(`run1-running-${scenario}`),
+            type: "run.updated",
+            threadId,
+            runId: run1.id,
+            occurredAt: now,
+            payload: { ...run1, status: "running", startedAt: now },
+          },
+        ],
+      });
+      expect(runningWrite.committed).toBe(true);
+      const sequenceBeforeRehold = runningWrite.storedEvents.at(-1)!.sequence;
+
+      const turn: ProviderAdapter.ProviderAdapterV2TurnInput = {
+        appThread: before.thread,
+        threadId,
+        runId: run1.id,
+        runOrdinal: run1.ordinal,
+        providerTurnOrdinal: 1,
+        attemptId: attempt1.id,
+        rootNodeId: run1.rootNodeId!,
+        providerThread: pt,
+        message: {
+          messageId: run1.userMessageId,
+          text: prompt.text,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: selection,
+        runtimePolicy: {
+          cwd: "/fixture",
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        },
+      };
+
+      if (scenario === "release-unissued") {
+        yield* service.releaseUnissued(threadId, run1.id, "pre-issue-refused");
+      } else {
+        if (scenario === "seed-unavailable") {
+          const current = (yield* store.getCurrent(threadId))!;
+          expect(
+            yield* store.update(current, {
+              ...current.record,
+              seed: { ...current.record.seed!, digest: "corrupted-digest" },
+            }),
+          ).toBe(true);
+        }
+        const error = yield* service
+          .deliver(turn, {
+            instanceId,
+            deliverRescueSeed: () =>
+              Effect.succeed(
+                scenario === "refused-not-sent"
+                  ? ({
+                      type: "refused",
+                      reason: "pre-issue-refused",
+                      transfer: "not-sent",
+                    } as const)
+                  : scenario === "binding-conflict"
+                    ? ({
+                        type: "accepted",
+                        value: { nativeThreadId: "wrong-confirmed-native" },
+                      } as const)
+                    : ({ type: "unknown" } as const),
+              ),
+          })
+          .pipe(Effect.flip);
+        expect(error.reason).toBe(
+          scenario === "refused-not-sent"
+            ? "pre-issue-refused"
+            : scenario === "unknown"
+              ? "outcome-unknown"
+              : scenario,
+        );
+      }
+
+      const status = yield* service.status({ threadId }, human);
+      const expectedPhase =
+        scenario === "refused-not-sent" || scenario === "release-unissued"
+          ? "prepared"
+          : scenario === "seed-unavailable"
+            ? "seed-unavailable"
+            : "delivery-unconfirmed";
+      expect(status).toMatchObject({ phase: expectedPhase, queueHeld: true });
+
+      const queuedAfter = (yield* projections.getThreadRecords(threadId, ["runs"], {
+        runStatuses: ["queued"],
+      })).runs;
+      expect(queuedAfter.map((run) => ({ id: run.id, queueHeld: run.queueHeld === true }))).toEqual(
+        [{ id: run2.id, queueHeld: true }],
+      );
+
+      // The queued run's hold update committed alongside the receipt's re-hold marker.
+      const afterEvents = Array.from(
+        yield* Stream.runCollect(
+          eventStore.read({ threadId, afterSequence: sequenceBeforeRehold }),
+        ),
+      );
+      const holdEvent = afterEvents.find(
+        ({ event }) =>
+          event.type === "run.updated" &&
+          event.payload.id === run2.id &&
+          event.payload.queueHeld === true,
+      );
+      const reholdMarker = afterEvents.findLast(
+        ({ event }) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "system_notice" &&
+          event.payload.contextRescue?.phase === expectedPhase &&
+          event.payload.contextRescue?.queueHeld === true,
+      );
+      expect(holdEvent).toBeDefined();
+      expect(reholdMarker).toBeDefined();
+      expect(reholdMarker!.sequence - holdEvent!.sequence).toBe(1);
+    }).pipe(Effect.provide(layerOrchestratorFixture())),
 );

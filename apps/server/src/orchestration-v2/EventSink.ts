@@ -999,6 +999,45 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    // Reuses the enclosing commit span to keep rescue queue holds atomic with the receipt.
+    const projectRescueQueueHolds = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      occurredAt: DateTime.Utc,
+      alreadyProjected: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+    ) {
+      const alreadyHeldRunIds = new Set(
+        alreadyProjected.flatMap((event) =>
+          event.type === "run.updated" && event.payload.queueHeld === true
+            ? [event.payload.id]
+            : [],
+        ),
+      );
+      const { runs } = yield* projectionStore
+        .getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["queued"],
+        })
+        .pipe(
+          Effect.catchTags({
+            ProjectionStoreThreadNotFoundError: () => Effect.succeed({ runs: [] }),
+          }),
+        );
+      return runs.flatMap((run): ReadonlyArray<OrchestrationV2DomainEvent> =>
+        run.queueHeld === true || alreadyHeldRunIds.has(run.id)
+          ? []
+          : [
+              {
+                id: EventId.make(contextRescueToken()),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt,
+                payload: { ...run, queueHeld: true },
+              },
+            ],
+      );
+    });
+
     const commitContextRescue = Effect.fn("EventSink.commitContextRescue")(function* <E>(input: {
       readonly record: ContextRescueRecord;
       readonly expected?: ContextRescueVersionedRecord;
@@ -1022,13 +1061,21 @@ const layerBase: Layer.Layer<
               ? yield* rescueStore.reserve(input.record)
               : yield* rescueStore.update(input.expected, input.record);
           if (!written) return undefined;
-          const marker = contextRescueMarker(input.record, yield* DateTime.now);
+          const now = yield* DateTime.now;
+          const heldQueueEvents = receipt.queueHeld
+            ? yield* projectRescueQueueHolds(receipt.threadId, now, events)
+            : [];
+          const marker = contextRescueMarker(input.record, now);
           const target = input.record.target;
           const binding =
             target?.binding.kind === "pending"
               ? { providerThreadId: target.providerThreadId, kind: "bind" as const }
               : undefined;
-          const committed = yield* appendProjectedEvents([...events, marker], undefined, binding);
+          const committed = yield* appendProjectedEvents(
+            [...events, ...heldQueueEvents, marker],
+            undefined,
+            binding,
+          );
           const sequence = committed.storedEvents.at(-1)?.sequence;
           if (input.expected === undefined && receipt.actor === "agent" && sequence !== undefined) {
             yield* rescueStore.spend(receipt.threadId, sequence);
@@ -1176,24 +1223,12 @@ const layerBase: Layer.Layer<
             input.commandId,
           );
           if (rescue !== undefined) {
-            const rescueEvents = [contextRescueMarker(rescue, input.acceptedAt)];
-            if (stopsRescue) {
-              const { runs } = yield* projectionStore.getThreadRecords(input.threadId, ["runs"], {
-                runStatuses: ["queued"],
-              });
-              for (const run of runs) {
-                if (run.queueHeld === true) continue;
-                rescueEvents.push({
-                  id: EventId.make(contextRescueToken()),
-                  type: "run.updated",
-                  threadId: input.threadId,
-                  runId: run.id,
-                  providerInstanceId: run.providerInstanceId,
-                  occurredAt: input.acceptedAt,
-                  payload: { ...run, queueHeld: true },
-                });
-              }
-            }
+            const rescueEvents = [
+              contextRescueMarker(rescue, input.acceptedAt),
+              ...(stopsRescue
+                ? yield* projectRescueQueueHolds(input.threadId, input.acceptedAt)
+                : []),
+            ];
             const projected = yield* appendProjectedEvents(rescueEvents, input.commandId);
             storedEvents = [...storedEvents, ...projected.storedEvents];
             outcomes = [...outcomes, ...projected.outcomes];
