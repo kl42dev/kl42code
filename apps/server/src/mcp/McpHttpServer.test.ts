@@ -1496,10 +1496,8 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
-  const messages: Array<unknown> = [];
-  const logger = Logger.make(({ message }) => messages.push(message));
-  const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
+const makeMcpAuthTestLayer = (prefix: string) =>
+  Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
     Layer.provideMerge(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(environmentId),
@@ -1509,9 +1507,14 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerEnvironment.layerIdentity),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-auth-header-test-" })),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix })),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
+
+it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
+  const messages: Array<unknown> = [];
+  const logger = Logger.make(({ message }) => messages.push(message));
+  const layerAuth = makeMcpAuthTestLayer("t3-mcp-auth-header-test-");
   return Effect.scoped(
     Effect.gen(function* () {
       const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -1601,40 +1604,19 @@ it.effect(
   () => {
     const projectId = ProjectId.make("project-mcp-issues");
     const github = IssueTrackerKind.make("github");
-    const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
-      Layer.provideMerge(
-        Layer.mock(ServerEnvironment.ServerEnvironment)({
-          getEnvironmentId: Effect.succeed(environmentId),
-        }),
-      ),
-      Layer.provideMerge(Sqlite.layerMemory),
-      Layer.provide(ServerSecretStore.layer),
-      Layer.provide(ManagedPolicy.layerTest()),
-      Layer.provideMerge(ServerEnvironment.layerIdentity),
-      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-issues-test-" })),
-      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    );
+    type ToolCallResult = {
+      readonly isError?: boolean;
+      readonly structuredContent?: unknown;
+      readonly content: ReadonlyArray<{ readonly text: string }>;
+    };
     return Effect.scoped(
       Effect.gen(function* () {
         const auth = yield* EnvironmentAuth.EnvironmentAuth;
-        const readOnly = yield* auth.issueMcpClientSession({
-          label: "Read-only client",
-          access: "read-only",
-          peerLink: false,
-          client: { deviceType: "bot" },
-        });
-        const writer = yield* auth.issueMcpClientSession({
-          label: "Auto client",
-          access: "auto",
-          peerLink: false,
-          client: { deviceType: "bot" },
-        });
-        const fencedPeer = yield* auth.issueMcpClientSession({
-          label: "Linked laptop",
-          access: "auto",
-          peerLink: true,
-          client: { deviceType: "bot" },
-        });
+        const issueSession = (label: string, access: "read-only" | "auto", peerLink: boolean) =>
+          auth.issueMcpClientSession({ label, access, peerLink, client: { deviceType: "bot" } });
+        const readOnly = yield* issueSession("Read-only client", "read-only", false);
+        const writer = yield* issueSession("Auto client", "auto", false);
+        const fencedPeer = yield* issueSession("Linked laptop", "auto", true);
         const issuesLayer = McpHttpServer.toolkitRegistration(
           IssuesToolkit,
           IssuesHandlers.layer,
@@ -1682,7 +1664,7 @@ it.effect(
           { disableListenLog: true, disableLogger: true },
         ).pipe(Layer.build);
         const httpClient = yield* HttpClient.HttpClient;
-        const openSession = (token: string) =>
+        const openRpc = (token: string) =>
           Effect.gen(function* () {
             const headers = {
               accept: "application/json, text/event-stream",
@@ -1701,125 +1683,104 @@ it.effect(
               "mcp-session-id": initialize.headers["mcp-session-id"]!,
               "mcp-protocol-version": "2025-06-18",
             };
-            return {
-              listTools: () =>
-                httpClient
-                  .post("/mcp", {
-                    headers: sessionHeaders,
-                    body: HttpBody.text(
-                      `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-                      "application/json",
-                    ),
-                  })
-                  .pipe(
-                    Effect.flatMap((response) => response.json),
-                    Effect.map((body) =>
-                      (
-                        body as {
-                          readonly result: {
-                            readonly tools: ReadonlyArray<{ readonly name: string }>;
-                          };
-                        }
-                      ).result.tools.map((tool) => tool.name),
-                    ),
+            let nextId = 2;
+            return <A>(method: string, params: object) =>
+              httpClient
+                .post("/mcp", {
+                  headers: sessionHeaders,
+                  body: HttpBody.text(
+                    JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
+                    "application/json",
                   ),
-              callTool: (name: string, args: Record<string, unknown>) =>
-                httpClient
-                  .post("/mcp", {
-                    headers: sessionHeaders,
-                    body: HttpBody.text(
-                      JSON.stringify({
-                        jsonrpc: "2.0",
-                        id: 3,
-                        method: "tools/call",
-                        params: { name, arguments: args },
-                      }),
-                      "application/json",
-                    ),
-                  })
-                  .pipe(
-                    Effect.flatMap((response) => response.json),
-                    Effect.map(
-                      (body) =>
-                        (
-                          body as {
-                            readonly result: {
-                              readonly isError?: boolean;
-                              readonly structuredContent?: unknown;
-                              readonly content: ReadonlyArray<{ readonly text: string }>;
-                            };
-                          }
-                        ).result,
-                    ),
-                  ),
-            };
+                })
+                .pipe(
+                  Effect.flatMap((response) => response.json),
+                  Effect.map((body) => (body as { readonly result: A }).result),
+                );
           });
 
-        const readOnlySession = yield* openSession(readOnly.token);
-        expect(yield* readOnlySession.listTools()).toEqual(Object.keys(IssuesToolkit.tools));
-        expect(yield* readOnlySession.callTool("list_issues", { projectId })).toMatchObject({
+        const readOnlyRpc = yield* openRpc(readOnly.token);
+        const listed = yield* readOnlyRpc<{
+          readonly tools: ReadonlyArray<{ readonly name: string }>;
+        }>("tools/list", {});
+        expect(listed.tools.map((tool) => tool.name)).toEqual(Object.keys(IssuesToolkit.tools));
+        expect(
+          yield* readOnlyRpc<ToolCallResult>("tools/call", {
+            name: "list_issues",
+            arguments: { projectId },
+          }),
+        ).toMatchObject({
           isError: false,
           structuredContent: { issues: [], nextCursors: {}, errors: [] },
         });
-        expect(yield* readOnlySession.callTool("list_issues", {})).toMatchObject({
-          isError: true,
-          content: [
-            {
-              text: expect.stringContaining(
-                "Pass projectId: this MCP client is not running inside a T3 thread.",
-              ),
-            },
+        for (const [name, expected] of [
+          ["list_issues", "Pass projectId: this MCP client is not running inside a T3 thread."],
+          [
+            "list_thread_issues",
+            "Pass threadId: this MCP client is not running inside a T3 thread.",
           ],
-        });
-        expect(yield* readOnlySession.callTool("list_thread_issues", {})).toMatchObject({
-          isError: true,
-          content: [
-            {
-              text: expect.stringContaining(
-                "Pass threadId: this MCP client is not running inside a T3 thread.",
-              ),
-            },
-          ],
-        });
+        ] as const) {
+          expect(
+            yield* readOnlyRpc<ToolCallResult>("tools/call", { name, arguments: {} }),
+          ).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining(expected) }],
+          });
+        }
         expect(
-          yield* readOnlySession.callTool("create_issue", { projectId, title: "Bug" }),
+          yield* readOnlyRpc<ToolCallResult>("tools/call", {
+            name: "create_issue",
+            arguments: { projectId, title: "Bug" },
+          }),
         ).toMatchObject({
           isError: true,
           content: [{ text: expect.stringContaining("approved for read-only access") }],
         });
 
-        const writerSession = yield* openSession(writer.token);
+        const writerRpc = yield* openRpc(writer.token);
         expect(
-          yield* writerSession.callTool("create_issue", { projectId, title: "Bug" }),
+          yield* writerRpc<ToolCallResult>("tools/call", {
+            name: "create_issue",
+            arguments: { projectId, title: "Bug" },
+          }),
         ).toMatchObject({
           isError: false,
-          structuredContent: {
-            projectId,
-            tracker: github,
-            key: "42",
-            displayKey: "#42",
-          },
+          structuredContent: { projectId, tracker: github, key: "42", displayKey: "#42" },
         });
 
-        const peerSession = yield* openSession(fencedPeer.token);
-        expect(yield* peerSession.callTool("list_issues", { projectId })).toMatchObject({
+        const peerRpc = yield* openRpc(fencedPeer.token);
+        expect(
+          yield* peerRpc<ToolCallResult>("tools/call", {
+            name: "list_issues",
+            arguments: { projectId },
+          }),
+        ).toMatchObject({
           isError: false,
           structuredContent: { issues: [], nextCursors: {}, errors: [] },
         });
-        expect(
-          yield* peerSession.callTool("create_issue", { projectId, title: "Bug" }),
-        ).toMatchObject({
-          isError: true,
-          content: [{ text: expect.stringContaining("through a linked environment") }],
-        });
-        expect(
-          yield* peerSession.callTool("link_issue", { threadId, projectId, key: "42" }),
-        ).toMatchObject({
-          isError: true,
-          content: [{ text: expect.stringContaining("may change only threads that link started") }],
-        });
+        for (const [name, args, expected] of [
+          ["create_issue", { projectId, title: "Bug" }, "through a linked environment"],
+          [
+            "link_issue",
+            { threadId, projectId, key: "42" },
+            "may change only threads that link started",
+          ],
+        ] as const) {
+          expect(
+            yield* peerRpc<ToolCallResult>("tools/call", { name, arguments: args }),
+          ).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining(expected) }],
+          });
+        }
       }),
-    ).pipe(Effect.provide(layerAuth.pipe(Layer.provideMerge(NodeHttpServer.layerTest))));
+    ).pipe(
+      Effect.provide(
+        makeMcpAuthTestLayer("t3-mcp-oauth-issues-test-").pipe(
+          Layer.provideMerge(NodeHttpServer.layerTest),
+        ),
+      ),
+    );
   },
 );
 
