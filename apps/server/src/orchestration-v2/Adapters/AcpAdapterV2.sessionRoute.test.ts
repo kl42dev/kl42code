@@ -1310,3 +1310,78 @@ it.effect("keeps a parked approval for A when native activation for B fails (R6 
     assert.equal(fixture.offers.length, 1);
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "cancels matching wake and releases parked request when turn start is interrupted during masked commit while keeping committed session (R6 P2-2 bullet 1)",
+  () =>
+    Effect.gen(function* () {
+      const afterReplyEntered = yield* Deferred.make<void>();
+      const afterReplyRelease = yield* Deferred.make<void>();
+      let parkAfterReply = false;
+      const loads: string[] = [];
+      let wake: Fiber.Fiber<unknown, unknown> | undefined;
+      const fixture = yield* open({
+        onLoad: (sid) =>
+          Effect.sync(() => {
+            loads.push(sid);
+            parkAfterReply = sid === "sess-a";
+          }),
+        onReadContext: () => {
+          if (!parkAfterReply) return Effect.void;
+          parkAfterReply = false;
+          return Deferred.succeed(afterReplyEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(afterReplyRelease)),
+          );
+        },
+        onCommit: () => wake?.interruptUnsafe(),
+      });
+      yield* fixture.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      assert.equal(fixture.offers.length, 1);
+      assert.ok(Option.isSome(yield* fixture.offers[0]!.dispatchIfCurrent!(Effect.void)));
+      yield* fixture.runtime.resumeThread({
+        providerThread: fixture.otherThread,
+        modelSelection,
+        runtimePolicy,
+      });
+
+      wake = yield* fixture.runtime
+        .startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: fixture.thread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          }),
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(afterReplyEntered);
+      const parked = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.equal(parked.pollUnsafe(), undefined);
+
+      yield* Deferred.succeed(afterReplyRelease, undefined);
+      const interrupted = yield* Fiber.await(wake);
+      assert.ok(Exit.isFailure(interrupted) && Cause.hasInterrupts(interrupted.cause));
+
+      assert.deepEqual((yield* fixture.requestApproval("unmatched")).outcome, {
+        outcome: "cancelled",
+      });
+      const result = parked.pollUnsafe();
+      assert.ok(result !== undefined && Exit.isSuccess(result));
+      assert.deepEqual(result.value.outcome, { outcome: "cancelled" });
+      assert.ok(Option.isNone(yield* fixture.offers[0]!.dispatchIfCurrent!(Effect.void)));
+
+      // The committed activation of sess-a stays active (no second load needed for snapshot).
+      const loadsBeforeSnapshot = loads.length;
+      yield* fixture.runtime.readThreadSnapshot({ providerThread: fixture.thread });
+      assert.equal(loads.length, loadsBeforeSnapshot);
+    }).pipe(Effect.provide(layer)),
+);
