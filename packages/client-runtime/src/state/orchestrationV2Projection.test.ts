@@ -925,5 +925,23 @@ describe("provider-thread.updated", () => {
     expect(foreign?.providerThreads.map((thread) => thread.id)).toEqual([
       ProviderThreadId.make("provider-thread-foreign"),
     ]);
+
+    const active = apply(providerThread("provider-thread-active"));
+    const preserved = applyOrchestrationV2ProjectionEvent(active, {
+      id: "event-provider-thread-preserved",
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: now,
+      preserveActiveProviderThread: true,
+      payload: providerThread("provider-thread-previous", { status: "idle" }),
+    } as OrchestrationV2DomainEvent);
+    expect(preserved?.thread.activeProviderThreadId).toBe(
+      ProviderThreadId.make("provider-thread-active"),
+    );
+    expect(
+      preserved?.providerThreads.find(
+        (thread) => thread.id === ProviderThreadId.make("provider-thread-previous"),
+      )?.status,
+    ).toBe("idle");
   });
 });

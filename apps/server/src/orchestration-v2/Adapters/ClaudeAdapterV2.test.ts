@@ -4026,7 +4026,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }[];
     };
     readonly freshQueueOnReopen?: boolean;
-    readonly beforeOpen?: (index: number) => Effect.Effect<void>;
+    readonly beforeOpen?: (
+      index: number,
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly afterContinuationOffered?: Effect.Effect<void>;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
@@ -5034,13 +5036,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.isUndefined(binding(harness));
           const activeInvalidation = harness.events.find(
             (event) =>
-              event.type === "provider_thread.updated" &&
-              event.providerThread.contextPolicyBinding === undefined,
+              event.type === "context_policy_binding.invalidated" &&
+              event.attachment.providerThreadId === harness.providerThread.id,
           );
           assert.isDefined(activeInvalidation);
-          if (activeInvalidation?.type === "provider_thread.updated") {
-            assert.isUndefined(activeInvalidation.sessionScoped);
-          }
         }).pipe(Effect.provide(services)),
     );
 
@@ -5208,23 +5207,23 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
-      "clears a replaced query's contextPolicyBinding when the replacement has no policy plan",
+      "clears a replaced query's contextPolicyBinding when the replacement open fails before attachTurn",
       () =>
         Effect.gen(function* () {
-          let offers = 0;
+          let opens = 0;
           const harness = yield* makeWakeHarnessWithOptions({
             contextPolicyQualification: Effect.succeed(qualification),
             readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
             freshQueueOnReopen: true,
-            // Defer Q1 stream exit until after Q2 replaces queryContext to exercise the replacement path.
+            // Defer Q1 stream exit so the replacement open fails before finalizeClosedQuery runs.
             close: () => Effect.void,
-            offer: () => {
-              offers += 1;
-              return offers === 2
+            beforeOpen: () => {
+              opens += 1;
+              return opens === 2
                 ? Effect.fail(
                     new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
-                      method: "offer",
-                      cause: new Error("compact offer rejected"),
+                      method: "open",
+                      cause: new Error("compact replacement open rejected"),
                     }),
                   )
                 : Effect.void;
@@ -5240,9 +5239,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             target: { mode: "threshold", atTokens: 100_000 },
           });
 
-          const updatesBeforeCompact = harness.events.filter(
-            (event) => event.type === "provider_thread.updated",
-          ).length;
+          const eventCountBeforeCompact = harness.events.length;
           const compactFailure = yield* harness.runtime
             .startTurn({
               ...makeClaudeTestTurnInput({
@@ -5266,16 +5263,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             })
             .pipe(Effect.result);
           assert.equal(compactFailure._tag, "Failure");
-          assert.lengthOf(harness.openedQueries, 2);
-          yield* Queue.shutdown(harness.processQueues[0]!);
-          // Q2 is still alive after its rejected offer (no finalizeActiveTurn); the cleared binding must already be emitted.
-          yield* harness.until(
-            () =>
-              harness.events.filter((event) => event.type === "provider_thread.updated").length >
-              updatesBeforeCompact,
+          assert.lengthOf(harness.openedQueries, 1);
+          // Even before Q1's stream finishes exiting, closing Q1 for replacement must emit an explicit
+          // binding invalidation (not relying on the turn's attachment-budget finalizer snapshot).
+          const postCompactEvents = harness.events.slice(eventCountBeforeCompact);
+          const invalidation = postCompactEvents.find(
+            (event) => event.type === "context_policy_binding.invalidated",
           );
-          assert.isUndefined(binding(harness));
-          yield* Queue.shutdown(harness.processQueues[1]!);
+          assert.isDefined(invalidation);
+          if (invalidation?.type === "context_policy_binding.invalidated") {
+            assert.deepEqual(invalidation.attachment, applied!.attachment);
+            assert.equal(invalidation.throughEpoch, applied!.epoch);
+          }
+          yield* Queue.shutdown(harness.processQueues[0]!);
         }).pipe(Effect.provide(services)),
     );
 
@@ -5336,20 +5336,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           } as SDKMessage);
           yield* Queue.take(harness.terminalReceipts);
 
-          const firstThreadUpdates = harness.events.filter(
-            (
-              event,
-            ): event is Extract<
-              ProviderAdapter.ProviderAdapterV2Event,
-              { type: "provider_thread.updated" }
-            > =>
-              event.type === "provider_thread.updated" &&
-              event.providerThread.id === harness.providerThread.id,
+          const firstInvalidation = harness.events.find(
+            (event) =>
+              event.type === "context_policy_binding.invalidated" &&
+              event.attachment.providerThreadId === harness.providerThread.id,
           );
-          const lastFirstUpdate = firstThreadUpdates.at(-1);
-          assert.isDefined(lastFirstUpdate);
-          assert.isUndefined(lastFirstUpdate?.providerThread.contextPolicyBinding);
-          assert.equal(lastFirstUpdate?.sessionScoped, true);
+          assert.isDefined(firstInvalidation);
           const lastThreadUpdate = harness.events
             .filter((event) => event.type === "provider_thread.updated")
             .at(-1);

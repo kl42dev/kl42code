@@ -1,5 +1,8 @@
 import {
   CommandId,
+  type ContextPolicyAttachment,
+  type ContextPolicyBinding,
+  EventId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -19,6 +22,7 @@ import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -205,6 +209,14 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
+  /** Invalidates only the stored binding on this attachment and fences pre-invalidation snapshots. */
+  readonly invalidateContextPolicyBinding: (input: {
+    readonly eventId: EventId;
+    readonly threadId: ThreadId;
+    readonly attachment: ContextPolicyAttachment;
+    readonly throughEpoch?: number;
+    readonly occurredAt: DateTime.Utc;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -404,6 +416,37 @@ const layerBase: Layer.Layer<
         });
       });
 
+    // Highest invalidated binding epoch per attachment; 0 fences un-epoched bindings,
+    // N >= 1 fences un-epoched bindings and epochs <= N.
+    const invalidatedBindingEpochs = new Map<string, number>();
+    const MAX_INVALIDATED_BINDING_EPOCHS = 4_096;
+    const attachmentFenceKey = (attachment: ContextPolicyAttachment) =>
+      `${attachment.providerSessionId}\0${attachment.providerThreadId}\0${attachment.nativeThreadId}\0${attachment.generation}`;
+    const isBindingFenced = (binding: ContextPolicyBinding): boolean => {
+      const fenced = invalidatedBindingEpochs.get(attachmentFenceKey(binding.attachment));
+      return fenced !== undefined && (binding.epoch ?? 0) <= fenced;
+    };
+    const recordBindingFence = (attachment: ContextPolicyAttachment, throughEpoch: number) => {
+      const key = attachmentFenceKey(attachment);
+      const previous = invalidatedBindingEpochs.get(key);
+      const next = previous === undefined ? throughEpoch : Math.max(previous, throughEpoch);
+      invalidatedBindingEpochs.delete(key);
+      invalidatedBindingEpochs.set(key, next);
+      if (invalidatedBindingEpochs.size > MAX_INVALIDATED_BINDING_EPOCHS) {
+        const oldest = invalidatedBindingEpochs.keys().next().value;
+        if (oldest !== undefined) invalidatedBindingEpochs.delete(oldest);
+      }
+      return previous;
+    };
+    const restoreBindingFence = (
+      attachment: ContextPolicyAttachment,
+      previous: number | undefined,
+    ) => {
+      const key = attachmentFenceKey(attachment);
+      if (previous === undefined) invalidatedBindingEpochs.delete(key);
+      else invalidatedBindingEpochs.set(key, previous);
+    };
+
     const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
       const runOrdinals = new Map(
         events.flatMap((event) =>
@@ -423,6 +466,14 @@ const layerBase: Layer.Layer<
                 payload.runId === null ? undefined : runOrdinals.get(payload.runId),
               )
               .pipe(Effect.map((normalized) => ({ ...event, payload: normalized })));
+          }
+          if (
+            event.type === "provider-thread.updated" &&
+            event.payload.contextPolicyBinding !== undefined &&
+            isBindingFenced(event.payload.contextPolicyBinding)
+          ) {
+            const { contextPolicyBinding: _fenced, ...payload } = event.payload;
+            return Effect.succeed({ ...event, payload });
           }
           return Effect.succeed(event);
         },
@@ -797,6 +848,69 @@ const layerBase: Layer.Layer<
         expectedJson,
         input.events,
       );
+    });
+
+    const invalidateContextPolicyBindingEffect = Effect.fn(
+      "orchestrationV2.EventSink.invalidateContextPolicyBinding",
+    )(function* (input: Parameters<EventSinkV2Shape["invalidateContextPolicyBinding"]>[0]) {
+      yield* Effect.annotateCurrentSpan({
+        "orchestration_v2.thread_id": input.threadId,
+        "orchestration_v2.provider_thread_id": input.attachment.providerThreadId,
+      });
+      const throughEpoch = input.throughEpoch ?? 0;
+      const result = yield* commitThenPublish(
+        [input.threadId],
+        Effect.gen(function* () {
+          const previousFence = recordBindingFence(input.attachment, throughEpoch);
+          return yield* Effect.gen(function* () {
+            const rows = yield* sql<{ readonly payload_json: string }>`
+              SELECT payload_json
+              FROM orchestration_v2_projection_provider_threads
+              WHERE provider_thread_id = ${input.attachment.providerThreadId}
+              LIMIT 1
+            `;
+            const row = rows[0];
+            if (row === undefined) {
+              return {
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                outcomes: [] as ReadonlyArray<RunOutcome>,
+              };
+            }
+            const stored = yield* ProjectionStore.decodeProviderThreadPayload(row.payload_json);
+            const binding = stored.contextPolicyBinding;
+            if (
+              (stored.appThreadId !== null && stored.appThreadId !== input.threadId) ||
+              binding === undefined ||
+              !Equal.equals(binding.attachment, input.attachment) ||
+              (binding.epoch ?? 0) > throughEpoch
+            ) {
+              return {
+                storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                outcomes: [] as ReadonlyArray<RunOutcome>,
+              };
+            }
+            const { contextPolicyBinding: _cleared, ...clearedThread } = stored;
+            const event: OrchestrationV2DomainEvent = {
+              id: input.eventId,
+              type: "provider-thread.updated",
+              threadId: stored.appThreadId ?? input.threadId,
+              driver: stored.driver,
+              providerInstanceId: stored.providerInstanceId,
+              occurredAt: input.occurredAt,
+              preserveActiveProviderThread: true,
+              payload: clearedThread,
+            };
+            return yield* appendProjectedEvents([event]);
+          }).pipe(
+            Effect.onError(() =>
+              Effect.sync(() => restoreBindingFence(input.attachment, previousFence)),
+            ),
+          );
+        }),
+        ({ storedEvents, outcomes }) =>
+          storedEvents.length === 0 ? Effect.void : publishStoredEvents(storedEvents, outcomes),
+      );
+      return result.storedEvents;
     });
 
     const existingCommandResult =
@@ -1274,6 +1388,10 @@ const layerBase: Layer.Layer<
           Effect.mapError(
             (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
           ),
+        ),
+      invalidateContextPolicyBinding: (input) =>
+        invalidateContextPolicyBindingEffect(input).pipe(
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
         ),
       commitCommand: (input) =>
         commitCommandEffect(input).pipe(

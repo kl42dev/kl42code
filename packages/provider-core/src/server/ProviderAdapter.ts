@@ -3,7 +3,7 @@ import type { OrchestrationV2NativeChildWork } from "@t3tools/contracts";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   ChatAttachment,
-  type ContextPolicyAttachment,
+  ContextPolicyAttachment,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
   CheckpointId,
@@ -179,6 +179,14 @@ export const ProviderAdapterV2Event = Schema.Union([
     /** Persist idle background snapshots before a run subscriber exists. */
     sessionScoped: Schema.optional(Schema.Boolean),
     retainedNativeTurnIds: Schema.optional(Schema.Array(Schema.String)),
+  }),
+  /** Invalidate only the stored binding on this attachment and fence earlier snapshots. */
+  Schema.Struct({
+    type: Schema.Literal("context_policy_binding.invalidated"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    attachment: ContextPolicyAttachment,
+    throughEpoch: Schema.optionalKey(PositiveInt),
   }),
   Schema.Struct({
     type: Schema.Literal("provider_turn.updated"),

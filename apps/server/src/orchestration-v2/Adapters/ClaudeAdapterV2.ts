@@ -7161,6 +7161,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         };
 
         let tracksContextPolicy = false;
+        let nextBindingEpoch = 0;
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterV2Event) => {
           if (event.type === "provider_thread.updated") {
             const nativeThreadId = event.providerThread.nativeThreadRef?.nativeId ?? "";
@@ -7332,6 +7333,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const { previousApplied: _stale, ...current } = binding;
           live.contextPolicyBinding = {
             ...current,
+            epoch: ++nextBindingEpoch,
             basis: { ...binding.basis, windowTokens },
             result:
               resolution.status === "ready"
@@ -7468,19 +7470,29 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
           });
 
-        const publishContextPolicyThread = Effect.fn("ClaudeAdapterV2.publishContextPolicyThread")(
-          function* (nativeThreadId: string) {
-            const thread = (yield* Ref.get(lastProviderThreadByNativeThread)).get(nativeThreadId);
-            if (thread === undefined) return;
-            const sessionScoped = (yield* Ref.get(activeTurn))?.nativeThreadId !== nativeThreadId;
-            yield* emitProviderEvent({
-              type: "provider_thread.updated",
-              driver: CLAUDE_PROVIDER,
-              ...(sessionScoped ? { sessionScoped: true } : {}),
-              providerThread: { ...thread, updatedAt: yield* DateTime.now },
-            });
-          },
-        );
+        const invalidateQueryContextPolicyBinding = Effect.fn(
+          "ClaudeAdapterV2.invalidateQueryContextPolicyBinding",
+        )(function* (query: ClaudeLiveQueryContext, fallbackThreadId?: ThreadId) {
+          const binding = query.contextPolicyBinding;
+          if (binding === undefined) return;
+          delete query.contextPolicyBinding;
+          delete query.contextPolicyQualification;
+          delete query.contextPolicyWindow;
+          const threadId =
+            query.lastTurn?.input.threadId ??
+            (yield* Ref.get(lastProviderThreadByNativeThread)).get(query.nativeThreadId)
+              ?.appThreadId ??
+            (yield* Ref.get(lastTurnRouteByNativeThread)).get(query.nativeThreadId)?.threadId ??
+            fallbackThreadId;
+          if (threadId === undefined || threadId === null) return;
+          yield* emitProviderEvent({
+            type: "context_policy_binding.invalidated",
+            driver: CLAUDE_PROVIDER,
+            threadId,
+            attachment: binding.attachment,
+            ...(binding.epoch === undefined ? {} : { throughEpoch: binding.epoch }),
+          });
+        });
 
         // `claude --resume` shows the native title. A failed or timed-out rename forgets the
         // applied title so the next turn, even after a restart, sends it again.
@@ -10957,22 +10969,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             current === closed ? [true, null] : [false, current],
           );
           if (!ownsLiveQuery) {
-            if (closed.contextPolicyBinding !== undefined) {
-              const live = yield* Ref.get(queryContext);
-              delete closed.contextPolicyBinding;
-              if (
-                live?.nativeThreadId !== closed.nativeThreadId ||
-                live.contextPolicyBinding === undefined
-              ) {
-                yield* publishContextPolicyThread(closed.nativeThreadId);
-              }
-            }
+            yield* invalidateQueryContextPolicyBinding(closed);
             return yield* endSubagentsOfReplacedQuery(closed);
           }
-          if (closed.contextPolicyBinding !== undefined) {
-            delete closed.contextPolicyBinding;
-            yield* publishContextPolicyThread(closed.nativeThreadId);
-          }
+          yield* invalidateQueryContextPolicyBinding(closed);
           yield* finalizeActiveTurnAfterQueryExit(closed, cause);
           yield* endSubagentCallsOfClosedQuery(
             closed.nativeThreadId,
@@ -14335,6 +14335,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           }
           live.contextPolicyBinding = {
             ...identity,
+            epoch: ++nextBindingEpoch,
             result,
             ...(previousApplied !== undefined &&
             result.status !== "applied" &&
@@ -14352,15 +14353,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           selection: CompiledClaudeModelSelection,
         ) {
           if (live.contextPolicyBinding !== undefined) {
-            delete live.contextPolicyBinding;
-            delete live.contextPolicyQualification;
-            delete live.contextPolicyWindow;
             if (live.lastTurn !== null) {
               if (live.contextPolicyLaunchWindow !== undefined)
                 delete live.lastTurn.contextPolicyThresholdTokens;
               delete live.lastTurn.contextPolicyWindowTokens;
             }
-            yield* publishContextPolicyThread(live.nativeThreadId);
+            yield* invalidateQueryContextPolicyBinding(live);
           }
           // Preserve launcher-selected models unless the model changed or a failed update left it unknown.
           const modelChanged =
@@ -14607,6 +14605,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               Effect.gen(function* () {
                 if (yield* hasContextPolicyReopenBlockers(liveToClose)) return false;
                 liveToClose.stopping = true;
+                yield* invalidateQueryContextPolicyBinding(liveToClose, turnInput.threadId);
                 yield* liveToClose.query.close;
                 return true;
               }),
@@ -14614,6 +14613,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (!closedForContextPolicy) return yield* reuseQuery(liveToClose);
           } else if (existing !== null) {
             existing.stopping = true;
+            yield* invalidateQueryContextPolicyBinding(
+              existing,
+              existing.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
+            );
             yield* existing.query.close.pipe(Effect.ignore);
           }
           clearedNativeSessions.delete(nativeThreadId);
@@ -14800,9 +14803,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* sdkMessageLock.withPermits(1)(
             Effect.gen(function* () {
               const replaced = yield* Ref.get(queryContext);
-              const replacedBinding = replaced?.contextPolicyBinding;
               if (replaced !== null) {
-                delete replaced.contextPolicyBinding;
+                yield* invalidateQueryContextPolicyBinding(
+                  replaced,
+                  replaced.nativeThreadId === nativeThreadId ? turnInput.threadId : undefined,
+                );
               }
               for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
                 if (subagent.task.status === "running") subagentsFromEarlierProcesses.add(subagent);
@@ -14842,22 +14847,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 status: "active",
               });
               yield* Ref.set(queryContext, context);
-              if (
-                replaced !== null &&
-                replacedBinding !== undefined &&
-                (replaced.nativeThreadId !== nativeThreadId ||
-                  context.contextPolicyBinding === undefined)
-              ) {
-                yield* publishContextPolicyThread(replaced.nativeThreadId);
-                if (
-                  replaced.nativeThreadId !== nativeThreadId &&
-                  context.contextPolicyBinding === undefined &&
-                  (yield* Ref.get(lastProviderThreadByNativeThread)).get(replaced.nativeThreadId)
-                    ?.appThreadId === turnInput.threadId
-                ) {
-                  yield* publishContextPolicyThread(nativeThreadId);
-                }
-              }
             }).pipe(queryTransitionLock.withPermits(1)),
           );
           yield* querySession.messages.pipe(

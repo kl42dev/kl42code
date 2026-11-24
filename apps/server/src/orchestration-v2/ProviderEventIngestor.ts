@@ -683,7 +683,8 @@ export const layer: Layer.Layer<
               return [];
             case "command_output.delta":
             case "prompt_suggestion.updated":
-              // The session manager serves these to clients before ingestion.
+            case "context_policy_binding.invalidated":
+              // The session manager handles these directly before ingestion.
               return [];
             case "turn.terminal":
               const dismissed = yield* dismissNativeUserInputs(

@@ -2328,6 +2328,8 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("provider-thread.updated"),
+    /** Keep the app thread's activeProviderThreadId unchanged (e.g. clearing a replaced thread's binding). */
+    preserveActiveProviderThread: Schema.optionalKey(Schema.Literal(true)),
     payload: OrchestrationV2ProviderThread,
   }),
   Schema.Struct({
@@ -3287,6 +3289,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("provider-thread.updated"),
+    preserveActiveProviderThread: Schema.optionalKey(Schema.Literal(true)),
     payload: OrchestrationV2ProviderThreadJson,
   }),
   Schema.Struct({
