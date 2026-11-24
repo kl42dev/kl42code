@@ -85,9 +85,6 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
       JOIN orchestration_v2_projection_run_attempts AS attempt
         ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
-      JOIN orchestration_v2_projection_provider_turns AS turn
-        ON turn.provider_turn_id = attempt.provider_turn_id
-        AND turn.run_attempt_id = attempt.attempt_id
       JOIN orchestration_v2_projection_messages AS message
         ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
       WHERE item.thread_id = ${input.threadId}
@@ -112,27 +109,63 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
         AND lower(trim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT IN ('/compact', '/logout', '/goal')
         AND lower(ltrim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT LIKE '/goal %'
         AND attempt.thread_id = item.thread_id AND attempt.run_id = run.run_id
-        AND attempt.provider_thread_id = item.provider_thread_id AND attempt.root_node_id = item.node_id
+        AND attempt.provider_thread_id = item.provider_thread_id
         AND attempt.status IN ('completed', 'interrupted', 'failed')
         AND json_extract(attempt.payload_json, '$.nativeThreadId') = ${input.nativeThreadId}
-        AND turn.thread_id = item.thread_id AND turn.provider_thread_id = item.provider_thread_id
-        AND turn.node_id = item.node_id AND turn.started_at IS NOT NULL
-        AND turn.status IN ('completed', 'interrupted', 'failed')
-        AND json_extract(turn.payload_json, '$.nativeTurnRef.strength') = 'strong'
-        AND length(json_extract(turn.payload_json, '$.nativeTurnRef.nativeId')) > 0
-        AND (json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') IS NULL
-             OR json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId})
         AND (
           (item.type = 'assistant_message'
-           AND item.provider_turn_id = turn.provider_turn_id
-           AND coalesce(json_extract(item.payload_json, '$.streaming'), 0) = 0)
+           AND item.provider_turn_id IS NOT NULL
+           AND coalesce(json_extract(item.payload_json, '$.streaming'), 0) = 0
+           AND EXISTS (
+             SELECT 1
+             FROM orchestration_v2_projection_nodes AS node
+             WHERE node.node_id = item.node_id
+               AND node.thread_id = item.thread_id
+               AND node.run_id = run.run_id
+               AND node.root_node_id = attempt.root_node_id
+               AND node.parent_node_id = attempt.root_node_id
+               AND node.kind = 'assistant_message'
+           )
+           AND EXISTS (
+             SELECT 1
+             FROM orchestration_v2_projection_provider_turns AS turn
+             WHERE turn.provider_turn_id = item.provider_turn_id
+               AND turn.run_attempt_id = attempt.attempt_id
+               AND turn.thread_id = item.thread_id
+               AND turn.provider_thread_id = item.provider_thread_id
+               AND turn.node_id = attempt.root_node_id
+               AND turn.started_at IS NOT NULL
+               AND turn.status IN ('completed', 'interrupted', 'failed')
+               AND length(json_extract(turn.payload_json, '$.nativeTurnRef.nativeId')) > 0
+               AND (json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') IS NULL
+                    OR json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId})
+           ))
           OR
           (item.type = 'user_message'
-           AND json_extract(attempt.payload_json, '$.reason') = 'initial'
-           AND json_extract(item.payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn')
+           AND item.node_id = attempt.root_node_id
+           AND (
+             json_extract(item.payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn')
+             OR (
+               json_extract(attempt.payload_json, '$.reason') = 'steering_restart'
+               AND json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
+             )
+           )
            AND message.message_id = json_extract(item.payload_json, '$.messageId')
            AND lower(trim(json_extract(item.payload_json, '$.text'))) NOT IN ('/compact', '/logout', '/goal')
-           AND lower(ltrim(json_extract(item.payload_json, '$.text'))) NOT LIKE '/goal %')
+           AND lower(ltrim(json_extract(item.payload_json, '$.text'))) NOT LIKE '/goal %'
+           AND EXISTS (
+             SELECT 1
+             FROM orchestration_v2_projection_provider_turns AS turn
+             WHERE turn.run_attempt_id = attempt.attempt_id
+               AND turn.thread_id = item.thread_id
+               AND turn.provider_thread_id = item.provider_thread_id
+               AND turn.node_id = attempt.root_node_id
+               AND turn.started_at IS NOT NULL
+               AND turn.status IN ('completed', 'interrupted', 'failed')
+               AND length(json_extract(turn.payload_json, '$.nativeTurnRef.nativeId')) > 0
+               AND (json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') IS NULL
+                    OR json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId})
+           ))
         )
         AND length(json_extract(item.payload_json, '$.text')) > 0
       ORDER BY item.ordinal DESC, item.turn_item_id DESC

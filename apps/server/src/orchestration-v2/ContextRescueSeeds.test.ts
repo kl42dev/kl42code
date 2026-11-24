@@ -1,17 +1,50 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import {
+  CommandId,
+  MessageId,
+  ProjectId,
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2HistoricalMessage,
+  type ProviderReplayTranscript,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { OmpAdapterV2Driver } from "@t3tools/provider-omp/server";
+import { OmpSettings } from "@t3tools/provider-omp/settings";
+import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { AcpRegistryOrchestratorReplayHarness } from "./Adapters/AcpRegistryAdapterV2.testkit.ts";
+import { ClaudeOrchestratorReplayHarness } from "./Adapters/ClaudeAdapterV2.testkit.ts";
+import { CodexOrchestratorReplayHarness } from "./Adapters/CodexAdapterV2.testkit.ts";
+import { CursorOrchestratorReplayHarness } from "./Adapters/CursorAdapterV2.testkit.ts";
+import { KiroOrchestratorReplayHarness } from "./Adapters/KiroAdapterV2.testkit.ts";
+import {
+  materializeMuseReplayWorkspace,
+  MuseOrchestratorReplayHarness,
+} from "./Adapters/MuseAdapterV2.testkit.ts";
+import { OpenCode2OrchestratorReplayHarness } from "./Adapters/OpenCode2AdapterV2.testkit.ts";
+import { OpenCodeOrchestratorReplayHarness } from "./Adapters/OpenCodeAdapterV2.testkit.ts";
+import { PiOrchestratorReplayHarness } from "./Adapters/PiAdapterV2.testkit.ts";
 import { readRescueHistory } from "./ContextHandoffService.ts";
 import {
   buildHandoff,
@@ -21,10 +54,39 @@ import {
   buildShake,
   buildSnapcompact,
 } from "./ContextRescueSeeds.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
+import { runOrchestratorV2Scenario } from "./testkit/OrchestratorScenario.ts";
+import { messageRestartInput } from "./testkit/fixtures/message_steering/input.ts";
+import {
+  MESSAGE_STEERING_STEER_PROMPT,
+  MULTI_TURN_FIRST_PROMPT,
+  MULTI_TURN_SECOND_PROMPT,
+  OPENCODE2_SUBAGENT_PROMPT,
+  SIMPLE_PROMPT,
+  SUBAGENT_PROMPT,
+  THREAD_ROLLBACK_AFTER_PROMPT,
+  THREAD_ROLLBACK_FIRST_PROMPT,
+  THREAD_ROLLBACK_SECOND_PROMPT,
+  materializeFixtureInput,
+  projectionFor,
+  type OrchestratorFixtureInput,
+} from "./testkit/fixtures/shared.ts";
+import {
+  findReplayFixture,
+  readReplayFixtureTranscript,
+} from "./testkit/ProviderReplayFixtures.ts";
+import {
+  layerWithRegistry,
+  runOrchestratorV2ProviderReplayScenario,
+  type OrchestratorV2ProviderReplayHarness,
+} from "./testkit/ProviderReplayHarness.ts";
+import { materializeReplayTranscriptRuntimeInstructions } from "./testkit/ReplayRuntimeInstructions.ts";
 
 const instanceId = ProviderInstanceId.make("fixture");
 const threadId = ThreadId.make("thread");
 const providerThreadId = ProviderThreadId.make("provider-thread");
+const decodeOmpSettings = Schema.decodeSync(OmpSettings);
 
 function record(
   id: string,
@@ -179,125 +241,490 @@ it("Promotion chooses the smallest same-instance option that fits a complete 800
   ).toBeUndefined();
 });
 
-effectIt.effect("reads only accepted root text on the exact native attachment", () =>
-  Effect.gen(function* () {
+function runRealAdapterHistory<Transcript extends ProviderReplayTranscript, Error>(input: {
+  readonly fixtureName: string;
+  readonly driver: string;
+  readonly harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>;
+  readonly buildInput?: () => OrchestratorFixtureInput;
+  readonly transcriptFile?: URL;
+  readonly materializeWorkspace?: (
+    transcript: ProviderReplayTranscript,
+    workspace: string,
+  ) => Effect.Effect<ProviderReplayTranscript>;
+  readonly knownCredentials?: ReadonlyArray<string>;
+}) {
+  return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const insertRun = (key: string, native: string, ordinal: number, status = "completed") =>
-      Effect.gen(function* () {
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_runs
-            (run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, payload_json)
-          VALUES
-            (${key}, ${threadId}, ${ordinal}, 'codex', ${providerThreadId}, ${status}, 'now',
-             ${JSON.stringify({ activeAttemptId: `attempt-${key}`, userMessageId: `message-${key}`, providerInstanceId: instanceId })})
-        `;
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_run_attempts
-            (attempt_id, thread_id, run_id, root_node_id, attempt_ordinal, provider,
-             provider_thread_id, provider_turn_id, status, payload_json)
-          VALUES
-            (${`attempt-${key}`}, ${threadId}, ${key}, ${`root-${key}`}, 1, 'codex',
-             ${providerThreadId}, ${`turn-${key}`}, 'completed',
-             ${JSON.stringify({ nativeThreadId: native, reason: "initial", providerInstanceId: instanceId })})
-        `;
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_provider_turns
-            (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status,
-             started_at, payload_json)
-          VALUES
-            (${`turn-${key}`}, ${threadId}, ${providerThreadId}, ${`root-${key}`},
-             ${`attempt-${key}`}, ${ordinal}, 'completed', 'now',
-             ${JSON.stringify({ nativeTurnRef: { nativeId: `native-turn-${key}`, strength: "strong" } })})
-        `;
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_messages
-            (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
-          VALUES
-            (${`message-${key}`}, ${threadId}, ${key}, ${`root-${key}`}, 'user', 0, 'now',
-             'now', '{}')
-        `;
-      });
-    const insertItem = (item: {
-      key: string;
-      run: string;
-      node: string;
-      type: string;
-      text: string;
-      ordinal: number;
-      status?: string;
-      thread?: string;
-    }) =>
-      sql`
-        INSERT INTO orchestration_v2_projection_turn_items
-          (turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id, ordinal,
-           type, status, updated_at, payload_json)
-        VALUES
-          (${item.key}, ${item.thread ?? threadId}, ${item.run}, ${item.node}, ${providerThreadId},
-           ${item.type === "user_message" ? null : `turn-${item.run}`}, ${item.ordinal},
-           ${item.type}, ${item.status ?? "completed"}, 'now',
-           ${JSON.stringify({ text: item.text, inputIntent: "turn_start", messageId: `message-${item.run}` })})
-      `;
-    yield* insertRun("accepted", "current-native", 1);
-    yield* insertRun("old", "old-native", 2);
-    yield* insertRun("rollback", "current-native", 3, "rolled_back");
-    yield* insertItem({
-      key: "goal",
-      run: "accepted",
-      node: "root-accepted",
-      type: "user_message",
-      text: "Keep UTC. Authorization: Bearer synthetic-only-token",
-      ordinal: 1,
+    const fixture = findReplayFixture(input.fixtureName);
+    if (fixture === undefined) throw new Error(`Missing replay fixture ${input.fixtureName}.`);
+    const variant = fixture.providers.find((provider) => provider.driver === input.driver);
+    if (variant === undefined)
+      throw new Error(`Missing driver ${input.driver} for fixture ${input.fixtureName}.`);
+    const recorded = yield* readReplayFixtureTranscript(
+      input.transcriptFile ?? variant.transcriptFile,
+    );
+    const replayTranscript = materializeReplayTranscriptRuntimeInstructions(recorded, {
+      driver: variant.driver,
+      model: variant.modelSelection.model,
     });
-    yield* insertItem({
-      key: "assistant",
-      run: "accepted",
-      node: "root-accepted",
-      type: "assistant_message",
-      text: "Use fixture.ts, synthetic-setting-value",
-      ordinal: 2,
-    });
-    for (const [index, excluded] of [
-      { key: "old", run: "old", node: "root-old" },
-      { key: "rollback", run: "rollback", node: "root-rollback" },
-      { key: "other-thread", run: "accepted", node: "root-accepted", thread: "foreign" },
-      { key: "child", run: "accepted", node: "child-accepted" },
-      { key: "pending", run: "accepted", node: "root-accepted", status: "pending" },
-      { key: "tool", run: "accepted", node: "root-accepted", type: "command_execution" },
-      { key: "reasoning", run: "accepted", node: "root-accepted", type: "reasoning" },
-      { key: "approval", run: "accepted", node: "root-accepted", type: "approval_request" },
-    ].entries()) {
-      yield* insertItem({
-        type: "assistant_message",
-        text: "excluded private fixture",
-        ordinal: index + 3,
-        ...excluded,
-      });
+    const fixtureInput = (input.buildInput ?? fixture.buildInput)();
+    const workspace = yield* checkpointWorkspace(input.fixtureName, fixtureInput.workspaceFiles);
+    const transcript = yield* input.harness.decodeTranscript(
+      input.materializeWorkspace === undefined
+        ? replayTranscript
+        : yield* input.materializeWorkspace(replayTranscript, workspace),
+    );
+    const materialized = yield* materializeFixtureInput({
+      scenario: input.fixtureName,
+      fixtureInput,
+      driver: variant.driver,
+      modelSelection: variant.modelSelection,
+    }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+    const result = yield* runOrchestratorV2ProviderReplayScenario(
+      {
+        name: `${input.fixtureName}/${variant.driver}`,
+        transcript,
+        commands: materialized.commands,
+        steps: materialized.steps,
+        projectionThreadIds: materialized.projectionThreadIds,
+        runtimePolicyOverride: {
+          ...variant.runtimePolicyOverride,
+          cwd: workspace,
+        },
+      },
+      input.harness,
+      { databaseLayer: Layer.succeed(SqlClient.SqlClient, sql) },
+    ).pipe(provideDeterministicTestRuntime);
+    const projection = projectionFor(result, input.fixtureName);
+    const providerThread = projection.providerThreads.find(
+      (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+    );
+    const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
+    if (providerThread === undefined || nativeThreadId == null) {
+      throw new Error(`Expected active native thread for ${input.fixtureName}/${input.driver}.`);
     }
-    const input = {
-      threadId,
-      providerThreadId,
-      instanceId,
-      nativeThreadId: "current-native",
+    const history = yield* readRescueHistory({
+      threadId: projection.thread.id,
+      providerThreadId: providerThread.id,
+      instanceId: providerThread.providerInstanceId,
+      nativeThreadId,
       boundaryOrdinal: 1,
-      knownCredentials: ["synthetic-setting-value"],
-    };
-    const result = yield* readRescueHistory(input);
-    expect(result?.map(({ itemId, text }) => [itemId, text])).toEqual([
-      ["goal", "Keep UTC. Authorization: Bearer [redacted]"],
-      ["assistant", "Use fixture.ts, [redacted]"],
-    ]);
-
-    yield* insertItem({
-      key: "oversized",
-      run: "accepted",
-      node: "root-accepted",
-      type: "assistant_message",
-      text: "ß".repeat(600_000),
-      ordinal: 20,
+      knownCredentials: input.knownCredentials ?? [],
     });
-    expect(yield* readRescueHistory(input)).toBeUndefined();
-  }).pipe(Effect.provide(Sqlite.layerMemory)),
-);
+    return { projection, providerThread, nativeThreadId, history };
+  }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped);
+}
+
+describe("real-adapter rescue history ingestion", () => {
+  effectIt.effect.each([
+    {
+      label: "Claude Code multi-turn (weak terminal ref)",
+      fixtureName: "multi_turn",
+      driver: "claudeAgent",
+      harness: ClaudeOrchestratorReplayHarness,
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
+      expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+    {
+      label: "Codex multi-turn (strong ref)",
+      fixtureName: "multi_turn",
+      driver: "codex",
+      harness: CodexOrchestratorReplayHarness,
+      materializeWorkspace: (transcript: ProviderReplayTranscript, workspace: string) =>
+        Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
+      expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+    {
+      label: "OpenCode v1 simple (weak ref, excludes reasoning)",
+      fixtureName: "simple",
+      driver: "opencode",
+      harness: OpenCodeOrchestratorReplayHarness,
+      expectedRoles: ["user", "assistant"],
+      expectedUserTexts: [SIMPLE_PROMPT],
+      expectedAssistantSnippets: ["fixture simple ok"],
+    },
+    {
+      label: "OpenCode v2 subagent (weak ref, excludes child/tools)",
+      fixtureName: "opencode2_subagent",
+      driver: "opencode",
+      harness: OpenCode2OrchestratorReplayHarness,
+      expectedRoles: ["user", "assistant", "assistant"],
+      expectedUserTexts: [OPENCODE2_SUBAGENT_PROMPT],
+      expectedAssistantSnippets: ["delegate that to the explore subagent", "hello.txt"],
+      forbiddenSnippets: [
+        "I'll list the files in the current directory",
+        "You are a subagent spawned by another session",
+        "So there is exactly one regular file",
+      ],
+    },
+    {
+      label: "ACP Registry multi-turn (weak ref)",
+      fixtureName: "multi_turn",
+      driver: "acpRegistry",
+      harness: AcpRegistryOrchestratorReplayHarness,
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
+      expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+    {
+      label: "Cursor multi-turn",
+      fixtureName: "multi_turn",
+      driver: "cursor",
+      harness: CursorOrchestratorReplayHarness,
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
+      expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+    {
+      label: "Pi multi-turn",
+      fixtureName: "multi_turn",
+      driver: "pi",
+      harness: PiOrchestratorReplayHarness,
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
+      expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+    {
+      label: "Muse multi-turn",
+      fixtureName: "multi_turn",
+      driver: "muse",
+      harness: MuseOrchestratorReplayHarness,
+      materializeWorkspace: materializeMuseReplayWorkspace,
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
+      expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+  ])("reads accepted root user and assistant turns from $label", (testCase) =>
+    Effect.gen(function* () {
+      const { history } = yield* runRealAdapterHistory(testCase);
+      expect(history?.map((message) => message.role)).toEqual(testCase.expectedRoles);
+      expect(
+        history?.filter((message) => message.role === "user").map((message) => message.text),
+      ).toEqual(testCase.expectedUserTexts);
+      const assistantTexts =
+        history?.filter((message) => message.role === "assistant").map((message) => message.text) ??
+        [];
+      expect(assistantTexts).toHaveLength(testCase.expectedAssistantSnippets.length);
+      for (const [index, snippet] of testCase.expectedAssistantSnippets.entries()) {
+        expect(assistantTexts[index]).toContain(snippet);
+      }
+      for (const forbidden of testCase.forbiddenSnippets ?? []) {
+        expect(history?.some((message) => message.text.includes(forbidden))).toBe(false);
+      }
+    }),
+  );
+
+  effectIt.effect.each([
+    { label: "Claude", driver: "claudeAgent", harness: ClaudeOrchestratorReplayHarness },
+    {
+      label: "Codex",
+      driver: "codex",
+      harness: CodexOrchestratorReplayHarness,
+      materializeWorkspace: (transcript: ProviderReplayTranscript, workspace: string) =>
+        Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+    },
+    { label: "Kiro ACP", driver: "kiro", harness: KiroOrchestratorReplayHarness },
+  ])("excludes subagent children and tool calls on real $label subagent runs", (testCase) =>
+    Effect.gen(function* () {
+      const { projection, history } = yield* runRealAdapterHistory({
+        fixtureName: "subagent",
+        ...testCase,
+      });
+      expect(projection.subagents.length).toBeGreaterThan(0);
+      expect(history?.filter((message) => message.role === "user").map((m) => m.text)).toEqual([
+        SUBAGENT_PROMPT,
+      ]);
+      expect(history?.some((message) => message.role === "assistant")).toBe(true);
+      for (const subagent of projection.subagents) {
+        expect(history?.some((message) => message.text === subagent.prompt)).toBe(false);
+      }
+    }),
+  );
+
+  effectIt.effect("excludes rolled-back runs and reasoning on real Claude rollback runs", () =>
+    Effect.gen(function* () {
+      const { history } = yield* runRealAdapterHistory({
+        fixtureName: "thread_rollback",
+        driver: "claudeAgent",
+        harness: ClaudeOrchestratorReplayHarness,
+      });
+      const users =
+        history?.filter((message) => message.role === "user").map((message) => message.text) ?? [];
+      expect(users).toEqual([THREAD_ROLLBACK_FIRST_PROMPT, THREAD_ROLLBACK_AFTER_PROMPT]);
+      expect(users).not.toContain(THREAD_ROLLBACK_SECOND_PROMPT);
+      expect(history?.filter((message) => message.role === "assistant").length).toBe(2);
+    }),
+  );
+
+  effectIt.effect(
+    "keeps the restarted user goal and assistant reply on a real Cursor steering_restart run",
+    () =>
+      Effect.gen(function* () {
+        const { projection, history } = yield* runRealAdapterHistory({
+          fixtureName: "message_steering",
+          driver: "cursor",
+          harness: CursorOrchestratorReplayHarness,
+          buildInput: messageRestartInput,
+          transcriptFile: new URL(
+            "./testkit/fixtures/message_steering/cursor_restart_transcript.ndjson",
+            import.meta.url,
+          ),
+        });
+        expect(projection.attempts.at(-1)?.reason).toBe("steering_restart");
+        expect(history?.map((message) => [message.role, message.text])).toEqual([
+          ["user", MESSAGE_STEERING_STEER_PROMPT],
+          ["assistant", expect.stringContaining("steering fixture observed")],
+        ]);
+      }),
+  );
+
+  effectIt.effect(
+    "reads OMP turns through real ingestion, redacts credentials, and enforces boundary and native ID",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const workspace = yield* checkpointWorkspace("omp-rescue-history");
+        const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+        const emit = (record: Record<string, unknown>) =>
+          Queue.offer(stdout, new TextEncoder().encode(`${JSON.stringify(record)}\n`));
+        const entries: Array<Record<string, unknown>> = [];
+        let leafId: string | null = null;
+        let buffered = "";
+        let turnNumber = 0;
+        const sessionFile = "/fake/.omp/agent/sessions/rescue-omp.jsonl";
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.gen(function* () {
+            yield* emit({ type: "ready", protocolVersion: 1 });
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(999_999_999),
+              exitCode: Effect.never,
+              isRunning: Effect.succeed(true),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.forEach((chunk: Uint8Array) =>
+                Effect.gen(function* () {
+                  buffered += new TextDecoder().decode(chunk);
+                  const lines = buffered.split("\n");
+                  buffered = lines.pop() ?? "";
+                  for (const line of lines.filter(Boolean)) {
+                    const record = JSON.parse(line) as Record<string, unknown>;
+                    const cmd = String(record["type"]);
+                    const id = record["id"];
+                    const data =
+                      cmd === "get_state"
+                        ? {
+                            capabilities: {},
+                            sessionFile,
+                            sessionId: "omp-native-session",
+                            isStreaming: false,
+                            isSettled: true,
+                            hasPendingAsyncWork: false,
+                            queuedMessageCount: 0,
+                          }
+                        : cmd === "get_entries"
+                          ? { entries, leafId }
+                          : cmd === "get_session_stats"
+                            ? { sessionFile, sessionId: "omp-native-session" }
+                            : {};
+                    yield* emit({ type: "response", id, command: cmd, success: true, data });
+                    if (cmd === "prompt") {
+                      turnNumber += 1;
+                      const entryId = `omp-entry-${turnNumber}`;
+                      entries.push({
+                        id: entryId,
+                        parentId: leafId,
+                        type: "message",
+                        message: { role: "user" },
+                      });
+                      leafId = entryId;
+                      const reply =
+                        turnNumber === 1
+                          ? "Use fixture.ts, synthetic-setting-value"
+                          : "Second turn reply";
+                      yield* emit({ type: "agent_start" });
+                      yield* emit({
+                        type: "message_update",
+                        assistantMessageEvent: {
+                          type: "text_delta",
+                          contentIndex: 0,
+                          delta: reply,
+                        },
+                      });
+                      yield* emit({
+                        type: "message_update",
+                        assistantMessageEvent: { type: "text_end", contentIndex: 0 },
+                      });
+                      yield* emit({
+                        type: "message_end",
+                        message: {
+                          role: "assistant",
+                          provider: "openai",
+                          model: "default",
+                          content: [{ type: "text", text: reply }],
+                        },
+                      });
+                      yield* emit({ type: "agent_end", isTerminal: true, messages: [] });
+                      yield* emit({
+                        type: "prompt_result",
+                        status: "completed",
+                        sessionSettled: true,
+                      });
+                      yield* emit({ type: "session_settled" });
+                    }
+                  }
+                }),
+              ),
+              stdout: Stream.fromQueue(stdout),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }),
+        );
+
+        const ompInstanceId = ProviderInstanceId.make("omp");
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdaptersEffect(
+          OmpAdapterV2Driver.create({
+            instanceId: ompInstanceId,
+            displayName: undefined,
+            environment: [],
+            enabled: true,
+            config: decodeOmpSettings({ enabled: true, binaryPath: "omp" }),
+          }).pipe(Effect.map((adapter) => [adapter])),
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              IdAllocator.layer,
+              ProviderContinuationRequests.layer,
+              TestProviderHost.layer().pipe(
+                Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+              ),
+              Layer.succeed(HostProcess.Environment, {}),
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            ),
+          ),
+        );
+
+        const ompThreadId = ThreadId.make("thread-omp-rescue-history");
+        const ompSelection = { instanceId: ompInstanceId, model: "default" };
+        const result = yield* runOrchestratorV2Scenario({
+          name: "omp-rescue-history",
+          commands: [],
+          steps: [
+            {
+              type: "dispatch",
+              command: {
+                type: "thread.create",
+                commandId: CommandId.make("cmd-omp-create"),
+                threadId: ompThreadId,
+                projectId: ProjectId.make("project-omp-rescue"),
+                title: "OMP rescue history",
+                modelSelection: ompSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                createdBy: "user",
+                creationSource: "web",
+              },
+            },
+            {
+              type: "dispatch",
+              command: {
+                type: "message.dispatch",
+                commandId: CommandId.make("cmd-omp-turn-1"),
+                threadId: ompThreadId,
+                messageId: MessageId.make("msg-omp-turn-1"),
+                text: "Keep UTC. Authorization: Bearer synthetic-only-token",
+                attachments: [],
+                modelSelection: ompSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              },
+            },
+            { type: "await_thread_idle", threadId: ompThreadId },
+            {
+              type: "dispatch",
+              command: {
+                type: "message.dispatch",
+                commandId: CommandId.make("cmd-omp-turn-2"),
+                threadId: ompThreadId,
+                messageId: MessageId.make("msg-omp-turn-2"),
+                text: "Finish CSV export.",
+                attachments: [],
+                modelSelection: ompSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              },
+            },
+            { type: "await_thread_idle", threadId: ompThreadId },
+          ],
+          projectionThreadIds: [ompThreadId],
+        }).pipe(
+          Effect.provide(
+            layerWithRegistry(
+              { name: "omp-rescue-history", runtimePolicyOverride: { cwd: workspace } },
+              layerRegistry,
+              { databaseLayer: Layer.succeed(SqlClient.SqlClient, sql) },
+            ),
+          ),
+          provideDeterministicTestRuntime,
+        );
+        const projection = result.projections.get(ompThreadId)!;
+        const pt = projection.providerThreads.find(
+          (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+        )!;
+        const nativeId = pt.nativeThreadRef!.nativeId;
+        const full = yield* readRescueHistory({
+          threadId: ompThreadId,
+          providerThreadId: pt.id,
+          instanceId: ompInstanceId,
+          nativeThreadId: nativeId,
+          boundaryOrdinal: 1,
+          knownCredentials: ["synthetic-setting-value"],
+        });
+        expect(full?.map((m) => [m.role, m.text])).toEqual([
+          ["user", "Keep UTC. Authorization: Bearer [redacted]"],
+          ["assistant", "Use fixture.ts, [redacted]"],
+          ["user", "Finish CSV export."],
+          ["assistant", "Second turn reply"],
+        ]);
+        const bounded = yield* readRescueHistory({
+          threadId: ompThreadId,
+          providerThreadId: pt.id,
+          instanceId: ompInstanceId,
+          nativeThreadId: nativeId,
+          boundaryOrdinal: 2,
+          knownCredentials: ["synthetic-setting-value"],
+        });
+        expect(bounded?.map((m) => [m.role, m.text])).toEqual([
+          ["user", "Finish CSV export."],
+          ["assistant", "Second turn reply"],
+        ]);
+        const wrongNative = yield* readRescueHistory({
+          threadId: ompThreadId,
+          providerThreadId: pt.id,
+          instanceId: ompInstanceId,
+          nativeThreadId: "other-native-session",
+          boundaryOrdinal: 1,
+          knownCredentials: ["synthetic-setting-value"],
+        });
+        expect(wrongNative).toEqual([]);
+      }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
+  );
+});
 
 it("Soft retains whole sourced records and validates the verbatim goal and the summary size", () => {
   const rules = record("constraints", "user", "Constraint: keep UTC.");

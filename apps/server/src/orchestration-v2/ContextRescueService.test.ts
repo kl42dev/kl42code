@@ -1090,10 +1090,13 @@ const committedRescueHistory = (
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const runId = RunId.make("accepted-run");
   const nodeId = NodeId.make("accepted-root");
+  const assistantNodeId = NodeId.make("accepted-assistant-node");
   const attemptId = RunAttemptId.make("accepted-attempt");
   const providerTurnId = ProviderTurnId.make("accepted-turn");
   const messageId = MessageId.make("accepted-message");
+  const assistantMessageId = MessageId.make("accepted-assistant-message");
   const userText = "Fix the date export without changing UTC.";
+  const assistantText = "File: src/export.ts\nNext step: add tests.";
   const provenance = { createdBy: "user", creationSource: "web" } as const;
   return [
     {
@@ -1132,9 +1135,55 @@ const committedRescueHistory = (
         rootNodeId: nodeId,
         providerInstanceId: instanceId,
         providerThreadId: providerThread.id,
-        providerTurnId,
+        providerTurnId: null,
         reason: "initial",
         status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    },
+    {
+      id: EventId.make("accepted-root-node"),
+      type: "node.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: nodeId,
+        threadId,
+        runId,
+        parentNodeId: null,
+        rootNodeId: nodeId,
+        kind: "root_turn",
+        status: "completed",
+        countsForRun: true,
+        providerThreadId: providerThread.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: now,
+      },
+    },
+    {
+      id: EventId.make("accepted-assistant-node"),
+      type: "node.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: assistantNodeId,
+        threadId,
+        runId,
+        parentNodeId: nodeId,
+        rootNodeId: nodeId,
+        kind: "assistant_message",
+        status: "completed",
+        countsForRun: false,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
         startedAt: now,
         completedAt: now,
       },
@@ -1149,7 +1198,7 @@ const committedRescueHistory = (
         providerThreadId: providerThread.id,
         nodeId,
         runAttemptId: attemptId,
-        nativeTurnRef: { driver, nativeId: "native:accepted", strength: "strong" },
+        nativeTurnRef: { driver, nativeId: "native:accepted", strength: "weak" },
         ordinal: 1,
         status: "completed",
         startedAt: now,
@@ -1201,6 +1250,32 @@ const committedRescueHistory = (
         inputIntent: "turn_start",
         text: userText,
         attachments: [],
+      },
+    },
+    {
+      id: EventId.make("accepted-assistant-item"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make("accepted-assistant-item"),
+        threadId,
+        runId,
+        nodeId: assistantNodeId,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "assistant_message",
+        messageId: assistantMessageId,
+        text: assistantText,
+        streaming: false,
       },
     },
   ];
