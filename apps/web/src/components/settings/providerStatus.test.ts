@@ -79,6 +79,24 @@ describe("getProviderSummary", () => {
       detail: "The saved secret reference did not return a usable API key.",
     });
   });
+
+  it("shows old-pin drain while the configured provider remains installed and authenticated", () => {
+    const draining = {
+      ...provider,
+      driver: ProviderDriverKind.make("piDurable"),
+      startAvailability: "unavailable",
+      managedHost: {
+        phase: "running",
+        activeCount: 1,
+        parkedCount: 0,
+        recovery: { state: "draining" },
+      },
+    } as const satisfies ServerProvider;
+    expect(getProviderStatusKey(draining)).toBe("warning");
+    expect(getProviderSummary(draining)).toMatchObject({
+      headline: "Finishing work on the previous version",
+    });
+  });
 });
 
 describe("Antigravity with unchecked sign-in", () => {

@@ -1882,7 +1882,8 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverStopProviderHost,
       concurrency: {
         mode: "singleFlight",
-        key: ({ environmentId, input }) => `${environmentId}:${input.instanceId}`,
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.instanceId, input.expectedEpoch]),
       },
     }),
     retryProviderHostRecovery: createEnvironmentRpcCommand(runtime, {

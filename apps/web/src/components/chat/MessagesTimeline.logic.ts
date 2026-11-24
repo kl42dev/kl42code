@@ -1,5 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import { msg } from "gt-react";
+import { systemNoticeMessage } from "@t3tools/client-runtime/managed-provider-host";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import {
@@ -151,7 +152,10 @@ export function workEntryDisplayLabel(
   workspaceRoot: string | undefined,
   resolve: MessageResolver = m,
 ) {
-  if (entry.itemType === "system_notice") return entry.label;
+  if (entry.itemType === "system_notice") {
+    const notice = entry.structuredPayload;
+    return notice?.type === "system_notice" ? systemNoticeMessage(notice, resolve) : entry.label;
+  }
   if (entry.itemType === "reasoning" || entry.tone === "thinking") {
     const thought = entry.detail?.trim().replace(/\s+/g, " ");
     return thought || entry.label;

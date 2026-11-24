@@ -301,20 +301,20 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const [expanded, setExpanded] = useState(
     () => groupView?.state.expandedEntries.has(workEntry.id) ?? false,
   );
+  const notice = workEntry.structuredPayload;
   const noticeMessage =
-    workEntry.structuredPayload?.type === "system_notice"
-      ? workEntry.structuredPayload.message
-      : null;
+    notice?.type === "system_notice" ? workEntryDisplayLabel(workEntry, undefined, m) : null;
+  const inlineNotice = notice?.type === "system_notice" && notice.noticeCode !== undefined;
   const labelRef = useRef<HTMLSpanElement>(null);
   const [noticeCutOff, setNoticeCutOff] = useState(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- only layout knows whether a notice fits its row
   useLayoutEffect(() => {
     const label = labelRef.current;
-    if (!label || noticeMessage === null) return;
+    if (!label || noticeMessage === null || inlineNotice) return;
     const measure = () => setNoticeCutOff(label.scrollWidth > label.clientWidth);
     measure();
     return observeResize(label, measure);
-  }, [noticeMessage]);
+  }, [noticeMessage, inlineNotice]);
   const onInitialOutputReady = () => {
     if (groupView) groupView.onContentReady?.(workEntry.id);
     else props.onContentReady?.();
@@ -496,7 +496,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     turnItemNeedsDetailFetch(workEntry.projectedItem.item);
   // A notice's details repeat its row, so it expands only to show text the row cuts off.
   const canExpandProjectedItem =
-    (noticeMessage === null || noticeCutOff) &&
+    (noticeMessage === null || (!inlineNotice && noticeCutOff)) &&
     (plainOutput !== undefined
       ? Boolean(plainOutput || viewedImage || workEntry.questionAnswer || plainOutputFetches)
       : workEntry.projectedItem === undefined
@@ -577,7 +577,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               ref={labelRef}
               className={cn(
                 answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
-                "truncate",
+                inlineNotice ? "wrap-break-word whitespace-normal" : "truncate",
                 headingClass,
               )}
             >

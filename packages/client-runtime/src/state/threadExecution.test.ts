@@ -34,6 +34,7 @@ import {
   formatModelSelectionEffort,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
+  managedThreadRecovery,
   presentPendingBackgroundWork,
   presentProviderGoal,
   presentRunStop,
@@ -502,6 +503,42 @@ describe("thread execution presentation", () => {
         held,
       ),
     ).toBe(expected);
+  });
+
+  it("keeps recovery on the original attempt without sending a generic continuation or releasing a hold", () => {
+    const original = run("durable-original", 1, "interrupted");
+    const recovering = {
+      ...original,
+      activeAttemptId: RunAttemptId.make("durable-attempt"),
+      managedHostRecovery: {
+        state: "blocked",
+        blocker: "credential-unavailable",
+        retryable: true,
+      },
+    } as const;
+    const queued = { ...run("durable-queued", 2, "queued"), queueHeld: true };
+    const projection = { ...v2Projection, runs: [recovering, queued] };
+    expect(managedThreadRecovery(projection)?.retryTarget).toEqual({
+      instanceId: recovering.providerInstanceId,
+      threadId: recovering.threadId,
+      runId: recovering.id,
+      attemptId: recovering.activeAttemptId,
+    });
+    expect(deriveResumableRunId(projection, null)).toBeNull();
+    expect(canResumeThread(projection, null, true)).toBe(false);
+
+    const reconciled = {
+      ...projection,
+      runs: [{ ...original, status: "completed" as const }, queued],
+    };
+    expect(managedThreadRecovery(reconciled)).toBeNull();
+    expect(canResumeThread(reconciled, null, true)).toBe(true);
+    expect(
+      managedThreadRecovery({
+        ...projection,
+        runs: [{ ...recovering, activeAttemptId: null }, queued],
+      })?.retryTarget,
+    ).toBeUndefined();
   });
 
   it("does not expose a queued-only run as interruptible", () => {

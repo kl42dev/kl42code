@@ -4,6 +4,7 @@ import {
   canStopManagedHost,
   getPiDurableConfig,
   managedHostPresentation,
+  managedHostRecoveryTarget,
   managedHostStopDescription,
   managedHostStopError,
   parsePiDurableModelConfig,
@@ -39,6 +40,7 @@ import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { TextInput, View } from "react-native";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { RetryProviderHostRecoveryButton } from "../../components/RetryProviderHostRecoveryButton";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Chip } from "../../components/ui/Chip";
 import { ControlPill } from "../../components/ui/ControlPill";
@@ -71,7 +73,7 @@ export function PiDurableProviderSettings({
         )
         .map((provider) => (
           <PiDurableProviderRow
-            key={provider.instanceId}
+            key={JSON.stringify([environment.environmentId, provider.instanceId])}
             provider={provider}
             environment={environment}
             canConfigure={canConfigure && canManage}
@@ -109,22 +111,28 @@ function PiDurableProviderRow({
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string>();
-  const [pending, setPending] = useState(false);
+  const [pendingEpoch, setPendingEpoch] = useState<string>();
   const [acknowledged, setAcknowledged] = useState<string>();
   const [stopError, setStopError] = useState<{ readonly epoch: string; readonly text: string }>();
   const host = provider?.managedHost;
   const hostEpoch = host?.epoch;
+  const retryTarget = host === undefined ? undefined : managedHostRecoveryTarget(host);
   const error =
     stopError !== undefined && stopError.epoch === hostEpoch ? stopError.text : undefined;
   const stopping =
-    pending ||
+    (pendingEpoch !== undefined && pendingEpoch === hostEpoch) ||
     (host !== undefined &&
       acknowledged !== undefined &&
       acknowledged === hostEpoch &&
       (host.phase === "running" || host.phase === "idle"));
   const stopAllowed = host !== undefined && canStopManagedHost(host) && canStop && !stopping;
   const display =
-    host && managedHostPresentation(stopping ? { ...host, phase: "stopping" } : host, enabled, m);
+    host &&
+    managedHostPresentation(
+      stopping ? { ...host, phase: "stopping", countsKnown: false } : host,
+      enabled,
+      m,
+    );
   async function write(mutation: ProviderInstanceMutation) {
     if (saving || !canConfigure || locked) return false;
     setFormError(undefined);
@@ -142,10 +150,10 @@ function PiDurableProviderRow({
   async function stopHost() {
     const expectedEpoch = hostEpoch;
     if (!stopAllowed || expectedEpoch === undefined || instanceId === undefined) return;
-    setPending(true);
+    setPendingEpoch(expectedEpoch);
     setStopError(undefined);
     const result = await stop({ environmentId, input: { instanceId, expectedEpoch } });
-    setPending(false);
+    setPendingEpoch((current) => (current === expectedEpoch ? undefined : current));
     if (result._tag === "Success" && result.value.host.phase !== "recovery-required") {
       setAcknowledged(expectedEpoch);
     } else if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -170,7 +178,13 @@ function PiDurableProviderRow({
               <Text accessibilityLiveRegion="polite" className="text-foreground">
                 {gt("Host on {environment}", { environment: environment.label })} · {display.status}
               </Text>
-              {[display.reason, display.counts, display.versions].map((line) =>
+              {[
+                display.reason,
+                display.counts,
+                display.queue,
+                display.removal,
+                display.versions,
+              ].map((line) =>
                 line ? (
                   <Text key={line} className="text-sm text-foreground-muted">
                     {line}
@@ -184,20 +198,30 @@ function PiDurableProviderRow({
               ) : null}
             </View>
           ) : null}
-          {host && canStopManagedHost(host) ? (
-            <ControlPill
-              variant="pill"
-              disabled={!stopAllowed}
-              label={
-                stopping
-                  ? gt("Stopping")
-                  : error || host.reason === "stop-stalled"
-                    ? gt("Retry stop")
-                    : gt("Stop host")
-              }
-              onPress={() => void stopHost()}
-            />
-          ) : null}
+          <View className="flex-row flex-wrap gap-2">
+            {retryTarget !== undefined && instanceId !== undefined ? (
+              <RetryProviderHostRecoveryButton
+                key={retryTarget.attemptId}
+                environmentId={environmentId}
+                target={{ ...retryTarget, instanceId }}
+                disabled={stopping}
+              />
+            ) : null}
+            {host && canStopManagedHost(host) ? (
+              <ControlPill
+                variant="pill"
+                disabled={!stopAllowed}
+                label={
+                  stopping
+                    ? gt("Stopping")
+                    : error || host.reason === "stop-stalled"
+                      ? gt("Retry stop")
+                      : gt("Stop host")
+                }
+                onPress={() => void stopHost()}
+              />
+            ) : null}
+          </View>
           {error ? (
             <Text accessibilityRole="alert" className="text-danger-foreground">
               {error}

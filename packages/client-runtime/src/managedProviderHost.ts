@@ -1,5 +1,6 @@
 import {
   StopProviderHostError,
+  RetryProviderHostRecoveryError,
   isManagedDriverAllowed,
   type ExecutionEnvironmentCapabilities,
   type ManagedProviderHost,
@@ -7,6 +8,7 @@ import {
   type ManagedProviderRecoveryBlocker,
   type ManagedProviderRecoveryDetail,
   type ManagedPolicySummary,
+  type OrchestrationV2TurnItem,
   type SecretReference,
   ProviderDriverKind,
   type RuntimeMode,
@@ -137,7 +139,7 @@ const recoveryBlockers = {
   "repeated-failure": msg("Queue held after repeated failure"),
 } satisfies Record<ManagedProviderRecoveryBlocker, string>;
 
-function managedRecoveryPresentation(
+export function managedRecoveryPresentation(
   recovery: ManagedProviderRecoveryDetail,
   resolve: MFunctionType = mFallback,
 ) {
@@ -203,6 +205,44 @@ export function managedHostPresentation(
             }),
           ),
   };
+}
+
+export const retryProviderHostRecoveryLabel = msg("Retry recovery");
+
+const isRecoveryError = Schema.is(RetryProviderHostRecoveryError);
+const recoveryErrors = {
+  unavailable: msg("This server cannot retry recovery for this run."),
+  "stale-target": msg("This run's recovery has changed. Check its latest status."),
+  "queue-held": msg("Stop is holding this work. Check the queue before retrying."),
+  "policy-denied": msg("This environment's policy does not allow retrying recovery."),
+} satisfies Record<RetryProviderHostRecoveryError["reason"], string>;
+
+export function managedHostRecoveryError(cause: unknown, resolve: MFunctionType = mFallback) {
+  return resolve(
+    isRecoveryError(cause) ? recoveryErrors[cause.reason] : msg("Could not retry recovery."),
+  );
+}
+
+type SystemNotice = Extract<OrchestrationV2TurnItem, { readonly type: "system_notice" }>;
+const recoveryNotices = {
+  "pi-durable-work-continued": msg("Work continued while T3 was away"),
+  "pi-durable-output-recovered": msg("Recovered agent output"),
+  "pi-durable-work-resumed": msg("Agent work resumed after a crash"),
+  "pi-durable-shell-teardown-unconfirmed": msg(
+    "A shell process from the crashed Pi Durable host may still be running. Work can continue in this workspace. Two processes may write to the same files.",
+  ),
+  "pi-durable-answer-saved": msg("Answer saved. Waiting for the agent"),
+  "pi-durable-answer-applied": msg("The agent received the saved answer."),
+  "pi-durable-answer-not-applied-stop": msg(
+    "The agent was stopped before it received the saved answer.",
+  ),
+  "pi-durable-answer-not-applied-authority": msg(
+    "The agent's permissions changed before it received the saved answer.",
+  ),
+} satisfies Record<NonNullable<SystemNotice["noticeCode"]>, string>;
+
+export function systemNoticeMessage(item: SystemNotice, resolve: MFunctionType = mFallback) {
+  return item.noticeCode === undefined ? item.message : resolve(recoveryNotices[item.noticeCode]);
 }
 
 const isStopError = Schema.is(StopProviderHostError);

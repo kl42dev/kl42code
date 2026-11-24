@@ -353,6 +353,7 @@ export function deriveResumableRunId(
   runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
 ): RunId | null {
   const run = latestExecutedRun(projection.runs);
+  if (run?.managedHostRecovery !== undefined) return null;
   const resumable =
     run?.status === "interrupted" ||
     (run?.status === "failed" &&
@@ -388,12 +389,38 @@ function runProviderSession(
  * continuation while any request is pending, so the queue must not be released in its place.
  */
 export function canResumeThread(
-  projection: Pick<ThreadStructure, "runtimeRequests">,
+  projection: Pick<ThreadStructure, "runtimeRequests"> & Partial<Pick<ThreadStructure, "runs">>,
   resumableRunId: RunId | null,
   queueHeld: boolean,
 ): boolean {
+  if (latestExecutedRun(projection.runs ?? [])?.managedHostRecovery !== undefined) return false;
   if (resumableRunId === null) return queueHeld;
   return !projection.runtimeRequests.some((request) => request.status === "pending");
+}
+
+export function managedThreadRecovery(projection: Pick<ThreadStructure, "runs" | "thread">) {
+  const latest = latestExecutedRun(projection.runs);
+  const run =
+    latest?.managedHostRecovery !== undefined
+      ? latest
+      : projection.runs.find(
+          (run) => run.status === "queued" && run.managedHostRecovery !== undefined,
+        );
+  if (run?.managedHostRecovery === undefined || run.threadId !== projection.thread.id) return null;
+  const recovery = run.managedHostRecovery;
+  const retryTarget =
+    recovery.state === "blocked" &&
+    recovery.retryable === true &&
+    run.queueHeld !== true &&
+    run.activeAttemptId !== null
+      ? {
+          instanceId: run.providerInstanceId,
+          threadId: run.threadId,
+          runId: run.id,
+          attemptId: run.activeAttemptId,
+        }
+      : undefined;
+  return { recovery, retryTarget };
 }
 
 export function deriveThreadRuntime(

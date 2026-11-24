@@ -47,6 +47,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverReadProviderInventory]: "server",
   [WS_METHODS.serverUpdateProvider]: "server",
   [WS_METHODS.serverStopProviderHost]: "provider",
+  [WS_METHODS.serverRetryProviderHostRecovery]: "provider",
   [WS_METHODS.providerAuthStart]: "provider",
   [WS_METHODS.providerConsumeResetCredit]: "provider",
   [WS_METHODS.providerAuthComplete]: "provider",

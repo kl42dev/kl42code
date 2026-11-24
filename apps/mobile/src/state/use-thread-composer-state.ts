@@ -20,6 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import {
   canResumeThread,
+  managedThreadRecovery,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
   deriveResumableRunId,
@@ -1194,6 +1195,9 @@ export function useThreadComposerState(input: {
     queueHeld,
     resumableRunId,
     canResume,
+    managedHostRecovery: selectedThreadProjection
+      ? managedThreadRecovery(selectedThreadProjection.projection)
+      : null,
     queuedRunEdit,
     isSavingQueuedEdit,
     cancelQueuedRunEdit,

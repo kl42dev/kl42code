@@ -1,4 +1,7 @@
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { AppText } from "../../components/ui/AppText";
+import { RetryProviderHostRecoveryButton } from "../../components/RetryProviderHostRecoveryButton";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
@@ -179,7 +182,10 @@ import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
-import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
+import type {
+  managedThreadRecovery,
+  RunStopPresentation,
+} from "@t3tools/client-runtime/state/thread-execution";
 import type {
   PendingApproval,
   PendingUserInput,
@@ -282,6 +288,7 @@ export interface ThreadDetailScreenProps {
   readonly activePendingUserInputAnswers: Record<string, string | ReadonlyArray<string>> | null;
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly connectionStateLabel: EnvironmentConnectionPhase;
+  readonly managedHostRecovery?: ReturnType<typeof managedThreadRecovery>;
   readonly historyControls?: ThreadFeedHistoryControls;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
@@ -427,6 +434,10 @@ function ThreadDetailBody(
 ) {
   const gt = useGT();
   const messages = useMessages();
+  const hostRecovery =
+    props.connectionStateLabel === "connected" ? props.managedHostRecovery : null;
+  const recoveryDisplay =
+    hostRecovery && managedRecoveryPresentation(hostRecovery.recovery, messages);
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const deviceType = useDeviceType();
   const workspace = useWorkspaceTabs();
@@ -1728,6 +1739,33 @@ function ThreadDetailBody(
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
+                    {recoveryDisplay ? (
+                      <View className="mx-3 my-1 gap-1.5 rounded-xl border border-border-subtle bg-subtle px-3 py-2">
+                        <AppText
+                          accessibilityLiveRegion="polite"
+                          className="text-sm text-foreground"
+                        >
+                          {recoveryDisplay.status}
+                        </AppText>
+                        {recoveryDisplay.reason ? (
+                          <AppText className="text-sm text-foreground-muted">
+                            {recoveryDisplay.reason}
+                          </AppText>
+                        ) : null}
+                        {hostRecovery?.retryTarget ? (
+                          <View className="items-start">
+                            <RetryProviderHostRecoveryButton
+                              key={JSON.stringify([
+                                props.environmentId,
+                                hostRecovery.retryTarget.attemptId,
+                              ])}
+                              environmentId={props.environmentId}
+                              target={hostRecovery.retryTarget}
+                            />
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
                     {props.queuedRunEdit !== null ? (
                       <Animated.View
                         className="shrink-0"

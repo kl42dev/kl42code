@@ -274,6 +274,11 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         </Text>
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
+        const recovery =
+          run.managedHostRecovery === undefined
+            ? null
+            : managedRecoveryPresentation(run.managedHostRecovery, m);
+        const recoveryLabel = recovery?.reason ?? recovery?.status;
         const controls = resolveThreadQueueRowControls({
           busy: busyRunId !== null,
           // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
@@ -332,7 +337,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                 >
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={title}
+                    accessibilityLabel={
+                      recoveryLabel === undefined ? title : `${title}. ${recoveryLabel}`
+                    }
                     accessibilityHint={
                       controls.canEdit
                         ? gt("Opens this message in the composer for editing")
@@ -366,6 +373,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                         )}
                         {title}
                       </Text>
+                      {recoveryLabel === undefined ? null : (
+                        <Text className="text-xs text-foreground-muted">{recoveryLabel}</Text>
+                      )}
                     </View>
                     {controls.isEditing ? (
                       <Text className="shrink-0 text-2xs uppercase tracking-wide text-primary">
@@ -564,3 +574,4 @@ function QueueAttachmentThumbnail(props: {
     </Pressable>
   );
 }
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";

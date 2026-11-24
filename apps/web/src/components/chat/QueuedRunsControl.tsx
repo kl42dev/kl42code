@@ -1,4 +1,5 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -157,6 +158,7 @@ export function QueuedRunsControl({
         };
       }),
       pending: false,
+      recovery: run.managedHostRecovery,
     })),
     ...optimisticQueued.map((message) => ({
       key: message.id,
@@ -170,6 +172,7 @@ export function QueuedRunsControl({
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       pending: true,
+      recovery: undefined,
     })),
   ];
 
@@ -278,6 +281,10 @@ export function QueuedRunsControl({
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
+          const recovery =
+            item.recovery === undefined
+              ? null
+              : managedRecoveryPresentation(item.recovery, messages);
           return (
             <li
               key={item.key}
@@ -427,6 +434,11 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
+              {recovery ? (
+                <p className="max-w-full text-end text-xs text-muted-foreground">
+                  {recovery.reason ?? recovery.status}
+                </p>
+              ) : null}
             </li>
           );
         })}

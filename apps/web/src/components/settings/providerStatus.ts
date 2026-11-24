@@ -55,6 +55,8 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
 
 export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
   if (provider && !provider.enabled) return "disabled";
+  if (provider?.status === "ready" && provider.startAvailability === "unavailable")
+    return "warning";
   if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
   return provider?.status ?? "warning";
 }
@@ -78,6 +80,14 @@ export function getProviderSummary(
         provider.message ??
         resolve(msg("This provider is installed but disabled for new sessions in T3 Code.")),
     };
+  }
+  if (
+    provider.status === "ready" &&
+    provider.startAvailability === "unavailable" &&
+    provider.managedHost !== undefined
+  ) {
+    const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
+    return { headline: host.status, detail: host.reason ?? host.queue };
   }
   // A managed host has no CLI to find; it says itself why it cannot run.
   if (!provider.installed && provider.managedHost !== undefined) {
