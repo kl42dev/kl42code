@@ -7362,17 +7362,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const clearWakeStateForNativeThread =
           /* Provider events include streaming deltas; avoid a span for each update. */
           Effect.fnUntraced(function* (nativeThreadId: string) {
+            yield* releaseContinuationLatch(nativeThreadId);
             const waiting = wakeHistory.discard(nativeThreadId);
             yield* clearWakeReports(nativeThreadId);
             yield* Ref.update(wakeBuffers, (current) => {
-              if (!current.has(nativeThreadId)) {
-                return current;
-              }
-              const updated = new Map(current);
-              updated.delete(nativeThreadId);
-              return updated;
-            });
-            yield* Ref.update(requestedContinuations, (current) => {
               if (!current.has(nativeThreadId)) {
                 return current;
               }
@@ -10773,9 +10766,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             providerThreadId: route.providerThreadId,
           });
           // A process reset can clear and re-latch this thread; a stale request must not retire the newer wake.
-          const retire = (): Effect.Effect<void> =>
+          const retire = (notice: boolean): Effect.Effect<void> =>
             sdkMessageLock.withPermits(1)(
-              queryTransitionLock.withPermits(1)(retireOfferedWake(nativeThreadId, token)),
+              queryTransitionLock.withPermits(1)(retireOfferedWake(nativeThreadId, token, notice)),
             );
           yield* continuationRequests.offer({
             threadId: route.threadId,
@@ -10783,8 +10776,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             driver: CLAUDE_PROVIDER,
             detail: closedWake == null ? (buffered?.detail ?? null) : closedWake.detail,
             ...(notification === null ? {} : { notification }),
-            clearIfCurrent: retire,
-            onRunEndedWithoutStarting: retire,
+            dispatchIfCurrent: (dispatch) =>
+              Ref.get(requestedContinuations).pipe(
+                Effect.flatMap((current) =>
+                  current.get(nativeThreadId)?.token === token
+                    ? Effect.asSome(dispatch)
+                    : Effect.succeedNone,
+                ),
+              ),
+            clearIfCurrent: () => retire(true),
+            onRunEndedWithoutStarting: () => retire(false),
           });
         });
 
@@ -10793,13 +10794,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const retireOfferedWake = Effect.fnUntraced(function* (
           nativeThreadId: string,
           token: symbol,
+          notice: boolean,
         ) {
           const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
           if (latch?.token !== token) return;
           if (closedWakes.has(nativeThreadId)) {
             const wake = wakeHistory.take(nativeThreadId);
             yield* releaseContinuationLatch(nativeThreadId);
-            if (wake != null) yield* noticeClosedWake(nativeThreadId, wake);
+            if (notice && wake != null) yield* noticeClosedWake(nativeThreadId, wake);
             yield* offerBufferedWake(nativeThreadId);
             return;
           }
