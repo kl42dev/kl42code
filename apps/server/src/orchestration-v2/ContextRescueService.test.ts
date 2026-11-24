@@ -153,6 +153,7 @@ const agent = {
 const layerFixture = (
   options: {
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
+    readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
     readonly build?: ContextRescue.ContextRescueMethods["Service"]["prepare"];
     readonly authority?: ContextRescue.ContextRescueAuthority["Service"];
   } = {},
@@ -185,19 +186,22 @@ const layerFixture = (
     openSession: () => Effect.die("Fixture opened a provider session."),
   };
   const methods = Layer.succeed(ContextRescue.ContextRescueMethods, {
-    plan: ({ order }) =>
-      Effect.succeed(
-        order.map((method) => ({
-          candidate: {
-            method,
-            disposition: method === "soft" || method === "promotion" ? "available" : "unavailable",
-            ...(method === "promotion"
-              ? { targetSelection: { ...selection, model: "large-fixture" } }
-              : {}),
-          },
-          ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
-        })),
-      ),
+    plan:
+      options.plan ??
+      (({ order }) =>
+        Effect.succeed(
+          order.map((method) => ({
+            candidate: {
+              method,
+              disposition:
+                method === "soft" || method === "promotion" ? "available" : "unavailable",
+              ...(method === "promotion"
+                ? { targetSelection: { ...selection, model: "large-fixture" } }
+                : {}),
+            },
+            ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
+          })),
+        )),
     prepare:
       options.build ??
       (({ plan, issue }) => {
@@ -1530,6 +1534,7 @@ const layerOrchestratorFixture = (
   options: {
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
     readonly native?: ProviderAdapter.ProviderContextRescueNative;
+    readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
   } = {},
 ) => {
   const port = {
@@ -1561,19 +1566,22 @@ const layerOrchestratorFixture = (
     openSession: () => Effect.die("Orchestrator fixture runs never open a real provider."),
   } as ProviderAdapter.ProviderAdapterV2["Service"];
   const methods = Layer.succeed(ContextRescue.ContextRescueMethods, {
-    plan: ({ order }) =>
-      Effect.succeed(
-        order.map((method) => ({
-          candidate: {
-            method,
-            disposition: method === "soft" || method === "promotion" ? "available" : "unavailable",
-            ...(method === "promotion"
-              ? { targetSelection: { ...selection, model: "large-fixture" } }
-              : {}),
-          },
-          ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
-        })),
-      ),
+    plan:
+      options.plan ??
+      (({ order }) =>
+        Effect.succeed(
+          order.map((method) => ({
+            candidate: {
+              method,
+              disposition:
+                method === "soft" || method === "promotion" ? "available" : "unavailable",
+              ...(method === "promotion"
+                ? { targetSelection: { ...selection, model: "large-fixture" } }
+                : {}),
+            },
+            ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
+          })),
+        )),
     prepare: ({ plan, issue }) => {
       const seed = Effect.succeed({
         type: "accepted",
@@ -1914,4 +1922,182 @@ effectIt.effect(
         queueHeld: true,
       });
     }).pipe(Effect.provide(layerOrchestratorFixture())),
+);
+
+effectIt.effect(
+  "enforces per-method and per-format payload caps without a combined 1 MiB cut sum",
+  () => {
+    const promotionPrivateInput = "p".repeat(800_000);
+    const softInputText = "s".repeat(300_000);
+    // 1 MiB exact raw UTF-8 string whose JSON-escaped representation exceeds 2 MiB.
+    const fullTextSeed = '"\n'.repeat(524_288);
+    expect(Buffer.byteLength(fullTextSeed, "utf8")).toBe(1_048_576);
+    // 4 x 1 MiB raw PNG frames encoded as base64 (~5.59 MiB) + 4 KiB sidecar.
+    const oneMiBFrameB64 = Buffer.alloc(1_048_576, 0x41).toString("base64");
+    const framesSeedPayload = {
+      frames: [oneMiBFrameB64, oneMiBFrameB64, oneMiBFrameB64, oneMiBFrameB64],
+      sidecar: "u".repeat(4_096),
+    };
+    const oversizedShakePrivateInput = "x".repeat(1_048_577);
+
+    return Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const sink = yield* EventSink.EventSinkV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+      // 1. 800 KiB Promotion + 300 KiB Soft + oversized Shake + unavailable Handoff with custom reason:
+      // preflight succeeds (no combined 1 MiB cut sum), oversized Shake becomes unavailable with
+      // seed-unavailable (not "unsupported"), and Handoff keeps its specific reason.
+      const { threadId: promoThreadId, events: promoEvents } = yield* makeThread(
+        "caps-promotion-and-soft",
+        "promotion",
+      );
+      yield* sink.write({ events: promoEvents });
+      const promoPreflight = yield* service.preflight(
+        { threadId: promoThreadId, route: "fresh" },
+        human,
+      );
+      expect(promoPreflight.blocked).toBeUndefined();
+      const promoCut = requiredCut(promoPreflight);
+      expect(promoPreflight.candidates.find((c) => c.method === "promotion")?.disposition).toBe(
+        "available",
+      );
+      expect(promoPreflight.candidates.find((c) => c.method === "soft")?.disposition).toBe(
+        "available",
+      );
+      expect(promoPreflight.candidates.find((c) => c.method === "shake")).toMatchObject({
+        disposition: "unavailable",
+        reason: "seed-unavailable",
+      });
+      expect(promoPreflight.candidates.find((c) => c.method === "handoff")).toMatchObject({
+        disposition: "unavailable",
+        reason: "source-unavailable",
+      });
+
+      // Preparing a 1 MiB UTF-8 Promotion text seed containing quotes/newlines succeeds.
+      yield* service.start(
+        { threadId: promoThreadId, cut: promoCut, requestId: CommandId.make("start-caps-promo") },
+        human,
+      );
+      yield* worker.drain();
+      expect(yield* service.status({ threadId: promoThreadId }, human)).toMatchObject({
+        phase: "prepared",
+        method: "promotion",
+      });
+
+      // 2. Snapcompact format: "frames" seed carrying 4 x 1 MiB base64 PNG frames + 4 KiB sidecar succeeds.
+      const { threadId: framesThreadId, events: framesEvents } =
+        yield* makeThread("caps-snapcompact-frames");
+      const now = yield* DateTime.now;
+      const framesCreated = framesEvents[0]!;
+      if (framesCreated.type !== "thread.created") throw new Error("expected thread.created");
+      yield* sink.write({
+        events: [
+          {
+            ...framesCreated,
+            payload: {
+              ...framesCreated.payload,
+              contextRescueOrder: ["snapcompact", "shake", "handoff", "soft", "promotion"],
+              updatedAt: now,
+            },
+          },
+          ...framesEvents.slice(1),
+        ],
+      });
+      const framesPreflight = yield* service.preflight(
+        { threadId: framesThreadId, route: "fresh" },
+        human,
+      );
+      expect(framesPreflight.blocked).toBeUndefined();
+      const framesCut = requiredCut(framesPreflight);
+      yield* service.start(
+        {
+          threadId: framesThreadId,
+          cut: framesCut,
+          requestId: CommandId.make("start-caps-frames"),
+        },
+        human,
+      );
+      yield* worker.drain();
+      expect(yield* service.status({ threadId: framesThreadId }, human)).toMatchObject({
+        phase: "prepared",
+        method: "snapcompact",
+      });
+    }).pipe(
+      Effect.provide(
+        layerFixture({
+          plan: ({ order }) =>
+            Effect.succeed(
+              order.map((method) => {
+                if (method === "promotion") {
+                  return {
+                    candidate: {
+                      method,
+                      disposition: "available" as const,
+                      targetSelection: { ...selection, model: "large-fixture" },
+                    },
+                    privateInput: promotionPrivateInput,
+                  };
+                }
+                if (method === "soft") {
+                  return {
+                    candidate: { method, disposition: "available" as const },
+                    inputText: softInputText,
+                  };
+                }
+                if (method === "snapcompact") {
+                  return {
+                    candidate: { method, disposition: "available" as const },
+                    privateInput: { frameCount: 4, totalRawBytes: 4_194_304 },
+                  };
+                }
+                if (method === "shake") {
+                  return {
+                    candidate: { method, disposition: "available" as const },
+                    privateInput: oversizedShakePrivateInput,
+                  };
+                }
+                return {
+                  candidate: {
+                    method,
+                    disposition: "unavailable" as const,
+                    reason: "source-unavailable" as const,
+                    transfer: "not-sent" as const,
+                  },
+                };
+              }),
+            ),
+          build: ({ plan }) => {
+            if (plan.candidate.method === "promotion") {
+              return Effect.succeed({
+                type: "accepted" as const,
+                value: {
+                  method: "promotion" as const,
+                  format: "text" as const,
+                  payload: fullTextSeed,
+                  digest: contextRescueJsonDigest(fullTextSeed),
+                },
+              });
+            }
+            if (plan.candidate.method === "snapcompact") {
+              return Effect.succeed({
+                type: "accepted" as const,
+                value: {
+                  method: "snapcompact" as const,
+                  format: "frames" as const,
+                  payload: framesSeedPayload,
+                  digest: contextRescueJsonDigest(framesSeedPayload),
+                },
+              });
+            }
+            return Effect.succeed({
+              type: "refused" as const,
+              reason: "unsupported" as const,
+              transfer: "not-sent" as const,
+            });
+          },
+        }),
+      ),
+    );
+  },
 );

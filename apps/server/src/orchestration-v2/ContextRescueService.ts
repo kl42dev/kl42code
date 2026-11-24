@@ -98,7 +98,60 @@ export class ContextRescueAuthority extends Context.Service<
 const CUT_LIFETIME_MS = 60_000;
 const PREPARATION_LIFETIME_MS = 180_000;
 const MAX_CUTS = 64;
-const MAX_SEED_BYTES = 1_048_576;
+const MAX_TEXT_SEED_BYTES = 1_048_576;
+const MAX_HISTORY_SEED_BYTES = 2 * 1_048_576;
+// Snapcompact allows up to 4 x 1 MiB raw PNG frames (~5.59 MiB base64) plus 4 KiB sidecar and manifest framing.
+const MAX_FRAMES_SEED_BYTES = 6 * 1_048_576;
+const MAX_PLAN_METADATA_BYTES = 65_536;
+
+const utf8Bytes = (value: string) => Buffer.byteLength(value, "utf8");
+
+const planFitsBudget = (plan: ContextRescuePlan): boolean => {
+  if (rescuePayloadBytes(plan.candidate) > MAX_PLAN_METADATA_BYTES) return false;
+  if (plan.inputText !== undefined && utf8Bytes(plan.inputText) > MAX_TEXT_SEED_BYTES) return false;
+  if (plan.privateInput === undefined) return true;
+  if (plan.candidate.method === "snapcompact") {
+    return rescuePayloadBytes(plan.privateInput) <= MAX_FRAMES_SEED_BYTES;
+  }
+  if (typeof plan.privateInput === "string") {
+    return utf8Bytes(plan.privateInput) <= MAX_TEXT_SEED_BYTES;
+  }
+  if (plan.candidate.method === "promotion") {
+    return rescuePayloadBytes(plan.privateInput) <= MAX_HISTORY_SEED_BYTES;
+  }
+  return rescuePayloadBytes(plan.privateInput) <= MAX_TEXT_SEED_BYTES;
+};
+
+const seedFitsBudget = (seed: NonNullable<ContextRescueRecord["seed"]>): boolean => {
+  switch (seed.format) {
+    case "text":
+      return typeof seed.payload === "string" && utf8Bytes(seed.payload) <= MAX_TEXT_SEED_BYTES;
+    case "history":
+      return rescuePayloadBytes(seed.payload) <= MAX_HISTORY_SEED_BYTES;
+    case "frames":
+      return rescuePayloadBytes(seed.payload) <= MAX_FRAMES_SEED_BYTES;
+  }
+};
+
+const normalizeMethodPlans = (
+  order: ReadonlyArray<ContextRescueCandidate["method"]>,
+  methodPlans: ReadonlyArray<ContextRescuePlan>,
+): ReadonlyArray<ContextRescuePlan> =>
+  order.map((method) => {
+    const plan = methodPlans.find(({ candidate }) => candidate.method === method);
+    if (plan === undefined) return unavailable(method);
+    if (!planFitsBudget(plan)) {
+      return {
+        candidate: {
+          ...plan.candidate,
+          disposition: "unavailable",
+          reason: plan.candidate.reason ?? "seed-unavailable",
+          transfer: plan.candidate.transfer ?? "not-sent",
+        },
+      };
+    }
+    return plan;
+  });
 
 interface Cut {
   readonly input: ContextRescuePreflightInput;
@@ -302,24 +355,13 @@ const make = Effect.gen(function* () {
               generator: input.generator,
             })
           : [];
-      const plans =
-        route === "native"
-          ? []
-          : order.map((method) => {
-              const plan = methodPlans.find(({ candidate }) => candidate.method === method);
-              if (plan === undefined || rescuePayloadBytes(plan) > MAX_SEED_BYTES) {
-                return unavailable(method);
-              }
-              return plan;
-            });
-      const blocked =
+      const plans = route === "native" ? [] : normalizeMethodPlans(order, methodPlans);
+      const unavailableReason =
         blocker ??
         (route === "fresh" && !plans.some(({ candidate }) => candidate.disposition === "available")
-          ? "no-candidate"
+          ? ("no-candidate" as const)
           : undefined);
       let cut: string | undefined;
-      const fitsCut = rescuePayloadBytes(plans) <= MAX_SEED_BYTES;
-      const unavailableReason = blocked ?? (fitsCut ? undefined : ("no-candidate" as const));
       if (unavailableReason === undefined && inspection.sourceKey !== undefined) {
         const now = DateTime.toEpochMillis(yield* DateTime.now);
         cut = contextRescueToken();
@@ -590,10 +632,7 @@ const make = Effect.gen(function* () {
         order: receipt.order,
         generator: expected.record.generator,
       });
-      const currentPlans = receipt.order.map(
-        (method) =>
-          planned.find(({ candidate }) => candidate.method === method) ?? unavailable(method),
-      );
+      const currentPlans = normalizeMethodPlans(receipt.order, planned);
       if (
         contextRescueJsonDigest(currentPlans) !== contextRescueJsonDigest(expected.record.plans)
       ) {
@@ -808,7 +847,7 @@ const make = Effect.gen(function* () {
       const seed = built.value;
       if (
         seed.method !== method ||
-        rescuePayloadBytes(seed.payload) > MAX_SEED_BYTES ||
+        !seedFitsBudget(seed) ||
         seed.digest !== contextRescueJsonDigest(seed.payload)
       ) {
         return yield* failAttempt(receipt, "seed-unavailable");
