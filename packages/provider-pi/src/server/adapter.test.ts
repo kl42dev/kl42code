@@ -5047,7 +5047,16 @@ describe("PiAdapterV2", () => {
       const answering = yield* runtime
         .respondToRuntimeRequest({ requestId: other!, decision: "decline" })
         .pipe(Effect.forkScoped);
+      yield* fake.emit({
+        type: "extension_ui_request",
+        method: "setStatus",
+        statusKey: "progress",
+        statusText: "Still processing events",
+      });
       yield* TestClock.adjust(Duration.millis(1_999));
+      assert.deepEqual(runtime.providerSession.extensionStatuses, [
+        { key: "progress", text: "Still processing events" },
+      ]);
       assert.isDefined(answering.pollUnsafe(), "an unrelated response must finish while checking");
       yield* Fiber.join(answering);
       assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
@@ -5217,10 +5226,13 @@ describe("PiAdapterV2", () => {
           fake.reloadExtensions(nextFile);
           break;
       }
-      assert.isNotNull(
-        yield* confirm("after-transition"),
-        "expected a new approval after the transition",
-      );
+      const fresh = yield* confirm("after-transition");
+      assert.isNotNull(fresh, "expected a new approval after the transition");
+      if (boundary === "rollback" || boundary === "rollback without a native fork") {
+        yield* runtime.respondToRuntimeRequest({ requestId: fresh!, decision: "acceptForSession" });
+        assert.equal((yield* fake.takeRequest("extension_ui_response"))["id"], "after-transition");
+        assert.isNull(yield* confirm("repeat-after-rollback"));
+      }
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
