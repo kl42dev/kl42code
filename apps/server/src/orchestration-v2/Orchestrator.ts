@@ -537,6 +537,33 @@ interface ExecuteLocalDelegateStopInput<E> {
   readonly commitReceiptInTx: (
     outcome: ThreadTaskOutcomeV1,
   ) => Effect.Effect<RecordThreadTaskOutcomeInTxResult, E>;
+  readonly afterCommit?: (receipt: RecordThreadTaskOutcomeInTxResult) => Effect.Effect<void>;
+}
+
+interface CommitLocalDelegateNativeOutcomeInput<E> {
+  readonly parentThreadId: ThreadId;
+  readonly requestId: ThreadTaskRequestId;
+  readonly ordinal: number;
+  readonly taskId: NodeId;
+  readonly runId: RunId;
+  readonly outcome: Extract<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>;
+  readonly commitReceiptInTx: (
+    outcome: ThreadTaskOutcomeV1,
+  ) => Effect.Effect<RecordThreadTaskOutcomeInTxResult, E>;
+  readonly afterCommit?: (receipt: RecordThreadTaskOutcomeInTxResult) => Effect.Effect<void>;
+}
+
+type CommitLocalDelegateNativeOutcomeResult =
+  | {
+      readonly kind: "committed";
+      readonly outcome: ThreadTaskOutcomeV1;
+      readonly receiptCommit: RecordThreadTaskOutcomeInTxResult;
+    }
+  | { readonly kind: "thread_deleted" };
+
+class NativeDelegateAlreadySettledRollback {
+  readonly _tag = "NativeDelegateAlreadySettledRollback";
+  constructor(readonly receiptCommit: RecordThreadTaskOutcomeInTxResult) {}
 }
 
 export interface OrchestratorV2Shape {
@@ -546,11 +573,9 @@ export interface OrchestratorV2Shape {
   readonly executeLocalDelegateStop: <E>(
     input: ExecuteLocalDelegateStopInput<E>,
   ) => Effect.Effect<ExecuteLocalDelegateStopResult, E | OrchestratorV2Error>;
-  readonly markLocalDelegateStopped: (input: {
-    readonly parentThreadId: ThreadId;
-    readonly taskId: NodeId;
-    readonly runId: RunId;
-  }) => Effect.Effect<void, OrchestratorV2Error>;
+  readonly commitLocalDelegateNativeOutcome: <E>(
+    input: CommitLocalDelegateNativeOutcomeInput<E>,
+  ) => Effect.Effect<CommitLocalDelegateNativeOutcomeResult, E | OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
@@ -19302,6 +19327,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   events: yield* Ref.get(eventsRef),
                   cancelPendingStarts: [],
                   writeReceipt: input.commitReceiptInTx(outcome),
+                  ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
                 })
                 .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
               if (committed.status === "committed") {
@@ -19383,6 +19409,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     },
                   ],
                   writeReceipt: input.commitReceiptInTx(outcome),
+                  ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
                 })
                 .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
               if (committed.status === "committed") {
@@ -19454,51 +19481,123 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   };
 
-  const markLocalDelegateStopped: OrchestratorV2Shape["markLocalDelegateStopped"] = Effect.fn(
-    "Orchestrator.markLocalDelegateStopped",
-  )(function* ({ parentThreadId, taskId, runId }) {
-    yield* threadDispatch.withLock(
-      parentThreadId,
-      Effect.gen(function* () {
-        const parentThread = yield* findThread(parentThreadId);
-        if (parentThread === null || parentThread.deletedAt !== null) return;
-        const { subagents } = yield* projectionStore
-          .getThreadRecords(parentThreadId, ["subagents"], { subagentIds: [taskId] })
-          .pipe(
-            Effect.mapError(
-              (cause) => new OrchestratorProjectionError({ threadId: parentThreadId, cause }),
-            ),
+  const commitLocalDelegateNativeOutcome: OrchestratorV2Shape["commitLocalDelegateNativeOutcome"] =
+    <E>(
+      input: CommitLocalDelegateNativeOutcomeInput<E>,
+    ): Effect.Effect<CommitLocalDelegateNativeOutcomeResult, E | OrchestratorV2Error> =>
+      threadDispatch.withLock(
+        input.parentThreadId,
+        Effect.gen(function* () {
+          const parentThread = yield* findThread(input.parentThreadId);
+          if (parentThread === null || parentThread.deletedAt !== null) {
+            return { kind: "thread_deleted" } as const;
+          }
+          const { subagents } = yield* projectionStore
+            .getThreadRecords(input.parentThreadId, ["subagents"], {
+              subagentIds: [input.taskId],
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorProjectionError({ threadId: input.parentThreadId, cause }),
+              ),
+            );
+          const task = subagents.find(
+            (candidate) => candidate.id === input.taskId && candidate.origin === "app_owned",
           );
-        const task = subagents.find(
-          (candidate) => candidate.id === taskId && candidate.origin === "app_owned",
-        );
-        if (
-          task === undefined ||
-          isTerminalDelegatedTaskStatus(task.status) ||
-          task.cancelledRunId === runId
-        ) {
-          return;
-        }
-        const now = yield* DateTime.now;
-        yield* writeSystemEvents([
-          {
-            type: "subagent.updated",
-            threadId: parentThreadId,
-            ...(task.runId === null ? {} : { runId: task.runId }),
-            nodeId: task.id,
-            driver: task.driver,
-            providerInstanceId: task.providerInstanceId,
-            occurredAt: now,
-            payload: { ...task, cancelledRunId: runId, updatedAt: now },
-          },
-        ]).pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: parentThreadId, cause }),
-          ),
-        );
-      }),
-    );
-  });
+          const now = yield* DateTime.now;
+          const commandId = CommandId.make(
+            `command:tasks-stop:${input.requestId}:delegate-native:${input.ordinal}`,
+          );
+          const syntheticCommand: Extract<
+            OrchestrationV2ServerCommand,
+            { readonly type: "thread.stop" }
+          > = {
+            type: "thread.stop",
+            commandId,
+            threadId: input.parentThreadId,
+          };
+          const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+          let effectiveOutcome: ThreadTaskOutcomeV1 = input.outcome;
+          if (task !== undefined) {
+            if (isTerminalDelegatedTaskStatus(task.status) && task.cancelledRunId !== input.runId) {
+              // Natural child result already won the parent lock; preserve it and report ended
+              // rather than overwriting cancelledRunId or recording confirmed.
+              effectiveOutcome = { state: "ended", terminalStatus: task.status };
+            } else if (
+              !isTerminalDelegatedTaskStatus(task.status) &&
+              task.cancelledRunId !== input.runId
+            ) {
+              yield* emit(
+                eventsRef,
+                syntheticCommand,
+              )({
+                type: "subagent.updated",
+                threadId: input.parentThreadId,
+                ...(task.runId === null ? {} : { runId: task.runId }),
+                nodeId: task.id,
+                driver: task.driver,
+                providerInstanceId: task.providerInstanceId,
+                occurredAt: now,
+                payload: { ...task, cancelledRunId: input.runId, updatedAt: now },
+              });
+            }
+          }
+          const events = yield* Ref.get(eventsRef);
+          const committed = yield* eventSink
+            .commitThreadTaskStop({
+              threadId: input.parentThreadId,
+              commandId,
+              events,
+              cancelPendingStarts: [],
+              writeReceipt: input
+                .commitReceiptInTx(effectiveOutcome)
+                .pipe(
+                  Effect.flatMap(
+                    (
+                      receiptCommit,
+                    ): Effect.Effect<
+                      RecordThreadTaskOutcomeInTxResult,
+                      E | NativeDelegateAlreadySettledRollback
+                    > =>
+                      events.length > 0 &&
+                      !receiptCommit.updated &&
+                      receiptCommit.currentOutcome.state !== "confirmed"
+                        ? Effect.fail(new NativeDelegateAlreadySettledRollback(receiptCommit))
+                        : Effect.succeed(receiptCommit),
+                  ),
+                ),
+              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+            })
+            .pipe(
+              Effect.catchIf(
+                (error): error is NativeDelegateAlreadySettledRollback =>
+                  error instanceof NativeDelegateAlreadySettledRollback,
+                (rollback) =>
+                  Effect.succeed({
+                    status: "already_settled" as const,
+                    receipt: rollback.receiptCommit,
+                  }),
+              ),
+              Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)),
+            );
+          if (committed.status === "already_settled") {
+            return {
+              kind: "committed",
+              outcome: committed.receipt.currentOutcome,
+              receiptCommit: committed.receipt,
+            } as const;
+          }
+          if (committed.status === "committed") {
+            return {
+              kind: "committed",
+              outcome: effectiveOutcome,
+              receiptCommit: committed.receipt,
+            } as const;
+          }
+          return { kind: "thread_deleted" } as const;
+        }),
+      );
 
   const shellProjectionError = (cause: unknown) =>
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
@@ -19506,7 +19605,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   return OrchestratorV2.of({
     commitThreadTaskStopPlan,
     executeLocalDelegateStop,
-    markLocalDelegateStopped,
+    commitLocalDelegateNativeOutcome,
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,

@@ -863,6 +863,7 @@ const makeTargetIssueRouter = (deps: {
   Effect.fn("ThreadTaskStopService.routeIssue")(function* (input: {
     readonly target: ThreadTaskIssueTarget;
     readonly selectionKind: "row" | "all";
+    readonly hasPersistedReceipt: boolean;
     readonly recordEvidence: (
       evidence: ThreadTaskStopTerminalEvidence,
     ) => Effect.Effect<void, ThreadTasksError>;
@@ -878,8 +879,14 @@ const makeTargetIssueRouter = (deps: {
       remoteIssuerOpt,
       policy,
     } = deps;
-    const { target, selectionKind, recordEvidence, beforeExternalIssue, catchExternalCause } =
-      input;
+    const {
+      target,
+      selectionKind,
+      hasPersistedReceipt,
+      recordEvidence,
+      beforeExternalIssue,
+      catchExternalCause,
+    } = input;
 
     const authorize = Effect.fnUntraced(function* () {
       return yield* authorizeDelayedTarget({
@@ -972,6 +979,7 @@ const makeTargetIssueRouter = (deps: {
               outcome,
               source: "evidence",
             }),
+          afterCommit: store.notifyOutcomeRecorded,
         });
         const result =
           catchExternalCause !== undefined
@@ -991,7 +999,6 @@ const makeTargetIssueRouter = (deps: {
               )
             : yield* delegateEffect.pipe(Effect.mapError(mapUnavailable));
         if (result.kind === "committed") {
-          yield* store.notifyOutcomeRecorded(result.receiptCommit);
           return { kind: "already_committed", outcome: result.outcome };
         }
         if (result.kind === "outcome") {
@@ -1011,21 +1018,76 @@ const makeTargetIssueRouter = (deps: {
             source: "reconcile",
           };
         }
-        const wrappedEvidence = (evidence: ThreadTaskStopTerminalEvidence) =>
-          recordEvidence(evidence).pipe(
-            Effect.andThen(
-              evidence.state === "confirmed"
-                ? orchestrator
-                    .markLocalDelegateStopped({
-                      parentThreadId: target.owner.threadId,
-                      taskId: fence.taskId,
-                      runId: fence.runId,
+        const commitNativeOutcome = Effect.fnUntraced(function* (
+          outcome: Extract<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>,
+          source: "acceptance" | "evidence",
+        ) {
+          return yield* orchestrator
+            .commitLocalDelegateNativeOutcome({
+              parentThreadId: target.owner.threadId,
+              requestId: target.operationId,
+              ordinal: target.ordinal,
+              taskId: fence.taskId,
+              runId: fence.runId,
+              outcome,
+              commitReceiptInTx: (effectiveOutcome) =>
+                hasPersistedReceipt
+                  ? store.recordOutcomeInTransaction({
+                      operationId: target.operationId,
+                      ordinal: target.ordinal,
+                      outcome: effectiveOutcome,
+                      source,
                     })
-                    .pipe(Effect.ignore)
-                : Effect.void,
-            ),
-          );
-        return yield* invokeExternal("provider", providerIssuerOpt.value, wrappedEvidence);
+                  : Effect.succeed({
+                      updated: true,
+                      currentOutcome: effectiveOutcome,
+                      changedOps: [],
+                      notifyAvailable: false,
+                    }),
+              ...(hasPersistedReceipt ? { afterCommit: store.notifyOutcomeRecorded } : {}),
+            })
+            .pipe(
+              Effect.mapError((error) => (isThreadTasksError(error) ? error : mapUnavailable())),
+            );
+        });
+        const wrappedEvidence = (evidence: ThreadTaskStopTerminalEvidence) =>
+          evidence.state === "confirmed"
+            ? commitNativeOutcome(evidence, "evidence").pipe(
+                Effect.flatMap((committed) => {
+                  if (committed.kind === "thread_deleted") {
+                    return recordEvidence(evidence);
+                  }
+                  if (!hasPersistedReceipt) {
+                    const fallbackEvidence: ThreadTaskStopTerminalEvidence =
+                      committed.outcome.state === "confirmed" ||
+                      committed.outcome.state === "ended" ||
+                      committed.outcome.state === "refused" ||
+                      committed.outcome.state === "unsupported" ||
+                      committed.outcome.state === "failed"
+                        ? committed.outcome
+                        : evidence;
+                    return recordEvidence(fallbackEvidence);
+                  }
+                  return Effect.void;
+                }),
+              )
+            : recordEvidence(evidence);
+        const routed = yield* invokeExternal("provider", providerIssuerOpt.value, wrappedEvidence);
+        if (routed.kind === "outcome" && routed.outcome.state === "confirmed") {
+          const committed = yield* commitNativeOutcome(routed.outcome, "acceptance");
+          if (committed.kind === "committed") {
+            return hasPersistedReceipt
+              ? { kind: "already_committed", outcome: committed.outcome }
+              : {
+                  kind: "outcome",
+                  outcome: committed.outcome,
+                  source: "acceptance",
+                  lane: "provider",
+                };
+          }
+          return routed;
+        }
+        return routed;
       }
       case "queue":
       case "initialStart":
@@ -1233,6 +1295,9 @@ export const layer: Layer.Layer<
         const routed = yield* routeIssue({
           target,
           selectionKind,
+          hasPersistedReceipt:
+            Option.isSome(storedOp) &&
+            storedOp.value.targets.some((entry) => entry.ordinal === target.ordinal),
           recordEvidence,
         });
         if (routed.kind === "skipped") {
@@ -1819,6 +1884,7 @@ export const layerWorkerWithOptions = (
         const routed = yield* routeIssue({
           target: issueTarget,
           selectionKind: operation.selectionKind,
+          hasPersistedReceipt: true,
           recordEvidence,
           beforeExternalIssue: store.markIssued({ operationId, ordinal, workerId }),
           // Once markIssued commits, an unclassified issuer failure leaves external state uncertain;

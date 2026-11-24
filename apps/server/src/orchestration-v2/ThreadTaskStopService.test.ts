@@ -4274,6 +4274,434 @@ describe("ThreadTaskStopService integration", () => {
       }),
   );
 
+  it.effect(
+    "commits delegated native stop confirmation and parent wake suppression atomically across both acceptance and callback paths while preserving natural results",
+    () =>
+      Effect.gen(function* () {
+        const evidenceByOp = new Map<
+          ThreadTaskRequestId,
+          (evidence: ThreadTaskStopTerminalEvidence) => Effect.Effect<void, ThreadTasksError>
+        >();
+        const modeByOp = new Map<ThreadTaskRequestId, "sync_confirm" | "async_callback">();
+        const extraRef = yield* Ref.make<{
+          readonly rows: ReadonlyArray<ThreadTaskActiveWork["rows"][number]>;
+          readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
+        }>({ rows: [], candidates: [] });
+
+        const providerIssuer: ThreadTaskProviderStopIssuer["Service"] = {
+          issue: ({ target, recordEvidence }) => {
+            evidenceByOp.set(target.operationId, recordEvidence);
+            if (modeByOp.get(target.operationId) === "sync_confirm") {
+              return Effect.succeed({
+                state: "confirmed",
+                disposition: "interrupted",
+              } as const);
+            }
+            return Effect.succeed({
+              state: "outstanding",
+              reason: "awaiting_provider",
+              canSend: false,
+              canSettle: true,
+            } as const);
+          },
+        };
+
+        const harness = makeIntegrationHarness({
+          extraCandidates: () => Ref.get(extraRef),
+          providerIssuer,
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const taskStop = yield* ThreadTaskStopService;
+          const stopStore = yield* ThreadTaskStopStore;
+          const stopWorker = yield* ThreadTaskStopWorker;
+
+          const parentId = ThreadId.make("thread:p2-9-parent");
+          const owner = { environmentId: envId, threadId: parentId };
+          yield* createThread(parentId);
+          yield* sendMessage(parentId, "parent-turn", "start_immediately");
+          const parentProj0 = yield* orchestrator.getThreadProjection(parentId);
+          const parentRun0 = parentProj0.runs[0]!;
+          const parentAttempt0 = parentProj0.attempts.find(
+            (a) => a.id === parentRun0.activeAttemptId,
+          )!;
+
+          // Helper: create a delegated task whose child turn is genuinely running with a provider turn.
+          const spawnRunningDelegate = (suffix: string) =>
+            Effect.gen(function* () {
+              yield* orchestrator.dispatch({
+                type: "delegated_task.request",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId: CommandId.make(`delegate:p2-9:${suffix}`),
+                parentThreadId: parentId,
+                parentRunId: parentRun0.id,
+                parentNodeId: parentRun0.rootNodeId!,
+                task: `Task ${suffix}`,
+                title: `Task ${suffix}`,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                completionWake: "always",
+              });
+              const parentProj = yield* orchestrator.getThreadProjection(parentId);
+              const task = parentProj.subagents.at(-1)!;
+              const childId = task.childThreadId!;
+              const childProj = yield* orchestrator.getThreadProjection(childId);
+              const childRun = childProj.runs[0]!;
+              const childAttempt = childProj.attempts.find(
+                (a) => a.id === childRun.activeAttemptId,
+              )!;
+              const providerTurnId = ProviderTurnId.make(`pturn:p2-9:${suffix}`);
+              const now = yield* DateTime.now;
+              while (true) {
+                const c = yield* outbox.claimNext({ workerId: `p2-9-setup:${suffix}` });
+                if (Option.isNone(c)) break;
+                yield* outbox.succeed({ effectId: c.value.id, workerId: `p2-9-setup:${suffix}` });
+              }
+              const admitted = yield* eventSink.writeIfRunCurrent({
+                threadId: childId,
+                runId: childRun.id,
+                activeAttemptId: childAttempt.id,
+                expectedStatus: "starting",
+                events: [
+                  {
+                    id: EventId.make(`p2-9-pturn:${suffix}`),
+                    type: "provider-turn.updated",
+                    threadId: childId,
+                    runId: childRun.id,
+                    occurredAt: now,
+                    payload: {
+                      id: providerTurnId,
+                      providerThreadId: childRun.providerThreadId!,
+                      nodeId: childRun.rootNodeId!,
+                      runAttemptId: childAttempt.id,
+                      nativeTurnRef: {
+                        driver: "codex",
+                        nativeId: `native-turn:${suffix}`,
+                        strength: "strong",
+                      },
+                      ordinal: 1,
+                      status: "running",
+                      startedAt: now,
+                      completedAt: null,
+                    },
+                  },
+                  {
+                    id: EventId.make(`p2-9-att:${suffix}`),
+                    type: "run-attempt.updated",
+                    threadId: childId,
+                    runId: childRun.id,
+                    occurredAt: now,
+                    payload: {
+                      ...childAttempt,
+                      status: "running",
+                      providerTurnId,
+                      startedAt: now,
+                    },
+                  },
+                  {
+                    id: EventId.make(`p2-9-run:${suffix}`),
+                    type: "run.updated",
+                    threadId: childId,
+                    runId: childRun.id,
+                    occurredAt: now,
+                    payload: { ...childRun, status: "running", startedAt: now },
+                  },
+                ],
+              });
+              assert.isTrue(admitted.committed);
+
+              const regKey = (
+                suffix === "A" ? "a" : suffix === "B" ? "b" : suffix === "C" ? "c" : "d"
+              ).repeat(64) as ThreadTaskKey;
+              const fence = {
+                kind: "localDelegate" as const,
+                taskId: task.id,
+                child: { environmentId: envId, threadId: childId },
+                runId: childRun.id,
+                messageId: childRun.userMessageId,
+                execution: {
+                  kind: "provider" as const,
+                  handle: {
+                    action: "interruptTurn" as const,
+                    threadId: childId,
+                    providerInstanceId: instanceId,
+                    providerSessionId: ProviderSessionId.make(`sess:p2-9:${suffix}`),
+                    providerThreadId: childRun.providerThreadId!,
+                    runtimeIncarnation: `rt:p2-9:${suffix}`,
+                    bindingIncarnation: `bind:p2-9:${suffix}`,
+                    registrationKey: regKey,
+                    incarnation: `inc:p2-9:${suffix}`,
+                    runId: childRun.id,
+                    attemptId: childAttempt.id,
+                    providerTurnId,
+                    nativeThreadId: `nt:p2-9:${suffix}`,
+                    nativeTurnId: `native-turn:${suffix}`,
+                  },
+                },
+              };
+              const selection = {
+                kind: "row" as const,
+                action: "interruptDelegatedTurn" as const,
+                locator: { kind: "subagent" as const, taskId: task.id },
+                expectedGeneration: computeThreadTaskGeneration({
+                  destinationEnvironmentId: envId,
+                  threadId: parentId,
+                  action: "interruptDelegatedTurn",
+                  fence,
+                }),
+              };
+              return { task, childId, childRun, regKey, fence, selection };
+            });
+
+          const delA = yield* spawnRunningDelegate("A");
+          const delB = yield* spawnRunningDelegate("B");
+          const delC = yield* spawnRunningDelegate("C");
+          const delD = yield* spawnRunningDelegate("D");
+
+          // Complete parent turn 0 so delegated completion wakes would otherwise queue on parent.
+          const setupNow = yield* DateTime.now;
+          const parentDone = yield* eventSink.writeIfRunCurrent({
+            threadId: parentId,
+            runId: parentRun0.id,
+            activeAttemptId: parentAttempt0.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make("p2-9-parent-att-done"),
+                type: "run-attempt.updated",
+                threadId: parentId,
+                runId: parentRun0.id,
+                occurredAt: setupNow,
+                payload: {
+                  ...parentAttempt0,
+                  status: "completed",
+                  startedAt: setupNow,
+                  completedAt: setupNow,
+                },
+              },
+              {
+                id: EventId.make("p2-9-parent-run-done"),
+                type: "run.updated",
+                threadId: parentId,
+                runId: parentRun0.id,
+                occurredAt: setupNow,
+                payload: {
+                  ...parentRun0,
+                  status: "completed",
+                  startedAt: setupNow,
+                  completedAt: setupNow,
+                },
+              },
+            ],
+          });
+          assert.isTrue(parentDone.committed);
+
+          yield* Ref.set(extraRef, {
+            rows: [delA, delB, delC, delD].map((d) => ({
+              key: d.regKey,
+              kind: "delegate" as const,
+              status: "running" as const,
+              control: d.selection,
+            })),
+            candidates: [delA, delB, delC, delD].map((d) => ({
+              rowKey: d.regKey,
+              owner,
+              kind: "row" as const,
+              selection: d.selection,
+              fence: d.fence,
+            })),
+          });
+
+          // Case A: Issuer confirms synchronously via the acceptance return path (no callback).
+          // Must set parent cancelledRunId atomically with confirmed receipt AND suppress wake!
+          const opA = uuid(2901);
+          modeByOp.set(opA, "sync_confirm");
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opA, selection: delA.selection },
+          });
+          assert.isTrue(yield* stopWorker.runOnce);
+          const storedA = Option.getOrThrow(yield* stopStore.getOperation(opA));
+          assert.deepStrictEqual(storedA.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          const parentAfterA = yield* orchestrator.getThreadProjection(parentId);
+          assert.strictEqual(
+            parentAfterA.subagents.find((s) => s.id === delA.task.id)?.cancelledRunId,
+            delA.childRun.id,
+          );
+
+          // Case B: Issuer returns outstanding, then confirms via recordEvidence callback.
+          // Observe stopStore.changes: when the receipt change fires, cancelledRunId MUST ALREADY
+          // be committed (single atomic commit point).
+          const opB = uuid(2902);
+          modeByOp.set(opB, "async_callback");
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opB, selection: delB.selection },
+          });
+          assert.isTrue(yield* stopWorker.runOnce);
+
+          const markerSeenOnChange = yield* Ref.make<RunId | undefined>(undefined);
+          const changeReceived = yield* Deferred.make<void>();
+          const changeSub = yield* stopStore.changes.pipe(
+            Stream.filter((evt) => evt.operationId === opB),
+            Stream.take(1),
+            Stream.runForEach(() =>
+              orchestrator.getThreadProjection(parentId).pipe(
+                Effect.flatMap((proj) =>
+                  Ref.set(
+                    markerSeenOnChange,
+                    proj.subagents.find((s) => s.id === delB.task.id)?.cancelledRunId,
+                  ),
+                ),
+                Effect.andThen(Deferred.succeed(changeReceived, undefined)),
+                Effect.asVoid,
+              ),
+            ),
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+
+          yield* evidenceByOp.get(opB)!({ state: "confirmed", disposition: "interrupted" });
+          yield* Deferred.await(changeReceived);
+          yield* Fiber.join(changeSub);
+          assert.strictEqual(yield* Ref.get(markerSeenOnChange), delB.childRun.id);
+
+          // Finish child A and child B runs; parent wakes for both MUST be suppressed (disposed),
+          // and unrelated newer follow-up work sent to child A afterwards stays unaffected!
+          const finishChildRun = (
+            childId: ThreadId,
+            runId: RunId,
+            answerText: string,
+            tag: string,
+          ) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              const proj = yield* orchestrator.getThreadProjection(childId);
+              const run = proj.runs.find((r) => r.id === runId)!;
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(`p2-9-msg:${tag}`),
+                    type: "message.updated",
+                    threadId: childId,
+                    runId,
+                    occurredAt: now,
+                    payload: {
+                      id: MessageId.make(`msg:p2-9:${tag}`),
+                      threadId: childId,
+                      runId,
+                      nodeId: null,
+                      role: "assistant",
+                      text: answerText,
+                      attachments: [],
+                      streaming: false,
+                      createdBy: "agent",
+                      creationSource: "server",
+                      createdAt: now,
+                      updatedAt: now,
+                    },
+                  },
+                  {
+                    id: EventId.make(`p2-9-done:${tag}`),
+                    type: "run.updated",
+                    threadId: childId,
+                    runId,
+                    occurredAt: now,
+                    payload: { ...run, status: "completed", completedAt: now },
+                  },
+                ],
+              });
+            });
+
+          yield* finishChildRun(delA.childId, delA.childRun.id, "Stopped A", "A");
+          yield* finishChildRun(delB.childId, delB.childRun.id, "Stopped B", "B");
+          yield* orchestrator.recoverDelegatedTasks;
+          const parentAfterAB = yield* orchestrator.getThreadProjection(parentId);
+          assert.strictEqual(
+            parentAfterAB.subagents.find((s) => s.id === delA.task.id)?.status,
+            "interrupted",
+          );
+          assert.strictEqual(
+            parentAfterAB.subagents.find((s) => s.id === delA.task.id)?.completionDelivery?.state,
+            "disposed",
+          );
+          assert.strictEqual(
+            parentAfterAB.subagents.find((s) => s.id === delB.task.id)?.status,
+            "interrupted",
+          );
+          assert.strictEqual(
+            parentAfterAB.subagents.find((s) => s.id === delB.task.id)?.completionDelivery?.state,
+            "disposed",
+          );
+          assert.strictEqual(parentAfterAB.runs.filter((r) => r.status === "queued").length, 0);
+          // Newer unrelated work sent to child A starts cleanly and is unaffected by the stopped run.
+          yield* sendMessage(delA.childId, "newer-unrelated-child-work", "start_immediately");
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(delA.childId)).runs[1]?.status,
+            "starting",
+          );
+
+          // Case C: Child C finalizes naturally BEFORE late stop confirmation arrives ->
+          // natural result stays preserved (no cancelledRunId overwrite) and receipt settles ended: completed!
+          const opC = uuid(2903);
+          modeByOp.set(opC, "async_callback");
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opC, selection: delC.selection },
+          });
+          assert.isTrue(yield* stopWorker.runOnce);
+          yield* finishChildRun(delC.childId, delC.childRun.id, "Natural winner C", "C");
+          yield* orchestrator.recoverDelegatedTasks;
+
+          yield* evidenceByOp.get(opC)!({ state: "confirmed", disposition: "interrupted" });
+          const storedC = Option.getOrThrow(yield* stopStore.getOperation(opC));
+          assert.deepStrictEqual(storedC.targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "completed",
+          });
+          const taskCAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+            (s) => s.id === delC.task.id,
+          );
+          assert.strictEqual(taskCAfter?.status, "completed");
+          assert.strictEqual(taskCAfter?.result, "Natural winner C");
+          assert.isUndefined(taskCAfter?.cancelledRunId);
+
+          // Case D: Target already settled as non-confirmed (`ended`) BEFORE a stray late `confirmed`
+          // callback arrives -> atomic rollback ensures `cancelledRunId` is NOT written on parent!
+          const opD = uuid(2904);
+          modeByOp.set(opD, "async_callback");
+          yield* taskStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: parentId, requestId: opD, selection: delD.selection },
+          });
+          assert.isTrue(yield* stopWorker.runOnce);
+          yield* evidenceByOp.get(opD)!({ state: "ended", terminalStatus: "completed" });
+          yield* evidenceByOp.get(opD)!({ state: "confirmed", disposition: "interrupted" });
+          const storedD = Option.getOrThrow(yield* stopStore.getOperation(opD));
+          assert.deepStrictEqual(storedD.targets[0]?.outcome, {
+            state: "ended",
+            terminalStatus: "completed",
+          });
+          const taskDAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+            (s) => s.id === delD.task.id,
+          );
+          assert.isUndefined(taskDAfter?.cancelledRunId);
+        }).pipe(Effect.scoped, Effect.provide(harness));
+      }),
+  );
+
   // Note: this test runs head code on both sides and proves outbox table isolation on the
   // migration-119 schema (not a cross-version rollback binary proof, which cannot run the
   // baseline commit's migration runner/worker repeatably inside Vitest and stays a release gate).
