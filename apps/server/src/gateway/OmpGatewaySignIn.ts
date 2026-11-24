@@ -146,6 +146,8 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
   }
 }
 
+const isOmpGatewaySignInError = Schema.is(OmpGatewaySignInError);
+
 export interface OmpGatewayGrantRevocation {
   readonly profileId: string;
   readonly childGeneration: number;
@@ -334,6 +336,16 @@ interface ActiveSignInRecord {
   settled: boolean;
 }
 
+interface StartingChildClaim {
+  readonly profileId: string;
+  readonly result: Deferred.Deferred<RunningChildRecord, OmpGatewaySignInError>;
+}
+
+interface StartingSignInClaim {
+  readonly flowId: string;
+  readonly profileId: string;
+}
+
 function accountSnapshotsEqual(
   a: OmpGatewayAccountSnapshot,
   b: OmpGatewayAccountSnapshot,
@@ -401,7 +413,10 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   let nextChildGeneration = 0;
   let activeProfileId: string | null = null;
   let runningChild: RunningChildRecord | null = null;
+  let startingChild: StartingChildClaim | null = null;
+  const inFlightChildScopes = new Set<Scope.Closeable>();
   let activeSignIn: ActiveSignInRecord | null = null;
+  let startingSignIn: StartingSignInClaim | null = null;
   const activeRunLeases = new Set<symbol>();
   let maintenanceFence: "open" | "changing" | "drain-deferred" = "open";
   let deferredChildGeneration: number | null = null;
@@ -435,8 +450,23 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   });
 
   const isBusyNow = Effect.fnUntraced(function* () {
-    if (activeRunLeases.size > 0 || activeSignIn !== null) return true;
+    if (
+      activeRunLeases.size > 0 ||
+      activeSignIn !== null ||
+      startingSignIn !== null ||
+      startingChild !== null
+    ) {
+      return true;
+    }
     if (runningChild !== null && (yield* runningChild.process.activeExchangeCount) > 0) return true;
+    return false;
+  });
+
+  const hasLiveWorkForChild = Effect.fnUntraced(function* (child: RunningChildRecord) {
+    if (activeRunLeases.size > 0) return true;
+    if (activeSignIn !== null && activeSignIn.childGeneration === child.childGeneration)
+      return true;
+    if ((yield* child.process.activeExchangeCount) > 0) return true;
     return false;
   });
 
@@ -569,6 +599,10 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             revocationReason: "child-exited",
             terminateOnDrainFailure: true,
           });
+        }
+        for (const pendingScope of Array.from(inFlightChildScopes)) {
+          inFlightChildScopes.delete(pendingScope);
+          yield* Scope.close(pendingScope, Exit.void).pipe(Effect.ignore);
         }
         if (flow !== null) {
           yield* releaseSignInPort(flow);
@@ -730,12 +764,14 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
   const ensureReadyChild = Effect.fn("OmpGatewaySignIn.ensureReadyChild")(function* (
     presetId: string,
+    expectedChildGeneration?: number,
   ): Effect.fn.Return<RunningChildRecord, OmpGatewaySignInError> {
     yield* requireEnabled();
     const profileDir = yield* profileDirFor(presetId);
 
-    // Phase 1: check fence & profile ownership under stateLock before any I/O.
-    yield* stateLock.withPermit(
+    // Phase 1: check fence & profile ownership and claim a single starting-child slot under
+    // stateLock BEFORE any I/O so concurrent callers join one startup and maintenance sees busy.
+    const claimDecision = yield* stateLock.withPermit(
       Effect.gen(function* () {
         if (maintenanceFence === "drain-deferred") {
           return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
@@ -746,182 +782,239 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         if (activeProfileId !== null && activeProfileId !== presetId) {
           return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
         }
-      }),
-    );
-
-    // Phase 2: inspect receipt under the shared-root gate so we never race a launcher swap.
-    const inspection = yield* installationGate.executeSharedRoot(
-      runtimePaths.lockKey,
-      inspectRuntime(),
-    );
-
-    if (inspection.kind !== "ready") {
-      yield* stateLock.withPermit(
-        Effect.gen(function* () {
-          if (runningChild !== null) {
-            yield* retireRunningChild({
-              child: runningChild,
-              drainReason: "runtime-replaced",
-              revocationReason: "runtime-replaced",
-              terminateOnDrainFailure: true,
-            });
-            yield* publishRuntimeStatus(false, true);
+        if (startingChild !== null) {
+          if (startingChild.profileId !== presetId) {
+            return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
           }
-        }),
-      );
-      return yield* new OmpGatewaySignInError({
-        reason: inspection.kind === "missing" ? "runtime-missing" : "incompatible-runtime",
-      });
-    }
-
-    // Phase 3: reuse matching child, or retire out-of-band replaced child and spawn fresh generation.
-    const existingOrSpawn = yield* stateLock.withPermit(
-      Effect.gen(function* () {
-        if (maintenanceFence === "drain-deferred") {
-          return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
+          return { kind: "join" as const, deferred: startingChild.result };
         }
-        if (maintenanceFence === "changing") {
-          return yield* new OmpGatewaySignInError({ reason: "runtime-changing" });
-        }
-        if (activeProfileId !== null && activeProfileId !== presetId) {
-          return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
-        }
-        if (runningChild !== null) {
-          if (
-            runningChild.profileId === presetId &&
-            receiptsMatch(runningChild.receipt, inspection.active)
-          ) {
-            return { kind: "reuse" as const, child: runningChild };
-          }
-          // Out-of-band receipt replacement: retire the old child before spawning the new one.
-          yield* retireRunningChild({
-            child: runningChild,
-            drainReason: "runtime-replaced",
-            revocationReason: "runtime-replaced",
-            terminateOnDrainFailure: true,
-          });
-          yield* publishRuntimeStatus(false, true);
-        }
-        nextChildGeneration += 1;
-        return { kind: "spawn" as const, generation: nextChildGeneration };
-      }),
-    );
-
-    if (existingOrSpawn.kind === "reuse") {
-      return existingOrSpawn.child;
-    }
-
-    const generation = existingOrSpawn.generation;
-    // Confirm any previously recorded child for this profile has exited before spawning a replacement.
-    yield* ensureManagedGatewayChildGone({
-      profileDir,
-      ...(options.processInspector === undefined ? {} : { inspector: options.processInspector }),
-      ...(options.deadlineFactory === undefined
-        ? {}
-        : { deadlineFactory: options.deadlineFactory }),
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.mapError(
-        (cause) =>
-          new OmpGatewaySignInError({
-            reason: cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
-            detail: cause.message,
-            cause,
-          }),
-      ),
-    );
-    const childScope = yield* Scope.make();
-    const launchSpec: OmpGatewayLaunchSpec = options.resolveLaunchSpec
-      ? options.resolveLaunchSpec(inspection, profileDir)
-      : { command: inspection.launcherPath };
-
-    const spawned = yield* installationGate
-      .executeSharedRoot(
-        runtimePaths.lockKey,
-        spawnManagedOmpGatewayProcess({
-          command: launchSpec.command,
-          ...(launchSpec.args === undefined ? {} : { args: launchSpec.args }),
+        const claim: StartingChildClaim = {
           profileId: presetId,
+          result: yield* Deferred.make<RunningChildRecord, OmpGatewaySignInError>(),
+        };
+        startingChild = claim;
+        return { kind: "owner" as const, claim };
+      }),
+    );
+
+    if (claimDecision.kind === "join") {
+      return yield* Deferred.await(claimDecision.deferred);
+    }
+
+    const { claim } = claimDecision;
+    // Phase 2: hold the shared-root gate continuously from receipt/SHA-256 verification through
+    // launching the verified binary directly so no maintenance update can slip between them.
+    const acquireAndCommit = installationGate.executeSharedRoot(
+      runtimePaths.lockKey,
+      Effect.gen(function* () {
+        const inspection = yield* inspectRuntime();
+
+        if (inspection.kind !== "ready") {
+          yield* stateLock.withPermit(
+            Effect.gen(function* () {
+              if (runningChild !== null && !(yield* hasLiveWorkForChild(runningChild))) {
+                yield* retireRunningChild({
+                  child: runningChild,
+                  drainReason: "runtime-replaced",
+                  revocationReason: "runtime-replaced",
+                  terminateOnDrainFailure: true,
+                });
+                yield* publishRuntimeStatus(false, true);
+              }
+            }),
+          );
+          return yield* new OmpGatewaySignInError({
+            reason: inspection.kind === "missing" ? "runtime-missing" : "incompatible-runtime",
+          });
+        }
+
+        const existingOrSpawn = yield* stateLock.withPermit(
+          Effect.gen(function* () {
+            if (maintenanceFence === "drain-deferred") {
+              return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
+            }
+            if (maintenanceFence === "changing") {
+              return yield* new OmpGatewaySignInError({ reason: "runtime-changing" });
+            }
+            if (activeProfileId !== null && activeProfileId !== presetId) {
+              return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
+            }
+            if (runningChild !== null) {
+              if (
+                runningChild.profileId === presetId &&
+                receiptsMatch(runningChild.receipt, inspection.active)
+              ) {
+                return { kind: "reuse" as const, child: runningChild };
+              }
+              // Out-of-band receipt replacement: never retire a child while live run leases,
+              // exchanges, or sign-in are active; pinned live runs finish on their verified child.
+              if (yield* hasLiveWorkForChild(runningChild)) {
+                if (
+                  expectedChildGeneration !== undefined &&
+                  runningChild.profileId === presetId &&
+                  runningChild.childGeneration === expectedChildGeneration
+                ) {
+                  return { kind: "reuse" as const, child: runningChild };
+                }
+                return yield* new OmpGatewaySignInError({ reason: "busy" });
+              }
+              yield* retireRunningChild({
+                child: runningChild,
+                drainReason: "runtime-replaced",
+                revocationReason: "runtime-replaced",
+                terminateOnDrainFailure: true,
+              });
+              yield* publishRuntimeStatus(false, true);
+            }
+            nextChildGeneration += 1;
+            return { kind: "spawn" as const, generation: nextChildGeneration };
+          }),
+        );
+
+        if (existingOrSpawn.kind === "reuse") {
+          return existingOrSpawn.child;
+        }
+
+        const generation = existingOrSpawn.generation;
+        // Confirm any previously recorded child for this profile has exited before spawning a replacement.
+        yield* ensureManagedGatewayChildGone({
           profileDir,
-          childGeneration: generation,
-          hostEnv,
-          ...(launchSpec.extraEnv === undefined ? {} : { extraEnv: launchSpec.extraEnv }),
-          expectedProvenance: {
-            runtimeVersion: inspection.active.version,
-            ompCommit: inspection.active.ompCommit,
-            t3Commit: inspection.active.t3Commit,
-          },
-          ...(options.startupTimeoutMs === undefined
+          ...(options.processInspector === undefined
             ? {}
-            : { startupTimeoutMs: options.startupTimeoutMs }),
-          ...(options.controlTimeoutMs === undefined
-            ? {}
-            : { controlTimeoutMs: options.controlTimeoutMs }),
+            : { inspector: options.processInspector }),
           ...(options.deadlineFactory === undefined
             ? {}
             : { deadlineFactory: options.deadlineFactory }),
-          ...(options.processInspector === undefined
-            ? {}
-            : { processInspector: options.processInspector }),
         }).pipe(
-          Scope.provide(childScope),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
-        ),
-      )
-      .pipe(
-        Effect.tapError(() => Scope.close(childScope, Exit.void).pipe(Effect.ignore)),
-        Effect.mapError((cause) => {
-          if (
-            cause.reason === "incompatible-protocol" ||
-            cause.reason === "incompatible-profile-format" ||
-            cause.reason === "incompatible-provenance"
-          ) {
-            return new OmpGatewaySignInError({ reason: "incompatible-runtime", cause });
-          }
-          return new OmpGatewaySignInError({
-            reason: "child-failed",
-            detail: cause.message,
-            cause,
-          });
-        }),
-      );
-
-    // Commit under stateLock; if maintenance fenced while we spawned, immediately tear down.
-    return yield* stateLock.withPermit(
-      Effect.gen(function* () {
-        if (maintenanceFence !== "open") {
-          yield* spawned.terminate;
-          yield* Scope.close(childScope, Exit.void).pipe(Effect.ignore);
-          return yield* new OmpGatewaySignInError({
-            reason: maintenanceFence === "drain-deferred" ? "drain-deferred" : "runtime-changing",
-          });
-        }
-        if (runningChild !== null) {
-          yield* spawned.terminate;
-          yield* Scope.close(childScope, Exit.void).pipe(Effect.ignore);
-          if (
-            runningChild.profileId === presetId &&
-            receiptsMatch(runningChild.receipt, inspection.active)
-          ) {
-            return runningChild;
-          }
-          return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
-        }
-        activeProfileId = presetId;
-        const attached = yield* attachChildWatchers(
-          presetId,
-          generation,
-          inspection.active,
-          spawned,
-          childScope,
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.mapError(
+            (cause) =>
+              new OmpGatewaySignInError({
+                reason: cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
+                detail: cause.message,
+                cause,
+              }),
+          ),
         );
-        runningChild = attached;
-        return attached;
+
+        const childScope = yield* Scope.make();
+        inFlightChildScopes.add(childScope);
+        let committed = false;
+        const launchSpec: OmpGatewayLaunchSpec = options.resolveLaunchSpec
+          ? options.resolveLaunchSpec(inspection, profileDir)
+          : { command: inspection.binaryPath };
+
+        return yield* Effect.gen(function* () {
+          const spawned = yield* spawnManagedOmpGatewayProcess({
+            command: launchSpec.command,
+            ...(launchSpec.args === undefined ? {} : { args: launchSpec.args }),
+            profileId: presetId,
+            profileDir,
+            childGeneration: generation,
+            hostEnv,
+            ...(launchSpec.extraEnv === undefined ? {} : { extraEnv: launchSpec.extraEnv }),
+            expectedProvenance: {
+              runtimeVersion: inspection.active.version,
+              ompCommit: inspection.active.ompCommit,
+              t3Commit: inspection.active.t3Commit,
+            },
+            ...(options.startupTimeoutMs === undefined
+              ? {}
+              : { startupTimeoutMs: options.startupTimeoutMs }),
+            ...(options.controlTimeoutMs === undefined
+              ? {}
+              : { controlTimeoutMs: options.controlTimeoutMs }),
+            ...(options.deadlineFactory === undefined
+              ? {}
+              : { deadlineFactory: options.deadlineFactory }),
+            ...(options.processInspector === undefined
+              ? {}
+              : { processInspector: options.processInspector }),
+          }).pipe(
+            Scope.provide(childScope),
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+            Effect.mapError((cause) => {
+              if (
+                cause.reason === "incompatible-protocol" ||
+                cause.reason === "incompatible-profile-format" ||
+                cause.reason === "incompatible-provenance"
+              ) {
+                return new OmpGatewaySignInError({ reason: "incompatible-runtime", cause });
+              }
+              return new OmpGatewaySignInError({
+                reason: "child-failed",
+                detail: cause.message,
+                cause,
+              });
+            }),
+          );
+
+          // Commit atomically under stateLock (uninterruptible so spawned handle is never leaked).
+          return yield* stateLock
+            .withPermit(
+              Effect.gen(function* () {
+                if (maintenanceFence !== "open") {
+                  yield* spawned.terminate;
+                  return yield* new OmpGatewaySignInError({
+                    reason:
+                      maintenanceFence === "drain-deferred" ? "drain-deferred" : "runtime-changing",
+                  });
+                }
+                if (runningChild !== null) {
+                  yield* spawned.terminate;
+                  if (
+                    runningChild.profileId === presetId &&
+                    receiptsMatch(runningChild.receipt, inspection.active)
+                  ) {
+                    return runningChild;
+                  }
+                  return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
+                }
+                activeProfileId = presetId;
+                const attached = yield* attachChildWatchers(
+                  presetId,
+                  generation,
+                  inspection.active,
+                  spawned,
+                  childScope,
+                );
+                runningChild = attached;
+                inFlightChildScopes.delete(childScope);
+                committed = true;
+                return attached;
+              }),
+            )
+            .pipe(Effect.uninterruptible);
+        }).pipe(
+          Effect.onExit(() => {
+            inFlightChildScopes.delete(childScope);
+            return committed ? Effect.void : Scope.close(childScope, Exit.void).pipe(Effect.ignore);
+          }),
+        );
       }),
+    );
+
+    return yield* acquireAndCommit.pipe(
+      Effect.onExit(
+        Effect.fnUntraced(function* (exit) {
+          if (startingChild === claim) {
+            startingChild = null;
+          }
+          if (Exit.isSuccess(exit)) {
+            yield* Deferred.succeed(claim.result, exit.value);
+          } else {
+            const failure = Cause.squash(exit.cause);
+            const error = isOmpGatewaySignInError(failure)
+              ? failure
+              : new OmpGatewaySignInError({ reason: "child-failed", cause: failure });
+            yield* Deferred.fail(claim.result, error);
+          }
+        }),
+      ),
     );
   });
 
@@ -958,7 +1051,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     "OmpGatewaySignIn.openExchange",
   )(function* (presetId, request) {
     yield* requireEnabled();
-    const child = yield* ensureReadyChild(presetId);
+    const child = yield* ensureReadyChild(presetId, request.expectedChildGeneration);
     if (
       request.expectedChildGeneration !== undefined &&
       child.childGeneration !== request.expectedChildGeneration
@@ -983,7 +1076,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           Effect.mapError((cause) => new OmpGatewaySignInError({ reason: "child-failed", cause })),
         ));
 
-    // Check sign-in exclusivity before spawning or reserving port 54545.
+    // Claim a single starting sign-in under stateLock BEFORE any I/O so concurrent sign-in
+    // attempts fail immediately and maintenance sees busy while auth.start is in flight.
+    const signInClaim: StartingSignInClaim = { flowId, profileId: input.presetId };
     yield* stateLock.withPermit(
       Effect.gen(function* () {
         if (maintenanceFence === "drain-deferred") {
@@ -992,195 +1087,212 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         if (maintenanceFence === "changing") {
           return yield* new OmpGatewaySignInError({ reason: "runtime-changing" });
         }
-        if (activeSignIn !== null) {
+        if (activeProfileId !== null && activeProfileId !== input.presetId) {
+          return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
+        }
+        if (activeSignIn !== null || startingSignIn !== null) {
           return yield* new OmpGatewaySignInError({ reason: "sign-in-in-progress" });
         }
+        startingSignIn = signInClaim;
       }),
     );
 
-    const child = yield* ensureReadyChild(input.presetId);
+    return yield* Effect.gen(function* () {
+      const child = yield* ensureReadyChild(input.presetId);
 
-    // Reserve port 54545 BEFORE instructing the child to bind the local callback server.
-    let portLeaseScope: Scope.Closeable | null = null;
-    if (input.mode === "local-callback") {
-      const leaseScope = yield* Scope.make();
-      const reserved = yield* modelGateway
-        .reserveCallbackPort(OMP_GATEWAY_PROTOCOL.oauthCallbackPort)
-        .pipe(Scope.provide(leaseScope), Effect.exit);
-      if (Exit.isFailure(reserved)) {
-        yield* Scope.close(leaseScope, Exit.void).pipe(Effect.ignore);
-        return yield* new OmpGatewaySignInError({ reason: "port-in-use" });
+      // Reserve port 54545 BEFORE instructing the child to bind the local callback server.
+      let portLeaseScope: Scope.Closeable | null = null;
+      if (input.mode === "local-callback") {
+        const leaseScope = yield* Scope.make();
+        const reserved = yield* modelGateway
+          .reserveCallbackPort(OMP_GATEWAY_PROTOCOL.oauthCallbackPort)
+          .pipe(Scope.provide(leaseScope), Effect.exit);
+        if (Exit.isFailure(reserved)) {
+          yield* Scope.close(leaseScope, Exit.void).pipe(Effect.ignore);
+          return yield* new OmpGatewaySignInError({ reason: "port-in-use" });
+        }
+        portLeaseScope = leaseScope;
       }
-      portLeaseScope = leaseScope;
-    }
 
-    const flowScope = yield* Scope.make();
-    const startedExit = yield* child.process
-      .startAuth({
+      const flowScope = yield* Scope.make();
+      const startedExit = yield* child.process
+        .startAuth({
+          flowId,
+          mode: input.mode,
+          ...(options.authTimeoutMs === undefined ? {} : { timeoutMs: options.authTimeoutMs }),
+        })
+        .pipe(Scope.provide(flowScope), Effect.exit);
+
+      if (Exit.isFailure(startedExit)) {
+        yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
+        if (portLeaseScope !== null) {
+          yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
+        }
+        return yield* new OmpGatewaySignInError({
+          reason: "child-failed",
+          detail: "Could not start Claude subscription sign-in.",
+        });
+      }
+
+      const started = startedExit.value;
+      if (!started.ok) {
+        yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
+        if (portLeaseScope !== null) {
+          if (!started.listenerClosed) {
+            yield* child.process.terminate;
+            yield* child.process.exited.pipe(Effect.ignore);
+          }
+          yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
+        }
+        return yield* new OmpGatewaySignInError({
+          reason: started.code === "port-in-use" ? "port-in-use" : "child-failed",
+          detail:
+            started.code === "port-in-use"
+              ? OMP_GATEWAY_PROTOCOL.portInUseMessage
+              : `Claude subscription sign-in failed (${started.code}).`,
+        });
+      }
+
+      const completion = yield* Deferred.make<OmpGatewaySignInOutcome>();
+      const flowRecord: ActiveSignInRecord = {
         flowId,
+        profileId: input.presetId,
+        ownerSessionId: input.ownerSessionId,
+        childGeneration: child.childGeneration,
         mode: input.mode,
-        ...(options.authTimeoutMs === undefined ? {} : { timeoutMs: options.authTimeoutMs }),
-      })
-      .pipe(Scope.provide(flowScope), Effect.exit);
+        expectedState: started.authorize.expectedState,
+        flowScope,
+        portLeaseScope,
+        completion,
+        portReleased: false,
+        cancelled: false,
+        settled: false,
+      };
 
-    if (Exit.isFailure(startedExit)) {
-      yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-      if (portLeaseScope !== null) {
-        yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
-      }
-      return yield* new OmpGatewaySignInError({
-        reason: "child-failed",
-        detail: "Could not start Claude subscription sign-in.",
-      });
-    }
+      const installed = yield* stateLock.withPermit(
+        Effect.sync(() => {
+          if (activeSignIn !== null || maintenanceFence !== "open" || runningChild !== child) {
+            return false;
+          }
+          if (startingSignIn === signInClaim) {
+            startingSignIn = null;
+          }
+          activeSignIn = flowRecord;
+          return true;
+        }),
+      );
 
-    const started = startedExit.value;
-    if (!started.ok) {
-      yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-      if (portLeaseScope !== null) {
-        if (!started.listenerClosed) {
-          yield* child.process.terminate;
-          yield* child.process.exited.pipe(Effect.ignore);
+      if (!installed) {
+        yield* child.process.cancelAuth(flowId).pipe(Effect.ignore);
+        yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
+        if (portLeaseScope !== null) {
+          yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
         }
-        yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
+        return yield* new OmpGatewaySignInError({
+          reason: activeSignIn !== null ? "sign-in-in-progress" : "runtime-changing",
+        });
       }
-      return yield* new OmpGatewaySignInError({
-        reason: started.code === "port-in-use" ? "port-in-use" : "child-failed",
-        detail:
-          started.code === "port-in-use"
-            ? OMP_GATEWAY_PROTOCOL.portInUseMessage
-            : `Claude subscription sign-in failed (${started.code}).`,
-      });
-    }
 
-    const completion = yield* Deferred.make<OmpGatewaySignInOutcome>();
-    const flowRecord: ActiveSignInRecord = {
-      flowId,
-      profileId: input.presetId,
-      ownerSessionId: input.ownerSessionId,
-      childGeneration: child.childGeneration,
-      mode: input.mode,
-      expectedState: started.authorize.expectedState,
-      flowScope,
-      portLeaseScope,
-      completion,
-      portReleased: false,
-      cancelled: false,
-      settled: false,
-    };
-
-    const installed = yield* stateLock.withPermit(
-      Effect.sync(() => {
-        if (activeSignIn !== null || maintenanceFence !== "open" || runningChild !== child) {
-          return false;
-        }
-        activeSignIn = flowRecord;
-        return true;
-      }),
-    );
-
-    if (!installed) {
-      yield* child.process.cancelAuth(flowId).pipe(Effect.ignore);
-      yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-      if (portLeaseScope !== null) {
-        yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
-      }
-      return yield* new OmpGatewaySignInError({
-        reason: activeSignIn !== null ? "sign-in-in-progress" : "runtime-changing",
-      });
-    }
-
-    // Pump child auth events; release port 54545 ONLY on explicit listener close or child exit.
-    yield* started.events.pipe(
-      Stream.runForEach((event) =>
-        Effect.gen(function* () {
-          if (event.type === "callback-closed") {
-            yield* releaseSignInPort(flowRecord);
-            return;
-          }
-          if (event.type === "verifying") {
-            if (!flowRecord.cancelled && !flowRecord.settled && input.onVerifying !== undefined) {
-              yield* input.onVerifying.pipe(Effect.ignore);
-            }
-            return;
-          }
-          if (event.type === "completed") {
-            yield* stateLock.withPermit(
-              Effect.gen(function* () {
-                if (
-                  flowRecord.cancelled ||
-                  flowRecord.settled ||
-                  runningChild !== child ||
-                  activeSignIn !== flowRecord
-                ) {
-                  return;
-                }
-                if (
-                  event.account.state !== "signed-in" ||
-                  event.account.lineageTag === null ||
-                  event.account.credentialGeneration < 1
-                ) {
-                  return;
-                }
-                const applied = yield* applyChildAccountSnapshot(
-                  child,
-                  event.account,
-                  "auth.completed",
-                );
-                if (!applied) return;
-                flowRecord.settled = true;
-                activeSignIn = null;
-                yield* Deferred.succeed(flowRecord.completion, {
-                  status: "completed",
-                  account: event.account,
-                });
-              }),
-            );
-            return;
-          }
-          if (event.type === "failed") {
-            if (event.listenerClosed) {
+      // Pump child auth events; release port 54545 ONLY on explicit listener close or child exit.
+      yield* started.events.pipe(
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            if (event.type === "callback-closed") {
               yield* releaseSignInPort(flowRecord);
+              return;
             }
-            if (flowRecord.settled) return;
-            flowRecord.settled = true;
-            if (activeSignIn === flowRecord) {
-              activeSignIn = null;
+            if (event.type === "verifying") {
+              if (!flowRecord.cancelled && !flowRecord.settled && input.onVerifying !== undefined) {
+                yield* input.onVerifying.pipe(Effect.ignore);
+              }
+              return;
             }
-            yield* Deferred.succeed(flowRecord.completion, {
-              status: "failed",
-              code: event.code,
-            });
-          }
-        }),
-      ),
-      Effect.ensuring(
-        Effect.gen(function* () {
-          if (!flowRecord.settled) {
-            flowRecord.settled = true;
-            if (activeSignIn === flowRecord) {
-              activeSignIn = null;
+            if (event.type === "completed") {
+              yield* stateLock.withPermit(
+                Effect.gen(function* () {
+                  if (
+                    flowRecord.cancelled ||
+                    flowRecord.settled ||
+                    runningChild !== child ||
+                    activeSignIn !== flowRecord
+                  ) {
+                    return;
+                  }
+                  if (
+                    event.account.state !== "signed-in" ||
+                    event.account.lineageTag === null ||
+                    event.account.credentialGeneration < 1
+                  ) {
+                    return;
+                  }
+                  const applied = yield* applyChildAccountSnapshot(
+                    child,
+                    event.account,
+                    "auth.completed",
+                  );
+                  if (!applied) return;
+                  flowRecord.settled = true;
+                  activeSignIn = null;
+                  yield* Deferred.succeed(flowRecord.completion, {
+                    status: "completed",
+                    account: event.account,
+                  });
+                }),
+              );
+              return;
             }
-            yield* Deferred.succeed(flowRecord.completion, {
-              status: flowRecord.cancelled ? "cancelled" : "failed",
-              ...(flowRecord.cancelled ? {} : { code: "profile-error" as const }),
-            } as OmpGatewaySignInOutcome);
-          }
-          yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        }),
-      ),
-      Effect.ignore,
-      Effect.forkIn(ownerScope, { startImmediately: true }),
-    );
+            if (event.type === "failed") {
+              if (event.listenerClosed) {
+                yield* releaseSignInPort(flowRecord);
+              }
+              if (flowRecord.settled) return;
+              flowRecord.settled = true;
+              if (activeSignIn === flowRecord) {
+                activeSignIn = null;
+              }
+              yield* Deferred.succeed(flowRecord.completion, {
+                status: "failed",
+                code: event.code,
+              });
+            }
+          }),
+        ),
+        Effect.ensuring(
+          Effect.gen(function* () {
+            if (!flowRecord.settled) {
+              flowRecord.settled = true;
+              if (activeSignIn === flowRecord) {
+                activeSignIn = null;
+              }
+              yield* Deferred.succeed(flowRecord.completion, {
+                status: flowRecord.cancelled ? "cancelled" : "failed",
+                ...(flowRecord.cancelled ? {} : { code: "profile-error" as const }),
+              } as OmpGatewaySignInOutcome);
+            }
+            yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
+          }),
+        ),
+        Effect.ignore,
+        Effect.forkIn(ownerScope, { startImmediately: true }),
+      );
 
-    return {
-      flowId,
-      profileId: input.presetId,
-      childGeneration: child.childGeneration,
-      mode: input.mode,
-      authorize: started.authorize,
-      outcome: Deferred.await(completion),
-    } satisfies OmpGatewayStartedSignIn;
+      return {
+        flowId,
+        profileId: input.presetId,
+        childGeneration: child.childGeneration,
+        mode: input.mode,
+        authorize: started.authorize,
+        outcome: Deferred.await(completion),
+      } satisfies OmpGatewayStartedSignIn;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (startingSignIn === signInClaim) {
+            startingSignIn = null;
+          }
+        }),
+      ),
+    );
   });
 
   const submitManualCallback: OmpGatewaySignInShape["submitManualCallback"] = Effect.fn(
