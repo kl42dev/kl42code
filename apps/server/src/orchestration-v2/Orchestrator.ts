@@ -17807,41 +17807,334 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  const loadTaskStopProjection = (threadId: ThreadId) =>
-    projectionStore
-      .getThreadRecords(
-        threadId,
-        [
-          "runs",
-          "messages",
-          "nodes",
-          "attempts",
-          "subagents",
-          "providerThreads",
-          "providerTurns",
-          "turnItems",
-        ],
-        {
+  const emptyTaskStopProjection = (
+    thread: OrchestrationV2AppThread,
+  ): OrchestrationV2ThreadProjection => ({
+    thread,
+    runs: [],
+    messages: [],
+    nodes: [],
+    attempts: [],
+    subagents: [],
+    providerThreads: [],
+    providerTurns: [],
+    turnItems: [],
+    providerSessions: [],
+    runtimeRequests: [],
+    checkpointScopes: [],
+    contextTransfers: [],
+    checkpoints: [],
+    plans: [],
+    contextHandoffs: [],
+    visibleTurnItems: [],
+    updatedAt: thread.updatedAt,
+  });
+
+  const loadTaskStopPlanProjection = Effect.fn("Orchestrator.loadTaskStopPlanProjection")(
+    function* (
+      threadId: ThreadId,
+      targets: ReadonlyArray<ThreadTaskStopPlanTargetInput>,
+      selectionKind: "row" | "all",
+    ): Effect.fn.Return<OrchestrationV2ThreadProjection, OrchestratorProjectionError> {
+      const runIds = new Set<RunId>();
+      const messageIds = new Set<MessageId>();
+      const attemptIds = new Set<RunAttemptId>();
+      const subagentRunIds = new Set<RunId>();
+      const providerTurnAttemptIds = new Set<RunAttemptId>();
+      const turnItemRunIds = new Set<RunId>();
+      const cohortDeliveryMessageIds = new Set<MessageId>();
+      const plannedCohortParents = new Set<RunId>();
+
+      for (const target of targets) {
+        switch (target.fence.kind) {
+          case "queue":
+            runIds.add(target.fence.runId);
+            if (target.disposition !== "hold") {
+              messageIds.add(target.fence.messageId);
+            }
+            if (target.fence.attemptId !== null) {
+              attemptIds.add(target.fence.attemptId);
+            }
+            break;
+          case "completionCohort":
+            runIds.add(target.fence.parentRunId);
+            subagentRunIds.add(target.fence.parentRunId);
+            plannedCohortParents.add(target.fence.parentRunId);
+            if (target.fence.deliveryMessageId !== null) {
+              cohortDeliveryMessageIds.add(target.fence.deliveryMessageId);
+            }
+            break;
+          case "initialStart":
+            runIds.add(target.fence.runId);
+            attemptIds.add(target.fence.attemptId);
+            providerTurnAttemptIds.add(target.fence.attemptId);
+            turnItemRunIds.add(target.fence.runId);
+            break;
+          case "watch":
+          case "provider":
+          case "force":
+          case "localDelegate":
+          case "remoteDelegate":
+          case "schedule":
+            break;
+        }
+      }
+
+      const pass1Fields: Array<ProjectionRecordField> = [];
+      let pass1Filter: ProjectionRecordFilter = {};
+      if (runIds.size > 0) {
+        pass1Fields.push("runs");
+        pass1Filter = { ...pass1Filter, runIds: [...runIds] };
+      }
+      if (messageIds.size > 0) {
+        pass1Fields.push("messages");
+        pass1Filter = { ...pass1Filter, messageIds: [...messageIds], messageRoles: ["user"] };
+      }
+      if (attemptIds.size > 0) {
+        pass1Fields.push("attempts");
+        pass1Filter = { ...pass1Filter, attemptIds: [...attemptIds] };
+      }
+      if (subagentRunIds.size > 0) {
+        pass1Fields.push("subagents");
+        pass1Filter = { ...pass1Filter, subagentRunIds: [...subagentRunIds] };
+      }
+      if (providerTurnAttemptIds.size > 0) {
+        pass1Fields.push("providerTurns");
+        pass1Filter = {
+          ...pass1Filter,
+          providerTurnAttemptIds: [...providerTurnAttemptIds],
+        };
+      }
+      if (turnItemRunIds.size > 0) {
+        pass1Fields.push("turnItems");
+        pass1Filter = {
+          ...pass1Filter,
+          turnItemRunIds: [...turnItemRunIds],
           turnItemTypes: ["command_execution"],
           turnItemStatuses: ["pending", "running"],
-          messageRoles: ["user"],
-        },
-      )
-      .pipe(
-        Effect.map((records): OrchestrationV2ThreadProjection => ({
-          ...records,
-          providerSessions: [],
-          runtimeRequests: [],
-          checkpointScopes: [],
-          contextTransfers: [],
-          checkpoints: [],
-          plans: [],
-          contextHandoffs: [],
-          visibleTurnItems: [],
-          updatedAt: records.thread.updatedAt,
-        })),
-        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+        };
+      }
+
+      const baseRecords = yield* projectionStore
+        .getThreadRecords(threadId, pass1Fields, pass1Filter)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+
+      if (pass1Fields.length === 0) {
+        return emptyTaskStopProjection(baseRecords.thread);
+      }
+
+      const runs = [...(baseRecords.runs ?? [])];
+      const messages = [...(baseRecords.messages ?? [])];
+      const attempts = [...(baseRecords.attempts ?? [])];
+      const subagents = [...(baseRecords.subagents ?? [])];
+      const providerTurns = [...(baseRecords.providerTurns ?? [])];
+      const turnItems = [...(baseRecords.turnItems ?? [])];
+      const nodes: Array<OrchestrationV2ExecutionNode> = [];
+      const providerThreads: Array<OrchestrationV2ProviderThread> = [];
+
+      const nodeIds = new Set<NodeId>();
+      const providerThreadIds = new Set<OrchestrationV2ProviderThread["id"]>();
+      const extraRunIds = new Set<RunId>();
+      const extraSubagentRunIds = new Set<RunId>();
+      const extraAttemptIds = new Set<RunAttemptId>();
+      const loadedRunIds = new Set(runs.map((r) => r.id));
+      const loadedAttemptIds = new Set(attempts.map((a) => a.id));
+
+      for (const target of targets) {
+        if (target.fence.kind === "queue" && target.disposition !== "hold") {
+          const run = runs.find((r) => r.id === target.fence.runId);
+          if (run?.rootNodeId != null) nodeIds.add(run.rootNodeId);
+          if (run?.activeAttemptId != null && !loadedAttemptIds.has(run.activeAttemptId)) {
+            extraAttemptIds.add(run.activeAttemptId);
+          }
+          const msg = messages.find((m) => m.id === target.fence.messageId);
+          if (
+            msg?.delegatedCompletion !== undefined &&
+            (selectionKind === "row" ||
+              !plannedCohortParents.has(msg.delegatedCompletion.parentRunId))
+          ) {
+            const parentRunId = msg.delegatedCompletion.parentRunId;
+            if (!loadedRunIds.has(parentRunId)) extraRunIds.add(parentRunId);
+            if (!subagentRunIds.has(parentRunId)) extraSubagentRunIds.add(parentRunId);
+          }
+        } else if (target.fence.kind === "initialStart") {
+          const run = runs.find((r) => r.id === target.fence.runId);
+          if (run?.rootNodeId != null) nodeIds.add(run.rootNodeId);
+          if (run?.providerThreadId != null) providerThreadIds.add(run.providerThreadId);
+        }
+      }
+
+      const loadedDeliveryMsgIds = new Set(runs.map((r) => r.userMessageId));
+      const missingCohortDelivery = [...cohortDeliveryMessageIds].some(
+        (msgId) => !loadedDeliveryMsgIds.has(msgId),
       );
+      if (missingCohortDelivery) {
+        const queuedOnly = yield* projectionStore
+          .getThreadRecords(threadId, ["runs"], { runStatuses: ["queued"] })
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+        for (const run of queuedOnly.runs) {
+          if (!cohortDeliveryMessageIds.has(run.userMessageId)) continue;
+          if (!loadedRunIds.has(run.id)) {
+            runs.push(run);
+            loadedRunIds.add(run.id);
+          }
+          if (run.rootNodeId != null) nodeIds.add(run.rootNodeId);
+          if (run.activeAttemptId != null && !loadedAttemptIds.has(run.activeAttemptId)) {
+            extraAttemptIds.add(run.activeAttemptId);
+          }
+        }
+      }
+
+      const pass2Fields: Array<ProjectionRecordField> = [];
+      let pass2Filter: ProjectionRecordFilter = {};
+      if (nodeIds.size > 0) {
+        pass2Fields.push("nodes");
+        pass2Filter = { ...pass2Filter, nodeIds: [...nodeIds] };
+      }
+      if (providerThreadIds.size > 0) {
+        pass2Fields.push("providerThreads");
+        pass2Filter = { ...pass2Filter, providerThreadIds: [...providerThreadIds] };
+      }
+      if (extraRunIds.size > 0) {
+        pass2Fields.push("runs");
+        pass2Filter = { ...pass2Filter, runIds: [...extraRunIds] };
+      }
+      if (extraSubagentRunIds.size > 0) {
+        pass2Fields.push("subagents");
+        pass2Filter = { ...pass2Filter, subagentRunIds: [...extraSubagentRunIds] };
+      }
+      if (extraAttemptIds.size > 0) {
+        pass2Fields.push("attempts");
+        pass2Filter = { ...pass2Filter, attemptIds: [...extraAttemptIds] };
+      }
+      if (pass2Fields.length > 0) {
+        const extraRecords = yield* projectionStore
+          .getThreadRecords(threadId, pass2Fields, pass2Filter)
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+        nodes.push(...(extraRecords.nodes ?? []));
+        providerThreads.push(...(extraRecords.providerThreads ?? []));
+        runs.push(...(extraRecords.runs ?? []));
+        subagents.push(...(extraRecords.subagents ?? []));
+        attempts.push(...(extraRecords.attempts ?? []));
+      }
+
+      return {
+        ...emptyTaskStopProjection(baseRecords.thread),
+        runs,
+        messages,
+        nodes,
+        attempts,
+        subagents,
+        providerThreads,
+        providerTurns,
+        turnItems,
+      };
+    },
+  );
+
+  const loadLocalDelegateChildProjection = Effect.fn(
+    "Orchestrator.loadLocalDelegateChildProjection",
+  )(function* (
+    childThreadId: ThreadId,
+    fence: Extract<ThreadTaskRowFence, { readonly kind: "localDelegate" }>,
+  ): Effect.fn.Return<OrchestrationV2ThreadProjection, OrchestratorProjectionError> {
+    const execution = fence.execution;
+    if (execution.kind === "provider") {
+      const records = yield* projectionStore
+        .getThreadRecords(childThreadId, ["runs", "providerTurns"], {
+          runIds: [fence.runId],
+          providerTurnIds: [execution.handle.providerTurnId],
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+          ),
+        );
+      return {
+        ...emptyTaskStopProjection(records.thread),
+        runs: records.runs,
+        providerTurns: records.providerTurns,
+      };
+    }
+
+    if (execution.kind === "queue") {
+      const pass1Fields: Array<ProjectionRecordField> =
+        execution.attemptId !== null ? ["runs", "attempts"] : ["runs"];
+      const pass1 = yield* projectionStore
+        .getThreadRecords(childThreadId, pass1Fields, {
+          runIds: [fence.runId],
+          ...(execution.attemptId !== null ? { attemptIds: [execution.attemptId] } : {}),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+          ),
+        );
+      const childRun = pass1.runs.find((candidate) => candidate.id === fence.runId);
+      const nodes =
+        childRun?.status === "queued" && childRun.rootNodeId !== null
+          ? (yield* projectionStore
+              .getThreadRecords(childThreadId, ["nodes"], { nodeIds: [childRun.rootNodeId] })
+              .pipe(
+                Effect.mapError(
+                  (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+                ),
+              )).nodes
+          : [];
+      return {
+        ...emptyTaskStopProjection(pass1.thread),
+        runs: pass1.runs ?? [],
+        attempts: pass1.attempts ?? [],
+        nodes,
+      };
+    }
+
+    // execution.kind === "initialStart"
+    const pass1 = yield* projectionStore
+      .getThreadRecords(childThreadId, ["runs", "attempts", "providerTurns", "turnItems"], {
+        runIds: [fence.runId],
+        attemptIds: [execution.attemptId],
+        providerTurnAttemptIds: [execution.attemptId],
+        turnItemRunIds: [fence.runId],
+        turnItemTypes: ["command_execution"],
+        turnItemStatuses: ["pending", "running"],
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+        ),
+      );
+    const childRun = pass1.runs.find((candidate) => candidate.id === fence.runId);
+    const pass2Fields: Array<ProjectionRecordField> = [];
+    let pass2Filter: ProjectionRecordFilter = {};
+    if (childRun?.status === "starting" && childRun.rootNodeId !== null) {
+      pass2Fields.push("nodes");
+      pass2Filter = { ...pass2Filter, nodeIds: [childRun.rootNodeId] };
+    }
+    if (childRun?.status === "starting" && childRun.providerThreadId !== null) {
+      pass2Fields.push("providerThreads");
+      pass2Filter = { ...pass2Filter, providerThreadIds: [childRun.providerThreadId] };
+    }
+    const pass2 =
+      pass2Fields.length > 0
+        ? yield* projectionStore
+            .getThreadRecords(childThreadId, pass2Fields, pass2Filter)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+              ),
+            )
+        : null;
+    return {
+      ...emptyTaskStopProjection(pass1.thread),
+      runs: pass1.runs,
+      attempts: pass1.attempts,
+      providerTurns: pass1.providerTurns,
+      turnItems: pass1.turnItems,
+      nodes: pass2?.nodes ?? [],
+      providerThreads: pass2?.providerThreads ?? [],
+    };
+  });
 
   const threadTaskQueueOriginForMessage = (
     message: OrchestrationV2ConversationMessage | undefined,
@@ -18073,7 +18366,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         };
 
         if (decision.kind === "resolve_missing_row") {
-          const projection = yield* loadTaskStopProjection(input.threadId);
           const { selection, rowKey } = decision;
           const locator = selection.locator;
           let resolvedOutcome: ThreadTaskOutcomeV1 = {
@@ -18083,22 +18375,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           switch (locator.kind) {
             case "run": {
               const targetRunId = locator.runId;
-              const run = projection.runs.find((candidate) => candidate.id === targetRunId);
-              if (run === undefined) break;
               if (selection.action === "removeQueued" && decision.matchesEndedQueue !== undefined) {
+                const { runs } = yield* projectionStore
+                  .getThreadRecords(input.threadId, ["runs"], { runIds: [targetRunId] })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                    ),
+                  );
+                const run = runs.find((candidate) => candidate.id === targetRunId);
+                if (run === undefined) break;
                 const storedQueueGen = yield* input.getRunQueueGeneration({
                   threadId: input.threadId,
                   runId: run.id,
                 });
+                if (Option.isNone(storedQueueGen)) break;
+                const detailFields: Array<ProjectionRecordField> =
+                  run.activeAttemptId !== null ? ["messages", "attempts"] : ["messages"];
+                const details = yield* projectionStore
+                  .getThreadRecords(input.threadId, detailFields, {
+                    messageIds: [run.userMessageId],
+                    messageRoles: ["user"],
+                    ...(run.activeAttemptId !== null ? { attemptIds: [run.activeAttemptId] } : {}),
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                    ),
+                  );
                 const initialAttemptId =
-                  projection.attempts.find(
+                  (details.attempts ?? []).find(
                     (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
                   )?.id ?? run.activeAttemptId;
-                const queuedMessage = projection.messages.find(
+                const queuedMessage = (details.messages ?? []).find(
                   (candidate) => candidate.id === run.userMessageId,
                 );
                 if (
-                  Option.isSome(storedQueueGen) &&
                   decision.matchesEndedQueue({
                     runId: run.id,
                     messageId: run.userMessageId,
@@ -18124,25 +18438,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 decision.matchesEndedInitialStart !== undefined &&
                 input.getRunStartEffectIds !== undefined
               ) {
+                const { runs } = yield* projectionStore
+                  .getThreadRecords(input.threadId, ["runs"], { runIds: [targetRunId] })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                    ),
+                  );
+                const run = runs.find((candidate) => candidate.id === targetRunId);
+                if (run === undefined) break;
                 const terminal = terminalRunStatusOutcome(run.status);
-                const initialAttempt = projection.attempts.find(
-                  (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
-                );
-                if (terminal !== null && initialAttempt !== undefined) {
-                  const effectIds = yield* input.getRunStartEffectIds({
-                    threadId: input.threadId,
-                    runId: run.id,
-                  });
-                  if (
-                    effectIds.some((effectId) =>
-                      decision.matchesEndedInitialStart!({
-                        runId: run.id,
-                        attemptId: initialAttempt.id,
-                        effectId,
-                      }),
-                    )
-                  ) {
-                    resolvedOutcome = terminal;
+                if (terminal !== null && run.activeAttemptId !== null) {
+                  const { attempts } = yield* projectionStore
+                    .getThreadRecords(input.threadId, ["attempts"], {
+                      attemptIds: [run.activeAttemptId],
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                      ),
+                    );
+                  const initialAttempt = attempts.find(
+                    (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                  );
+                  if (initialAttempt !== undefined) {
+                    const effectIds = yield* input.getRunStartEffectIds({
+                      threadId: input.threadId,
+                      runId: run.id,
+                    });
+                    if (
+                      effectIds.some((effectId) =>
+                        decision.matchesEndedInitialStart!({
+                          runId: run.id,
+                          attemptId: initialAttempt.id,
+                          effectId,
+                        }),
+                      )
+                    ) {
+                      resolvedOutcome = terminal;
+                    }
                   }
                 }
               }
@@ -18154,8 +18490,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               break;
             }
             case "watch": {
+              const { thread } = yield* projectionStore
+                .getThreadRecords(input.threadId, [])
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                  ),
+                );
               const normalizedKey = normalizeThreadPullRequestKey(locator);
-              const link = (projection.thread.pullRequests ?? []).find((candidate) =>
+              const link = (thread.pullRequests ?? []).find((candidate) =>
                 threadPullRequestKeysEqual(candidate, normalizedKey),
               );
               if (
@@ -18204,17 +18547,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { status: "thread_deleted" } as const;
         }
 
-        const initialProjection = yield* loadTaskStopProjection(input.threadId);
+        const initialProjection = yield* loadTaskStopPlanProjection(
+          input.threadId,
+          decision.targets,
+          decision.selectionKind,
+        );
         let currentProjection = initialProjection;
         const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+        let appliedEventCount = 0;
         const syncProjectionFromPending = Effect.fnUntraced(function* () {
           const emitted = yield* Ref.get(eventsRef);
-          let next = initialProjection;
-          for (const event of emitted) {
+          let next = currentProjection;
+          for (let index = appliedEventCount; index < emitted.length; index += 1) {
+            const event = emitted[index]!;
             if (event.threadId === input.threadId) {
               next = applyToProjection(next, event);
             }
           }
+          appliedEventCount = emitted.length;
           currentProjection = next;
         });
 
@@ -18840,7 +19190,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 outcome: { state: "refused", reason: "policy_denied" },
               } as const;
             }
-            const childProjection = yield* loadTaskStopProjection(childThreadId);
+            const childProjection = yield* loadLocalDelegateChildProjection(
+              childThreadId,
+              input.fence,
+            );
             const childRun = childProjection.runs.find(
               (candidate) => candidate.id === input.fence.runId,
             );

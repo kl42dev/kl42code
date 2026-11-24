@@ -1,5 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
+  type ApplyThreadTaskActionInputV1,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
@@ -1123,8 +1124,14 @@ function makeIntegrationHarness(options?: {
   readonly includeThreadTasksService?: boolean;
   readonly readLocalCount?: Ref.Ref<number>;
   readonly onStartAttempt?: Ref.Ref<number>;
+  readonly wrapSql?: (sql: SqlClient.SqlClient) => SqlClient.SqlClient;
 }) {
-  const layerDatabase = SqlitePersistence.layerMemory;
+  const layerDatabase =
+    options?.wrapSql === undefined
+      ? SqlitePersistence.layerMemory
+      : Layer.effect(SqlClient.SqlClient, Effect.map(SqlClient.SqlClient, options.wrapSql)).pipe(
+          Layer.provide(SqlitePersistence.layerMemory),
+        );
   const adapter = {
     instanceId,
     driver: ProviderDriverKind.make("codex"),
@@ -4004,6 +4011,265 @@ describe("ThreadTaskStopService integration", () => {
             reason: "request_rejected",
             retryable: false,
           });
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "bounds projection hydration to observed IDs and required fields on a long-lived thread with unrelated history",
+    () =>
+      Effect.gen(function* () {
+        const tableRowsRead = new Map<string, number>();
+        let counting = false;
+        const harness = makeIntegrationHarness({
+          wrapSql: (baseSql) =>
+            new Proxy(baseSql, {
+              apply(target, thisArg, argArray) {
+                const stmt = Reflect.apply(target, thisArg, argArray);
+                if (!counting || !Array.isArray(argArray[0])) return stmt;
+                const [sqlText] = stmt.compile();
+                const match = sqlText.match(
+                  /^\s*SELECT\s+payload_json\s+FROM\s+(orchestration_v2_projection_[a-z_]+)/i,
+                );
+                if (match === null) return stmt;
+                const tableName = match[1]!;
+                return Effect.tap(stmt, (rows) =>
+                  Effect.sync(() => {
+                    const count = Array.isArray(rows) ? rows.length : 0;
+                    tableRowsRead.set(tableName, (tableRowsRead.get(tableName) ?? 0) + count);
+                  }),
+                );
+              },
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const tasksRead = yield* ThreadTasksService;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+
+          const tid = ThreadId.make("thread:p2-7-long-lived");
+          const owner = { environmentId: envId, threadId: tid };
+          yield* createThread(tid);
+
+          // Seed 35 completed historical runs with user messages so full-thread hydration is unmistakable.
+          const setupNow = yield* DateTime.now;
+          for (let i = 0; i < 35; i += 1) {
+            yield* sendMessage(tid, `historical-prompt-${i}`, "start_immediately");
+            const proj = yield* orchestrator.getThreadProjection(tid);
+            const run = proj.runs.at(-1)!;
+            const attempt = proj.attempts.find((a) => a.id === run.activeAttemptId)!;
+            while (true) {
+              const claimed = yield* outbox.claimNext({ workerId: "p2-7-setup" });
+              if (Option.isNone(claimed)) break;
+              yield* outbox.succeed({ effectId: claimed.value.id, workerId: "p2-7-setup" });
+            }
+            const done = yield* eventSink.writeIfRunCurrent({
+              threadId: tid,
+              runId: run.id,
+              activeAttemptId: attempt.id,
+              expectedStatus: "starting",
+              events: [
+                {
+                  id: EventId.make(`p2-7-hist-att-${i}`),
+                  type: "run-attempt.updated",
+                  threadId: tid,
+                  runId: run.id,
+                  occurredAt: setupNow,
+                  payload: {
+                    ...attempt,
+                    status: "completed",
+                    startedAt: setupNow,
+                    completedAt: setupNow,
+                  },
+                },
+                {
+                  id: EventId.make(`p2-7-hist-run-${i}`),
+                  type: "run.updated",
+                  threadId: tid,
+                  runId: run.id,
+                  occurredAt: setupNow,
+                  payload: {
+                    ...run,
+                    status: "completed",
+                    startedAt: setupNow,
+                    completedAt: setupNow,
+                  },
+                },
+              ],
+            });
+            assert.isTrue(done.committed);
+          }
+
+          // Add active PR watch, pending initial start, and two queued follow-ups.
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make("watch:p2-7"),
+            threadId: tid,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: 207,
+            watching: true,
+            link: { url: "https://github.com/pingdotgg/t3code/pull/207", source: "agent" },
+          });
+          yield* sendMessage(tid, "active-pending-start", "start_immediately");
+          yield* sendMessage(tid, "queued-1", "queue_after_active");
+          yield* sendMessage(tid, "queued-2", "queue_after_active");
+
+          const work0 = yield* tasksRead.readLocal({ owner, authority: defaultAuthority });
+          const watchCand = work0.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "unwatch",
+          )!;
+          const queueCands = work0.candidates.filter(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "removeQueued",
+          );
+          const startCand = work0.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "cancelStart",
+          )!;
+          assert.strictEqual(queueCands.length, 2);
+
+          // Pause counting during the test fixture's readLocal so we measure ONLY the locked
+          // commitThreadTaskStopPlan projection reads under the real Orchestrator!
+          const instrumentedStop = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                  Layer.succeed(
+                    ThreadTasksService,
+                    ThreadTasksService.of({
+                      readLocal: ({ owner: reqOwner, authority: reqAuthority }) =>
+                        Effect.suspend(() => {
+                          const wasCounting = counting;
+                          counting = false;
+                          return tasksRead
+                            .readLocal({ owner: reqOwner, authority: reqAuthority })
+                            .pipe(
+                              Effect.ensuring(
+                                Effect.sync(() => {
+                                  counting = wasCounting;
+                                }),
+                              ),
+                            );
+                        }),
+                      readSnapshot: () => Effect.die("unused"),
+                      subscribe: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          const measureApply = (request: {
+            readonly requestId: ThreadTaskRequestId;
+            readonly selection: ApplyThreadTaskActionInputV1["selection"];
+          }) =>
+            Effect.gen(function* () {
+              tableRowsRead.clear();
+              counting = true;
+              const result = yield* instrumentedStop
+                .apply({
+                  owner,
+                  authority: defaultAuthority,
+                  request: { threadId: tid, ...request },
+                })
+                .pipe(
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      counting = false;
+                    }),
+                  ),
+                );
+              return { result, counts: new Map(tableRowsRead) };
+            });
+
+          // 1. Single Unwatch: must load ZERO runs, messages, nodes, attempts, subagents, provider rows!
+          const unwatchMeasured = yield* measureApply({
+            requestId: uuid(2701),
+            selection: watchCand.selection,
+          });
+          assert.strictEqual(unwatchMeasured.result.receipt.totals.confirmed, 1);
+          assert.strictEqual(
+            unwatchMeasured.counts.get("orchestration_v2_projection_runs") ?? 0,
+            0,
+          );
+          assert.strictEqual(
+            unwatchMeasured.counts.get("orchestration_v2_projection_messages") ?? 0,
+            0,
+          );
+          assert.strictEqual(
+            unwatchMeasured.counts.get("orchestration_v2_projection_nodes") ?? 0,
+            0,
+          );
+          assert.strictEqual(
+            unwatchMeasured.counts.get("orchestration_v2_projection_run_attempts") ?? 0,
+            0,
+          );
+          assert.strictEqual(
+            unwatchMeasured.counts.get("orchestration_v2_projection_subagents") ?? 0,
+            0,
+          );
+
+          // 2. Single removeQueued: must load ONLY that 1 run + 1 message + 1 node + 1 attempt!
+          const removeMeasured = yield* measureApply({
+            requestId: uuid(2702),
+            selection: queueCands[0]!.selection,
+          });
+          assert.strictEqual(removeMeasured.result.receipt.totals.confirmed, 1);
+          assert.isAtMost(removeMeasured.counts.get("orchestration_v2_projection_runs") ?? 0, 1);
+          assert.isAtMost(
+            removeMeasured.counts.get("orchestration_v2_projection_messages") ?? 0,
+            1,
+          );
+          assert.isAtMost(removeMeasured.counts.get("orchestration_v2_projection_nodes") ?? 0, 1);
+          assert.isAtMost(
+            removeMeasured.counts.get("orchestration_v2_projection_run_attempts") ?? 0,
+            1,
+          );
+
+          // 3. Second independent removeQueued (resolve_missing_row): bounded to <= 1 run/message/attempt!
+          const missingMeasured = yield* measureApply({
+            requestId: uuid(2703),
+            selection: queueCands[0]!.selection,
+          });
+          assert.strictEqual(missingMeasured.result.receipt.totals.ended, 1);
+          assert.isAtMost(missingMeasured.counts.get("orchestration_v2_projection_runs") ?? 0, 1);
+          assert.isAtMost(
+            missingMeasured.counts.get("orchestration_v2_projection_messages") ?? 0,
+            1,
+          );
+          assert.isAtMost(
+            missingMeasured.counts.get("orchestration_v2_projection_run_attempts") ?? 0,
+            1,
+          );
+
+          // 4. Single cancelStart: bounded to 1 run, 0 messages, <= 1 node/attempt/providerThread!
+          const startMeasured = yield* measureApply({
+            requestId: uuid(2704),
+            selection: startCand.selection,
+          });
+          assert.strictEqual(startMeasured.result.receipt.totals.confirmed, 1);
+          assert.isAtMost(startMeasured.counts.get("orchestration_v2_projection_runs") ?? 0, 1);
+          assert.strictEqual(
+            startMeasured.counts.get("orchestration_v2_projection_messages") ?? 0,
+            0,
+          );
+          assert.isAtMost(startMeasured.counts.get("orchestration_v2_projection_nodes") ?? 0, 1);
+          assert.isAtMost(
+            startMeasured.counts.get("orchestration_v2_projection_run_attempts") ?? 0,
+            1,
+          );
         }).pipe(Effect.provide(harness));
       }),
   );
