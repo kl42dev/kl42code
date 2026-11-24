@@ -27,6 +27,7 @@ import {
   ThreadTasksError,
   ThreadTasksFrameV1,
   WS_METHODS,
+  type ApplyThreadTaskActionResultV1,
   type ServerConfig,
   type ThreadTasksRowV1,
 } from "@t3tools/contracts";
@@ -732,13 +733,15 @@ describe("Thread Tasks environment atoms", () => {
       readonly onLinkedSubscribe?: (input: unknown) => void;
       readonly getThreadTaskStop?: (
         input: unknown,
-      ) => Effect.Effect<typeof threadTaskStopReceiptFixtures.history, unknown>;
-      readonly applyThreadTaskAction?: (input: unknown) => Effect.Effect<
-        {
-          readonly version: 1;
-          readonly receipt: (typeof threadTaskStopReceiptFixtures.history.receipts)[number];
-        },
-        unknown
+      ) => Effect.Effect<
+        ThreadTaskStopPageV1,
+        ThreadTasksError | RpcClientError.RpcClientError | Error
+      >;
+      readonly applyThreadTaskAction?: (
+        input: unknown,
+      ) => Effect.Effect<
+        ApplyThreadTaskActionResultV1,
+        ThreadTasksError | RpcClientError.RpcClientError | Error
       >;
     } = {},
   ): RpcSession {

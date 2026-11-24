@@ -35,6 +35,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import type { RpcClientError } from "effect/rpc";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
@@ -1313,6 +1314,13 @@ function reduceTasksStream(input: {
   return followStreamInEnvironment(input.subscribeEnvironmentId, states);
 }
 
+type ThreadTaskReplayError =
+  | ThreadTasksError
+  | EnvironmentAuthorizationError
+  | EnvironmentRpcUnavailableError
+  | RpcClientError.RpcClientError
+  | Error;
+
 /** @public Capability-gated Tasks subscription, receipt page, and guarded action bindings shared by clients. */
 export function createThreadTasksEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -1325,7 +1333,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
         readonly input: ApplyThreadTaskActionInputV1;
       },
       session: RpcSession,
-    ) => Effect.Effect<ApplyThreadTaskActionResultV1, unknown>;
+    ) => Effect.Effect<ApplyThreadTaskActionResultV1, ThreadTaskReplayError>;
   },
 ) {
   const pendingStore = options?.pendingStore ?? sharedThreadTaskPendingStore;
@@ -1474,7 +1482,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
               }),
             onReadyCut: (cut, session) =>
               reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, session).pipe(
-                Effect.catchCause(() => Effect.void),
+                Effect.ignoreCause,
               ),
           }),
         { initialValue: initialThreadTasksState },
@@ -1533,7 +1541,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
               }),
             onReadyCut: (cut, session) =>
               reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, session).pipe(
-                Effect.catchCause(() => Effect.void),
+                Effect.ignoreCause,
               ),
           }),
         { initialValue: initialThreadTasksState },
