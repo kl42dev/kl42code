@@ -81,7 +81,9 @@ export function rawSvgEnd(
   start: number,
   limit = value.length,
   quote?: string,
+  nestedSvgEnds?: Map<number, number | undefined>,
 ): number | undefined {
+  const svgStarts = nestedSvgEnds === undefined ? undefined : new Map<number, number>();
   const tags: string[] = [];
   let index = start;
   while (index < limit) {
@@ -111,7 +113,8 @@ export function rawSvgEnd(
     TAG_NAME.lastIndex = index;
     const tag = TAG_NAME.exec(value);
     if (tag === null) return undefined;
-    const name = tag[2]!;
+    const name = tag[2]!.toLowerCase();
+    const nestedSvg = name === "svg" && tags.length > 0;
     const closing = tag[1] !== undefined;
     if (tags.length === 0 && (name !== "svg" || closing)) return undefined;
     if (closing) {
@@ -120,9 +123,19 @@ export function rawSvgEnd(
       XML_SPACE.exec(value);
       if (XML_SPACE.lastIndex >= limit || value[XML_SPACE.lastIndex] !== ">") return undefined;
       index = XML_SPACE.lastIndex + 1;
+      const nestedStart = svgStarts?.get(tags.length);
+      if (nestedStart !== undefined) {
+        nestedSvgEnds?.set(nestedStart, index);
+        svgStarts?.delete(tags.length);
+      }
     } else {
       const end = tagEnd(value, TAG_NAME.lastIndex, limit, quote);
       if (end === undefined) return undefined;
+      if (nestedSvg && nestedSvgEnds !== undefined) {
+        const selfClosing = value[end - 2] === "/";
+        nestedSvgEnds.set(index, selfClosing ? end : undefined);
+        if (!selfClosing) svgStarts?.set(tags.length, index);
+      }
       if (value[end - 2] !== "/") {
         if (tags.length === MAX_OPEN_TAGS) return undefined;
         tags.push(name);

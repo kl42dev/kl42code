@@ -14,7 +14,23 @@ const TEXT_TOKEN = new RegExp(
   "gi",
 );
 const PAGE_TEXT_TOKEN = new RegExp(TEXT_TOKEN.source + /|<svg(?=[\s/>])/.source, "gi");
-const PAGE_MARKUP = /^\s*<(?:!doctype\s+html|html|head|body|svg)\b/i;
+const PAGE_MARKUP = /\s*<(?:!doctype\s+html|html|head|body|svg)\b/iy;
+const PAGE_PREAMBLE = /\s*(<!--|<\?xml\b)/iy;
+
+function isPageMarkup(value: string): boolean {
+  let index = 0;
+  for (;;) {
+    PAGE_PREAMBLE.lastIndex = index;
+    const prefix = PAGE_PREAMBLE.exec(value);
+    if (prefix === null) break;
+    const closer = prefix[1] === "<!--" ? "-->" : "?>";
+    const end = value.indexOf(closer, PAGE_PREAMBLE.lastIndex);
+    if (end === -1) return false;
+    index = end + closer.length;
+  }
+  PAGE_MARKUP.lastIndex = index;
+  return PAGE_MARKUP.test(value);
+}
 const RAW_SVG_HEADER = /^data:image\\?\/svg\+xml[;,]/i;
 const SVG_START = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*(?=<(?:svg\b|\?xml\b))/iy;
 const NEXT_RAW_SVG_URL = new RegExp(
@@ -66,6 +82,7 @@ export function scanProviderMediaText(
   let segments: string[] | undefined;
   let copiedUntil = 0;
   let pageMarkup: boolean | undefined;
+  let nestedSvgEnds: Map<number, number | undefined> | undefined;
   let quoteAt: ReturnType<typeof svgUrlQuotes> | undefined;
   for (let match = token.exec(value); match !== null; match = token.exec(value)) {
     if (match[0].charCodeAt(0) > 0x7f) {
@@ -75,11 +92,16 @@ export function scanProviderMediaText(
       const inlineMarkup = match[0].charCodeAt(0) === 60;
       let end: number | undefined;
       if (inlineMarkup) {
-        pageMarkup ??= PAGE_MARKUP.test(value);
+        pageMarkup ??= isPageMarkup(value);
         if (pageMarkup) {
-          end = rawSvgEnd(value, match.index);
-          // Once the page's markup is ambiguous, another nested start could rescan the same tail.
-          if (end === undefined) pageMarkup = false;
+          nestedSvgEnds ??= new Map();
+          if (nestedSvgEnds.has(match.index)) {
+            end = nestedSvgEnds.get(match.index);
+            nestedSvgEnds.delete(match.index);
+          } else {
+            nestedSvgEnds.clear();
+            end = rawSvgEnd(value, match.index, value.length, undefined, nestedSvgEnds);
+          }
         }
       } else {
         if (RAW_SVG_HEADER.test(match[0])) {

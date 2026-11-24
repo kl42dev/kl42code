@@ -19,7 +19,10 @@ import {
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
-import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
+import {
+  boundProviderWebSnippet,
+  stripProviderMediaText,
+} from "@t3tools/provider-core/server/providerMediaText";
 import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -415,6 +418,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "prefix\\u000adata:image/png;base64,VU5JQ09ERQ==",
       "prefix\\u000a[image omitted]",
     ],
+    ["uppercase raw SVG data URL", "data:image/svg+xml,<SVG><RECT/></SVG>", "[image omitted]"],
     [
       "unencoded inline SVG data URL",
       'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
@@ -559,6 +563,18 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     ],
   ])("handles %s in stripProviderMediaText", (_label, input, expected) => {
     expect(stripProviderMediaText(input) === expected).toBe(true);
+  });
+
+  it.each([
+    ["<html><SVG><RECT/></SVG></html>", "<html>[image omitted]</html>"],
+    ['<?xml version="1.0"?><svg/>', '<?xml version="1.0"?>[image omitted]'],
+    ["<!-- cached -->\n<!doctype html><svg/>", "<!-- cached -->\n<!doctype html>[image omitted]"],
+    [
+      "<html><p>Use <svg when drawing.</p><svg><rect/></svg><p>Keep</p></html>",
+      "<html><p>Use <svg when drawing.</p>[image omitted]<p>Keep</p></html>",
+    ],
+  ])("strips inline SVG from a fetched page: %s", (input, expected) => {
+    expect(boundProviderWebSnippet(input)).toBe(expected);
   });
 
   it("shares the text budget across approval labels", () => {
