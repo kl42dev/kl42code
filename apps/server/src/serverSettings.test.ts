@@ -4150,15 +4150,14 @@ it.effect(
       const blocked = yield* Ref.make(true);
       const recovery = Layer.mock(PiDurableRecovery.PiDurableRecovery)({
         withInstanceRetirementGuard: (id, write) =>
-          Ref.get(blocked).pipe(
-            Effect.flatMap((held) =>
-              id === instanceId && held
-                ? Effect.fail(
-                    new PiDurableRecovery.PiDurableInstanceRetirementBlocked({ instanceId }),
-                  )
-                : write,
-            ),
-          ),
+          Effect.gen(function* () {
+            if (id === instanceId && (yield* Ref.get(blocked))) {
+              return yield* new PiDurableRecovery.PiDurableInstanceRetirementBlocked({
+                instanceId,
+              });
+            }
+            return yield* write;
+          }),
       });
       yield* Effect.gen(function* () {
         const service = yield* ServerSettingsModule.ServerSettingsService;

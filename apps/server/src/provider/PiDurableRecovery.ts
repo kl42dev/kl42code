@@ -16,6 +16,8 @@ export class PiDurableInstanceRetirementBlocked extends Schema.TaggedError<PiDur
   }
 }
 
+export const isPiDurableInstanceRetirementBlocked = Schema.is(PiDurableInstanceRetirementBlocked);
+
 export class PiDurableRecovery extends Context.Service<
   PiDurableRecovery,
   {

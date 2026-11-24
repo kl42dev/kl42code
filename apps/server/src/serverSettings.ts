@@ -1867,25 +1867,24 @@ const make = Effect.gen(function* () {
           yield* emitChange(next);
           return resolved;
         });
-        return yield* piDurableRecovery === undefined
-          ? publish
-          : retired.reduceRight(
-              (write, instanceId) =>
-                piDurableRecovery.withInstanceRetirementGuard(instanceId, write).pipe(
-                  Effect.catchTags({
-                    PiDurableInstanceRetirementBlocked: () =>
-                      Effect.fail(
-                        new ServerSettingsError({
-                          settingsPath,
-                          operation: "write-file",
-                          providerInstanceId: instanceId,
-                          managedHostReason: "instance-recovery-required",
-                        }),
-                      ),
-                  }),
-                ),
-              publish,
-            );
+        if (piDurableRecovery === undefined) return yield* publish;
+        const guardedPublish = retired.reduceRight(
+          (write, instanceId) =>
+            piDurableRecovery.withInstanceRetirementGuard(instanceId, write).pipe(
+              Effect.mapError((error) =>
+                PiDurableRecovery.isPiDurableInstanceRetirementBlocked(error)
+                  ? new ServerSettingsError({
+                      settingsPath,
+                      operation: "write-file",
+                      providerInstanceId: instanceId,
+                      managedHostReason: "instance-recovery-required",
+                    })
+                  : error,
+              ),
+            ),
+          publish,
+        );
+        return yield* guardedPublish;
       }),
     );
 
