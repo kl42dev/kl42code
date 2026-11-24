@@ -203,9 +203,16 @@ function OwnerProviderDetails(props: { readonly provider: PresentedThreadToolsOw
       <div className="space-y-1">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
           <h4 className="text-xs font-medium">{gt("Native tools")}</h4>
-          <Badge variant="outline" size="sm">
-            {provider.native.coverageLabel}
-          </Badge>
+          <span className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {provider.native.observedAtLabel !== null ? (
+              <span className="text-2xs tabular-nums text-muted-foreground">
+                {gt("Observed {time}", { time: provider.native.observedAtLabel })}
+              </span>
+            ) : null}
+            <Badge variant="outline" size="sm">
+              {provider.native.coverageLabel}
+            </Badge>
+          </span>
         </div>
         {provider.native.emptyNotice !== null ? (
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -234,9 +241,16 @@ function OwnerProviderDetails(props: { readonly provider: PresentedThreadToolsOw
       <div className="space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
           <h4 className="text-xs font-medium">{gt("Provider MCP servers")}</h4>
-          <Badge variant="outline" size="sm">
-            {provider.mcp.coverageLabel}
-          </Badge>
+          <span className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {provider.mcp.observedAtLabel !== null ? (
+              <span className="text-2xs tabular-nums text-muted-foreground">
+                {gt("Observed {time}", { time: provider.mcp.observedAtLabel })}
+              </span>
+            ) : null}
+            <Badge variant="outline" size="sm">
+              {provider.mcp.coverageLabel}
+            </Badge>
+          </span>
         </div>
         {provider.mcp.emptyNotice !== null ? (
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -278,9 +292,16 @@ function OwnerProviderDetails(props: { readonly provider: PresentedThreadToolsOw
       <div className="space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-1.5">
           <h4 className="text-xs font-medium">{gt("Extensions & plugins")}</h4>
-          <Badge variant="outline" size="sm">
-            {provider.extensions.coverageLabel}
-          </Badge>
+          <span className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {provider.extensions.observedAtLabel !== null ? (
+              <span className="text-2xs tabular-nums text-muted-foreground">
+                {gt("Observed {time}", { time: provider.extensions.observedAtLabel })}
+              </span>
+            ) : null}
+            <Badge variant="outline" size="sm">
+              {provider.extensions.coverageLabel}
+            </Badge>
+          </span>
         </div>
         {provider.extensions.emptyNotice !== null ? (
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -431,7 +452,14 @@ function DirectToolsSnapshotView(props: {
             </ul>
           </KeyValueRow>
         ) : null}
-        <KeyValueRow label={gt("Forge")}>{presented.forge.label}</KeyValueRow>
+        <KeyValueRow label={gt("Forge")}>
+          {presented.forge.observedAtLabel !== null
+            ? gt("{state} ({time})", {
+                state: presented.forge.label,
+                time: presented.forge.observedAtLabel,
+              })
+            : presented.forge.label}
+        </KeyValueRow>
         <KeyValueRow label={gt("Device host")}>{presented.deviceReadiness.label}</KeyValueRow>
         <KeyValueRow label={gt("Catalog")}>
           {presented.catalog.listReturnedAtLabel !== null

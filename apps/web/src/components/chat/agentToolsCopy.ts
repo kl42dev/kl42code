@@ -348,6 +348,7 @@ export interface PresentedThreadToolsOwnerProvider {
   readonly native: {
     readonly coverage: OwnerProvider["native"]["coverage"];
     readonly coverageLabel: string;
+    readonly observedAtLabel: string | null;
     readonly countNote: string | null;
     readonly truncatedNote: string | null;
     readonly knownNamesLabel: string;
@@ -357,6 +358,7 @@ export interface PresentedThreadToolsOwnerProvider {
   readonly mcp: {
     readonly coverage: OwnerProvider["mcp"]["coverage"];
     readonly coverageLabel: string;
+    readonly observedAtLabel: string | null;
     readonly truncatedNote: string | null;
     readonly emptyNotice: string | null;
     readonly servers: ReadonlyArray<{
@@ -371,6 +373,7 @@ export interface PresentedThreadToolsOwnerProvider {
   readonly extensions: {
     readonly coverage: OwnerProvider["extensions"]["coverage"];
     readonly coverageLabel: string;
+    readonly observedAtLabel: string | null;
     readonly truncatedNote: string | null;
     readonly emptyNotice: string | null;
     readonly activityLineCountLabel: string | null;
@@ -416,6 +419,7 @@ export interface PresentedThreadToolsSnapshot {
   readonly forge: {
     readonly state: ThreadToolsSnapshot["forge"]["state"];
     readonly label: string;
+    readonly observedAtLabel: string | null;
   };
   readonly deviceReadiness: {
     readonly state: ThreadToolsSnapshot["deviceReadiness"];
@@ -467,6 +471,7 @@ export function describeThreadToolsError(
 
 function presentOwnerProvider(
   provider: OwnerProvider,
+  locale: string,
   resolve: MessageResolver,
 ): PresentedThreadToolsOwnerProvider {
   const truncatedNoteText = resolve(msg("List truncated to fit snapshot limit."));
@@ -483,7 +488,7 @@ function presentOwnerProvider(
           )
         : resolve(
             msg(
-              "{count, plural, one {{count} tool in partial provider listing} other {{count} tools in partial provider listing}}",
+              "{count, plural, one {{count} entry in provider init list (may include MCP tools)} other {{count} entries in provider init list (may include MCP tools)}}",
               { count: nativeCount },
             ),
           );
@@ -497,6 +502,10 @@ function presentOwnerProvider(
     native: {
       coverage: provider.native.coverage,
       coverageLabel: resolve(COVERAGE_LABELS[provider.native.coverage]),
+      observedAtLabel:
+        provider.native.observedAt === undefined
+          ? null
+          : formatTimestamp(provider.native.observedAt, locale),
       countNote: nativeCountNote,
       truncatedNote: provider.native.truncated === true ? truncatedNoteText : null,
       knownNamesLabel: resolve(msg("Reported familiar names")),
@@ -511,6 +520,10 @@ function presentOwnerProvider(
     mcp: {
       coverage: provider.mcp.coverage,
       coverageLabel: resolve(COVERAGE_LABELS[provider.mcp.coverage]),
+      observedAtLabel:
+        provider.mcp.observedAt === undefined
+          ? null
+          : formatTimestamp(provider.mcp.observedAt, locale),
       truncatedNote: provider.mcp.truncated === true ? truncatedNoteText : null,
       emptyNotice: describeProviderCollectionEmpty(
         provider.mcp.coverage,
@@ -538,6 +551,10 @@ function presentOwnerProvider(
     extensions: {
       coverage: provider.extensions.coverage,
       coverageLabel: resolve(COVERAGE_LABELS[provider.extensions.coverage]),
+      observedAtLabel:
+        provider.extensions.observedAt === undefined
+          ? null
+          : formatTimestamp(provider.extensions.observedAt, locale),
       truncatedNote: provider.extensions.truncated === true ? truncatedNoteText : null,
       emptyNotice: describeProviderCollectionEmpty(
         provider.extensions.coverage,
@@ -632,6 +649,10 @@ export function presentThreadToolsSnapshot(
     forge: {
       state: snapshot.forge.state,
       label: resolve(FORGE_STATE_LABELS[snapshot.forge.state]),
+      observedAtLabel:
+        snapshot.forge.observedAt === undefined
+          ? null
+          : formatTimestamp(snapshot.forge.observedAt, locale),
     },
     deviceReadiness: {
       state: snapshot.deviceReadiness,
@@ -696,7 +717,7 @@ export function presentThreadToolsSnapshot(
     })),
     provider:
       snapshot.provider.visibility === "owner"
-        ? presentOwnerProvider(snapshot.provider, resolve)
+        ? presentOwnerProvider(snapshot.provider, locale, resolve)
         : null,
   };
 }

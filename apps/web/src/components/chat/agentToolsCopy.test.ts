@@ -30,6 +30,7 @@ describe("agentToolsCopy", () => {
     // backgroundWait issued is "unknown" while nextAttachment is "withheld" -> MUST NOT diff unknown against known.
     expect(warm.attachment.nextAttachmentDiffs).toEqual([]);
     expect(warm.forge.label).toBe("Available");
+    expect(warm.forge.observedAtLabel).toEqual(expect.any(String));
     expect(warm.deviceReadiness.label).toBe("Ready");
     expect(warm.deviceReadiness.notice).toBeNull();
     expect(warm.catalog.modeLabel).toBe("Deferred (tool search)");
@@ -50,14 +51,46 @@ describe("agentToolsCopy", () => {
     expect(warm.provider).not.toBeNull();
     expect(warm.provider?.driverLabel).toBe("Claude");
     expect(warm.provider?.deliveryLabel).toBe("Claude HTTP with tool search");
-    expect(warm.provider?.native.countNote).toContain("12");
+    expect(warm.provider?.native.countNote).toBe(
+      "12 entries in provider init list (may include MCP tools)",
+    );
+    expect(warm.provider?.native.observedAtLabel).toEqual(expect.any(String));
+    expect(warm.provider?.native.knownNamesLabel).toBe("Reported familiar names");
     expect(warm.provider?.native.knownNames).toEqual(["read", "glob"]);
+    expect(warm.provider?.mcp.observedAtLabel).toEqual(expect.any(String));
     expect(warm.provider?.mcp.servers.map((server) => server.displayName)).toEqual([
       "@scope/name:connector",
       "Server 2",
     ]);
     expect(warm.provider?.mcp.servers[0]?.toolCountLabel).toContain("3");
+    expect(warm.provider?.extensions.observedAtLabel).toBeNull();
     expect(warm.provider?.extensions.plugins[0]?.displayName).toBe("plugin@marketplace");
+
+    // Extensions observedAt and singular/observed native counts format distinctly.
+    const withExtensionObservedAt = presentThreadToolsSnapshot(
+      {
+        ...ownerWarmSnapshot,
+        provider: {
+          ...ownerWarmSnapshot.provider,
+          native: {
+            ...ownerWarmSnapshot.provider.native,
+            count: 1,
+          },
+          extensions: {
+            ...ownerWarmSnapshot.provider.extensions,
+            observedAt: ownerWarmSnapshot.sampledAt,
+          },
+        },
+      },
+      "en-US",
+      m,
+    );
+    expect(withExtensionObservedAt.provider?.native.countNote).toBe(
+      "1 entry in provider init list (may include MCP tools)",
+    );
+    expect(withExtensionObservedAt.provider?.extensions.observedAtLabel).toEqual(
+      expect.any(String),
+    );
 
     // Known-vs-known capability difference IS reported.
     const diffed = presentThreadToolsSnapshot(
@@ -86,8 +119,12 @@ describe("agentToolsCopy", () => {
 
     // Stopped thread distinguishes no attachment + unknown provider details.
     const stopped = presentThreadToolsSnapshot(stoppedSnapshot, "en-US", m);
+    expect(stopped.forge.observedAtLabel).toBeNull();
     expect(stopped.attachment.label).toBe("No active T3 tool connection");
     expect(stopped.groups[0]?.tools[0]?.hiddenReasonLabel).toBe("No active T3 tool connection");
+    expect(stopped.provider?.native.observedAtLabel).toBeNull();
+    expect(stopped.provider?.mcp.observedAtLabel).toBeNull();
+    expect(stopped.provider?.extensions.observedAtLabel).toBeNull();
     expect(stopped.provider?.native.emptyNotice).toBe("Provider details unavailable");
     expect(stopped.provider?.mcp.emptyNotice).toBe("Provider details unavailable");
     expect(stopped.provider?.extensions.emptyNotice).toBe("Provider details unavailable");

@@ -205,11 +205,21 @@ describe("AgentPanel read-only Tools section", () => {
       .element(screen.getByText("Requires: Browser host ready", { exact: true }))
       .toBeVisible();
 
-    // Owner provider section: driver, delivery, native familiar names, MCP trusted name & ordinal fallback, plugin.
+    // Owner provider section: driver, delivery, observation times, mixed init list count, familiar names, MCP & plugin.
     await expect.element(screen.getByText("Provider tools", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Claude HTTP with tool search")).toBeVisible();
-    await expect.element(screen.getByText("12 tools in partial provider listing")).toBeVisible();
+    await expect
+      .element(screen.getByText("12 entries in provider init list (may include MCP tools)"))
+      .toBeVisible();
     await expect.element(screen.getByText("Reported familiar names: read, glob")).toBeVisible();
+    await vi.waitFor(() =>
+      expect(
+        Array.from(document.querySelectorAll("span")).filter(
+          (node) => node.children.length === 0 && node.textContent?.startsWith("Observed "),
+        ).length,
+      ).toBe(2),
+    );
+    await expect.element(screen.getByText(/^Available \(/)).toBeVisible();
     await expect.element(screen.getByText("@scope/name:connector", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("Server 2", { exact: true })).toBeVisible();
     await expect.element(screen.getByText("plugin@marketplace", { exact: true })).toBeVisible();
