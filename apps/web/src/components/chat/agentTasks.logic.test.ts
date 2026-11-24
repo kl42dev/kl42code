@@ -1,0 +1,475 @@
+import {
+  initialThreadTasksState,
+  reduceThreadTasks,
+  selectThreadTasks,
+  type ThreadTasksState,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  threadTaskStopReceiptFixtures,
+  threadTasksFixtureKeys,
+  threadTasksFixtures,
+} from "@t3tools/client-runtime/state/thread-tasks-fixtures";
+import {
+  EnvironmentId,
+  NodeId,
+  ProviderDriverKind,
+  RunId,
+  ThreadId,
+  type ThreadTaskKey,
+  type ThreadTasksFrameV1,
+  type ThreadTasksRowV1,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+import { m } from "~/i18n/messages";
+
+import {
+  nativeChildInspectionTaskId,
+  presentThreadTaskOutcome,
+  presentThreadTaskReadOnlyReason,
+  presentThreadTaskRow,
+  presentThreadTasksStopAll,
+  resolveExactForceStop,
+  resolveLineageStopEligibility,
+  resolveNativeChildDialogStop,
+  resolveTasksFocusFallback,
+  selectedTasksEmptyState,
+  taskRowElapsedAgent,
+  threadTaskPendingKey,
+} from "./agentTasks.logic";
+
+const key = (value: number) => value.toString(16).padStart(64, "0");
+const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+const owner = {
+  environmentId: EnvironmentId.make("local-owner"),
+  threadId: ThreadId.make("thread"),
+};
+
+function applyFixture(fixture: {
+  readonly owner: typeof owner;
+  readonly mode: "direct" | "linked" | "targeted";
+  readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
+}): ThreadTasksState {
+  let state = reduceThreadTasks(initialThreadTasksState, {
+    kind: "connect",
+    connectionId: "conn-1",
+    owner: fixture.owner,
+    mode: fixture.mode,
+  });
+  for (const frame of fixture.frames) {
+    state = reduceThreadTasks(state, { kind: "frame", connectionId: "conn-1", frame });
+  }
+  return state;
+}
+
+function cutFromRows(
+  rows: ReadonlyArray<ThreadTasksRowV1>,
+  mode: "direct" | "linked" | "targeted" = "direct",
+): ThreadTasksState {
+  const header = { version: 1, epoch, revision: 1 } as const;
+  return applyFixture({
+    owner,
+    mode,
+    frames: [
+      { ...header, kind: "reset", ownerAvailability: "complete", totalCount: rows.length },
+      ...(rows.length === 0
+        ? []
+        : [
+            {
+              ...header,
+              kind: "rows" as const,
+              index: 0,
+              entries: rows.map((row) => ({ kind: "row" as const, row })),
+            },
+          ]),
+      {
+        ...header,
+        kind: "ready",
+        totalCount: rows.length,
+        finalChunkIndex: rows.length === 0 ? null : 0,
+      },
+    ],
+  });
+}
+
+describe("agentTasks.logic", () => {
+  it("never grants a control or native inspector when navigation is absent or row is read-only", () => {
+    const localState = applyFixture(threadTasksFixtures.local);
+    const nonOmpRow = localState.cut!.rows.get(threadTasksFixtureKeys.nativeChild)!;
+    const ompReadOnlyRow = localState.cut!.rows.get(threadTasksFixtureKeys.ompReadOnlyNativeChild)!;
+    const ompActionableRow = localState.cut!.rows.get(threadTasksFixtureKeys.ompNativeChild)!;
+
+    // Non-OMP native child has subagent correlation identity but no navigation and no stop control.
+    expect(nativeChildInspectionTaskId(nonOmpRow)).toBeNull();
+    expect(
+      resolveNativeChildDialogStop({
+        state: localState,
+        subagentId: NodeId.make("native-child"),
+      }),
+    ).toEqual({ row: nonOmpRow, selection: null, disposesNestedWork: false });
+
+    // Read-only OMP child opens the explicit-ID inspector but has no selectable Stop.
+    expect(nativeChildInspectionTaskId(ompReadOnlyRow)).toBe(NodeId.make("omp-read-only-child"));
+    expect(
+      resolveNativeChildDialogStop({
+        state: localState,
+        subagentId: NodeId.make("omp-read-only-child"),
+      }),
+    ).toEqual({ row: ompReadOnlyRow, selection: null, disposesNestedWork: false });
+
+    // Actionable OMP child exposes exact stopNativeChild plus nested-work disposal scope.
+    expect(nativeChildInspectionTaskId(ompActionableRow)).toBe(NodeId.make("omp-native-child"));
+    const ompResolved = resolveNativeChildDialogStop({
+      state: localState,
+      subagentId: NodeId.make("omp-native-child"),
+    });
+    expect(ompResolved.selection).toEqual({
+      kind: "row",
+      action: "stopNativeChild",
+      locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+      expectedGeneration: key(103),
+    });
+    expect(ompResolved.disposesNestedWork).toBe(true);
+
+    // Linked and Team Host viewer cuts omit explicit native-child inspection and controls.
+    for (const readOnlyFixture of [
+      threadTasksFixtures.linked,
+      threadTasksFixtures.teamHostViewer,
+    ]) {
+      const state = applyFixture(readOnlyFixture);
+      const row = state.cut!.rows.get(threadTasksFixtureKeys.ompReadOnlyNativeChild);
+      if (row) expect(nativeChildInspectionTaskId(row)).toBeNull();
+      expect(
+        resolveNativeChildDialogStop({
+          state,
+          subagentId: NodeId.make("omp-native-child"),
+        }).selection,
+      ).toBeNull();
+    }
+  });
+
+  it("enforces subtype eligibility for oMLX/Claude workflows, native children, delegates, and missing runs", () => {
+    const workflowId = NodeId.make("omlx-wf");
+    const nativeId = NodeId.make("omlx-child");
+    const localDelegateId = NodeId.make("local-del");
+    const remoteDelegateId = NodeId.make("remote-del");
+
+    const state = cutFromRows([
+      {
+        key: key(1),
+        kind: "native",
+        work: "workflow",
+        status: "running",
+        subagent: { kind: "subagent", taskId: workflowId },
+        control: {
+          kind: "row",
+          action: "stopWorkflow",
+          locator: { kind: "subagent", taskId: workflowId },
+          expectedGeneration: key(201),
+        },
+      },
+      {
+        key: key(2),
+        kind: "native",
+        work: "subagent",
+        status: "running",
+        subagent: { kind: "subagent", taskId: nativeId },
+        control: {
+          kind: "row",
+          action: "stopNativeChild",
+          locator: { kind: "subagent", taskId: nativeId },
+          expectedGeneration: key(202),
+        },
+      },
+      {
+        key: key(3),
+        kind: "delegate",
+        status: "running",
+        subagent: { kind: "subagent", taskId: localDelegateId },
+        control: {
+          kind: "row",
+          action: "interruptDelegatedTurn",
+          locator: { kind: "subagent", taskId: localDelegateId },
+          expectedGeneration: key(203),
+        },
+      },
+      {
+        key: key(4),
+        kind: "delegate",
+        status: "queued",
+        subagent: { kind: "subagent", taskId: remoteDelegateId },
+        control: {
+          kind: "row",
+          action: "removeQueuedRemoteDelegate",
+          locator: { kind: "subagent", taskId: remoteDelegateId },
+          expectedGeneration: key(204),
+        },
+      },
+    ]);
+
+    // oMLX and Claude workflows both accept exact stopWorkflow when runId is present.
+    for (const driver of ["omlx", "claudeAgent"] as const) {
+      expect(
+        resolveLineageStopEligibility({
+          state,
+          subject: {
+            id: workflowId,
+            origin: "provider_native",
+            status: "running",
+            runId: RunId.make("run-1"),
+            driver: ProviderDriverKind.make(driver),
+            isWorkflow: true,
+            isRemote: false,
+          },
+        }).selection?.action,
+      ).toBe("stopWorkflow");
+    }
+
+    // Missing run denies provider-native workflow and child actions.
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: workflowId,
+          origin: "provider_native",
+          status: "running",
+          runId: null,
+          driver: ProviderDriverKind.make("omlx"),
+          isWorkflow: true,
+          isRemote: false,
+        },
+      }).selection,
+    ).toBeNull();
+
+    // Non-Claude-compatible driver cannot claim stopWorkflow.
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: workflowId,
+          origin: "provider_native",
+          status: "running",
+          runId: RunId.make("run-1"),
+          driver: ProviderDriverKind.make("codex"),
+          isWorkflow: true,
+          isRemote: false,
+        },
+      }).selection,
+    ).toBeNull();
+
+    // Generic native child never accepts a workflow row or workflow action.
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: workflowId,
+          origin: "provider_native",
+          status: "running",
+          runId: RunId.make("run-1"),
+          driver: ProviderDriverKind.make("omlx"),
+          isWorkflow: false,
+          isRemote: false,
+        },
+      }).selection,
+    ).toBeNull();
+
+    // Native child accepts stopNativeChild, and rejects completed status.
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: nativeId,
+          origin: "provider_native",
+          status: "running",
+          runId: RunId.make("run-1"),
+          driver: ProviderDriverKind.make("omlx"),
+          isWorkflow: false,
+          isRemote: false,
+        },
+      }).selection?.action,
+    ).toBe("stopNativeChild");
+
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: nativeId,
+          origin: "provider_native",
+          status: "completed",
+          runId: RunId.make("run-1"),
+          driver: ProviderDriverKind.make("omlx"),
+          isWorkflow: false,
+          isRemote: false,
+        },
+      }).selection,
+    ).toBeNull();
+
+    // Local vs remote delegates cannot cross-match actions.
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: localDelegateId,
+          origin: "app_owned",
+          status: "running",
+          runId: null,
+          driver: undefined,
+          isWorkflow: false,
+          isRemote: false,
+        },
+      }).selection?.action,
+    ).toBe("interruptDelegatedTurn");
+
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: localDelegateId,
+          origin: "app_owned",
+          status: "running",
+          runId: null,
+          driver: undefined,
+          isWorkflow: false,
+          isRemote: true,
+        },
+      }).selection,
+    ).toBeNull();
+
+    expect(
+      resolveLineageStopEligibility({
+        state,
+        subject: {
+          id: remoteDelegateId,
+          origin: "app_owned",
+          status: "running",
+          runId: null,
+          driver: undefined,
+          isWorkflow: false,
+          isRemote: true,
+        },
+      }).selection?.action,
+    ).toBe("removeQueuedRemoteDelegate");
+  });
+
+  it("requires a captured runId and matching live forceStop handle for exact Force stop", () => {
+    const runId = RunId.make("stuck-run");
+    const state = cutFromRows([
+      {
+        key: key(50),
+        kind: "run",
+        status: "unresponsive",
+        control: {
+          kind: "row",
+          action: "forceStop",
+          locator: { kind: "run", runId },
+          expectedGeneration: key(501),
+        },
+      },
+    ]);
+
+    expect(resolveExactForceStop({ state, runId }).selection).toEqual({
+      kind: "row",
+      action: "forceStop",
+      locator: { kind: "run", runId },
+      expectedGeneration: key(501),
+    });
+    expect(resolveExactForceStop({ state, runId: null }).selection).toBeNull();
+    expect(resolveExactForceStop({ state, runId: RunId.make("other-run") }).selection).toBeNull();
+  });
+
+  it("distinguishes complete empty cuts from incomplete cuts and omits elapsed time without startedAt", () => {
+    const idleSelected = selectThreadTasks(applyFixture(threadTasksFixtures.idle));
+    expect(selectedTasksEmptyState(idleSelected)).toBe("empty");
+
+    const localSelected = selectThreadTasks(applyFixture(threadTasksFixtures.local));
+    expect(selectedTasksEmptyState(localSelected)).toBe("non-empty");
+
+    const rosterRow = localSelected.rows.find((row) => row.key === threadTasksFixtureKeys.unknown)!;
+    expect(taskRowElapsedAgent(rosterRow)).toBeNull();
+    expect(presentThreadTaskRow(rosterRow, m).title).toBe("Provider reports more work");
+    expect(presentThreadTaskReadOnlyReason("owner_unknown", rosterRow, m)).toBe(
+      "Last reported by provider",
+    );
+
+    const timedRow: ThreadTasksRowV1 = {
+      key: key(99),
+      kind: "run",
+      status: "running",
+      startedAt: DateTime.makeUnsafe("2026-01-01T10:00:00Z"),
+      control: { kind: "readOnly", reason: "provider_unsupported" },
+    };
+    expect(taskRowElapsedAgent(timedRow)).toEqual({
+      status: "running",
+      startedAt: "2026-01-01T10:00:00.000Z",
+      completedAt: null,
+    });
+  });
+
+  it("recovers focus to the nearest remaining row or heading without stealing focus elsewhere", () => {
+    const a = key(1) as ThreadTaskKey;
+    const b = key(2) as ThreadTaskKey;
+    const c = key(3) as ThreadTaskKey;
+
+    expect(
+      resolveTasksFocusFallback({
+        previousRowKeys: [a, b, c],
+        nextRowKeys: [a, c],
+        focusedRowKey: null,
+      }),
+    ).toBeNull();
+    expect(
+      resolveTasksFocusFallback({
+        previousRowKeys: [a, b, c],
+        nextRowKeys: [a, c],
+        focusedRowKey: a,
+      }),
+    ).toBeNull();
+    expect(
+      resolveTasksFocusFallback({
+        previousRowKeys: [a, b, c],
+        nextRowKeys: [a, c],
+        focusedRowKey: b,
+      }),
+    ).toEqual({ kind: "row", key: c });
+    expect(
+      resolveTasksFocusFallback({ previousRowKeys: [a, b], nextRowKeys: [a], focusedRowKey: b }),
+    ).toEqual({ kind: "row", key: a });
+    expect(
+      resolveTasksFocusFallback({ previousRowKeys: [a], nextRowKeys: [], focusedRowKey: a }),
+    ).toEqual({ kind: "heading" });
+  });
+
+  it("keys pending state by destination, generation, and action and formats fixture receipts", () => {
+    const selection = {
+      kind: "row" as const,
+      action: "stopNativeChild" as const,
+      locator: { kind: "subagent" as const, taskId: NodeId.make("omp-native-child") },
+      expectedGeneration: key(103),
+    };
+    expect(threadTaskPendingKey(EnvironmentId.make("env-a"), selection)).not.toBe(
+      threadTaskPendingKey(EnvironmentId.make("env-b"), selection),
+    );
+    expect(
+      presentThreadTaskOutcome(threadTaskStopReceiptFixtures.targets.targets[0]!.outcome, m).text,
+    ).toContain("Task changed");
+    expect(
+      presentThreadTaskOutcome(
+        threadTaskStopReceiptFixtures.outstanding.targets[0]!.outcome,
+        m,
+        "Studio",
+      ).text,
+    ).toBe("Waiting for Studio");
+
+    const stopAllCopy = presentThreadTasksStopAll(
+      {
+        actionSetStamp: key(201),
+        queuePolicy: "hold",
+        targets: [{ kind: "queue", count: 3 }],
+        excludedCount: 2,
+      },
+      m,
+    );
+    expect(stopAllCopy.summary).toContain("3 queued items");
+    expect(stopAllCopy.policyNote).toContain("Holds waiting messages");
+  });
+});
