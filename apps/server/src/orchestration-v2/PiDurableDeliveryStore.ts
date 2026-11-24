@@ -42,6 +42,12 @@ export interface PiDurableClaim {
   readonly attemptCount: number;
 }
 
+export type PiDurableLinkedReadinessReason =
+  | "workspace-unavailable"
+  | "provider-disabled"
+  | "policy-unavailable"
+  | "binding-unverified";
+
 interface DeliveryRow {
   readonly effect_id: string;
   readonly operation: "start" | "maintenance" | "steer" | "decision" | "interrupt";
@@ -374,6 +380,10 @@ export const authorizeSend = Effect.fn("PiDurableDeliveryStore.authorizeSend")(f
         SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
         WHERE provider_instance_id = ${row.instance_id}
       )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_pi_durable_steer_handoffs
+        WHERE run_id = ${row.run_id} AND attempt_id = ${row.attempt_id} AND readiness_reason IS NOT NULL
+      )
     RETURNING effect_id
   `;
   if (updated.length === 0) return false;
@@ -387,6 +397,7 @@ export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery
     readonly binding: PiDurableBinding;
     readonly previousOwner?: PiDurableRecoveryOwner;
     readonly owner: PiDurableRecoveryOwner;
+    readonly verifiedReadinessRevision?: number;
     readonly proof:
       | { readonly kind: "never-authorized" }
       | { readonly kind: "absent"; readonly fingerprint: string };
@@ -400,6 +411,18 @@ export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery
       (input.previousOwner === undefined
         ? row.owner_epoch !== null
         : !matchesOwner(row, input.previousOwner))
+    )
+      return false;
+    const blocker =
+      row.operation === "start"
+        ? yield* getLinkedReadiness(RunId.make(row.run_id), RunAttemptId.make(row.attempt_id))
+        : undefined;
+    if (
+      blocker === undefined
+        ? input.verifiedReadinessRevision !== undefined
+        : blocker.effectId !== input.effectId ||
+          blocker.revision !== input.verifiedReadinessRevision ||
+          input.proof.kind !== "never-authorized"
     )
       return false;
     if (row.operation === "decision") {
@@ -445,7 +468,16 @@ export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery
       )
     RETURNING effect_id
   `;
-    return rows.length === 1;
+    if (rows.length !== 1) return false;
+    if (blocker !== undefined) {
+      yield* sql`
+        UPDATE orchestration_v2_pi_durable_steer_handoffs
+        SET readiness_reason = NULL, readiness_effect_id = NULL
+        WHERE run_id = ${row.run_id} AND attempt_id = ${row.attempt_id}
+          AND readiness_revision = ${blocker.revision}
+      `;
+    }
+    return true;
   },
 );
 
@@ -667,6 +699,64 @@ export const getLinkedSteerSeal = Effect.fn("PiDurableDeliveryStore.getLinkedSte
     return yield* new PiDurableDeliveryConflict({ effectId: row.steer_effect_id });
   }
   return proof;
+});
+
+export const getLinkedReadiness = Effect.fn("PiDurableDeliveryStore.getLinkedReadiness")(function* (
+  runId: RunId,
+  attemptId: RunAttemptId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [blocker] = yield* sql<{
+    readonly effectId: string;
+    readonly revision: number;
+    readonly reason: PiDurableLinkedReadinessReason;
+  }>`
+      SELECT readiness_effect_id AS effectId, readiness_revision AS revision, readiness_reason AS reason
+      FROM orchestration_v2_pi_durable_steer_handoffs
+      WHERE run_id = ${runId} AND attempt_id = ${attemptId} AND readiness_effect_id IS NOT NULL
+    `.pipe(NodeSqliteClient.readOnly);
+  return blocker;
+});
+
+export const parkLinkedStart = Effect.fn("PiDurableDeliveryStore.parkLinkedStart")(function* (
+  claim: PiDurableClaim,
+  reason: PiDurableLinkedReadinessReason,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const row = yield* getRow(claim.effectId);
+  if (row?.operation !== "start" || row.phase !== "reserved" || row.envelope_json !== null)
+    return false;
+  const linked = yield* getLinkedSteerSeal(
+    RunId.make(row.run_id),
+    RunAttemptId.make(row.attempt_id),
+  );
+  if (linked === undefined || !matchesBinding(row, linked.binding)) return false;
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const updated = yield* sql`
+      UPDATE orchestration_v2_effect_outbox
+      SET status = 'pending', lease_owner = NULL, updated_at = ${now}
+      WHERE effect_id = ${claim.effectId} AND status = 'running'
+        AND lease_owner = ${claim.workerId} AND attempt_count = ${claim.attemptCount}
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs AS run
+          WHERE run.run_id = ${row.run_id} AND run.thread_id = ${row.thread_id}
+            AND run.status = 'starting'
+            AND json_extract(run.payload_json, '$.activeAttemptId') = ${row.attempt_id}
+        )
+      RETURNING effect_id
+    `;
+  if (updated.length !== 1) return false;
+  yield* sql`
+      UPDATE orchestration_v2_pi_durable_deliveries
+      SET fence = COALESCE(fence, 'recovery') WHERE effect_id = ${claim.effectId}
+    `;
+  yield* sql`
+      UPDATE orchestration_v2_pi_durable_steer_handoffs
+      SET readiness_reason = ${reason}, readiness_effect_id = ${claim.effectId},
+        readiness_revision = readiness_revision + 1
+      WHERE run_id = ${row.run_id} AND attempt_id = ${row.attempt_id}
+    `;
+  return true;
 });
 
 export const sealNeverAuthorizedSteer = Effect.fn(

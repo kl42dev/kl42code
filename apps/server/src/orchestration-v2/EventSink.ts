@@ -166,6 +166,15 @@ export interface EventSinkV2Shape {
     Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getLinkedSteerSeal>>,
     EventSinkV2Error
   >;
+  readonly getPiDurableLinkedReadiness: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getLinkedReadiness>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getLinkedReadiness>>,
+    EventSinkV2Error
+  >;
+  readonly parkPiDurableLinkedStart: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.parkLinkedStart>
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
   readonly getPiDurableAdmittedStart: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getAdmittedStart>
   ) => Effect.Effect<
@@ -1579,6 +1588,18 @@ const layerBase: Layer.Layer<
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),
+      getPiDurableLinkedReadiness: (...args) =>
+        PiDurableDeliveryStore.getLinkedReadiness(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      parkPiDurableLinkedStart: (...args) =>
+        commitThenPublishNow(
+          PiDurableDeliveryStore.parkLinkedStart(...args).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+          (parked) => (parked ? effectOutbox.notifyAvailable() : Effect.void),
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       getPiDurableAdmittedStart: (...args) =>
         PiDurableDeliveryStore.getAdmittedStart(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

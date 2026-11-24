@@ -22,7 +22,13 @@ export default Effect.gen(function* () {
       steer_effect_id TEXT NOT NULL UNIQUE,
       predecessor_failed INTEGER NOT NULL DEFAULT 0 CHECK (predecessor_failed IN (0, 1)),
       failure_code TEXT,
-      failure_class TEXT
+      failure_class TEXT,
+      readiness_effect_id TEXT,
+      readiness_revision INTEGER NOT NULL DEFAULT 0 CHECK (readiness_revision >= 0),
+      readiness_reason TEXT CHECK (readiness_reason IN (
+        'workspace-unavailable', 'provider-disabled', 'policy-unavailable', 'binding-unverified'
+      )),
+      CHECK ((readiness_reason IS NULL) = (readiness_effect_id IS NULL))
     ) WITHOUT ROWID
   `;
 });

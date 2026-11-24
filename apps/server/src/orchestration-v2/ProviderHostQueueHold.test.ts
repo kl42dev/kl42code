@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   EventId,
@@ -29,6 +30,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -37,6 +39,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { OrchestrationEffectWorkerV2 } from "./EffectWorker.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -758,6 +761,62 @@ it.effect("starts the linked follow-up on the original conversation after a fres
     assert.deepEqual(delivery?.binding, original.binding);
     assert.isUndefined(delivery?.creation);
   }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("blocks the exact linked start after its stored worktree is deleted", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "pi-linked-worktree-" });
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const worker = yield* OrchestrationEffectWorkerV2;
+    const initial = message(stoppedThread, "worktree-original");
+    yield* orchestrator.dispatch({ ...create(stoppedThread), worktreePath });
+    yield* orchestrator.dispatch(initial);
+    const target = yield* runFor(initial);
+    const original = yield* useFixtureReceipt(target, yield* claimStart(target.id), null, true);
+    assert.equal(yield* original.finish, "committed");
+    const steer = {
+      ...message(stoppedThread, "worktree-linked"),
+      dispatchMode: { type: "steer_active", targetRunId: target.id },
+    } as const;
+    yield* orchestrator.dispatch(steer);
+    yield* orchestrator.resumeQueuedRuns;
+    const followUp = yield* runFor(steer);
+    const start = yield* startEffectFor(
+      CommandId.make(`command:system:start-queued:${followUp.id}`),
+    );
+
+    yield* fs.remove(worktreePath, { recursive: true });
+    yield* worker.drain();
+    const blocker = yield* sink.getPiDurableLinkedReadiness(followUp.id, followUp.activeAttemptId!);
+    assert.deepEqual(blocker, { effectId: start.id, revision: 1, reason: "workspace-unavailable" });
+    const delivery = yield* sink.getPiDurableDelivery(start.id);
+    assert.include(delivery, { phase: "reserved", fence: "recovery", envelope: undefined });
+    assert.include(Option.getOrThrow(yield* outbox.get(start.id)), {
+      status: "pending",
+      attemptCount: 1,
+    });
+    const release = {
+      effectId: start.id,
+      binding: original.binding,
+      owner: { epoch: "00000000-0000-4000-8000-000000000002", controllerGeneration: 1 },
+      proof: { kind: "never-authorized" as const },
+    };
+    assert.isFalse(yield* sink.releasePiDurableDelivery(release));
+    assert.isFalse(
+      yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 2 }),
+    );
+    yield* fs.makeDirectory(worktreePath);
+    assert.isTrue(
+      yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 1 }),
+    );
+    assert.isUndefined(
+      yield* sink.getPiDurableLinkedReadiness(followUp.id, followUp.activeAttemptId!),
+    );
+    assert.equal((yield* sink.getPiDurableDelivery(start.id))?.fence, null);
+  }).pipe(Effect.provide(Layer.merge(layerQueue, NodeServices.layer))),
 );
 
 const sendAfterUnsettle = Effect.fn("test.sendAfterUnsettle")(function* () {

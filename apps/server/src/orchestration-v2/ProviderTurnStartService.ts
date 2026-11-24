@@ -50,7 +50,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
-import type { PiDurableClaim } from "./PiDurableDeliveryStore.ts";
+import type { PiDurableClaim, PiDurableLinkedReadinessReason } from "./PiDurableDeliveryStore.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -744,6 +744,37 @@ export const layer: Layer.Layer<
       );
       const continuation = run.providerContinuation;
       const managedHost = providerThread?.driver === PI_DURABLE_DRIVER;
+      const parkLinkedStart = (reason: PiDurableLinkedReadinessReason) =>
+        piDurableClaim === undefined
+          ? Effect.void
+          : eventSink.parkPiDurableLinkedStart(piDurableClaim, reason).pipe(Effect.asVoid);
+      if (linkedSteerSeal !== undefined) {
+        const worktreePath = projection.thread.worktreePath;
+        if (worktreePath !== null) {
+          const worktree = yield* fileSystem.stat(worktreePath).pipe(Effect.option);
+          if (Option.isNone(worktree) || worktree.value.type !== "Directory")
+            return yield* parkLinkedStart("workspace-unavailable");
+        }
+        const { binding } = linkedSteerSeal;
+        if (
+          !managedHost ||
+          providerThread.nativeThreadRef?.nativeId !==
+            `${binding.storageId}#${binding.conversationId}` ||
+          providerThread.status === "error" ||
+          providerThread.status === "closed"
+        )
+          return yield* parkLinkedStart("binding-unverified");
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        if (
+          Object.hasOwn(settings.providerInstances, run.providerInstanceId) &&
+          !resolveProjectProviderInstanceEnabled(
+            settings,
+            projection.thread.projectId,
+            run.providerInstanceId,
+          )
+        )
+          return yield* parkLinkedStart("provider-disabled");
+      }
       const requeueIfHostHeld = Effect.fn("ProviderTurnStartService.requeueIfHostHeld")(
         function* () {
           if (
@@ -1136,6 +1167,7 @@ export const layer: Layer.Layer<
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
+        if (linkedSteerSeal !== undefined) return yield* parkLinkedStart("policy-unavailable");
         const error = resolvedPolicy.failure;
         if (error._tag !== "RuntimePolicyAboveCeilingError") return yield* error;
         yield* settleStartFailure({
