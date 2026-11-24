@@ -1,11 +1,16 @@
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
+import { RpcClientError } from "effect/rpc";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
@@ -49,6 +54,7 @@ import {
 
 const encodeFrame = Schema.encodeSync(ThreadTasksFrameV1);
 const decodeFrame = Schema.decodeSync(ThreadTasksFrameV1);
+const decodeUnknownFrame = Schema.decodeUnknownSync(ThreadTasksFrameV1);
 const encodePage = Schema.encodeSync(ThreadTaskStopPageV1);
 const decodePage = Schema.decodeSync(ThreadTaskStopPageV1);
 const decodeSubscription = Schema.decodeSync(SubscribeThreadTasksInputV1);
@@ -421,45 +427,65 @@ describe("Thread Tasks cuts", () => {
 });
 
 describe("Thread Tasks environment atoms", () => {
-  function makeTestRuntime(
+  function makeSession(
     capabilities: ServerConfig["environment"]["capabilities"],
     options: {
       readonly directFrames?: ReadonlyArray<ThreadTasksFrameV1>;
       readonly linkedFrames?: ReadonlyArray<ThreadTasksFrameV1>;
+      readonly directStream?: (
+        input: unknown,
+        attempt: number,
+      ) => Stream.Stream<ThreadTasksFrameV1, unknown>;
+      readonly linkedStream?: (
+        input: unknown,
+        attempt: number,
+      ) => Stream.Stream<ThreadTasksFrameV1, unknown>;
       readonly onDirectSubscribe?: (input: unknown) => void;
       readonly onLinkedSubscribe?: (input: unknown) => void;
     } = {},
+  ): RpcSession {
+    let directAttempt = 0;
+    let linkedAttempt = 0;
+    return {
+      initialConfig: Effect.succeed({
+        environment: { capabilities },
+      } as unknown as ServerConfig),
+      client: {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input: unknown) => {
+          const attempt = directAttempt++;
+          options.onDirectSubscribe?.(input);
+          if (options.directStream) return options.directStream(input, attempt);
+          return Stream.fromIterable(options.directFrames ?? []).pipe(Stream.concat(Stream.never));
+        },
+        [WS_METHODS.peerLinksSubscribeThreadTasks]: (input: unknown) => {
+          const attempt = linkedAttempt++;
+          options.onLinkedSubscribe?.(input);
+          if (options.linkedStream) return options.linkedStream(input, attempt);
+          return Stream.fromIterable(options.linkedFrames ?? []).pipe(Stream.concat(Stream.never));
+        },
+      },
+    } as unknown as RpcSession;
+  }
+
+  function makeTestRuntime(
+    capabilities: ServerConfig["environment"]["capabilities"],
+    options: Parameters<typeof makeSession>[1] = {},
   ) {
     return Effect.gen(function* () {
       const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(Option.none());
-      const session = {
-        initialConfig: Effect.succeed({
-          environment: { capabilities },
-        } as unknown as ServerConfig),
-        client: {
-          [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input: unknown) => {
-            options.onDirectSubscribe?.(input);
-            return Stream.fromIterable(options.directFrames ?? []).pipe(
-              Stream.concat(Stream.never),
-            );
-          },
-          [WS_METHODS.peerLinksSubscribeThreadTasks]: (input: unknown) => {
-            options.onLinkedSubscribe?.(input);
-            return Stream.fromIterable(options.linkedFrames ?? []).pipe(
-              Stream.concat(Stream.never),
-            );
-          },
-        },
-      } as unknown as RpcSession;
+      const session = makeSession(capabilities, options);
       const supervisor = {
         target: { environmentId: local.owner.environmentId, label: "Local" },
         session: sessionRef,
       } as unknown as EnvironmentSupervisor["Service"];
       const runtime = Atom.runtime(
-        Layer.succeed(EnvironmentRegistry, {
-          followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
-            stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
-        } as unknown as EnvironmentRegistry["Service"]),
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+              stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+          } as unknown as EnvironmentRegistry["Service"]),
+          Layer.succeed(Clock.Clock, yield* Clock.Clock),
+        ),
       );
       const registry = AtomRegistry.make();
       yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
@@ -634,5 +660,267 @@ describe("Thread Tasks environment atoms", () => {
         targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
       });
     }),
+  );
+
+  it.effect.each(["direct", "targeted", "linked"] as const)(
+    "recovers %s cuts on cold gap, warm gap, and same-socket decode or transport restart",
+    (mode) =>
+      Effect.gen(function* () {
+        const sourceFixture =
+          mode === "direct" ? local : mode === "targeted" ? fixtures.targeted : fixtures.linked;
+        const firstEpoch = sourceFixture.frames[0]!.epoch;
+        const secondEpoch = "11111111-1111-4111-8111-111111111111";
+        const thirdEpoch = "22222222-2222-4222-8222-222222222222";
+        const fourthEpoch = "33333333-3333-4333-8333-333333333333";
+        const reEpoch = (
+          frames: ReadonlyArray<ThreadTasksFrameV1>,
+          epoch: string,
+        ): ReadonlyArray<ThreadTasksFrameV1> => frames.map((entry) => ({ ...entry, epoch }));
+
+        // Attempt 0 cold-gaps, attempt 1 warm-gaps, and attempt 2 recovers on a fresh epoch.
+        const warmGate = yield* Deferred.make<void>();
+        const subscribeCounts = { count: 0 };
+        const makeAttemptStream = (_input: unknown, attempt: number) => {
+          subscribeCounts.count += 1;
+          if (attempt === 0) {
+            return Stream.fromIterable([
+              sourceFixture.frames[0]!,
+              sourceFixture.frames.at(-1)!,
+            ]).pipe(Stream.concat(Stream.never));
+          }
+          if (attempt === 1) {
+            const valid = reEpoch(sourceFixture.frames, secondEpoch);
+            return Stream.fromIterable(valid).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.await(warmGate)).pipe(
+                  Stream.map((): ThreadTasksFrameV1 => ({
+                    version: 1,
+                    epoch: secondEpoch,
+                    revision: 2,
+                    kind: "patch",
+                    baseRevision: 1,
+                    index: 1,
+                    upserts: [],
+                    removes: [],
+                  })),
+                ),
+              ),
+              Stream.concat(Stream.never),
+            );
+          }
+          return Stream.fromIterable(reEpoch(sourceFixture.frames, thirdEpoch)).pipe(
+            Stream.concat(Stream.never),
+          );
+        };
+
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          mode === "linked"
+            ? { linkedStream: makeAttemptStream }
+            : { directStream: makeAttemptStream },
+        );
+
+        const atom =
+          mode === "direct"
+            ? atoms.directTasksAtom(local.owner)
+            : mode === "targeted"
+              ? atoms.targetedTasksAtom({
+                  ...fixtures.targeted.owner,
+                  targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+                })
+              : atoms.linkedTasksAtom({
+                  viaEnvironmentId: local.owner.environmentId,
+                  environmentId: fixtures.linked.owner.environmentId,
+                  threadId: fixtures.linked.owner.threadId,
+                });
+
+        yield* AtomRegistry.mount(registry, atom);
+        const coldGap = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+        const firstConnId = coldGap.connectionId;
+        expect(selectThreadTaskAction(coldGap, keys.held)).toBeNull();
+
+        // Advance TestClock to let bounded same-socket retry open a fresh connectionId and recover.
+        yield* TestClock.adjust("2 seconds");
+        const recoveredCold = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === secondEpoch,
+        );
+        expect(recoveredCold.connectionId).not.toBe(firstConnId);
+        expect(subscribeCounts.count).toBe(2);
+
+        // Trigger warm gap on the ready cut: actions must suspend immediately, then recover on new epoch.
+        yield* Deferred.succeed(warmGate, undefined);
+        const warmGap = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+        expect(selectThreadTasks(warmGap).stale).toBe(true);
+        expect(selectThreadTaskAction(warmGap, keys.held)).toBeNull();
+
+        yield* TestClock.adjust("2 seconds");
+        const recoveredWarm = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === thirdEpoch,
+        );
+        expect(recoveredWarm.connectionId).not.toBe(recoveredCold.connectionId);
+        expect(subscribeCounts.count).toBe(3);
+
+        // Replace socket with a session whose attempt 0 dies with a chunk decode defect after ready,
+        // and whose attempt 1 fails with a transport error after ready, then attempt 2 recovers.
+        const decodeGate = yield* Deferred.make<void>();
+        const transportGate = yield* Deferred.make<void>();
+        const decodeError = (() => {
+          try {
+            decodeUnknownFrame({ kind: "invalid" });
+          } catch (error) {
+            return error;
+          }
+          return new Error("unreachable");
+        })();
+        const transportError = new RpcClientError.RpcClientError({
+          reason: new RpcClientError.RpcClientDefect({
+            message: "stream dropped",
+            cause: new Error("stream dropped"),
+          }),
+        });
+        const nextSessionStream = (_input: unknown, attempt: number) => {
+          if (attempt === 0) {
+            return Stream.fromIterable(reEpoch(sourceFixture.frames, firstEpoch)).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.await(decodeGate)).pipe(
+                  Stream.flatMap(() => Stream.failCause(Cause.die(decodeError))),
+                ),
+              ),
+            );
+          }
+          if (attempt === 1) {
+            return Stream.fromIterable(reEpoch(sourceFixture.frames, secondEpoch)).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.await(transportGate)).pipe(
+                  Stream.flatMap(() => Stream.fail(transportError)),
+                ),
+              ),
+            );
+          }
+          return Stream.fromIterable(reEpoch(sourceFixture.frames, fourthEpoch)).pipe(
+            Stream.concat(Stream.never),
+          );
+        };
+        const replacement = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          mode === "linked"
+            ? { linkedStream: nextSessionStream }
+            : { directStream: nextSessionStream },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(replacement));
+        const readyOnReplacement = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === firstEpoch,
+        );
+        if (mode !== "linked") {
+          expect(selectThreadTaskAction(readyOnReplacement, keys.held)).not.toBeNull();
+        }
+
+        // Chunk decode defect suspends actions immediately, then restarts on same socket with fresh epoch.
+        yield* Deferred.succeed(decodeGate, undefined);
+        const afterDecode = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+        expect(selectThreadTaskAction(afterDecode, keys.held)).toBeNull();
+        yield* TestClock.adjust("2 seconds");
+        const afterDecodeRecovery = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === secondEpoch,
+        );
+        expect(afterDecodeRecovery.connectionId).not.toBe(readyOnReplacement.connectionId);
+
+        // Transport failure on same socket suspends actions immediately, then restarts with fresh epoch.
+        yield* Deferred.succeed(transportGate, undefined);
+        const afterTransport = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        expect(selectThreadTaskAction(afterTransport, keys.held)).toBeNull();
+        yield* TestClock.adjust("5 seconds");
+        const finalReady = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === fourthEpoch,
+        );
+        expect(finalReady.connectionId).not.toBe(afterDecodeRecovery.connectionId);
+      }),
+  );
+
+  it.effect(
+    "bounds same-socket retries, drops obsolete frames, and recovers cleanly on socket replacement",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const finalizedAttempts: number[] = [];
+        const oldSessionQueue = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directStream: (_input, attempt) => {
+              attempts += 1;
+              return Stream.fromIterable([local.frames[0]!, local.frames.at(-1)!]).pipe(
+                Stream.concat(Stream.fromQueue(oldSessionQueue)),
+                Stream.ensuring(Effect.sync(() => finalizedAttempts.push(attempt))),
+              );
+            },
+          },
+        );
+
+        const atom = atoms.directTasksAtom(local.owner);
+        yield* AtomRegistry.mount(registry, atom);
+        yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+
+        // Advance clock far beyond backoff to verify retries stop at a finite bound.
+        for (let step = 0; step < 8; step += 1) {
+          yield* TestClock.adjust("5 seconds");
+        }
+        const boundedAttempts = attempts;
+        expect(boundedAttempts).toBeGreaterThan(1);
+        expect(boundedAttempts).toBeLessThanOrEqual(5);
+        expect(registry.get(atom).sync).toEqual({ kind: "unavailable", reason: "incomplete" });
+
+        // Replacing the socket resets the retry budget and ignores late obsolete frames from old socket.
+        const freshEpoch = "44444444-4444-4444-8444-444444444444";
+        const newSession = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: fixtures.idle.frames.map((entry) => ({ ...entry, epoch: freshEpoch })),
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(newSession));
+        yield* Queue.offer(oldSessionQueue, local.frames[0]!);
+        const recovered = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === freshEpoch,
+        );
+        expect(selectThreadTasks(recovered)).toMatchObject({
+          status: "ready",
+          rowCount: 0,
+          complete: true,
+        });
+        expect(finalizedAttempts.length).toBe(boundedAttempts);
+      }),
   );
 });

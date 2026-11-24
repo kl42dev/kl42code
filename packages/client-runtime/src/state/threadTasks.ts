@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -23,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
 import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -35,8 +37,10 @@ import {
   EnvironmentRpcUnavailableError,
   isRpcClientError,
   request,
-  subscribe,
+  subscribeInSession,
+  subscriptionRetryDelay,
 } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { createEnvironmentQueryAtomFamily, createThreadTaskActionCommand } from "./runtime.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
@@ -664,114 +668,250 @@ function unavailableReasonFromCause(cause: Cause.Cause<unknown>): Unavailable {
   return "incomplete";
 }
 
+const MAX_TASKS_STREAM_RETRIES = 3;
+const TASKS_STREAM_RETRY_DELAY = Duration.millis(250);
+
+function isChunkDecodeDefect(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every((reason) => reason._tag === "Die" && Schema.isSchemaError(reason.defect))
+  );
+}
+
+function isTransportFailure(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every((reason) => reason._tag === "Fail" && isRpcClientError(reason.error))
+  );
+}
+
+function checkSessionReadAccess(
+  supervisor: EnvironmentSupervisor["Service"],
+): Effect.Effect<boolean> {
+  if (supervisor.target?._tag !== "TeamHostConnectionTarget" || supervisor.prepared === undefined) {
+    return Effect.succeed(true);
+  }
+  return SubscriptionRef.get(supervisor.prepared).pipe(
+    Effect.flatMap((prepared) => {
+      const authorization = Option.getOrUndefined(prepared)?.httpAuthorization;
+      if (authorization?._tag !== "TeamHost") return Effect.succeed(false);
+      if (!authorization.permissions.includes(AuthOrchestrationReadScope)) {
+        return Effect.succeed(false);
+      }
+      return Effect.isSuccess(authorization.valid);
+    }),
+  );
+}
+
 function reduceTasksStream(input: {
   readonly mode: Mode;
   readonly owner: Owner;
   readonly subscribeEnvironmentId: EnvironmentId;
   readonly capability: "threadTasksV1" | "peerThreadTasksRelayV1";
-  readonly openStream: () => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
+  readonly openSessionStream: (
+    session: RpcSession,
+  ) => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
 }): Stream.Stream<ThreadTasksState, never, EnvironmentRegistry> {
-  let connectionSeq = 0;
-  let lastConnectionId: string | null = null;
-  const events: Stream.Stream<ThreadTasksEvent, never, EnvironmentSupervisor> = Stream.unwrap(
-    EnvironmentSupervisor.pipe(
-      Effect.map((supervisor) =>
-        SubscriptionRef.changes(supervisor.session).pipe(
-          Stream.switchMap(
-            Option.match({
-              onNone: (): Stream.Stream<ThreadTasksEvent, never, EnvironmentSupervisor> =>
-                lastConnectionId === null
-                  ? Stream.fromIterable<ThreadTasksEvent>([
-                      {
+  const states: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> = Stream.unwrap(
+    Effect.gen(function* () {
+      const supervisor = yield* EnvironmentSupervisor;
+      let connectionSeq = 0;
+      let lastConnectionId: string | null = null;
+      let currentState = initialThreadTasksState;
+
+      const apply = (event: ThreadTasksEvent): ThreadTasksState => {
+        currentState = reduceThreadTasks(currentState, event);
+        return currentState;
+      };
+
+      const sessionChanges =
+        supervisor.prepared !== undefined && supervisor.target?._tag === "TeamHostConnectionTarget"
+          ? SubscriptionRef.changes(supervisor.session).pipe(
+              Stream.zipLatest(SubscriptionRef.changes(supervisor.prepared)),
+              Stream.map(([session]) => session),
+            )
+          : SubscriptionRef.changes(supervisor.session);
+
+      return sessionChanges.pipe(
+        Stream.switchMap(
+          Option.match({
+            onNone: (): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
+              Stream.suspend(() => {
+                if (lastConnectionId === null) {
+                  const connectionId = `offline:${++connectionSeq}`;
+                  lastConnectionId = connectionId;
+                  return Stream.fromIterable([
+                    apply({
+                      kind: "connect",
+                      connectionId,
+                      owner: input.owner,
+                      mode: input.mode,
+                      retainCut: true,
+                    }),
+                    apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                  ]);
+                }
+                return Stream.succeed(
+                  apply({ kind: "unavailable", connectionId: lastConnectionId, reason: "offline" }),
+                );
+              }),
+            onSome: (session): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+              const runAttempt = (
+                attempt: number,
+              ): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
+                Stream.suspend(() => {
+                  const connectionId = `${input.mode}:${++connectionSeq}`;
+                  lastConnectionId = connectionId;
+                  let retryReason: Unavailable | null = null;
+                  let sawTerminalError = false;
+
+                  const connectStep = Stream.sync(() =>
+                    apply({
+                      kind: "connect",
+                      connectionId,
+                      owner: input.owner,
+                      mode: input.mode,
+                      retainCut: true,
+                    }),
+                  );
+
+                  const framesStep = input.openSessionStream(session).pipe(
+                    Stream.map((frame) => apply({ kind: "frame", connectionId, frame })),
+                    Stream.takeUntil((next) => {
+                      if (
+                        next.connectionId === connectionId &&
+                        next.sync.kind === "unavailable" &&
+                        next.sync.reason === "incomplete"
+                      ) {
+                        retryReason = "incomplete";
+                        return true;
+                      }
+                      return false;
+                    }),
+                    Stream.catchCause((cause) => {
+                      if (isChunkDecodeDefect(cause)) {
+                        retryReason = "incomplete";
+                        return Stream.succeed(
+                          apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
+                        );
+                      }
+                      if (isTransportFailure(cause)) {
+                        retryReason = "offline";
+                        return Stream.succeed(
+                          apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                        );
+                      }
+                      sawTerminalError = true;
+                      return Stream.succeed(
+                        apply({
+                          kind: "unavailable",
+                          connectionId,
+                          reason: unavailableReasonFromCause(cause),
+                        }),
+                      );
+                    }),
+                  );
+
+                  const afterAttempt = Stream.suspend(() => {
+                    if (sawTerminalError) return Stream.empty;
+                    // A stream that ended mid-transfer without ready is an incomplete cut.
+                    let emitMissingReady: Stream.Stream<
+                      ThreadTasksState,
+                      never,
+                      EnvironmentSupervisor
+                    > = Stream.empty;
+                    if (
+                      retryReason === null &&
+                      currentState.connectionId === connectionId &&
+                      currentState.sync.kind === "receiving"
+                    ) {
+                      retryReason = "incomplete";
+                      emitMissingReady = Stream.succeed(
+                        apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
+                      );
+                    }
+                    if (retryReason === null || attempt >= MAX_TASKS_STREAM_RETRIES) {
+                      return emitMissingReady;
+                    }
+                    const delay = subscriptionRetryDelay(TASKS_STREAM_RETRY_DELAY, attempt);
+                    return emitMissingReady.pipe(
+                      Stream.concat(
+                        Stream.fromEffect(Effect.sleep(delay)).pipe(
+                          Stream.drain,
+                          Stream.concat(runAttempt(attempt + 1)),
+                        ),
+                      ),
+                    );
+                  });
+
+                  return connectStep.pipe(Stream.concat(framesStep), Stream.concat(afterAttempt));
+                });
+
+              return Stream.unwrap(
+                Effect.gen(function* () {
+                  const hasReadAccess = yield* checkSessionReadAccess(supervisor);
+                  if (!hasReadAccess) {
+                    const connectionId = `${input.mode}:${++connectionSeq}`;
+                    lastConnectionId = connectionId;
+                    return Stream.fromIterable([
+                      apply({
                         kind: "connect",
-                        connectionId: `offline:${++connectionSeq}`,
+                        connectionId,
                         owner: input.owner,
                         mode: input.mode,
-                        retainCut: true,
-                      },
-                      {
-                        kind: "unavailable",
-                        connectionId: `offline:${connectionSeq}`,
-                        reason: "offline",
-                      },
-                    ])
-                  : Stream.succeed<ThreadTasksEvent>({
-                      kind: "unavailable",
-                      connectionId: lastConnectionId,
-                      reason: "offline",
-                    }),
-              onSome: (session) => {
-                const connectionId = `${input.mode}:${++connectionSeq}`;
-                lastConnectionId = connectionId;
-                return Stream.unwrap(
-                  session.initialConfig.pipe(
-                    Effect.map(
-                      (config): Stream.Stream<ThreadTasksEvent, never, EnvironmentSupervisor> => {
-                        if (config.environment.capabilities[input.capability] !== true) {
-                          return Stream.fromIterable<ThreadTasksEvent>([
-                            {
-                              kind: "connect",
-                              connectionId,
-                              owner: input.owner,
-                              mode: input.mode,
-                              retainCut: false,
-                            },
-                            { kind: "unavailable", connectionId, reason: "unsupported" },
-                          ]);
-                        }
-                        const frames = input.openStream().pipe(
-                          Stream.map((frame): ThreadTasksEvent => ({
-                            kind: "frame",
-                            connectionId,
-                            frame,
-                          })),
-                          Stream.catchCause((cause) =>
-                            Stream.succeed<ThreadTasksEvent>({
-                              kind: "unavailable",
-                              connectionId,
-                              reason: unavailableReasonFromCause(cause),
-                            }),
-                          ),
-                        );
-                        return Stream.succeed<ThreadTasksEvent>({
-                          kind: "connect",
-                          connectionId,
-                          owner: input.owner,
-                          mode: input.mode,
-                          retainCut: true,
-                        }).pipe(Stream.concat(frames));
-                      },
-                    ),
-                    Effect.catchCause((cause) =>
-                      Effect.succeed<Stream.Stream<ThreadTasksEvent, never, EnvironmentSupervisor>>(
-                        Stream.fromIterable<ThreadTasksEvent>([
-                          {
+                        retainCut: false,
+                      }),
+                      apply({ kind: "unavailable", connectionId, reason: "permission_denied" }),
+                    ]);
+                  }
+                  const config = yield* session.initialConfig;
+                  if (config.environment.capabilities[input.capability] !== true) {
+                    const connectionId = `${input.mode}:${++connectionSeq}`;
+                    lastConnectionId = connectionId;
+                    return Stream.fromIterable([
+                      apply({
+                        kind: "connect",
+                        connectionId,
+                        owner: input.owner,
+                        mode: input.mode,
+                        retainCut: false,
+                      }),
+                      apply({ kind: "unavailable", connectionId, reason: "unsupported" }),
+                    ]);
+                  }
+                  return runAttempt(0);
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.sync(
+                      (): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+                        const connectionId = `${input.mode}:${++connectionSeq}`;
+                        lastConnectionId = connectionId;
+                        return Stream.fromIterable([
+                          apply({
                             kind: "connect",
                             connectionId,
                             owner: input.owner,
                             mode: input.mode,
                             retainCut: true,
-                          },
-                          {
+                          }),
+                          apply({
                             kind: "unavailable",
                             connectionId,
                             reason: unavailableReasonFromCause(cause),
-                          },
-                        ]),
-                      ),
+                          }),
+                        ]);
+                      },
                     ),
                   ),
-                );
-              },
-            }),
-          ),
+                ),
+              );
+            },
+          }),
         ),
-      ),
-    ),
+      );
+    }),
   );
-  return followStreamInEnvironment(input.subscribeEnvironmentId, events).pipe(
-    Stream.scan(() => initialThreadTasksState, reduceThreadTasks),
-  );
+  return followStreamInEnvironment(input.subscribeEnvironmentId, states);
 }
 
 /** @public Capability-gated Tasks subscription, receipt page, and guarded action bindings shared by clients. */
@@ -783,6 +923,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   );
   const directStreamAtom = Atom.family((key: string) => {
     const [environmentId, threadId] = JSON.parse(key) as [EnvironmentId, ThreadId];
+    const rpcInput = { threadId: ThreadId.make(threadId) };
     return runtime
       .atom(
         reduceTasksStream({
@@ -793,10 +934,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           },
           subscribeEnvironmentId: EnvironmentId.make(environmentId),
           capability: "threadTasksV1",
-          openStream: () =>
-            subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, {
-              threadId: ThreadId.make(threadId),
-            }),
+          openSessionStream: (session) =>
+            subscribeInSession(session, ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, rpcInput),
         }),
         { initialValue: initialThreadTasksState },
       )
@@ -818,6 +957,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       ThreadId,
       ReadonlyArray<ThreadTaskLocator>,
     ];
+    const rpcInput = { threadId: ThreadId.make(threadId), targets };
     return runtime
       .atom(
         reduceTasksStream({
@@ -828,11 +968,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           },
           subscribeEnvironmentId: EnvironmentId.make(environmentId),
           capability: "threadTasksV1",
-          openStream: () =>
-            subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, {
-              threadId: ThreadId.make(threadId),
-              targets,
-            }),
+          openSessionStream: (session) =>
+            subscribeInSession(session, ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, rpcInput),
         }),
         { initialValue: initialThreadTasksState },
       )
@@ -864,6 +1001,10 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       EnvironmentId,
       ThreadId,
     ];
+    const rpcInput = {
+      environmentId: EnvironmentId.make(environmentId),
+      threadId: ThreadId.make(threadId),
+    };
     return runtime
       .atom(
         reduceTasksStream({
@@ -874,11 +1015,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           },
           subscribeEnvironmentId: EnvironmentId.make(viaEnvironmentId),
           capability: "peerThreadTasksRelayV1",
-          openStream: () =>
-            subscribe(WS_METHODS.peerLinksSubscribeThreadTasks, {
-              environmentId: EnvironmentId.make(environmentId),
-              threadId: ThreadId.make(threadId),
-            }),
+          openSessionStream: (session) =>
+            subscribeInSession(session, WS_METHODS.peerLinksSubscribeThreadTasks, rpcInput),
         }),
         { initialValue: initialThreadTasksState },
       )
