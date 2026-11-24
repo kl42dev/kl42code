@@ -554,6 +554,7 @@ export function buildOmpRpcLaunch(input: {
   readonly extensionPath: string | undefined;
   readonly sessionPath?: string | undefined;
   readonly ephemeral?: boolean;
+  readonly headless?: boolean;
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
@@ -572,7 +573,8 @@ export function buildOmpRpcLaunch(input: {
     input.disableTools === true ? withoutToolSelectionArgs(extensionSafeArgs) : extensionSafeArgs;
   const args = [
     "--mode",
-    "rpc-ui",
+    input.headless === true ? "rpc" : "rpc-ui",
+    ...(input.headless === true ? ["--no-ui"] : []),
     ...(input.ephemeral === true
       ? ["--no-session"]
       : input.sessionPath !== undefined

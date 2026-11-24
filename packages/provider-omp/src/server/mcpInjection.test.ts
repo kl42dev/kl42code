@@ -83,6 +83,19 @@ it("scopes verified Library roots to each launch and keeps native inputs and res
   expect(fork.args).not.toContain("/verified/r1");
   expect(fork.args).not.toContain("/native/plugin");
   expect(fork.args.slice(-2)).toEqual(["--no-extensions", "--no-tools"]);
+  const probe = buildOmpRpcLaunch({
+    ...base,
+    library: { harness: "omp", pluginDirs: ["/verified/r1"] },
+    ephemeral: true,
+    headless: true,
+    disableExtensions: true,
+    disableTools: true,
+  });
+  expect(probe.args.slice(0, 4)).toEqual(["--mode", "rpc", "--no-ui", "--no-session"]);
+  expect(probe.args).not.toContain("/verified/r1");
+  expect(probe.args).not.toContain("/native/extension");
+  expect(probe.args).not.toContain("/native/plugin");
+  expect(probe.args.slice(-2)).toEqual(["--no-extensions", "--no-tools"]);
   expect(first.env.T3CODE_OMP_FORM_BRIDGE).toBe(
     Object.hasOwn(OrchestrationV2UserInputQuestion.fields, "formField") ? "1" : undefined,
   );

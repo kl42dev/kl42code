@@ -39,6 +39,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
@@ -126,6 +127,7 @@ const makeFakeOmp = Effect.gen(function* () {
   let confirmationCommand: { command: string; id: string; showImmediately: boolean } | undefined;
   let waitingForConfirmation: string | undefined;
   const heldResponses: OmpRpcRecord[] = [];
+  const receivedRequests: OmpRpcRecord[] = [];
   const launchArgs: string[][] = [];
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
@@ -148,6 +150,7 @@ const makeFakeOmp = Effect.gen(function* () {
             buffered = lines.pop() ?? "";
             for (const line of lines.filter(Boolean)) {
               const record = decodeJsonLine(line) as OmpRpcRecord;
+              receivedRequests.push(record);
               yield* Queue.offer(requests, record);
               if (record["type"] === "extension_ui_response") {
                 if (
@@ -228,7 +231,7 @@ const makeFakeOmp = Effect.gen(function* () {
                             : record["type"] === "get_entries"
                               ? entries
                               : record["type"] === "get_available_models"
-                                ? { models: [] }
+                                ? { models: [...knownModels.values()] }
                                 : record["type"] === "set_model"
                                   ? model
                                   : record["type"] === "prompt"
@@ -287,6 +290,7 @@ const makeFakeOmp = Effect.gen(function* () {
   return {
     spawner,
     launchArgs,
+    receivedRequests,
     delaySessionStart: () => {
       slowSessionStart = true;
     },
@@ -1392,6 +1396,98 @@ describe("OmpAdapterV2", () => {
         });
         assert.strictEqual(published.contextPolicyBinding?.attachment.providerThreadId, adoptedId);
         assert.isUndefined(published.contextPolicyBinding?.previousApplied);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "keeps the cold model probe extension-free, scoped, and free of set_model usage writes",
+    () =>
+      Effect.gen(function* () {
+        const files = yield* FileSystem.FileSystem;
+        const pluginDir = yield* files.makeTempDirectoryScoped();
+        const probeFake = yield* makeFakeOmp;
+        probeFake.setModel({ provider: "fixture", id: "large", contextWindow: 120_000 });
+        probeFake.setModel({ provider: "fixture", id: "other", contextWindow: 32_000 });
+        probeFake.setState({ isCompacting: false, autoCompactionEnabled: true });
+
+        const sessionFake = yield* makeFakeOmp;
+        sessionFake.setModel({ provider: "fixture", id: "large", contextWindow: 120_000 });
+        sessionFake.setModel({ provider: "fixture", id: "other", contextWindow: 32_000 });
+        sessionFake.setState({ isCompacting: false, autoCompactionEnabled: true });
+        sessionFake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: 45_000,
+        });
+
+        const wrapped: Array<{ readonly name: string; readonly args: ReadonlyArray<string> }> = [];
+        const stoppedUnits: string[] = [];
+        const spyScope: AgentScopeShape = {
+          ...AgentScope.defaultValue(),
+          wrap: (wrapInput) =>
+            Effect.sync(() => {
+              const unit = `unit-${wrapped.length + 1}-${wrapInput.name}`;
+              wrapped.push({ name: wrapInput.name, args: wrapInput.args });
+              return { command: wrapInput.command, args: wrapInput.args, unit };
+            }),
+          stop: (unit: string) =>
+            Effect.sync(() => {
+              stoppedUnits.push(unit);
+            }),
+        };
+
+        let launches = 0;
+        const adapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              launches += 1;
+              return (launches === 1 ? probeFake : sessionFake).spawner.spawn(command);
+            }),
+          },
+          "--config /fixture/native.yml --extension /native/ext.ts --plugin-dir /native/plugin",
+          fixtureContextCapability,
+        ).pipe(Effect.provideService(AgentScope, spyScope));
+
+        const coldPolicy = contextThreshold({ unit: "windowShare", basisPoints: 3_750 });
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy: {
+            ...runtimePolicy,
+            library: { harness: "omp", pluginDirs: [pluginDir] },
+          } as typeof runtimePolicy,
+          contextPolicy: coldPolicy,
+        });
+
+        assert.strictEqual(launches, 2);
+        const probeArgs = probeFake.launchArgs[0]!;
+        assert.deepEqual(probeArgs.slice(0, 2), ["--mode", "rpc"]);
+        assert.include(probeArgs, "--no-ui");
+        assert.include(probeArgs, "--no-session");
+        assert.include(probeArgs, "--no-extensions");
+        assert.include(probeArgs, "--no-tools");
+        assert.notInclude(probeArgs, "--extension");
+        assert.notInclude(probeArgs, "-e");
+        assert.notInclude(probeArgs, "--plugin-dir");
+        assert.notInclude(probeArgs, "/native/ext.ts");
+        assert.notInclude(probeArgs, "/native/plugin");
+        assert.notInclude(probeArgs, pluginDir);
+        assert.notInclude(
+          probeFake.receivedRequests.map((record) => record["type"]),
+          "set_model",
+        );
+        assert.strictEqual(wrapped.length, 2);
+        assert.include(stoppedUnits, `unit-1-${wrapped[0]!.name}`);
+
+        // The real owned session still receives user extensions, Library plugins, and the fitted overlay.
+        const sessionArgs = sessionFake.launchArgs[0]!;
+        assert.deepEqual(sessionArgs.slice(0, 2), ["--mode", "rpc-ui"]);
+        assert.include(sessionArgs, "/native/ext.ts");
+        assert.include(sessionArgs, "/native/plugin");
+        assert.include(sessionArgs, pluginDir);
+        assert.strictEqual(runtime.contextPolicyReopen?.launchKey, "45000");
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

@@ -367,6 +367,19 @@ function ompPolicyModel(state: unknown): string | null {
   return provider !== undefined && id !== undefined ? `${provider}/${id}` : null;
 }
 
+function ompCatalogModelWindow(modelsResponse: unknown, modelSlug: string): number | undefined {
+  const models = recordField(modelsResponse, "models");
+  if (!Array.isArray(models)) return undefined;
+  for (const candidate of models) {
+    const provider = recordString(candidate, "provider");
+    const id = recordString(candidate, "id");
+    if (provider === undefined || id === undefined || `${provider}/${id}` !== modelSlug) continue;
+    const window = recordNumber(candidate, "contextWindow");
+    if (window !== undefined && Number.isSafeInteger(window) && window > 0) return window;
+  }
+  return undefined;
+}
+
 const ompCompactionMethods: ReadonlySet<unknown> = new Set([
   "remote",
   "snapcompact",
@@ -809,19 +822,32 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         readonly baselineWindow: number | undefined;
       }> {
         const probeLaunch = buildOmpRpcLaunch({
-          ...(library === undefined ? {} : { library }),
           launchArgs: resolvedLaunchArgs.args,
           environment: options.environment,
           mcpSession: undefined,
           extensionPath: undefined,
           ephemeral: true,
+          headless: true,
+          disableExtensions: true,
           disableTools: true,
         });
         return yield* Effect.scoped(
           Effect.gen(function* () {
-            const probeConnection = yield* makeOmpRpcConnection({
+            const scopedProbe = yield* agentScope.wrap({
               command: options.settings.binaryPath || "omp",
               args: probeLaunch.args,
+              name: "omp-probe",
+              env: probeLaunch.env,
+            });
+            const probeScopeUnit = scopedProbe.unit;
+            const stopProbeScope =
+              probeScopeUnit === undefined
+                ? Effect.void
+                : yield* Effect.cached(agentScope.stop(probeScopeUnit));
+            yield* Effect.addFinalizer(() => stopProbeScope);
+            const probeConnection = yield* makeOmpRpcConnection({
+              command: scopedProbe.command,
+              args: scopedProbe.args,
               cwd,
               env: probeLaunch.env,
             });
@@ -831,22 +857,23 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               Effect.forkScoped,
             );
             yield* probeConnection.ready;
-            let state = yield* probeConnection.request({ type: "get_state" }, 2_000);
-            if (
-              input.modelSelection.model !== OMP_INHERIT_MODEL_SLUG &&
-              ompPolicyModel(state) !== input.modelSelection.model
-            ) {
-              const parsed = parseOmpModelSlug(input.modelSelection.model);
-              if (parsed === null) return { threshold: undefined, baselineWindow: undefined };
-              yield* probeConnection.request(
-                { type: "set_model", provider: parsed.provider, modelId: parsed.modelId },
-                2_000,
-              );
-              state = yield* probeConnection.request({ type: "get_state" }, 2_000);
-            }
+            const state = yield* probeConnection.request({ type: "get_state" }, 2_000);
             if (recordField(state, "autoCompactionEnabled") === false)
               return { threshold: undefined, baselineWindow: undefined };
-            const windowTokens = ompPolicyWindow(state, input.modelSelection);
+            let windowTokens: number | undefined;
+            if (
+              input.modelSelection.model === OMP_INHERIT_MODEL_SLUG ||
+              ompPolicyModel(state) === input.modelSelection.model
+            ) {
+              windowTokens = ompPolicyWindow(state, input.modelSelection);
+            } else {
+              // Query the read-only model catalog instead of set_model so the probe never writes model usage.
+              const modelsData = yield* probeConnection.request(
+                { type: "get_available_models" },
+                2_000,
+              );
+              windowTokens = ompCatalogModelWindow(modelsData, input.modelSelection.model);
+            }
             if (
               windowTokens === undefined ||
               restrictsOmpPolicy(
