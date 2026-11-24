@@ -2018,19 +2018,20 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 }
                 const liveFile = recordString(data, "sessionFile");
                 const liveId = recordString(data, "sessionId");
+                const stable = approvalSessionIsStable();
                 if (
-                  approvalSessionIsStable() &&
                   liveFile &&
                   liveId &&
                   !ompSessionIdentityMatches(data, current.sessionFile, current.sessionId)
                 ) {
-                  approvalSession = null;
+                  if (stable) approvalSession = null;
                   yield* publishExtensionUiRequest(prompt, null);
                   return;
                 }
                 const now = DateTime.toEpochMillis(yield* DateTime.now);
                 const mode = current.grants.get(approval.key);
                 if (
+                  stable &&
                   liveFile &&
                   liveId &&
                   mode !== undefined &&
@@ -3705,6 +3706,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         let stateData = yield* request({ type: "get_state" });
         if (resumeId != null && resumeSessionId !== undefined) {
           if (!ompSessionIdentityMatches(stateData, resumeId, resumeSessionId)) {
+            approvalSession = null;
             return yield* protocolError(
               "OMP switched to a different session; native takeover was refused.",
             );
@@ -3724,6 +3726,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             !ompSessionIdentityMatches(stateData, resumeId, resumeSessionId) ||
             lease !== "held"
           ) {
+            approvalSession = null;
             return yield* protocolError(
               "OMP could not acquire the original session exclusively; native takeover was refused.",
             );

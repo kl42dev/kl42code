@@ -770,10 +770,18 @@ describe("OmpAdapterV2", () => {
       const thread = yield* runtime.ensureThread(approvalThreadInput);
       yield* fake.emit(confirmation("first"));
       yield* respond("first", (yield* takeUiRequest("first")).id);
+      fake.delaySessionStart();
+      yield* fake.emit(confirmation("checking"));
+      yield* fake.takeRequest("get_session_stats");
       const registration = yield* runtime
         .resumeThread({ providerThread: thread })
         .pipe(Effect.forkScoped);
       yield* Deferred.await(entered);
+      yield* fake.finishSessionStart;
+      const checking = yield* takeUiOutcome("checking");
+      if (checking.type !== "new approval")
+        assert.fail("A check that returns during registration must ask");
+      yield* respond("checking", checking.request.id, "accept");
       yield* fake.emit(confirmation("during"));
       const outcome = yield* takeUiOutcome("during", "get_session_stats");
       assert.equal(outcome.type, "new approval");
@@ -921,6 +929,7 @@ describe("OmpAdapterV2", () => {
     { boundary: "late answer after a rollback", reuse: false },
     { boundary: "child confirmation after a rollback", reuse: false },
     { boundary: "resume into another session", reuse: false },
+    { boundary: "refused same-file resume that later succeeds", reuse: false },
     { boundary: "same native file in another T3 thread", reuse: false },
     { boundary: "runtime mode downgrade at resume", reuse: false },
     { boundary: "runtime mode downgrade at turn start", reuse: false },
@@ -1133,6 +1142,15 @@ describe("OmpAdapterV2", () => {
               ?.nativeId,
             targetFile,
           );
+          break;
+        case "refused same-file resume that later succeeds":
+          fake.changeIdentityOn("switch_session", targetId, targetFile, false);
+          assert.equal(
+            (yield* runtime.resumeThread({ providerThread }).pipe(Effect.flip))._tag,
+            "ProviderAdapterResumeThreadError",
+          );
+          fake.changeIdentityOn("switch_session", sourceId, sourceFile, false);
+          yield* runtime.resumeThread({ providerThread });
           break;
         case "same native file in another T3 thread": {
           const resumed = yield* runtime.resumeThread({
