@@ -12,7 +12,17 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import type {
+  ContextPolicyCapability,
+  ContextPolicyMeasurement,
+  ContextPolicyNegotiation,
+  ModelSelection,
+  OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadNativeMetadata,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
   ThreadTokenUsageSnapshot,
   ToolLifecycleItemType,
 } from "@t3tools/contracts";
@@ -1697,4 +1707,137 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
   }
 
   return { ...(modeId !== undefined ? { modeId } : {}), events };
+}
+
+export const ACP_NEGOTIATED_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  requiresSessionCheck: true,
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
+export const ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY = {
+  mode: "none",
+  thresholds: 0,
+  canDisableRoutine: false,
+} as const satisfies ContextPolicyCapability;
+
+export function buildAcpContextPolicyNegotiation(input: {
+  readonly compactsContext: boolean;
+  readonly compactSessionSupported?: boolean;
+  readonly compactViaAdvertisedCommand?: boolean;
+  readonly advertisedCommandNames?: ReadonlySet<string>;
+  readonly providerSessionId: ProviderSessionId;
+  readonly providerThread: Pick<OrchestrationV2ProviderThread, "id" | "status" | "nativeThreadRef">;
+  readonly activeSessionId: string | null;
+  readonly generation: string | undefined;
+  readonly modelSelection: ModelSelection;
+}): ContextPolicyNegotiation | undefined {
+  if (!input.compactsContext) return undefined;
+  const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId;
+  if (
+    input.generation === undefined ||
+    input.generation.trim().length === 0 ||
+    nativeThreadId === undefined ||
+    nativeThreadId === null ||
+    nativeThreadId.trim().length === 0 ||
+    input.activeSessionId !== nativeThreadId ||
+    input.providerThread.status === "error" ||
+    input.providerThread.status === "closed" ||
+    input.providerThread.status === "archived"
+  ) {
+    return undefined;
+  }
+  const canCompact =
+    input.compactSessionSupported !== undefined
+      ? input.compactSessionSupported
+      : input.compactViaAdvertisedCommand === true
+        ? input.advertisedCommandNames?.has("compact") === true
+        : false;
+  return {
+    attachment: {
+      providerSessionId: input.providerSessionId,
+      providerThreadId: input.providerThread.id,
+      nativeThreadId,
+      generation: input.generation,
+    },
+    basis: { modelSelection: input.modelSelection },
+    canCompact,
+  };
+}
+
+export function withAcpContextPolicyNegotiation(
+  providerThread: OrchestrationV2ProviderThread,
+  negotiation: ContextPolicyNegotiation | undefined,
+): OrchestrationV2ProviderThread {
+  const { contextPolicyNegotiation: _previous, ...rest } = providerThread;
+  return negotiation === undefined ? rest : { ...rest, contextPolicyNegotiation: negotiation };
+}
+
+export function buildAcpContextPolicyMeasurement(input: {
+  readonly compactsContext: boolean;
+  readonly runId: RunId;
+  readonly attemptId: RunAttemptId;
+  readonly providerTurnId: ProviderTurnId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly nativeThreadId: string;
+  readonly generation: string | undefined;
+  readonly modelSelection: ModelSelection;
+  readonly usage: ThreadTokenUsageSnapshot | null;
+  readonly followedByOutput: boolean;
+  readonly sampleOrdinal: number;
+  readonly nativeHeadId?: string;
+}): ContextPolicyMeasurement | undefined {
+  if (!input.compactsContext || input.usage === null) return undefined;
+  if (
+    input.generation === undefined ||
+    input.generation.trim().length === 0 ||
+    input.nativeThreadId.trim().length === 0 ||
+    !Number.isSafeInteger(input.usage.usedTokens) ||
+    input.usage.usedTokens < 0 ||
+    !Number.isSafeInteger(input.sampleOrdinal) ||
+    input.sampleOrdinal < 0
+  ) {
+    return undefined;
+  }
+  const windowTokens =
+    input.usage.maxTokens !== undefined &&
+    Number.isSafeInteger(input.usage.maxTokens) &&
+    input.usage.maxTokens >= 1
+      ? input.usage.maxTokens
+      : undefined;
+  const nativeHeadId = input.nativeHeadId?.trim();
+  return {
+    boundary: {
+      runId: input.runId,
+      attemptId: input.attemptId,
+      providerTurnId: input.providerTurnId,
+    },
+    attachment: {
+      providerSessionId: input.providerSessionId,
+      providerThreadId: input.providerThreadId,
+      nativeThreadId: input.nativeThreadId,
+      generation: input.generation,
+    },
+    basis: {
+      modelSelection: input.modelSelection,
+      ...(windowTokens === undefined ? {} : { windowTokens }),
+    },
+    quality: input.followedByOutput ? "lowerBound" : "exact",
+    source: "session",
+    ...(nativeHeadId ? { nativeHeadId } : {}),
+    sampleOrdinal: input.sampleOrdinal,
+  };
+}
+
+export function stripAcpContextPolicyMeasurement(
+  usage: ThreadTokenUsageSnapshot | null,
+): ThreadTokenUsageSnapshot | null {
+  if (usage === null || usage.policyMeasurement === undefined) return usage;
+  const { policyMeasurement: _measurement, ...displayUsage } = usage;
+  return displayUsage;
 }

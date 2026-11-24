@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vite-plus/test";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  resolveContextPolicy,
+} from "@t3tools/contracts";
 
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+  buildAcpContextPolicyMeasurement,
+  buildAcpContextPolicyNegotiation,
   decideToolCallUpdateEmission,
   applyAcpAgentTerminalUpdate,
   acpContentBlockDisplayText,
@@ -15,9 +29,11 @@ import {
   sessionModelStateFromInitialize,
   sessionUpdateCountsAsLoadReplayActivity,
   sessionUpdateIsReplay,
+  stripAcpContextPolicyMeasurement,
   syntheticLoadSessionResponseFromInitialize,
   toolCallProgressLength,
   toolCallVisibleOutputChanged,
+  withAcpContextPolicyNegotiation,
   withTrackedPermissionToolCall,
   type AcpToolCallState,
 } from "./runtimeModel.ts";
@@ -1779,5 +1795,228 @@ describe("embeddedTerminalIdsFromSessionUpdate", () => {
         },
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("ACP context policy helpers", () => {
+  const providerSessionId = ProviderSessionId.make("ps-1");
+  const providerThreadId = ProviderThreadId.make("pt-1");
+  const modelSelection = {
+    instanceId: ProviderInstanceId.make("acp-instance"),
+    model: "model-a",
+  };
+  const providerThread = {
+    id: providerThreadId,
+    status: "active" as const,
+    nativeThreadRef: {
+      driver: ProviderDriverKind.make("acpRegistry"),
+      nativeId: "native-1",
+      strength: "strong" as const,
+    },
+  };
+
+  it.each([
+    {
+      name: "Kiro native method advertised",
+      input: { compactsContext: true, compactSessionSupported: true },
+      canCompact: true,
+    },
+    {
+      name: "Kiro native method absent",
+      input: { compactsContext: true, compactSessionSupported: false },
+      canCompact: false,
+    },
+    {
+      name: "advertised compact command present on active session",
+      input: {
+        compactsContext: true,
+        compactViaAdvertisedCommand: true,
+        advertisedCommandNames: new Set(["plan", "compact"]),
+      },
+      canCompact: true,
+    },
+    {
+      name: "advertised compact command absent on active session",
+      input: {
+        compactsContext: true,
+        compactViaAdvertisedCommand: true,
+        advertisedCommandNames: new Set(["plan"]),
+      },
+      canCompact: false,
+    },
+    {
+      name: "unverified manual supportsCompaction flag (Grok) does not enable automatic route",
+      input: { compactsContext: true },
+      canCompact: false,
+    },
+  ])("evaluates live negotiation for $name", ({ input, canCompact }) => {
+    const negotiation = buildAcpContextPolicyNegotiation({
+      ...input,
+      providerSessionId,
+      providerThread,
+      activeSessionId: "native-1",
+      generation: "gen-1",
+      modelSelection,
+    });
+    expect(negotiation).toEqual({
+      attachment: {
+        providerSessionId,
+        providerThreadId,
+        nativeThreadId: "native-1",
+        generation: "gen-1",
+      },
+      basis: { modelSelection },
+      canCompact,
+    });
+    expect(
+      resolveContextPolicy({
+        policy: { mode: "threshold", at: { unit: "tokens", value: 50_000 } },
+        capability: ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+        windowTokens: 200_000,
+        sessionQualified: negotiation!.canCompact,
+        editing: true,
+      }),
+    ).toEqual(
+      canCompact
+        ? { status: "ready", target: { mode: "threshold", atTokens: 50_000 } }
+        : { status: "pending", reason: "sessionCheck" },
+    );
+  });
+
+  it("omits negotiation when compaction is unsupported, inactive, broken, or missing generation", () => {
+    expect(
+      resolveContextPolicy({
+        policy: { mode: "threshold", at: { unit: "tokens", value: 50_000 } },
+        capability: ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+        windowTokens: 200_000,
+        sessionQualified: false,
+        editing: true,
+      }),
+    ).toEqual({ status: "parked", reason: "unsupportedThreshold" });
+
+    for (const overrides of [
+      { compactsContext: false },
+      { activeSessionId: "other-session" },
+      { generation: undefined },
+      { generation: "   " },
+      { providerThread: { ...providerThread, status: "error" as const } },
+      { providerThread: { ...providerThread, nativeThreadRef: null } },
+    ]) {
+      expect(
+        buildAcpContextPolicyNegotiation({
+          compactsContext: true,
+          compactViaAdvertisedCommand: true,
+          advertisedCommandNames: new Set(["compact"]),
+          providerSessionId,
+          providerThread,
+          activeSessionId: "native-1",
+          generation: "gen-1",
+          modelSelection,
+          ...overrides,
+        }),
+      ).toBeUndefined();
+    }
+
+    const stripped = withAcpContextPolicyNegotiation(
+      {
+        ...providerThread,
+        contextPolicyNegotiation: {
+          attachment: {
+            providerSessionId,
+            providerThreadId,
+            nativeThreadId: "native-1",
+            generation: "gen-1",
+          },
+          basis: { modelSelection },
+          canCompact: true,
+        },
+      } as never,
+      undefined,
+    );
+    expect(stripped).not.toHaveProperty("contextPolicyNegotiation");
+  });
+
+  it("builds exact or lowerBound measurements and strips stale measurement from display usage", () => {
+    const base = {
+      compactsContext: true,
+      runId: RunId.make("run-1"),
+      attemptId: RunAttemptId.make("attempt-1"),
+      providerTurnId: ProviderTurnId.make("pturn-1"),
+      providerSessionId,
+      providerThreadId,
+      nativeThreadId: "native-1",
+      generation: "gen-1",
+      modelSelection,
+      sampleOrdinal: 2,
+    } as const;
+
+    const exact = buildAcpContextPolicyMeasurement({
+      ...base,
+      usage: { usedTokens: 42_000, maxTokens: 200_000 },
+      followedByOutput: false,
+      nativeHeadId: "msg-9",
+    });
+    expect(exact).toEqual({
+      boundary: {
+        runId: base.runId,
+        attemptId: base.attemptId,
+        providerTurnId: base.providerTurnId,
+      },
+      attachment: {
+        providerSessionId,
+        providerThreadId,
+        nativeThreadId: "native-1",
+        generation: "gen-1",
+      },
+      basis: { modelSelection, windowTokens: 200_000 },
+      quality: "exact",
+      source: "session",
+      nativeHeadId: "msg-9",
+      sampleOrdinal: 2,
+    });
+
+    const lowerBoundUnknownWindow = buildAcpContextPolicyMeasurement({
+      ...base,
+      usage: { usedTokens: 42_000 },
+      followedByOutput: true,
+    });
+    expect(lowerBoundUnknownWindow).toMatchObject({
+      basis: { modelSelection },
+      quality: "lowerBound",
+      source: "session",
+      sampleOrdinal: 2,
+    });
+    expect(lowerBoundUnknownWindow?.basis).not.toHaveProperty("windowTokens");
+
+    expect(
+      buildAcpContextPolicyMeasurement({
+        ...base,
+        compactsContext: false,
+        usage: { usedTokens: 42_000, maxTokens: 200_000 },
+        followedByOutput: false,
+      }),
+    ).toBeUndefined();
+    expect(
+      buildAcpContextPolicyMeasurement({
+        ...base,
+        generation: undefined,
+        usage: { usedTokens: 42_000, maxTokens: 200_000 },
+        followedByOutput: false,
+      }),
+    ).toBeUndefined();
+    expect(
+      buildAcpContextPolicyMeasurement({
+        ...base,
+        usage: null,
+        followedByOutput: false,
+      }),
+    ).toBeUndefined();
+
+    const displayUsage = { usedTokens: 42_000, maxTokens: 200_000 };
+    expect(stripAcpContextPolicyMeasurement(displayUsage)).toBe(displayUsage);
+    expect(
+      stripAcpContextPolicyMeasurement({ ...displayUsage, policyMeasurement: exact! }),
+    ).toEqual(displayUsage);
+    expect(stripAcpContextPolicyMeasurement(null)).toBeNull();
   });
 });
