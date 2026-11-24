@@ -1,22 +1,16 @@
 import { useAtomValue } from "@effect/atom-react";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   createEnvironmentRpcCommand,
-  createEnvironmentRpcSubscriptionAtomFamily,
   createThreadTaskActionCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
   initialThreadTasksState,
-  reduceThreadTasks,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
-  EnvironmentAuthorizationError,
   ORCHESTRATION_V2_WS_METHODS,
-  ThreadTasksError,
-  WS_METHODS,
   type ApplyThreadTaskActionResultV1,
   type EnvironmentId,
   type GetThreadTaskStopInputV1,
@@ -24,25 +18,19 @@ import {
   type ThreadTaskLocator,
   type ThreadTaskSelectionV1,
   type ThreadTaskStopPageV1,
-  type ThreadTasksAvailability,
-  type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
-import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
-import { createContext, useContext, useEffect } from "react";
+import { createContext, useContext } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
 import {
   threadTaskPendingKey,
   type ThreadTaskPendingKey,
 } from "../components/chat/agentTasks.logic";
-
-const MAX_TARGETED_LOCATORS = 16;
+import { canonicalThreadTaskTargets, createThreadTasksTransport } from "./threadTasksStream";
 
 const threadTaskActionCommand = createThreadTaskActionCommand(connectionAtomRuntime);
 
@@ -51,238 +39,7 @@ const threadTaskStopCommand = createEnvironmentRpcCommand(connectionAtomRuntime,
   tag: ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
 });
 
-const isThreadTasksError = Schema.is(ThreadTasksError);
-const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
-
-function unavailableReasonFromCause(
-  cause: Cause.Cause<unknown>,
-): Exclude<ThreadTasksAvailability, "complete"> {
-  for (const reason of cause.reasons) {
-    if (reason._tag !== "Fail") continue;
-    const error = reason.error;
-    if (isAuthorizationError(error)) return "permission_denied";
-    if (isThreadTasksError(error)) {
-      switch (error.reason) {
-        case "unsupported":
-        case "incompatible":
-          return "unsupported";
-        case "thread_not_found":
-          return "not_found";
-        default:
-          return "offline";
-      }
-    }
-  }
-  return "offline";
-}
-
-const directTasksSubscription = createEnvironmentRpcSubscriptionAtomFamily(connectionAtomRuntime, {
-  label: "environment-data:orchestration-v2:thread-tasks",
-  tag: ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
-  idleTtlMs: 0,
-});
-
-const linkedTasksSubscription = createEnvironmentRpcSubscriptionAtomFamily(connectionAtomRuntime, {
-  label: "environment-data:peer-links:thread-tasks",
-  tag: WS_METHODS.peerLinksSubscribeThreadTasks,
-  idleTtlMs: 0,
-});
-
-const directTasksSupportedAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make((get): "loading" | "supported" | "unsupported" => {
-    const config = get(serverEnvironment.configValueAtom(environmentId));
-    if (config === null) return "loading";
-    return config.environment.capabilities.threadTasksV1 === true ? "supported" : "unsupported";
-  }).pipe(Atom.withLabel(`web-thread-tasks:direct-support:${environmentId}`)),
-);
-
-const linkedTasksSupportedAtom = Atom.family((viaEnvironmentId: EnvironmentId) =>
-  Atom.make((get): "loading" | "supported" | "unsupported" => {
-    const config = get(serverEnvironment.configValueAtom(viaEnvironmentId));
-    if (config === null) return "loading";
-    return config.environment.capabilities.peerThreadTasksRelayV1 === true
-      ? "supported"
-      : "unsupported";
-  }).pipe(Atom.withLabel(`web-thread-tasks:linked-support:${viaEnvironmentId}`)),
-);
-
-const directTasksStateAtom = Atom.family((key: string) => {
-  const parsed = JSON.parse(key) as {
-    readonly environmentId: EnvironmentId;
-    readonly threadId: ThreadId;
-    readonly targets?: ReadonlyArray<ThreadTaskLocator>;
-  };
-  const mode = parsed.targets === undefined ? ("direct" as const) : ("targeted" as const);
-  const owner = { environmentId: parsed.environmentId, threadId: parsed.threadId };
-  const input =
-    parsed.targets === undefined
-      ? { threadId: parsed.threadId }
-      : { threadId: parsed.threadId, targets: parsed.targets };
-  let lastFrame: ThreadTasksFrameV1 | null = null;
-  let state: ThreadTasksState = reduceThreadTasks(initialThreadTasksState, {
-    kind: "connect",
-    connectionId: "init",
-    owner,
-    mode,
-  });
-  let seq = 0;
-
-  return Atom.make((get): ThreadTasksState => {
-    const support = get(directTasksSupportedAtom(parsed.environmentId));
-    if (support === "loading") {
-      return {
-        owner,
-        mode,
-        connectionId: "loading",
-        cut: null,
-        sync: { kind: "loading" },
-      };
-    }
-    if (support === "unsupported") {
-      return {
-        owner,
-        mode,
-        connectionId: "unsupported",
-        cut: null,
-        sync: { kind: "unavailable", reason: "unsupported" },
-      };
-    }
-    // Mounts the live RPC stream only once the destination advertises threadTasksV1.
-    const live = get(directTasksSubscription({ environmentId: parsed.environmentId, input }));
-    if (live._tag === "Initial") {
-      return state;
-    }
-    if (live._tag === "Failure") {
-      const reason = unavailableReasonFromCause(live.cause);
-      const connectionId = state.connectionId ?? `err-${++seq}`;
-      state = reduceThreadTasks(
-        state.connectionId === null
-          ? reduceThreadTasks(initialThreadTasksState, {
-              kind: "connect",
-              connectionId,
-              owner,
-              mode,
-            })
-          : state,
-        { kind: "unavailable", connectionId, reason },
-      );
-      return state;
-    }
-    const frame = live.value;
-    if (frame !== lastFrame) {
-      lastFrame = frame;
-      // Reuse the same reducer transition across frame deliveries on this atom.
-      const currentEpoch =
-        state.sync.kind === "receiving" ? state.sync.transfer.epoch : state.cut?.epoch;
-      if (
-        state.connectionId === null ||
-        (frame.kind === "reset" && currentEpoch !== undefined && frame.epoch !== currentEpoch)
-      ) {
-        const connectionId = `live-${++seq}`;
-        state = reduceThreadTasks(state, {
-          kind: "connect",
-          connectionId,
-          owner,
-          mode,
-          retainCut: state.cut !== null,
-        });
-      }
-      state = reduceThreadTasks(state, {
-        kind: "frame",
-        connectionId: state.connectionId!,
-        frame,
-      });
-    }
-    return state;
-  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-thread-tasks:direct:${key}`));
-});
-
-const linkedTasksStateAtom = Atom.family((key: string) => {
-  const parsed = JSON.parse(key) as {
-    readonly viaEnvironmentId: EnvironmentId;
-    readonly environmentId: EnvironmentId;
-    readonly threadId: ThreadId;
-  };
-  const owner = { environmentId: parsed.environmentId, threadId: parsed.threadId };
-  let lastFrame: ThreadTasksFrameV1 | null = null;
-  let seq = 0;
-  let state: ThreadTasksState = reduceThreadTasks(initialThreadTasksState, {
-    kind: "connect",
-    connectionId: "init",
-    owner,
-    mode: "linked",
-  });
-
-  return Atom.make((get): ThreadTasksState => {
-    const support = get(linkedTasksSupportedAtom(parsed.viaEnvironmentId));
-    if (support === "loading") {
-      return {
-        owner,
-        mode: "linked",
-        connectionId: "loading",
-        cut: null,
-        sync: { kind: "loading" },
-      };
-    }
-    if (support === "unsupported") {
-      return {
-        owner,
-        mode: "linked",
-        connectionId: "unsupported",
-        cut: null,
-        sync: { kind: "unavailable", reason: "unsupported" },
-      };
-    }
-    const live = get(
-      linkedTasksSubscription({
-        environmentId: parsed.viaEnvironmentId,
-        input: { environmentId: parsed.environmentId, threadId: parsed.threadId },
-      }),
-    );
-    if (live._tag === "Initial") return state;
-    if (live._tag === "Failure") {
-      const reason = unavailableReasonFromCause(live.cause);
-      const connectionId = state.connectionId ?? `err-${++seq}`;
-      state = reduceThreadTasks(
-        state.connectionId === null
-          ? reduceThreadTasks(initialThreadTasksState, {
-              kind: "connect",
-              connectionId,
-              owner,
-              mode: "linked",
-            })
-          : state,
-        { kind: "unavailable", connectionId, reason },
-      );
-      return state;
-    }
-    const frame = live.value;
-    if (frame !== lastFrame) {
-      lastFrame = frame;
-      const currentEpoch =
-        state.sync.kind === "receiving" ? state.sync.transfer.epoch : state.cut?.epoch;
-      if (
-        state.connectionId === null ||
-        (frame.kind === "reset" && currentEpoch !== undefined && frame.epoch !== currentEpoch)
-      ) {
-        const connectionId = `linked-${++seq}`;
-        state = reduceThreadTasks(state, {
-          kind: "connect",
-          connectionId,
-          owner,
-          mode: "linked",
-          retainCut: state.cut !== null,
-        });
-      }
-      state = reduceThreadTasks(state, {
-        kind: "frame",
-        connectionId: state.connectionId!,
-        frame,
-      });
-    }
-    return state;
-  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-thread-tasks:linked:${key}`));
-});
+const threadTasksTransport = createThreadTasksTransport(connectionAtomRuntime);
 
 const EMPTY_TASKS_ATOM = Atom.make<ThreadTasksState>(initialThreadTasksState).pipe(
   Atom.withLabel("web-thread-tasks:empty"),
@@ -292,15 +49,17 @@ const FALSE_PERMISSION_ATOM = Atom.make(false).pipe(
   Atom.withLabel("web-thread-tasks:permission-false"),
 );
 
-/** Tracks mounted full direct cuts so retained controls reuse them instead of opening a second stream. */
-const mountedFullCutCountsAtom = Atom.make<ReadonlyMap<string, number>>(
-  new Map<string, number>(),
-).pipe(Atom.withLabel("web-thread-tasks:mounted-full-cuts"));
+const FALSE_PENDING_ATOM = Atom.make(false).pipe(Atom.withLabel("web-thread-tasks:pending-false"));
 
-/** Shared pending Tasks actions keyed by (destination, generation/stamp, action) across all surfaces. */
-const pendingThreadTaskActionsAtom = Atom.make<ReadonlySet<ThreadTaskPendingKey>>(
-  new Set<ThreadTaskPendingKey>(),
-).pipe(Atom.withLabel("web-thread-tasks:pending-actions"));
+/**
+ * Per-key pending atoms so clicking Stop on one row/thread never wakes unrelated rows or threads.
+ * Still backed by a registry set so tests can clear all pending keys cleanly.
+ */
+const activePendingKeys = new Set<ThreadTaskPendingKey>();
+
+const pendingActionAtomByKey = Atom.family((key: ThreadTaskPendingKey) =>
+  Atom.make(false).pipe(Atom.withLabel(`web-thread-tasks:pending:${key}`)),
+);
 
 export interface ThreadTaskDispatchOutcome {
   readonly status: "receipt" | "error";
@@ -347,28 +106,33 @@ const ThreadTasksContext = createContext<ThreadTasksOverride | null>(null);
 export const ThreadTasksOverrideProvider = ThreadTasksContext.Provider;
 
 function setPendingAction(key: ThreadTaskPendingKey, pending: boolean) {
-  const current = appAtomRegistry.get(pendingThreadTaskActionsAtom);
-  if (pending === current.has(key)) return;
-  const next = new Set(current);
-  if (pending) next.add(key);
-  else next.delete(key);
-  appAtomRegistry.set(pendingThreadTaskActionsAtom, next);
+  if (pending) {
+    activePendingKeys.add(key);
+  } else {
+    activePendingKeys.delete(key);
+  }
+  const atom = pendingActionAtomByKey(key);
+  if (appAtomRegistry.get(atom) !== pending) {
+    appAtomRegistry.set(atom, pending);
+  }
 }
 
 export function clearPendingThreadTaskActionsForTests() {
-  appAtomRegistry.set(pendingThreadTaskActionsAtom, new Set());
+  for (const key of activePendingKeys) {
+    appAtomRegistry.set(pendingActionAtomByKey(key), false);
+  }
+  activePendingKeys.clear();
 }
 
 export function useIsThreadTaskActionPending(
   environmentId: EnvironmentId,
   selection: ThreadTaskSelectionV1 | null,
 ): boolean {
-  const pending = useAtomValue(pendingThreadTaskActionsAtom);
-  return (
-    selection !== null &&
-    pending instanceof Set &&
-    pending.has(threadTaskPendingKey(environmentId, selection))
-  );
+  const atom =
+    selection === null
+      ? FALSE_PENDING_ATOM
+      : pendingActionAtomByKey(threadTaskPendingKey(environmentId, selection));
+  return useAtomValue(atom) === true;
 }
 
 function isThreadTasksState(value: unknown): value is ThreadTasksState {
@@ -380,25 +144,10 @@ export function useDirectThreadTasks(
   threadId: ThreadId,
 ): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
-  const threadKey = scopedThreadKey(scopeThreadRef(environmentId, threadId));
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers an active full-cut reader so retained controls reuse it without a duplicate subscription
-  useEffect(() => {
-    const counts = new Map(appAtomRegistry.get(mountedFullCutCountsAtom));
-    counts.set(threadKey, (counts.get(threadKey) ?? 0) + 1);
-    appAtomRegistry.set(mountedFullCutCountsAtom, counts);
-    return () => {
-      const next = new Map(appAtomRegistry.get(mountedFullCutCountsAtom));
-      const remaining = (next.get(threadKey) ?? 1) - 1;
-      if (remaining <= 0) next.delete(threadKey);
-      else next.set(threadKey, remaining);
-      appAtomRegistry.set(mountedFullCutCountsAtom, next);
-    };
-  }, [threadKey]);
-
   const liveAtom =
     override?.getDirectState !== undefined
       ? EMPTY_TASKS_ATOM
-      : directTasksStateAtom(JSON.stringify({ environmentId, threadId }));
+      : threadTasksTransport.directTasksAtom({ environmentId, threadId });
   const live = useAtomValue(liveAtom);
   return override?.getDirectState !== undefined
     ? override.getDirectState(environmentId, threadId)
@@ -416,13 +165,7 @@ export function useLinkedThreadTasks(input: {
   const liveAtom =
     override?.getLinkedState !== undefined
       ? EMPTY_TASKS_ATOM
-      : linkedTasksStateAtom(
-          JSON.stringify({
-            viaEnvironmentId: input.viaEnvironmentId,
-            environmentId: input.environmentId,
-            threadId: input.threadId,
-          }),
-        );
+      : threadTasksTransport.linkedTasksAtom(input);
   const live = useAtomValue(liveAtom);
   return override?.getLinkedState !== undefined
     ? override.getLinkedState(input.viaEnvironmentId, input.environmentId, input.threadId)
@@ -438,41 +181,21 @@ export function useTargetedThreadTasks(input: {
   readonly enabled: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
-  const mountedFullCuts = useAtomValue(mountedFullCutCountsAtom);
-  const threadKey =
-    input.threadId === null
-      ? null
-      : scopedThreadKey(scopeThreadRef(input.environmentId, input.threadId));
   const boundedTargets =
     input.enabled && input.threadId !== null && input.targets.length > 0
-      ? input.targets.slice(0, MAX_TARGETED_LOCATORS)
+      ? canonicalThreadTaskTargets(input.targets)
       : [];
-  const hasFullCut =
-    threadKey !== null &&
-    mountedFullCuts instanceof Map &&
-    (mountedFullCuts.get(threadKey) ?? 0) > 0;
-  const hasOverride =
-    override?.getTargetedState !== undefined ||
-    (hasFullCut && override?.getDirectState !== undefined);
+  const hasOverride = override?.getTargetedState !== undefined;
   const liveAtom =
     hasOverride || boundedTargets.length === 0 || input.threadId === null
       ? EMPTY_TASKS_ATOM
-      : hasFullCut
-        ? directTasksStateAtom(
-            JSON.stringify({ environmentId: input.environmentId, threadId: input.threadId }),
-          )
-        : directTasksStateAtom(
-            JSON.stringify({
-              environmentId: input.environmentId,
-              threadId: input.threadId,
-              targets: boundedTargets,
-            }),
-          );
+      : threadTasksTransport.targetedTasksAtom({
+          environmentId: input.environmentId,
+          threadId: input.threadId,
+          targets: boundedTargets,
+        });
   const live = useAtomValue(liveAtom);
   if (boundedTargets.length === 0 || input.threadId === null) return initialThreadTasksState;
-  if (hasFullCut && override?.getDirectState !== undefined) {
-    return override.getDirectState(input.environmentId, input.threadId);
-  }
   if (override?.getTargetedState !== undefined) {
     return override.getTargetedState(input.environmentId, input.threadId, boundedTargets);
   }
@@ -505,7 +228,7 @@ export function useDispatchThreadTaskAction() {
     readonly requestId?: string;
   }): Promise<ThreadTaskDispatchOutcome | null> => {
     const pendingKey = threadTaskPendingKey(input.environmentId, input.selection);
-    if (appAtomRegistry.get(pendingThreadTaskActionsAtom).has(pendingKey)) {
+    if (activePendingKeys.has(pendingKey)) {
       return null;
     }
     const requestId = input.requestId ?? randomUUID();
