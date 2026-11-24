@@ -80,6 +80,10 @@ import {
 } from "./wsRuntimeModeChange.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
+  stripProviderFailureImageBytes,
+  stripProviderSessionImageBytes,
+} from "./toolOutputImageBytes.ts";
+import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   restartCancelledBackgroundWorkNote,
@@ -137,6 +141,7 @@ export function abandonedProviderTurns(
 
 export const isProviderTurnStartError = Schema.is(ProviderTurnStartError);
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+const isProviderAdapterError = Schema.is(ProviderAdapter.ProviderAdapterV2Error);
 const isProviderAdapterOpenSessionError = Schema.is(
   ProviderAdapter.ProviderAdapterOpenSessionError,
 );
@@ -666,7 +671,13 @@ export const layer: Layer.Layer<
           readonly title: string;
           readonly error: Error;
           readonly message?: string;
+          readonly fromAdapter?: boolean;
         }) {
+          const failure = makeProviderFailure({
+            cause: failed.error,
+            message: failed.message ?? startFailureMessage(failed.error),
+            class: "provider_error",
+          });
           yield* settleRunBeforeStart({
             run,
             rootNode,
@@ -680,11 +691,7 @@ export const layer: Layer.Layer<
             item: {
               type: "error",
               title: failed.title,
-              failure: makeProviderFailure({
-                cause: failed.error,
-                message: failed.message ?? startFailureMessage(failed.error),
-                class: "provider_error",
-              }),
+              failure: failed.fromAdapter ? stripProviderFailureImageBytes(failure) : failure,
             },
           });
         },
@@ -911,6 +918,7 @@ export const layer: Layer.Layer<
               signal: "provider-turn-recovery-failure",
               title: "Provider turn recovery failed",
               error: recovered.failure,
+              fromAdapter: true,
             });
             return;
           }
@@ -980,7 +988,8 @@ export const layer: Layer.Layer<
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
-          error: sessionResult.failure,
+          error: failure,
+          fromAdapter: "cause" in failure && isProviderAdapterError(failure.cause),
         });
         return;
       }
@@ -996,6 +1005,7 @@ export const layer: Layer.Layer<
           signal: "provider-thread-load-failure",
           title: "Provider turn failed to start",
           error: loaded.failure,
+          fromAdapter: true,
         });
         return undefined;
       });
@@ -1402,11 +1412,13 @@ export const layer: Layer.Layer<
               runId,
               errorTag: forked.failure._tag,
             });
-            nativeForkFailure = makeProviderFailure({
-              cause: forked.failure,
-              message: startFailureMessage(forked.failure),
-              class: "provider_error",
-            }).message;
+            nativeForkFailure = stripProviderFailureImageBytes(
+              makeProviderFailure({
+                cause: forked.failure,
+                message: startFailureMessage(forked.failure),
+                class: "provider_error",
+              }),
+            ).message;
             sourceProjection = {
               ...sourceProjection,
               ...(yield* projectionStore.getThreadRecords(nativeForkTransfer.sourceThreadId, [
@@ -1917,7 +1929,7 @@ export const layer: Layer.Layer<
           driver: session.driver,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: session.providerSession,
+          payload: stripProviderSessionImageBytes(session.providerSession),
         },
         {
           id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),

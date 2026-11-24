@@ -508,6 +508,11 @@ File links refer to the environment's machine, including when you connect remote
 Previews use the original file, even outside the workspace. Moving or deleting it
 can break the preview, so save a copy if you need to keep it.
 
+Images attached to chat and supported images returned as tool previews remain
+available to open or save. T3 Code strips other inline image data from new
+tool activity and provider error details in thread history. To keep an image
+from a tool that offers no preview, have the agent save it to a file and share a link.
+
 ## Files outside the workspace
 
 Follow an agent's file link to read a report or other file outside the workspace.

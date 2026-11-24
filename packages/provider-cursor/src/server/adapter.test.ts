@@ -1369,6 +1369,7 @@ describe("CursorAdapterV2", () => {
 
   it.effect("projects Cursor directory trees and lint diagnostics as file search results", () =>
     Effect.gen(function* () {
+      const sourceLine = 'const img="data:image/svg+xml,<svg/>";console.log("keep me");';
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-v2-search-" });
@@ -1388,6 +1389,16 @@ describe("CursorAdapterV2", () => {
         numFiles: 0,
       };
       const updates: ReadonlyArray<InteractionUpdate> = [
+        {
+          type: "tool-call-completed",
+          modelCallId: "native-model-call",
+          callId: "failed-write",
+          toolCall: {
+            type: "write",
+            args: { path: "src/icon.ts", fileText: sourceLine },
+            result: { status: "error", error: "Write failed: data:image/png;base64,Q1VSU09S" },
+          },
+        },
         ...(["tool-call-started", "tool-call-completed"] as const).map((type) => ({
           type,
           modelCallId: "native-model-call",
@@ -1493,7 +1504,30 @@ describe("CursorAdapterV2", () => {
           toolCall: {
             type: "grep",
             args: { pattern: "TODO", path: "src" },
-            result: { status: "error", error: "search failed" },
+            result: { status: "error", error: "search failed: data:image/png;base64,Q1VSU09S" },
+          },
+        },
+        {
+          type: "tool-call-completed",
+          modelCallId: "native-model-call",
+          callId: "grep-source",
+          toolCall: {
+            type: "grep",
+            args: { pattern: "img", outputMode: "content" },
+            result: {
+              status: "success",
+              value: {
+                workspaceResults: {
+                  [workspace]: {
+                    type: "content",
+                    output: {
+                      matches: [{ file: "src/icon.ts", lineNumber: 3, line: sourceLine }],
+                      totalMatches: 1,
+                    },
+                  },
+                },
+              },
+            },
           },
         },
         {
@@ -1754,6 +1788,16 @@ describe("CursorAdapterV2", () => {
       assert.deepEqual(toolOutputImages(mcpItems.at(-1)?.output), [
         { mimeType: "image/png", data: "iVBORw0KGgo=" },
       ]);
+      const failedWrite = events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "file_change" &&
+        event.turnItem.status === "failed"
+          ? [{ diff: event.turnItem.diffStr, source: event.turnItem.newStr }]
+          : [],
+      );
+      assert.deepEqual(failedWrite, [
+        { diff: "Write failed: [image omitted]", source: sourceLine },
+      ]);
       const fileSearchItems = events.flatMap((event) =>
         event.type === "turn_item.updated" &&
         event.turnItem.type === "file_search" &&
@@ -1802,7 +1846,12 @@ describe("CursorAdapterV2", () => {
           {
             pattern: "TODO",
             status: "failed",
-            results: [{ fileName: "src", preview: "search failed" }],
+            results: [{ fileName: "src", preview: "search failed: [image omitted]" }],
+          },
+          {
+            pattern: "img",
+            status: "completed",
+            results: [{ fileName: "src/icon.ts", line: 3, preview: sourceLine }],
           },
           {
             pattern: "TODO",

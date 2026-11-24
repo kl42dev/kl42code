@@ -414,15 +414,18 @@ const layerBase: Layer.Layer<
       );
       return Effect.forEach(
         events,
-        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> =>
-          event.type === "turn-item.updated"
-            ? turnItemPositions
-                .normalize(
-                  event.payload,
-                  event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
-                )
-                .pipe(Effect.map((payload) => ({ ...event, payload })))
-            : Effect.succeed(event),
+        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          if (event.type === "turn-item.updated") {
+            const payload = event.payload;
+            return turnItemPositions
+              .normalize(
+                payload,
+                payload.runId === null ? undefined : runOrdinals.get(payload.runId),
+              )
+              .pipe(Effect.map((normalized) => ({ ...event, payload: normalized })));
+          }
+          return Effect.succeed(event);
+        },
         { concurrency: 1 },
       );
     };

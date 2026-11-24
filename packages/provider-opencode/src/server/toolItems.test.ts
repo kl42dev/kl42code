@@ -45,6 +45,63 @@ describe("openCodeToolOutput", () => {
 });
 
 describe("openCodeToolTurnItem", () => {
+  const base = {
+    id: TurnItemId.make("tool-item"),
+    threadId: ThreadId.make("thread"),
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 0,
+    status: "completed",
+    title: null,
+    startedAt: null,
+    completedAt: null,
+    updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
+  } as const;
+
+  it("omits media in OpenCode web fetch displays", () => {
+    const url = "data:image/png;base64,aWNvbg==";
+    const item = openCodeToolTurnItem(
+      { ...base, title: "Fetch " + url },
+      { name: "webfetch", input: { url }, output: "Image: " + url, completedMetadata: undefined },
+    );
+
+    expect(item).toMatchObject({
+      type: "web_search",
+      title: "Fetch [image omitted]",
+      patterns: ["[image omitted]"],
+      results: [{ snippet: "Image: [image omitted]" }],
+    });
+    expect(item).not.toHaveProperty("results.0.url");
+  });
+
+  it.each(["grep", "edit"])("omits failed %s output while keeping source previews", (name) => {
+    const code = 'const img="data:image/svg+xml,<svg/>";console.log("keep me");';
+    const raw = "Tool error: data:image/png;base64,aWNvbg==";
+    const input = { path: "src/icon.ts", pattern: "img" };
+    const expected =
+      name === "grep"
+        ? { results: [{ fileName: "src/icon.ts", preview: "Tool error: [image omitted]" }] }
+        : { diffStr: "Tool error: [image omitted]" };
+    const expectedSource =
+      name === "grep"
+        ? { results: [{ fileName: "src/icon.ts", preview: code }] }
+        : { diffStr: code };
+
+    expect(
+      openCodeToolTurnItem(
+        { ...base, status: "failed" },
+        { name, input, output: raw, completedMetadata: undefined },
+      ),
+    ).toMatchObject(expected);
+    expect(
+      openCodeToolTurnItem(base, { name, input, output: code, completedMetadata: { diff: code } }),
+    ).toMatchObject(expectedSource);
+  });
+
   it.each([
     {
       name: "deletion",
@@ -67,20 +124,8 @@ describe("openCodeToolTurnItem", () => {
   ])("preserves exact file content for $name", ({ toolName, input, expected }) => {
     const item = openCodeToolTurnItem(
       {
-        id: TurnItemId.make("tool-item"),
-        threadId: ThreadId.make("thread"),
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 0,
-        status: "completed",
+        ...base,
         title: toolName,
-        startedAt: null,
-        completedAt: null,
-        updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
       },
       {
         name: toolName,

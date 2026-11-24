@@ -1,17 +1,40 @@
-import { NodeId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  ChatAttachmentId,
+  ContextHandoffId,
+  MessageId,
+  NodeId,
+  PlanId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
+import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
+import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import {
+  stripProviderSessionImageBytes,
+  stripUnservedProviderTurnItemImageBytes,
+} from "./toolOutputImageBytes.ts";
 
 const PNG_BYTES = 3_000;
 const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
 const PADDED_BASE64 = Buffer.alloc(PNG_BYTES + 1, 9).toString("base64");
+const PNG_FIXTURE =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=";
 
 const now = DateTime.makeUnsafe("2026-10-06T00:00:00.000Z");
 
@@ -32,7 +55,10 @@ const itemBase = {
   updatedAt: now,
 } as const;
 
-function toolItem(output: unknown, toolName = "Read"): OrchestrationV2TurnItem {
+function toolItem(
+  output: unknown,
+  toolName = "Read",
+): Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> {
   return {
     ...itemBase,
     type: "dynamic_tool",
@@ -46,7 +72,53 @@ function outputOf(item: OrchestrationV2TurnItem): unknown {
   return item.type === "dynamic_tool" ? item.output : undefined;
 }
 
-describe("stripUnservedToolOutputImageBytes", () => {
+describe("stripUnservedProviderTurnItemImageBytes", () => {
+  it("keeps native OMP choices and form constraints valid for submission", () => {
+    const icon = "data:image/png;base64,aWNvbg==";
+    const alternative = "data:image/png;base64,ZW1wdHk=";
+    const item = {
+      ...itemBase,
+      type: "user_input_request",
+      requestId: RuntimeRequestId.make("request:icon"),
+      questions: [
+        {
+          id: "icon",
+          header: "Icon",
+          question: "Pick an icon",
+          options: [
+            { label: "Example icon", value: icon, description: "Example" },
+            { label: "None", value: "none", description: "None" },
+            { label: alternative, description: "Label is the native value" },
+          ],
+          required: true,
+          formField: {
+            kind: "choice",
+            initialOptionValues: [icon],
+            skipOptionValue: alternative,
+            unlabelledOptionValues: [icon],
+            disabledOptionValues: [alternative],
+          },
+        },
+        {
+          id: "format",
+          header: "Format",
+          question: "Enter a format",
+          options: [],
+          initialAnswer: icon,
+          formField: { kind: "text", pattern: icon },
+        },
+      ],
+    } satisfies OrchestrationV2TurnItem;
+
+    const persisted = stripUnservedProviderTurnItemImageBytes(item);
+    if (persisted.type !== "user_input_request") throw new Error("Expected an input request");
+    const selected = persisted.questions[0]?.options[0]?.value;
+    expect(validateUserInputForm(item.questions, { icon: selected, format: icon })).toEqual({
+      answers: { icon, format: icon },
+    });
+    expect(persisted.questions).toEqual(item.questions);
+  });
+
   it("replaces the base64 of Claude's structured Read result with its measured size", () => {
     const item = toolItem({
       type: "image",
@@ -58,7 +130,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       type: "image",
       file: {
         type: "image/png",
@@ -78,7 +150,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       rawOutput: {
         type: "ReadFile",
         ImageContent: { mime_type: "image/png", sizeBytes: PNG_BYTES },
@@ -92,19 +164,41 @@ describe("stripUnservedToolOutputImageBytes", () => {
 
   // regression: #16652 stop storing tool image bytes no client reads
   it("strips a Cursor image part that names no mime type", () => {
+    const wrappedLf = PNG_FIXTURE.match(/.{1,8}/g)!.join("\n");
+    const wrappedCrlf = PNG_FIXTURE.match(/.{1,76}/g)!.join("\r\n");
+    const wrappedPemPadded = PNG_FIXTURE.match(/.{1,64}/g)!.join("\n");
     const item = toolItem({
-      content: [{ text: { text: "captured" } }, { image: { data: PNG_BASE64 } }],
+      content: [
+        { text: { text: "captured" } },
+        { image: { data: PNG_FIXTURE } },
+        { image: { data: wrappedLf } },
+      ],
+      nested: {
+        crlf: { type: "image", data: wrappedCrlf },
+        pem: { type: "image", data: wrappedPemPadded },
+        trailingNewline: { type: "image", data: `${PNG_FIXTURE}\n` },
+      },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
-      content: [{ text: { text: "captured" } }, { image: { sizeBytes: PNG_BYTES } }],
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
+      content: [
+        { text: { text: "captured" } },
+        { image: { sizeBytes: 68 } },
+        { image: { sizeBytes: 68 } },
+      ],
+      nested: {
+        crlf: { type: "image", sizeBytes: 68 },
+        pem: { type: "image", sizeBytes: 68 },
+        trailingNewline: { type: "image", sizeBytes: 68 },
+      },
     });
   });
 
   it("keeps the screenshots a tool-output-image asset serves", () => {
+    const wrappedBase64 = `${PNG_BASE64.slice(0, 80)}\n${PNG_BASE64.slice(80)}`;
     const claudeImage = {
       type: "image",
-      source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
+      source: { type: "base64", media_type: "image/png", data: wrappedBase64 },
     };
     const mcpImage = { type: "image", data: PADDED_BASE64, mimeType: "image/jpeg" };
     const item = toolItem(
@@ -112,11 +206,11 @@ describe("stripUnservedToolOutputImageBytes", () => {
       "mcp__t3-code__device_screenshot",
     );
 
-    const stripped = stripUnservedToolOutputImageBytes(item);
+    const stripped = stripUnservedProviderTurnItemImageBytes(item);
 
     expect(stripped).toBe(item);
     expect(toolOutputImages(outputOf(stripped))).toEqual([
-      { mimeType: "image/png", data: PNG_BASE64 },
+      { mimeType: "image/png", data: wrappedBase64 },
       { mimeType: "image/jpeg", data: PADDED_BASE64 },
     ]);
   });
@@ -128,7 +222,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       mimeType: "image/png",
     }));
 
-    const output = outputOf(stripUnservedToolOutputImageBytes(toolItem(images)));
+    const output = outputOf(stripUnservedProviderTurnItemImageBytes(toolItem(images)));
 
     expect(Array.isArray(output) ? output.slice(0, MAX_TOOL_OUTPUT_IMAGES) : null).toEqual(
       images.slice(0, MAX_TOOL_OUTPUT_IMAGES),
@@ -149,7 +243,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       ],
     });
 
-    const output = outputOf(stripUnservedToolOutputImageBytes(item)) as {
+    const output = outputOf(stripUnservedProviderTurnItemImageBytes(item)) as {
       content: ReadonlyArray<unknown>;
     };
 
@@ -167,23 +261,622 @@ describe("stripUnservedToolOutputImageBytes", () => {
     expect(output.content[1]).toBe(servable);
   });
 
-  it("keeps image fields whose value is not a base64 body", () => {
+  it("keeps non-image values in tool output", () => {
     const item = toolItem({
       nested: {
         byId: { type: "image", data: "asset-id-42" },
-        svg: {
-          mimeType: "image/svg+xml",
-          data: `<svg xmlns='http://www.w3.org/2000/svg'>${"<circle r='4'/>".repeat(8)}</svg>`,
+        prose: {
+          type: "image",
+          data: "This is a long plain English description of a screenshot.\nIt spans multiple lines and has no base64 payload.",
         },
-        dataUrl: { type: "image", data: `data:image/png;base64,${PNG_BASE64}` },
+        code: {
+          type: "image",
+          data: 'export function render() {\n  return "<img src=\\"shot.png\\" />";\n}',
+        },
+        wordList: { type: "image", data: "alpha\nbeta\ngamma\ndelta" },
         remote: { type: "image", source: { type: "url", url: "https://example.test/shot.png" } },
-        tiny: { type: "image", data: "AA==", mimeType: "image/png" },
         notImage: { mimeType: "application/pdf", data: PNG_BASE64 },
       },
     });
 
-    expect(stripUnservedToolOutputImageBytes(item)).toBe(item);
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
   });
+
+  it.each([
+    [
+      "a newline-terminated fingerprint",
+      "7cd59b8dbe0615db744fbf9bd7f2803c164a758fe63125e48baf2a3f230e4a51\n",
+    ],
+    [
+      "a wrapped base64 text file",
+      Buffer.from("This is an ordinary text file.\n".repeat(12))
+        .toString("base64")
+        .match(/.{1,76}/g)!
+        .join("\r\n"),
+    ],
+    ["an object in image data", { width: 8, height: 8 }],
+  ])("preserves %s in a record named image", (_name, data) => {
+    const item = toolItem({ image: { data } });
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
+  });
+
+  it.each([
+    "/9j/foo",
+    "_9j_foo",
+    "/9j/fooAAAAAAAAAAAAA",
+    Buffer.from("89504e470d0a1a0a", "hex").toString("base64"),
+    Buffer.from("GIF89a").toString("base64"),
+  ])("keeps short signatures and invalid JPEG markers inside image records: %s", (data) => {
+    const item = toolItem({ image: { data } });
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
+  });
+
+  it.each(["base64", "base64url"] as const)("strips a MIME-less JPEG encoded as %s", (encoding) => {
+    const data = Buffer.from("ffd8ffe000104a46494600010100", "hex").toString(encoding);
+    const item = toolItem({ image: { data } });
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
+      image: { sizeBytes: 14 },
+    });
+  });
+
+  it("strips short typed image bodies and recognizable image URLs in strings", () => {
+    const input = {
+      image: { type: "image", data: "AA==", mimeType: "image/png" },
+      command: 'echo "data:image/svg+xml,%3Csvg%2F%3E"',
+    };
+    const item = {
+      ...toolItem("Result: DATA:IMAGE/PNG;base64,Ag== (captured)"),
+      input,
+    };
+
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toMatchObject({
+      input: {
+        image: { type: "image", mimeType: "image/png", sizeBytes: 1 },
+        command: 'echo "[image omitted]"',
+      },
+      output: "Result: [image omitted] (captured)",
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(item)).not.toHaveProperty("input.image.data");
+  });
+
+  it.each([
+    [
+      "a namespace host inside a percent-encoded SVG",
+      "icon: data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Crect%2F%3E%3C%2Fsvg%3E done",
+      "icon: [image omitted] done",
+    ],
+    [
+      "a sentence period after a percent-encoded SVG",
+      "See data:image/svg+xml,%3Csvg%2F%3E. Next sentence.",
+      "See [image omitted]. Next sentence.",
+    ],
+  ])("strips the whole body of %s", (_label, text, expected) => {
+    expect(stripProviderMediaText(text)).toBe(expected);
+  });
+
+  it.each([
+    [
+      "JSON-escaped newline prefix",
+      '{"stdout":"line1\\ndata:image/png;base64,RVNDQVBF=="}',
+      '{"stdout":"line1\\n[image omitted]"}',
+    ],
+    [
+      "escaped tab prefix",
+      "prefix\\tdata:image/png;base64,VEFCQ0FOQVJZ==",
+      "prefix\\t[image omitted]",
+    ],
+    [
+      "escaped carriage-return prefix",
+      "prefix\\rdata:image/png;base64,Q0FSUklBR0U==",
+      "prefix\\r[image omitted]",
+    ],
+    [
+      "escaped unicode newline prefix",
+      "prefix\\u000adata:image/png;base64,VU5JQ09ERQ==",
+      "prefix\\u000a[image omitted]",
+    ],
+    [
+      "unencoded inline SVG data URL",
+      'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+      'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+    ],
+    [
+      "unencoded SVG data URL with charset and trailing text",
+      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
+      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
+    ],
+    [
+      "multi-line unencoded SVG data URL with XML preamble",
+      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
+      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
+    ],
+    [
+      "truncated unencoded SVG data URL",
+      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
+      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
+    ],
+    [
+      "truncated SVG before a quote and an unrelated closing tag",
+      'const img="data:image/svg+xml,<svg>";const example="</svg>";',
+      'const img="data:image/svg+xml,<svg>";const example="</svg>";',
+    ],
+    [
+      "a self-closing SVG inside minified code",
+      'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
+      'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
+    ],
+    [
+      "separate SVGs with unrelated text between them",
+      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
+      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
+    ],
+    [
+      "nested SVG, quoted delimiters and a comment",
+      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
+      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
+    ],
+    [
+      "non-SVG XML with an SVG child",
+      "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
+      "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
+    ],
+    [
+      "an SVG whose root ends past the lookahead limit",
+      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
+      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
+    ],
+    [
+      "concatenated attribute",
+      'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+      'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+    ],
+    [
+      "concatenated nested attribute",
+      'const icon = "data:image/svg+xml,<svg><path d=\'" + path + "\'/></svg>";',
+      'const icon = "data:image/svg+xml,<svg><path d=\'" + path + "\'/></svg>";',
+    ],
+    [
+      "concatenated comment",
+      'const a = "data:image/svg+xml,<svg><!-- " + note + " --></svg>";',
+      'const a = "data:image/svg+xml,<svg><!-- " + note + " --></svg>";',
+    ],
+    [
+      "concatenated single-quoted string",
+      "const a = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+      "const a = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+    ],
+    [
+      "attribute crossing string literals",
+      'const a = "data:image/svg+xml,<svg x=\'unclosed"; const b = "\'/>";',
+      'const a = "data:image/svg+xml,<svg x=\'unclosed"; const b = "\'/>";',
+    ],
+    [
+      "comment crossing string literals",
+      'const a = "data:image/svg+xml,<svg><!-- "; const b = " --></svg>";',
+      'const a = "data:image/svg+xml,<svg><!-- "; const b = " --></svg>";',
+    ],
+    [
+      "CDATA crossing string literals",
+      'const a = "data:image/svg+xml,<svg><![CDATA[ "; const b = " ]]></svg>";',
+      'const a = "data:image/svg+xml,<svg><![CDATA[ "; const b = " ]]></svg>";',
+    ],
+    [
+      "processing instruction crossing string literals",
+      'const a = "data:image/svg+xml,<?xml "; const b = " ?><svg/>";',
+      'const a = "data:image/svg+xml,<?xml "; const b = " ?><svg/>";',
+    ],
+    [
+      "broken SVG followed by PNG",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/png;base64," + PNG_FIXTURE,
+      "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
+    ],
+    [
+      "broken SVG followed by another raw SVG",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
+    ],
+    [
+      "broken SVG followed by a base64 SVG",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml;base64,PHN2Zy8+",
+      "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
+    ],
+    ["shortest data URL stays within length", "data:image/a,b", "[image]"],
+    [
+      "non-boundary identifier prefix stays intact",
+      "metadata:image/png;base64,S0VFUA==",
+      "metadata:image/png;base64,S0VFUA==",
+    ],
+  ])("handles %s in stripProviderMediaText", (_label, input, expected) => {
+    expect(stripProviderMediaText(input) === expected).toBe(true);
+  });
+
+  it("shares the text budget across approval labels", () => {
+    const label = "label-text".repeat(262_144);
+    const uninspected = `${label} data:image/png;base64,U0tJUA==`;
+    const approval = {
+      ...itemBase,
+      type: "approval_request",
+      requestId: RuntimeRequestId.make("request:large-approval"),
+      requestKind: "command",
+      options: Array.from({ length: 8 }, (_, index) => ({
+        decision: "accept" as const,
+        label: index < 6 ? label : uninspected,
+      })),
+    } satisfies OrchestrationV2TurnItem;
+    const result = stripUnservedProviderTurnItemImageBytes(approval);
+
+    expect(result === approval).toBe(true);
+  });
+
+  it("shares one text budget across tool input and output", () => {
+    const input = "i".repeat(9 * 1024 * 1024);
+    const item = { ...toolItem("o".repeat(8 * 1024 * 1024)), input };
+    const result = stripUnservedProviderTurnItemImageBytes(item);
+
+    expect(outputOf(result) === "[data omitted]").toBe(true);
+  });
+
+  it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
+    const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+    const item = toolItem({
+      bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
+      vector: { mimeType: "image/svg+xml", data: svg },
+    });
+
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
+      bitmap: { type: "image", mimeType: "image/png" },
+      vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
+    });
+  });
+
+  it("strips image bytes echoed in provider-filled turn item fields across variants", () => {
+    const snapShotAttachment = {
+      id: ChatAttachmentId.make("snap-shot-user-input"),
+      type: "image",
+      name: "SnapShot.png",
+      mimeType: "image/png",
+      sizeBytes: 25,
+      source: {
+        kind: "snap-shot",
+        capturedAt: DateTime.formatIso(now),
+        appName: "Sample App",
+        windowTitle: "Sample Window",
+        accessibleText: "Save",
+        appIconDataUrl: "data:image/png;base64,S0VQVElDT04=",
+      },
+    } as const;
+    const approval = {
+      ...itemBase,
+      type: "approval_request",
+      requestId: RuntimeRequestId.make("request:command-approval"),
+      requestKind: "command",
+      title: "Approve data:image/png;base64,QVBQUk9WQUw=",
+      prompt: 'Run capture with "data:image/png;base64,AA=="?',
+      reason: "Why data:image/png;base64,UkVBU09O",
+      appName: "Tool data:image/png;base64,QVBQTkFNRQ==",
+      options: [
+        {
+          decision: "accept",
+          label: "Allow data:image/png;base64,T1BU",
+          warning: "Warn data:image/png;base64,V0FSTg==",
+        },
+      ],
+    } satisfies OrchestrationV2TurnItem;
+    const notice = {
+      ...itemBase,
+      type: "system_notice",
+      title: "Notice: data:image/png;base64,UElfVElUTEU=",
+      message: "Notice: data:image/png;base64,UElfVElUTEU=",
+      mcpSignIn: { server: "srv data:image/png;base64,TVNQ" },
+    } satisfies OrchestrationV2TurnItem;
+    const errorItem = {
+      ...itemBase,
+      type: "error",
+      title: "Error: data:image/png;base64,RVJSVElUTEU=",
+      failure: {
+        class: "provider_error",
+        message: "Failed data:image/png;base64,RVJSTVNH",
+        code: "err data:image/png;base64,RVJSQ09ERQ==",
+        retryable: false,
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const compaction = {
+      ...itemBase,
+      type: "compaction",
+      driver: ProviderDriverKind.make("pi"),
+      title: "Compact data:image/png;base64,Q09NUEFDVFRJVExF",
+      summary: "Compaction failed: data:image/png;base64,Q09NUEFDVFNVTQ==",
+    } satisfies OrchestrationV2TurnItem;
+    const notification = {
+      ...itemBase,
+      type: "notification",
+      title: "Bg data:image/png;base64,Tk9USUZUSVRMRQ==",
+      source: { kind: "command" },
+      outcome: "failed",
+      summary: "Command data:image/png;base64,Tk9USUZTVU0= failed",
+      detail: "Detail data:image/png;base64,Tk9USUZERVQ=",
+    } satisfies OrchestrationV2TurnItem;
+    const userInput = {
+      ...itemBase,
+      type: "user_input_request",
+      requestId: RuntimeRequestId.make("request:user-input"),
+      title: "Ask data:image/png;base64,VUlfVElUTEU=",
+      questions: [
+        {
+          id: "q1",
+          header: "Header data:image/png;base64,SEVBREVS",
+          question: "Pick one: data:image/png;base64,UVVFU1RJT04=",
+          initialAnswer: "Init data:image/png;base64,SU5JVA==",
+          options: [
+            {
+              label: "Opt data:image/png;base64,TEFCRUw=",
+              description: "Desc data:image/png;base64,REVTQw==",
+              value: "val data:image/png;base64,VkFM",
+              preview: "data:image/png;base64,UFJFVklFVw==",
+            },
+          ],
+          formField: {
+            kind: "choice",
+            prompt: "Choose data:image/png;base64,Q0hPSUNF",
+            initialOptionValues: ["val data:image/png;base64,VkFM"],
+            skipOptionValue: "skip data:image/png;base64,U0tJUA==",
+            unlabelledOptionValues: ["unlabelled data:image/png;base64,VU5M"],
+            disabledOptionValues: ["disabled data:image/png;base64,RElT"],
+          },
+        },
+        {
+          id: "q2",
+          header: "Text header",
+          question: "Enter value",
+          options: [],
+          formField: {
+            kind: "text",
+            prompt: "Type data:image/png;base64,VEVYVFBS",
+          },
+        },
+      ],
+      questionAnswer: {
+        requestId: RuntimeRequestId.make("request:user-input"),
+        questionTextById: {
+          q1: "Pick one: data:image/png;base64,UVVFU1RJT04=",
+        },
+        answers: {
+          q1: { type: "image", mimeType: "image/png", data: "QU5TV0VS==" },
+          q2: "Echo data:image/png;base64,RUNITw==",
+        },
+        attachmentsByQuestionId: {
+          q1: [snapShotAttachment],
+        },
+      },
+    } satisfies OrchestrationV2TurnItem;
+
+    expect(stripUnservedProviderTurnItemImageBytes(approval)).toEqual({
+      ...approval,
+      title: "Approve [image omitted]",
+      prompt: 'Run capture with "[image omitted]"?',
+      reason: "Why [image omitted]",
+      appName: "Tool [image omitted]",
+      options: [
+        {
+          decision: "accept",
+          label: "Allow [image omitted]",
+          warning: "Warn [image omitted]",
+        },
+      ],
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(notice)).toEqual({
+      ...notice,
+      title: "Notice: [image omitted]",
+      message: "Notice: [image omitted]",
+      mcpSignIn: notice.mcpSignIn,
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(errorItem)).toEqual({
+      ...errorItem,
+      title: "Error: [image omitted]",
+      failure: {
+        ...errorItem.failure,
+        message: "Failed [image omitted]",
+        code: "err [image omitted]",
+      },
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(compaction)).toEqual({
+      ...compaction,
+      title: "Compact [image omitted]",
+      summary: "Compaction failed: [image omitted]",
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(notification)).toEqual({
+      ...notification,
+      title: "Bg [image omitted]",
+      summary: "Command [image omitted] failed",
+      detail: "Detail [image omitted]",
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(userInput)).toEqual({
+      ...userInput,
+      title: "Ask [image omitted]",
+      questions: [
+        {
+          ...userInput.questions[0],
+          header: "Header [image omitted]",
+          question: "Pick one: [image omitted]",
+          options: [
+            {
+              label: "Opt [image omitted]",
+              description: "Desc [image omitted]",
+              value: userInput.questions[0]?.options[0]?.value,
+              preview: "[image omitted]",
+            },
+          ],
+          formField: {
+            ...userInput.questions[0]?.formField,
+            prompt: "Choose [image omitted]",
+          },
+        },
+        {
+          ...userInput.questions[1],
+          formField: {
+            kind: "text",
+            prompt: "Type [image omitted]",
+          },
+        },
+      ],
+      questionAnswer: {
+        requestId: userInput.questionAnswer.requestId,
+        questionTextById: {
+          q1: "Pick one: [image omitted]",
+        },
+        answers: userInput.questionAnswer.answers,
+        attachmentsByQuestionId: {
+          q1: [snapShotAttachment],
+        },
+      },
+    });
+  });
+
+  it("leaves prose, code, diff, search, interrupt, handoff, and subagent turn items untouched", () => {
+    const literal = "Example: data:image/png;base64,S0VFUF9NRQ==";
+    const providerInstanceId = ProviderInstanceId.make("codex-default");
+    const providerThreadId = ProviderThreadId.make("provider-thread:1");
+    const untouched: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...itemBase,
+        type: "user_message",
+        createdBy: "user",
+        creationSource: "web",
+        messageId: MessageId.make("msg:user"),
+        inputIntent: "turn_start",
+        text: literal,
+        attachments: [],
+      },
+      {
+        ...itemBase,
+        type: "assistant_message",
+        messageId: MessageId.make("msg:assistant"),
+        text: literal,
+        streaming: false,
+      },
+      { ...itemBase, type: "reasoning", text: literal, streaming: false },
+      {
+        ...itemBase,
+        type: "proposed_plan",
+        planId: PlanId.make("plan:1"),
+        markdown: literal,
+        streaming: false,
+      },
+      {
+        ...itemBase,
+        type: "todo_list",
+        planId: PlanId.make("plan:2"),
+        steps: [{ id: "1", text: literal, status: "pending" }],
+        explanation: literal,
+      },
+      { ...itemBase, type: "file_change", fileName: "icon.ts", diffStr: literal },
+      {
+        ...itemBase,
+        type: "file_search",
+        pattern: literal,
+        results: [{ fileName: "icon.ts", preview: literal }],
+      },
+      {
+        ...itemBase,
+        type: "web_search",
+        patterns: [literal],
+        results: [{ title: literal, snippet: literal }],
+      },
+      { ...itemBase, type: "run_interrupt_request", message: literal },
+      { ...itemBase, type: "run_interrupt_result", message: literal },
+      {
+        ...itemBase,
+        type: "handoff",
+        contextHandoffId: ContextHandoffId.make("handoff:1"),
+        fromProviderThreadIds: [providerThreadId],
+        toProviderThreadId: providerThreadId,
+        fromProviderInstanceIds: [providerInstanceId],
+        toProviderInstanceId: providerInstanceId,
+        strategy: "full_thread_summary",
+        summary: literal,
+      },
+      {
+        ...itemBase,
+        type: "subagent",
+        subagentId: NodeId.make("node:subagent"),
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId,
+        childThreadId: null,
+        prompt: literal,
+        progress: literal,
+        result: literal,
+      },
+    ];
+
+    for (const item of untouched) {
+      expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
+    }
+  });
+
+  it("removes a body copied into other fields of a preview block or nested output", () => {
+    const preview = {
+      type: "image",
+      data: "BA==",
+      source: { type: "base64", media_type: "image/png", data: "AA==" },
+    };
+    const output = outputOf(
+      stripUnservedProviderTurnItemImageBytes(
+        toolItem({
+          content: [preview],
+          structuredContent: preview,
+        }),
+      ),
+    );
+
+    expect(toolOutputImages(output)).toEqual([{ mimeType: "image/png", data: "AA==" }]);
+    expect(output).toEqual({
+      content: [{ type: "image", sizeBytes: 1, source: preview.source }],
+      structuredContent: {
+        type: "image",
+        sizeBytes: 1,
+        source: { type: "base64", media_type: "image/png", sizeBytes: 1 },
+      },
+    });
+  });
+
+  it.each([
+    [
+      "depth",
+      Array.from({ length: 40 }).reduce<unknown>((child) => ({ child }), {
+        type: "image",
+        mimeType: "image/png",
+        data: "DEPTHCANARY==",
+      }),
+    ],
+    [
+      "nodes",
+      [...Array.from({ length: 20_000 }, () => null), "data:image/png;base64,NODECANARY=="],
+    ],
+    ["bytes", `${"☃".repeat(6 * 1024 * 1024)}data:image/png;base64,BYTECANARY==`],
+  ])(
+    "omits uninspected data on %s overflow without renumbering previews",
+    (_limit, uninspected) => {
+      const output = outputOf(
+        stripUnservedProviderTurnItemImageBytes(
+          toolItem({
+            content: [
+              { type: "text", text: uninspected },
+              { type: "image", mimeType: "image/png" },
+              { type: "image", mimeType: "image/jpeg", data: "Aw==" },
+            ],
+          }),
+        ),
+      );
+      const stored = JSON.stringify(output);
+
+      expect(/CANARY|☃/.test(stored)).toBe(false);
+      expect(toolOutputImages(output)).toEqual([
+        { mimeType: "image/png" },
+        { mimeType: "image/jpeg", data: "Aw==" },
+      ]);
+    },
+  );
 
   // regression: #16652 stop storing tool image bytes no client reads
   it("measures the size instead of trusting one the provider supplied", () => {
@@ -192,7 +885,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       file: { base64: PNG_BASE64, type: "image/png", sizeBytes: 0 },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       type: "image",
       file: { type: "image/png", sizeBytes: PNG_BYTES },
     });
@@ -207,9 +900,48 @@ describe("stripUnservedToolOutputImageBytes", () => {
     const item = toolItem(output);
     const snapshot = structuredClone(output);
 
-    const stripped = outputOf(stripUnservedToolOutputImageBytes(item)) as typeof output;
+    const stripped = outputOf(stripUnservedProviderTurnItemImageBytes(item)) as typeof output;
 
     expect(outputOf(item)).toEqual(snapshot);
     expect(stripped.result[0]).toBe(untouched);
+  });
+
+  it("strips image data URLs from provider session lastError and extensionStatuses", () => {
+    const cleanStatus = { key: "ext:clean", text: "Ready" };
+    const session: OrchestrationV2ProviderSession = {
+      id: ProviderSessionId.make("session:1"),
+      driver: ProviderDriverKind.make("pi"),
+      providerInstanceId: ProviderInstanceId.make("pi-default"),
+      status: "ready",
+      cwd: "/tmp",
+      model: "m",
+      capabilities: CodexProviderCapabilitiesV2,
+      extensionStatuses: [
+        cleanStatus,
+        { key: "ext:1", text: "Status data:image/png;base64,RVhUQ0FOQVJZ==" },
+      ],
+      createdAt: now,
+      updatedAt: now,
+      lastError: "Err data:image/png;base64,RVJSQ0FOQVJZ==",
+    };
+
+    const stripped = stripProviderSessionImageBytes(session);
+    expect(stripped.lastError).toBe("Err [image omitted]");
+    expect(stripped.extensionStatuses).toEqual([
+      cleanStatus,
+      { key: "ext:1", text: "Status [image omitted]" },
+    ]);
+    expect(stripped.extensionStatuses?.[0]).toBe(cleanStatus);
+
+    const statusOnlySession: OrchestrationV2ProviderSession = {
+      ...session,
+      lastError: null,
+    };
+    const strippedStatusOnly = stripProviderSessionImageBytes(statusOnlySession);
+    expect(strippedStatusOnly.extensionStatuses).toEqual([
+      cleanStatus,
+      { key: "ext:1", text: "Status [image omitted]" },
+    ]);
+    expect(stripProviderSessionImageBytes(strippedStatusOnly)).toBe(strippedStatusOnly);
   });
 });
