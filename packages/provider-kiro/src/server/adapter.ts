@@ -18,6 +18,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
   makeAcpStaticProviderCapabilities,
@@ -86,7 +87,11 @@ const KiroProviderCapabilitiesV2 = {
 
 export const kiroStaticCapabilities = makeAcpStaticProviderCapabilities(
   KiroProviderCapabilitiesV2,
-  {},
+  {
+    context: {
+      autoCompaction: { threadPolicy: ACP_NEGOTIATED_THREAD_CONTEXT_POLICY },
+    },
+  },
 );
 
 const KiroCompactResult = Schema.Struct({ success: Schema.Boolean });

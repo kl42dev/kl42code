@@ -38,6 +38,7 @@ import {
   type ProviderAdapterDriverCreateInput,
 } from "@t3tools/provider-core/server/adapterDriver";
 import {
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
   makeAcpStaticProviderCapabilities,
@@ -73,7 +74,10 @@ const FxProviderCapabilitiesV2 = {
 } satisfies OrchestrationV2ProviderCapabilities;
 
 export const fxStaticCapabilities = makeAcpStaticProviderCapabilities(FxProviderCapabilitiesV2, {
-  context: { manualCompaction: false },
+  context: {
+    manualCompaction: false,
+    autoCompaction: { threadPolicy: ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY },
+  },
   skills: {
     projectRoots: [
       ".fx/skills",

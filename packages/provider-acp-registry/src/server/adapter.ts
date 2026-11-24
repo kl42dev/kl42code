@@ -60,6 +60,8 @@ import {
   type ProviderAdapterDriverCreateInput,
 } from "@t3tools/provider-core/server/adapterDriver";
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
   makeAcpStaticProviderCapabilities,
@@ -206,6 +208,16 @@ function isClaudeAcpAgent(settings: AcpRegistrySettings): boolean {
     : settings.agentId === "claude-acp";
 }
 
+function isDevReplayAgent(settings: AcpRegistrySettings): boolean {
+  if (settings.source !== "local" || settings.commandArgs.length !== 1) return false;
+  const [script] = settings.commandArgs;
+  return (
+    (settings.commandPath === process.execPath || /^node(?:\.exe)?$/i.test(settings.commandPath)) &&
+    script !== undefined &&
+    /(?:^|[\\/])apps[\\/]server[\\/]scripts[\\/]dev-replay-agent\.ts$/.test(script)
+  );
+}
+
 function acpRegistrySessionCapabilities(isCopilot: boolean) {
   // Cancelling a Copilot prompt also kills the background agents it started.
   return isCopilot
@@ -220,8 +232,20 @@ export function getAcpRegistryStaticCapabilities(settings: AcpRegistrySettings |
   const configured =
     settings !== undefined &&
     (settings.source === "registry" ? settings.agentId !== "" : settings.commandPath !== "");
+  const isDevReplay = configured && isDevReplayAgent(settings);
   const sessionPolicy = acpRegistrySessionCapabilities(configured && isCopilotAgent(settings));
   return makeAcpStaticProviderCapabilities(sessionPolicy, {
+    ...(configured
+      ? {
+          context: {
+            autoCompaction: {
+              threadPolicy: isDevReplay
+                ? ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY
+                : ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+            },
+          },
+        }
+      : {}),
     reportsPerTurnPromptUsage: configured ? isGlmAgent(settings) : null,
     ...(configured && isClaudeAcpAgent(settings)
       ? { usage: { costSource: "provider-reported" } }
@@ -274,6 +298,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     (options.settings.source === "local" &&
       /^kimi(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
   const isClaude = isClaudeAcpAgent(options.settings);
+  const isDevReplay = isDevReplayAgent(options.settings);
   const isDroid =
     registryAgentId === "factory-droid" ||
     (options.settings.source === "local" &&
@@ -309,7 +334,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     driver: ACP_REGISTRY_PROVIDER,
     capabilities: acpRegistrySessionCapabilities(isCopilot),
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
-    compactViaAdvertisedCommand: true,
+    ...(isDevReplay ? {} : { compactViaAdvertisedCommand: true }),
     ...(isAntigravityCli ? { wakeOnDetachedRequest: true, replyEndsWithUsageUpdate: true } : {}),
     promptFailure: (cause) =>
       acpRegistryPromptFailure(isVibe ? "mistral-vibe" : registryAgentId, cause),

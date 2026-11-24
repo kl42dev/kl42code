@@ -36,7 +36,11 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import { acpPerTurnPromptUsage, makeAcpAdapterV2 } from "@t3tools/provider-acp/server/adapter";
+import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+  acpPerTurnPromptUsage,
+  makeAcpAdapterV2,
+} from "@t3tools/provider-acp/server/adapter";
 import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import { makeAntigravityAcpRuntime } from "../../provider/acp/AntigravityAcpSupport.ts";
 import { normalizeAntigravitySessionUpdate } from "../../provider/acp/AntigravityProtocol.ts";
@@ -2554,5 +2558,247 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
         assert.equal(sent.includes("<pull_request_linking>"), !supportsAppend);
       }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 context policy", () => {
+  it.effect(
+    "declares negotiated thread context policy, displays usage, and renegotiates advertised compact",
+    () =>
+      Effect.gen(function* () {
+        assert.deepEqual(
+          antigravityStaticCapabilities.context?.autoCompaction?.threadPolicy,
+          ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+        );
+        assert.isUndefined(antigravityStaticCapabilities.context?.manualCompaction);
+
+        const instanceId = ProviderInstanceId.make("antigravity-context-policy");
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+        let sessionUpdateHandler:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const sendUpdate = (sessionId: string, update: EffectAcpSchema.SessionUpdate) =>
+          sessionUpdateHandler === undefined
+            ? Effect.void
+            : sessionUpdateHandler({ sessionId, update });
+        const initializeResult: EffectAcpSchema.InitializeResponse = {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+        };
+        const fakeRuntime = {
+          handleRequestPermission: () => Effect.void,
+          handleElicitation: () => Effect.void,
+          handleMcpConnect: () => Effect.void,
+          handleMcpMessage: () => Effect.void,
+          handleMcpDisconnect: () => Effect.void,
+          handleMcpNotification: () => Effect.void,
+          handleReadTextFile: () => Effect.void,
+          handleWriteTextFile: () => Effect.void,
+          handleCreateTerminal: () => Effect.void,
+          handleTerminalOutput: () => Effect.void,
+          handleTerminalWaitForExit: () => Effect.void,
+          handleTerminalKill: () => Effect.void,
+          handleTerminalRelease: () => Effect.void,
+          handleSessionUpdate: (
+            handler: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>,
+          ) =>
+            Effect.sync(() => {
+              sessionUpdateHandler = handler;
+            }),
+          handleElicitationComplete: () => Effect.void,
+          handleUnknownExtRequest: () => Effect.void,
+          handleUnknownExtNotification: () => Effect.void,
+          handleExtRequest: () => Effect.void,
+          handleExtNotification: () => Effect.void,
+          initialize: () => Effect.succeed(initializeResult),
+          start: () =>
+            sendUpdate("ag-session-1", {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "compact", description: "Compact conversation" }],
+            }).pipe(
+              Effect.as({
+                initializeResult,
+                sessionId: "ag-session-1",
+                sessionSetupResult: { sessionId: "ag-session-1" },
+              }),
+            ),
+          getEvents: () => Stream.empty,
+          drainEvents: Effect.void,
+          getModeState: Effect.undefined,
+          getConfigOptions: Effect.succeed([
+            {
+              type: "select",
+              id: "model",
+              name: "Model",
+              category: "model",
+              currentValue: "gemini-test-low",
+              options: [{ value: "gemini-test-low", name: "Gemini Test Low" }],
+            },
+          ]),
+          configOptionChanges: Stream.empty,
+          loadSession: (sessionId: string) =>
+            Effect.succeed({
+              initializeResult,
+              sessionId,
+              sessionSetupResult: { sessionId },
+            }),
+          resumeSession: (sessionId: string) =>
+            Effect.succeed({
+              initializeResult,
+              sessionId,
+              sessionSetupResult: { sessionId },
+            }),
+          forkSession: () =>
+            Effect.succeed({
+              initializeResult,
+              sessionId: "ag-session-fork",
+              sessionSetupResult: { sessionId: "ag-session-fork" },
+            }),
+          listSessions: () => Effect.succeed({ sessions: [] }),
+          closeSession: () => Effect.succeed({}),
+          deleteSession: () => Effect.succeed({}),
+          listProviders: Effect.succeed({ providers: [] }),
+          setProvider: () => Effect.succeed({}),
+          disableProvider: () => Effect.succeed({}),
+          logout: Effect.succeed({}),
+          prompt: (payload: { readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock> }) =>
+            Effect.gen(function* () {
+              prompts.push(payload.prompt);
+              yield* sendUpdate("ag-session-1", {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Done." },
+              });
+              yield* sendUpdate("ag-session-1", {
+                sessionUpdate: "usage_update",
+                used: 48_000,
+                size: 1_000_000,
+              });
+              return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+            }),
+          cancel: Effect.void,
+          setMode: () => Effect.succeed({}),
+          setSessionModel: () => Effect.succeed({}),
+          setConfigOption: () => Effect.succeed({ configOptions: [] }),
+          setModel: () => Effect.succeed({ configOptions: [] }),
+          request: () => Effect.succeed({}),
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () => Effect.succeed(fakeRuntime),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+        const threadId = ThreadId.make("thread-antigravity-context-policy");
+        const providerSessionId = ProviderSessionId.make("provider-session-ag-context-policy");
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          continuationGeneration: "gen-ag-1",
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.deepEqual(providerThread.contextPolicyNegotiation, {
+          attachment: {
+            providerSessionId,
+            providerThreadId: providerThread.id,
+            nativeThreadId: "ag-session-1",
+            generation: "gen-ag-1",
+          },
+          basis: { modelSelection },
+          canCompact: true,
+        });
+
+        const now = yield* DateTime.now;
+        const attachment = {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: "ag-session-1",
+          generation: "gen-ag-1",
+        } as const;
+        const turnInput = {
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+          }),
+          contextPolicyAttachment: attachment,
+        };
+        yield* session.startTurn(turnInput);
+        const turnEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(events);
+          turnEvents.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        const finalThread = turnEvents.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(finalThread?.contextUsage?.usedTokens, 48_000);
+        assert.equal(finalThread?.contextUsage?.maxTokens, 1_000_000);
+        assert.isUndefined(finalThread?.contextUsage?.policyMeasurement);
+
+        // An idle usage_update preserves display usage but never attaches a policyMeasurement.
+        yield* sendUpdate("ag-session-1", {
+          sessionUpdate: "usage_update",
+          used: 52_000,
+          size: 1_000_000,
+        });
+        const idleUsage = yield* Queue.take(events);
+        assert.equal(idleUsage.type, "provider_thread.updated");
+        if (idleUsage.type === "provider_thread.updated") {
+          assert.equal(idleUsage.providerThread.contextUsage?.usedTokens, 52_000);
+          assert.isUndefined(idleUsage.providerThread.contextUsage?.policyMeasurement);
+        }
+
+        // Dropping `compact` republishes canCompact: false and refuses compaction without prompting.
+        yield* sendUpdate("ag-session-1", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "Plan" }],
+        });
+        const dropped = yield* Queue.take(events);
+        assert.equal(dropped.type, "provider_thread.updated");
+        if (dropped.type === "provider_thread.updated") {
+          assert.isTrue(dropped.sessionScoped);
+          assert.equal(dropped.providerThread.contextPolicyNegotiation?.canCompact, false);
+        }
+        const promptCountBefore = prompts.length;
+        const refused = yield* session.compactThread!({
+          ...makeTurnInput({
+            threadId,
+            providerThread: finalThread ?? providerThread,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageText: "/compact",
+          }),
+          contextPolicyAttachment: attachment,
+        }).pipe(Effect.flip);
+        assert.instanceOf(refused, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.instanceOf(refused.cause, ProviderAdapter.ProviderCompactionUnsupportedError);
+        assert.equal(prompts.length, promptCountBefore);
+      }).pipe(Effect.scoped, Effect.provide(layerSession)),
   );
 });

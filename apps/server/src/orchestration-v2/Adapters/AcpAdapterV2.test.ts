@@ -16146,3 +16146,1770 @@ describe("acpPostSettleContinuationOfferEvidence", () => {
     );
   });
 });
+
+describe("ACP context policy negotiation and measurement", () => {
+  interface FakeAcpRuntimeControls {
+    readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
+    readonly sendUpdate: (
+      sessionId: string,
+      update: EffectAcpSchema.SessionUpdate,
+    ) => Effect.Effect<void>;
+    readonly setLiveModelOption: (sessionId: string, value: string) => Effect.Effect<void>;
+    readonly prompts: Array<{
+      readonly sessionId: string;
+      readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+    }>;
+  }
+
+  const makeInMemoryAcpRuntime = (options: {
+    readonly initialSessionId?: string;
+    readonly initialCommands?: ReadonlyArray<string>;
+    readonly loadedSessionCommands?: Readonly<Record<string, ReadonlyArray<string> | undefined>>;
+    readonly modelOptions?: {
+      readonly currentValue: string;
+      readonly values: ReadonlyArray<string>;
+      readonly forkCurrentValue?: string;
+    };
+    readonly initializeResult?: Partial<EffectAcpSchema.InitializeResponse>;
+    readonly onPrompt?: (input: {
+      readonly sessionId: string;
+      readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+      readonly sendUpdate: (
+        sessionId: string,
+        update: EffectAcpSchema.SessionUpdate,
+      ) => Effect.Effect<void>;
+    }) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+    readonly onRequest?: (
+      method: string,
+      params: unknown,
+    ) => Effect.Effect<unknown, EffectAcpErrors.AcpError>;
+  }): FakeAcpRuntimeControls => {
+    let sessionUpdateHandler:
+      | Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]>[0]
+      | undefined;
+    let activeSessionId = options.initialSessionId ?? "sess-1";
+    let forkCounter = 0;
+    let currentModelValue = options.modelOptions?.currentValue;
+    const makeConfigOptions = (): ReadonlyArray<EffectAcpSchema.SessionConfigOption> =>
+      options.modelOptions === undefined || currentModelValue === undefined
+        ? []
+        : [
+            {
+              type: "select",
+              id: "model",
+              name: "Model",
+              category: "model",
+              currentValue: currentModelValue,
+              options: options.modelOptions.values.map((value) => ({ value, name: value })),
+            },
+          ];
+    const prompts: Array<{
+      readonly sessionId: string;
+      readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+    }> = [];
+    const initializeResult: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { fork: {} },
+      },
+      authMethods: [],
+      ...options.initializeResult,
+    };
+    const sendUpdate = (sessionId: string, update: EffectAcpSchema.SessionUpdate) =>
+      sessionUpdateHandler === undefined
+        ? Effect.void
+        : sessionUpdateHandler({ sessionId, update }).pipe(Effect.ignore);
+    const setLiveModelOption = (sessionId: string, value: string) =>
+      Effect.suspend(() => {
+        currentModelValue = value;
+        const configOptions = makeConfigOptions();
+        return sendUpdate(sessionId, {
+          sessionUpdate: "config_option_update",
+          configOptions,
+        });
+      });
+    const advertise = (sessionId: string, commands: ReadonlyArray<string> | undefined) =>
+      commands === undefined
+        ? Effect.void
+        : sendUpdate(sessionId, {
+            sessionUpdate: "available_commands_update",
+            availableCommands: commands.map((name) => ({ name, description: name })),
+          });
+    const runtime = {
+      handleRequestPermission: () => Effect.void,
+      handleElicitation: () => Effect.void,
+      handleMcpConnect: () => Effect.void,
+      handleMcpMessage: () => Effect.void,
+      handleMcpDisconnect: () => Effect.void,
+      handleMcpNotification: () => Effect.void,
+      handleReadTextFile: () => Effect.void,
+      handleWriteTextFile: () => Effect.void,
+      handleCreateTerminal: () => Effect.void,
+      handleTerminalOutput: () => Effect.void,
+      handleTerminalWaitForExit: () => Effect.void,
+      handleTerminalKill: () => Effect.void,
+      handleTerminalRelease: () => Effect.void,
+      handleSessionUpdate: (
+        handler: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>,
+      ) =>
+        Effect.sync(() => {
+          sessionUpdateHandler = handler;
+        }),
+      handleElicitationComplete: () => Effect.void,
+      handleUnknownExtRequest: () => Effect.void,
+      handleUnknownExtNotification: () => Effect.void,
+      handleExtRequest: () => Effect.void,
+      handleExtNotification: () => Effect.void,
+      initialize: () => Effect.succeed(initializeResult),
+      start: () =>
+        advertise(activeSessionId, options.initialCommands).pipe(
+          Effect.as({
+            initializeResult,
+            sessionId: activeSessionId,
+            sessionSetupResult: {
+              sessionId: activeSessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
+          }),
+        ),
+      getEvents: () => Stream.empty,
+      drainEvents: Effect.void,
+      getModeState: Effect.undefined,
+      getConfigOptions: Effect.sync(makeConfigOptions),
+      configOptionChanges: Stream.empty,
+      loadSession: (sessionId: string) =>
+        Effect.sync(() => {
+          activeSessionId = sessionId;
+        }).pipe(
+          Effect.andThen(advertise(sessionId, options.loadedSessionCommands?.[sessionId])),
+          Effect.as({
+            initializeResult,
+            sessionId,
+            sessionSetupResult: {
+              sessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
+          }),
+        ),
+      resumeSession: (sessionId: string) =>
+        Effect.sync(() => {
+          activeSessionId = sessionId;
+        }).pipe(
+          Effect.as({
+            initializeResult,
+            sessionId,
+            sessionSetupResult: {
+              sessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
+          }),
+        ),
+      forkSession: () =>
+        Effect.sync(() => {
+          forkCounter += 1;
+          activeSessionId = `sess-fork-${forkCounter}`;
+          if (options.modelOptions?.forkCurrentValue !== undefined) {
+            currentModelValue = options.modelOptions.forkCurrentValue;
+          }
+          return activeSessionId;
+        }).pipe(
+          Effect.map((sessionId) => ({
+            initializeResult,
+            sessionId,
+            sessionSetupResult: {
+              sessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
+          })),
+        ),
+      listSessions: () => Effect.succeed({ sessions: [] }),
+      closeSession: () => Effect.succeed({}),
+      deleteSession: () => Effect.succeed({}),
+      listProviders: Effect.succeed({ providers: [] }),
+      setProvider: () => Effect.succeed({}),
+      disableProvider: () => Effect.succeed({}),
+      logout: Effect.succeed({}),
+      prompt: (
+        payload: { readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock> },
+        promptOptions?: { readonly dispatched?: Deferred.Deferred<void> },
+      ) =>
+        Effect.gen(function* () {
+          prompts.push({ sessionId: activeSessionId, prompt: payload.prompt });
+          if (promptOptions?.dispatched !== undefined) {
+            yield* Deferred.succeed(promptOptions.dispatched, undefined);
+          }
+          if (options.onPrompt !== undefined) {
+            return yield* options.onPrompt({
+              sessionId: activeSessionId,
+              prompt: payload.prompt,
+              sendUpdate,
+            });
+          }
+          return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+        }),
+      cancel: Effect.void,
+      setMode: () => Effect.succeed({}),
+      setSessionModel: () => Effect.succeed({}),
+      setConfigOption: (configId: string, value: string | boolean) =>
+        Effect.sync(() => {
+          if (configId === "model" && typeof value === "string") {
+            currentModelValue = value;
+          }
+          return { configOptions: makeConfigOptions() };
+        }),
+      setModel: () => Effect.succeed({ configOptions: makeConfigOptions() }),
+      request: (method: string, params: unknown) =>
+        options.onRequest !== undefined ? options.onRequest(method, params) : Effect.succeed({}),
+    } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+    return { runtime, sendUpdate, setLiveModelOption, prompts };
+  };
+
+  const collectTurnEvents = (
+    events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>,
+  ): Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>> =>
+    Effect.gen(function* () {
+      const collected: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        collected.push(event);
+        if (event.type === "turn.terminal") return collected;
+      }
+    });
+
+  const openContextPolicyFixture = Effect.fnUntraced(function* (
+    options: {
+      supported?: boolean;
+      advertised?: boolean;
+      model?: string;
+      modelOptions?: Parameters<typeof makeInMemoryAcpRuntime>[0]["modelOptions"] | null;
+      flavor?: Partial<AcpAdapterV2Flavor>;
+      hooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
+      runtime?: (fake: FakeAcpRuntimeControls) => FakeAcpRuntimeControls["runtime"];
+      onPrompt?: Parameters<typeof makeInMemoryAcpRuntime>[0]["onPrompt"];
+    } = {},
+  ) {
+    const instanceId = ProviderInstanceId.make("qa-g3f-independent");
+    const threadId = ThreadId.make("qa-g3f-independent");
+    const modelSelection = { instanceId, model: options.model ?? "default" };
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: "/workspace",
+    });
+    const fake = makeInMemoryAcpRuntime({
+      initialSessionId: "probe-root",
+      initialCommands: options.advertised === false ? ["plan"] : ["compact"],
+      ...(options.modelOptions === null
+        ? {}
+        : { modelOptions: options.modelOptions ?? { currentValue: "default", values: [] } }),
+      ...(options.onPrompt === undefined ? {} : { onPrompt: options.onPrompt }),
+    });
+    const adapter = yield* makeAcpAdapterV2({
+      instanceId,
+      selfInvocation: yield* resolveSelfInvocation(),
+      ...(options.hooks === undefined ? {} : { testHooks: options.hooks }),
+      flavor: {
+        driver: ACP_TEST_DRIVER,
+        capabilities: AcpProviderCapabilitiesV2,
+        compactViaAdvertisedCommand: options.supported !== false,
+        ...options.flavor,
+        makeRuntime: () => Effect.succeed(options.runtime?.(fake) ?? fake.runtime),
+      },
+    });
+    const session = yield* adapter.openSession({
+      continuationGeneration: "qa-attachment",
+      threadId,
+      providerSessionId: ProviderSessionId.make("qa-provider-session"),
+      modelSelection,
+      runtimePolicy,
+    });
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    yield* session.events.pipe(
+      Stream.runForEach((event) => Queue.offer(events, event)),
+      Effect.forkScoped,
+    );
+    const providerThread = yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+    const now = yield* DateTime.now;
+    const turn = (
+      ordinal: number,
+      providerThread: OrchestrationV2ProviderThread,
+      model = modelSelection.model,
+    ) =>
+      makeTurnInput({
+        threadId,
+        runtimePolicy,
+        instanceId,
+        providerThread,
+        modelSelection: { instanceId, model },
+        messageText: `probe-${ordinal}`,
+        ordinal,
+        now,
+      });
+    const run = (ordinal: number, providerThread: OrchestrationV2ProviderThread, model?: string) =>
+      session.startTurn(turn(ordinal, providerThread, model)).pipe(
+        Effect.andThen(collectTurnEvents(events)),
+        Effect.map((batch) => ({
+          batch,
+          finalThread: batch.filter((event) => event.type === "provider_thread.updated").at(-1)!
+            .providerThread,
+        })),
+      );
+    return {
+      instanceId,
+      threadId,
+      session,
+      providerThread,
+      events,
+      fake,
+      modelSelection,
+      runtimePolicy,
+      now,
+      turn,
+      run,
+    };
+  });
+
+  const contextUsageUpdate = (used: number, size = 200_000): EffectAcpSchema.SessionUpdate => ({
+    sessionUpdate: "usage_update",
+    used,
+    size,
+  });
+
+  it.effect(
+    "keeps later display usage separate from policy evidence through deferred settlement",
+    () =>
+      Effect.gen(function* () {
+        const wireSettled = yield* Deferred.make<void>();
+        const probe = yield* openContextPolicyFixture({
+          hooks: {
+            afterPromptSettledWithBackgroundWork: () => Deferred.succeed(wireSettled, undefined),
+          },
+          flavor: {
+            deferFinalizeForBackgroundWork: true,
+            replyEndsWithUsageUpdate: true,
+            hasPendingReply: () =>
+              Deferred.isDone(wireSettled).pipe(Effect.map((settled) => !settled)),
+          },
+          onPrompt: ({ sessionId, sendUpdate }) =>
+            sendUpdate(sessionId, contextUsageUpdate(40_000, 200_000)).pipe(
+              Effect.as({ stopReason: "end_turn" as const }),
+            ),
+        });
+        yield* probe.session.startTurn(probe.turn(1, probe.providerThread));
+        yield* Deferred.await(wireSettled);
+        yield* probe.fake.sendUpdate("probe-root", contextUsageUpdate(170_000, 500_000));
+        yield* TestClock.adjust("3 seconds");
+        const batch = yield* collectTurnEvents(probe.events);
+        const rows = batch.filter((event) => event.type === "provider_thread.updated");
+        const late = rows.at(-2)?.providerThread.contextUsage;
+        const final = rows.at(-1)?.providerThread.contextUsage;
+        assert.equal(late?.usedTokens, 170_000);
+        assert.isUndefined(late?.policyMeasurement);
+        assert.equal(final?.usedTokens, 170_000);
+        assert.equal(final?.maxTokens, 500_000);
+        assert.isUndefined(final?.policyMeasurement);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "retains the native default across model drift before selecting the default alias",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* openContextPolicyFixture({
+          model: "model-b",
+          modelOptions: { currentValue: "model-a", values: ["model-a", "model-b", "model-c"] },
+          onPrompt: ({ sessionId, sendUpdate }) =>
+            sendUpdate(sessionId, contextUsageUpdate(170_000)).pipe(
+              Effect.as({ stopReason: "end_turn" as const }),
+            ),
+        });
+        assert.equal(
+          probe.providerThread.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-b",
+        );
+        yield* probe.fake.setLiveModelOption("probe-root", "model-c");
+        const withdrawn = yield* Queue.take(probe.events);
+        assert.equal(withdrawn.type, "provider_thread.updated");
+        if (withdrawn.type === "provider_thread.updated") {
+          assert.isUndefined(withdrawn.providerThread.contextPolicyNegotiation);
+        }
+        const result = yield* probe.run(1, probe.providerThread, "default");
+        const live = yield* probe.fake.runtime.getConfigOptions;
+        assert.equal(live[0]?.currentValue, "model-c");
+        assert.equal(result.finalThread.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(result.finalThread.contextPolicyNegotiation);
+        assert.isUndefined(result.finalThread.contextUsage?.policyMeasurement);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("withdraws model confirmation across A to B to A snapshot loads", () =>
+    Effect.gen(function* () {
+      const probe = yield* openContextPolicyFixture({
+        model: "model-a",
+        modelOptions: { currentValue: "model-a", values: ["model-a", "model-b"] },
+      });
+      assert.equal(
+        probe.providerThread.contextPolicyNegotiation?.basis.modelSelection.model,
+        "model-a",
+      );
+      const other = {
+        ...probe.providerThread,
+        nativeThreadRef: { ...probe.providerThread.nativeThreadRef!, nativeId: "probe-other" },
+      };
+      yield* probe.session.readThreadSnapshot({ providerThread: other });
+      yield* probe.fake.setLiveModelOption("probe-other", "model-b");
+      const reloaded = yield* probe.session.readThreadSnapshot({
+        providerThread: probe.providerThread,
+      });
+      const live = yield* probe.fake.runtime.getConfigOptions;
+      assert.equal(live[0]?.currentValue, "model-b");
+      assert.isUndefined(reloaded.providerThread.contextPolicyNegotiation);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "negotiates per session on one instance, renegotiates on command/session/fork/restart changes, and refuses absent compact",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-neg");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const createdRuntimes: Array<FakeAcpRuntimeControls> = [];
+        let runtimeStarts = 0;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            restartRuntimeAfterPromptError: () => true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                runtimeStarts += 1;
+                const fake = makeInMemoryAcpRuntime({
+                  initialSessionId: runtimeStarts === 1 ? "sess-a" : "sess-restarted",
+                  // Session A advertises compact on runtime 1; restarted runtime omits it.
+                  initialCommands: runtimeStarts === 1 ? ["compact", "plan"] : ["plan"],
+                  modelOptions: { currentValue: "default", values: [] },
+                  loadedSessionCommands: {
+                    "sess-b": ["plan"],
+                    "sess-a": ["plan"],
+                    "sess-restarted": ["plan"],
+                  },
+                  onPrompt: ({ prompt }) =>
+                    prompt.some((b) => b.type === "text" && b.text.includes("trigger-restart"))
+                      ? Effect.fail(
+                          new EffectAcpErrors.AcpRequestError({
+                            code: -32000,
+                            errorMessage: "session lost",
+                          }),
+                        )
+                      : Effect.succeed({ stopReason: "end_turn" }),
+                });
+                createdRuntimes.push(fake);
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const threadId = ThreadId.make("thread-acp-policy-neg");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-neg");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-neg-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+
+        const threadA = yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+        assert.deepEqual(threadA.contextPolicyNegotiation, {
+          attachment: {
+            providerSessionId,
+            providerThreadId: threadA.id,
+            nativeThreadId: "sess-a",
+            generation: "gen-neg-1",
+          },
+          basis: { modelSelection },
+          canCompact: true,
+        });
+
+        // Mid-session command revocation while idle updates negotiation via sessionScoped event.
+        yield* createdRuntimes[0]!.sendUpdate("sess-a", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "plan" }],
+        });
+        const revokedEvent = yield* Queue.take(eventQueue);
+        assert.equal(revokedEvent.type, "provider_thread.updated");
+        if (revokedEvent.type === "provider_thread.updated") {
+          assert.isTrue(revokedEvent.sessionScoped);
+          assert.equal(revokedEvent.providerThread.contextPolicyNegotiation?.canCompact, false);
+        }
+
+        // Re-advertising compact flips negotiation back to true.
+        yield* createdRuntimes[0]!.sendUpdate("sess-a", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        const restoredEvent = yield* Queue.take(eventQueue);
+        assert.equal(restoredEvent.type, "provider_thread.updated");
+        if (restoredEvent.type === "provider_thread.updated") {
+          assert.equal(restoredEvent.providerThread.contextPolicyNegotiation?.canCompact, true);
+        }
+
+        // Different session on the same instance without `compact` negotiates canCompact: false.
+        const threadB = yield* session.resumeThread({
+          providerThread: {
+            ...threadA,
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: "sess-b",
+              strength: "strong",
+            },
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(threadB.contextPolicyNegotiation?.attachment.nativeThreadId, "sess-b");
+        assert.equal(threadB.contextPolicyNegotiation?.canCompact, false);
+
+        // Reloading sess-a after it stopped advertising compact must not keep prior canCompact: true.
+        const reloadedA = yield* session.resumeThread({
+          providerThread: threadA,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(reloadedA.contextPolicyNegotiation?.canCompact, false);
+
+        // Fork starts with canCompact: false even if source had compact.
+        yield* createdRuntimes[0]!.sendUpdate("sess-a", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        yield* Queue.take(eventQueue);
+        const forked = yield* session.forkThread!({
+          sourceProviderThread: reloadedA,
+          targetThreadId: ThreadId.make("thread-acp-policy-fork"),
+          modelSelection,
+        });
+        assert.equal(forked.contextPolicyNegotiation?.attachment.nativeThreadId, "sess-fork-1");
+        assert.equal(forked.contextPolicyNegotiation?.canCompact, false);
+
+        // Advertise compact on the fork, then trigger a runtime restart whose new runtime omits it.
+        yield* createdRuntimes[0]!.sendUpdate("sess-fork-1", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        yield* Queue.take(eventQueue);
+        const now = yield* DateTime.now;
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: forked,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            messageText: "trigger-restart",
+          }),
+        );
+        yield* collectTurnEvents(eventQueue);
+
+        const compactAttempt = yield* Effect.exit(
+          session.compactThread!(
+            makeTurnInput({
+              threadId,
+              providerThread: {
+                ...forked,
+                nativeThreadRef: {
+                  driver: ACP_TEST_DRIVER,
+                  nativeId: "sess-restarted",
+                  strength: "strong",
+                },
+              },
+              instanceId,
+              runtimePolicy,
+              now,
+              ordinal: 2,
+              messageText: "/compact",
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(compactAttempt));
+        const cause = Exit.isFailure(compactAttempt)
+          ? Cause.squash(compactAttempt.cause)
+          : undefined;
+        assert.instanceOf(cause, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.instanceOf(
+          (cause as ProviderAdapter.ProviderAdapterTurnStartError).cause,
+          ProviderAdapter.ProviderCompactionUnsupportedError,
+        );
+        assert.lengthOf(createdRuntimes[1]!.prompts, 0);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "keeps ACP session usage display-only across ordinary, failed, and compacted turns while preserving the visible readings",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-usage");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const modelA: ModelSelection = { instanceId, model: "model-a" };
+        const modelB: ModelSelection = { instanceId, model: "model-b" };
+        let fake!: FakeAcpRuntimeControls;
+        let step = 0;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-usage",
+                  initialCommands: ["compact"],
+                  modelOptions: {
+                    currentValue: "model-a",
+                    values: ["model-a", "model-b"],
+                  },
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    Effect.gen(function* () {
+                      step += 1;
+                      if (step === 1) {
+                        // Exact: child usage ignored, root output then final usage_update.
+                        yield* sendUpdate("child-session-1", {
+                          sessionUpdate: "usage_update",
+                          used: 999_999,
+                          size: 1_000_000,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Hello" },
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 40_000,
+                          size: 200_000,
+                        });
+                      } else if (step === 2) {
+                        // Output follows a usage update with an unknown window.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 60_000,
+                          size: 0,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "More output after usage" },
+                        });
+                      } else if (step === 3) {
+                        // Missing usage on turn 3: must not copy turn 2's policyMeasurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "No usage this turn" },
+                        });
+                      } else if (step === 4) {
+                        // Failed turn with usage_update: must not emit policyMeasurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 90_000,
+                          size: 200_000,
+                        });
+                        return { stopReason: "error" } as EffectAcpSchema.PromptResponse;
+                      } else if (step === 5) {
+                        // Unstructured /compact reply with ordinary text + usage: synthesized completion has no measurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Pretending to compact as chat" },
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 95_000,
+                          size: 200_000,
+                        });
+                      } else if (step === 6) {
+                        // Structured compaction clears the old reading before a fresh display update.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 180_000,
+                          size: 200_000,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "compaction_update",
+                          compactionId: "cmp-1",
+                          status: "completed",
+                          summary: [{ type: "text", text: "Compacted" }],
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 25_000,
+                          size: 200_000,
+                        });
+                      } else if (step === 7) {
+                        // Structured compaction without post-compaction usage leaves contextUsage null and no measurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 190_000,
+                          size: 200_000,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "compaction_update",
+                          compactionId: "cmp-2",
+                          status: "completed",
+                        });
+                      }
+                      return { stopReason: "end_turn" } as EffectAcpSchema.PromptResponse;
+                    }),
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const threadId = ThreadId.make("thread-acp-policy-usage");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-usage");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-usage-1",
+          threadId,
+          providerSessionId,
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const runOne = (
+          ordinal: number,
+          opts: { readonly compact?: boolean; readonly model?: ModelSelection } = {},
+        ) =>
+          Effect.gen(function* () {
+            const turn = makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now,
+              ordinal,
+              modelSelection: opts.model ?? modelA,
+              messageText: opts.compact ? "/compact" : `prompt-${ordinal}`,
+            });
+            yield* opts.compact ? session.compactThread!(turn) : session.startTurn(turn);
+            const events = yield* collectTurnEvents(eventQueue);
+            const threadUpdates = events.filter(
+              (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+                event.type === "provider_thread.updated",
+            );
+            const finalThread = threadUpdates.at(-1)!.providerThread;
+            providerThread = finalThread;
+            return { events, threadUpdates, finalThread };
+          });
+
+        const t1 = yield* runOne(1);
+        assert.isTrue(
+          t1.threadUpdates.every(
+            (event) => event.providerThread.contextUsage?.policyMeasurement === undefined,
+          ),
+        );
+        assert.deepEqual(t1.finalThread.contextUsage, { usedTokens: 40_000, maxTokens: 200_000 });
+
+        // Turn 2: the display has no window when the agent reports size 0.
+        const t2 = yield* runOne(2, { model: modelB });
+        assert.equal(
+          t2.finalThread.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-b",
+        );
+        assert.deepEqual(t2.finalThread.contextUsage, { usedTokens: 60_000 });
+
+        // Turn 3: no usage_update during turn -> display usage preserved without copied policyMeasurement.
+        const t3 = yield* runOne(3, { model: modelB });
+        assert.equal(t3.finalThread.contextUsage?.usedTokens, 60_000);
+        assert.isUndefined(t3.finalThread.contextUsage?.policyMeasurement);
+
+        // Idle / post-settlement usage_update has no causal prompt link -> display only, no measurement.
+        yield* fake.sendUpdate("sess-usage", {
+          sessionUpdate: "usage_update",
+          used: 77_000,
+          size: 200_000,
+        });
+        const idleUsage = yield* Queue.take(eventQueue);
+        assert.equal(idleUsage.type, "provider_thread.updated");
+        if (idleUsage.type === "provider_thread.updated") {
+          assert.isTrue(idleUsage.sessionScoped);
+          assert.equal(idleUsage.providerThread.contextUsage?.usedTokens, 77_000);
+          assert.isUndefined(idleUsage.providerThread.contextUsage?.policyMeasurement);
+          providerThread = idleUsage.providerThread;
+        }
+
+        // Turn 4: failed turn never emits policyMeasurement.
+        const t4 = yield* runOne(4);
+        assert.equal(t4.finalThread.contextUsage?.usedTokens, 90_000);
+        assert.isUndefined(t4.finalThread.contextUsage?.policyMeasurement);
+
+        // Turn 5: unstructured /compact (ordinary text reply -> synthesized "Context compacted")
+        // clears contextUsage and emits no counts and no policyMeasurement.
+        const t5 = yield* runOne(5, { compact: true });
+        assert.isNull(t5.finalThread.contextUsage);
+        const synthesized = t5.events.find(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction",
+        );
+        assert.isDefined(synthesized);
+        if (
+          synthesized?.type === "turn_item.updated" &&
+          synthesized.turnItem.type === "compaction"
+        ) {
+          assert.equal(synthesized.turnItem.title, "Context compacted");
+          assert.isUndefined(synthesized.turnItem.beforeTokenCount);
+          assert.isUndefined(synthesized.turnItem.afterTokenCount);
+        }
+
+        // Turn 6: structured compaction followed by a fresh display reading.
+        const t6 = yield* runOne(6, { compact: true });
+        assert.equal(t6.finalThread.contextUsage?.usedTokens, 25_000);
+        assert.isUndefined(t6.finalThread.contextUsage?.policyMeasurement);
+        const structuredItem = t6.events.find(
+          (e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "compaction" &&
+            e.turnItem.status === "completed",
+        );
+        if (
+          structuredItem?.type === "turn_item.updated" &&
+          structuredItem.turnItem.type === "compaction"
+        ) {
+          assert.equal(structuredItem.turnItem.beforeTokenCount, 180_000);
+        }
+
+        // Turn 7: structured compaction with no post-compaction usage clears contextUsage & measurement.
+        const t7 = yield* runOne(7);
+        assert.isNull(t7.finalThread.contextUsage);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "rejects pre-dispatch, pre-start, superseded-prompt, and detached-wake usage for policy while preserving display usage",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-causality");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const threadId = ThreadId.make("thread-acp-policy-causality");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-causality");
+        let fake!: FakeAcpRuntimeControls;
+        let outcomeResumedOnce = false;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          continuationRequests: { offer: () => Effect.void },
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            enablePostSettleContinuation: true,
+            steersWithPrompt: () => true,
+            watchPromptOutcome: () =>
+              Effect.gen(function* () {
+                // Deliver turn 1's late usage while turn 2 is preparing (before prompt dispatch).
+                if (fake.prompts.length === 1) {
+                  yield* fake.sendUpdate("sess-causality", {
+                    sessionUpdate: "usage_update",
+                    used: 170_000,
+                    size: 200_000,
+                  });
+                }
+                return () => {
+                  // On turn 3's first prompt, supersede it with a replacement prompt on the same turn.
+                  if (fake.prompts.length === 3 && !outcomeResumedOnce) {
+                    outcomeResumedOnce = true;
+                    return Effect.succeed({
+                      failure: {
+                        class: "provider_error" as const,
+                        message: "retry prompt",
+                        code: "RETRY",
+                        retryable: true,
+                      },
+                      threadDisposition: "reusable" as const,
+                      resumeWith: "continue after retry",
+                    });
+                  }
+                  return Effect.undefined;
+                };
+              }),
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-causality",
+                  initialCommands: ["compact"],
+                  modelOptions: { currentValue: "default", values: [] },
+                  onPrompt: ({ sessionId, sendUpdate }) => {
+                    const count = fake.prompts.length;
+                    if (count === 3) {
+                      // First prompt of turn 3 reports usage, then gets superseded by prompt 4 (no usage).
+                      return sendUpdate(sessionId, {
+                        sessionUpdate: "usage_update",
+                        used: 160_000,
+                        size: 200_000,
+                      }).pipe(Effect.as({ stopReason: "end_turn" as const }));
+                    }
+                    return Effect.succeed({ stopReason: "end_turn" as const });
+                  },
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-causality-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const runOne = (
+          ordinal: number,
+          opts: {
+            readonly continuation?: boolean;
+          } = {},
+        ) =>
+          Effect.gen(function* () {
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal,
+                modelSelection,
+                ...(opts.continuation
+                  ? {
+                      messageCreatedBy: "agent" as const,
+                      messageCreationSource: "provider" as const,
+                      messageText: "Background task completed.",
+                    }
+                  : { messageText: `prompt-${ordinal}` }),
+              }),
+            );
+            const events = yield* collectTurnEvents(eventQueue);
+            const terminal = events.at(-1);
+            const finalThread = events
+              .filter(
+                (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+                  event.type === "provider_thread.updated",
+              )
+              .at(-1)!.providerThread;
+            providerThread = finalThread;
+            return { finalThread, terminal, events };
+          });
+
+        // Turn 1 settles without usage.
+        yield* runOne(1);
+        // Turn 2 receives late usage during watchPromptOutcome (before prompt dispatch) and no usage during prompt.
+        const turn2 = yield* runOne(2);
+        assert.lengthOf(fake.prompts, 2);
+        assert.equal(turn2.finalThread.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(
+          turn2.finalThread.contextUsage?.policyMeasurement,
+          "pre-dispatch usage must remain display-only",
+        );
+
+        // Turn 3's first prompt reports usage, then is superseded by a retry prompt with no usage.
+        const turn3 = yield* runOne(3);
+        assert.equal(
+          turn3.terminal?.type === "turn.terminal" ? turn3.terminal.status : null,
+          "completed",
+          `expected completed turn 3, got ${JSON.stringify(turn3.terminal)}`,
+        );
+        assert.lengthOf(fake.prompts, 4);
+        assert.equal(turn3.finalThread.contextUsage?.usedTokens, 160_000);
+        assert.isUndefined(
+          turn3.finalThread.contextUsage?.policyMeasurement,
+          "usage from a superseded prompt must not survive onto the settled turn",
+        );
+
+        // Turn 4: detached continuation wake drains buffered usage without dispatching a prompt.
+        yield* fake.sendUpdate("sess-causality", {
+          sessionUpdate: "usage_update",
+          used: 185_000,
+          size: 200_000,
+        });
+        yield* Queue.take(eventQueue);
+        const turn4 = yield* runOne(4, { continuation: true });
+        assert.lengthOf(fake.prompts, 4, "continuation wake must not dispatch session/prompt");
+        assert.equal(turn4.finalThread.contextUsage?.usedTokens, 185_000);
+        assert.isUndefined(
+          turn4.finalThread.contextUsage?.policyMeasurement,
+          "detached wake usage must remain display-only",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "confirms the live model for negotiation, withdraws it on drift, and isolates fork and resume model bases",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+
+        // 1. Empty model metadata: explicit "unapplied-model" has no setter path -> display-only.
+        const unappliedInstanceId = ProviderInstanceId.make("acp-policy-unapplied-model");
+        const unappliedSelection: ModelSelection = {
+          instanceId: unappliedInstanceId,
+          model: "unapplied-model",
+        };
+        const unappliedAdapter = yield* makeAcpAdapterV2({
+          instanceId: unappliedInstanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(
+                () =>
+                  makeInMemoryAcpRuntime({
+                    initialSessionId: "sess-unapplied",
+                    initialCommands: ["compact"],
+                    onPrompt: ({ sessionId, sendUpdate }) =>
+                      sendUpdate(sessionId, {
+                        sessionUpdate: "usage_update",
+                        used: 170_000,
+                        size: 200_000,
+                      }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+                  }).runtime,
+              ),
+          },
+        });
+        const unappliedThreadId = ThreadId.make("thread-acp-policy-unapplied");
+        const unappliedSession = yield* unappliedAdapter.openSession({
+          continuationGeneration: "gen-unapplied-1",
+          threadId: unappliedThreadId,
+          providerSessionId: ProviderSessionId.make("ps-acp-policy-unapplied"),
+          modelSelection: unappliedSelection,
+          runtimePolicy,
+        });
+        const unappliedEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* unappliedSession.events.pipe(
+          Stream.runForEach((event) => Queue.offer(unappliedEvents, event)),
+          Effect.forkScoped,
+        );
+        const unappliedThread = yield* unappliedSession.ensureThread({
+          threadId: unappliedThreadId,
+          modelSelection: unappliedSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          unappliedThread.contextPolicyNegotiation,
+          "unconfirmed explicit model must not publish negotiation basis",
+        );
+        const now = yield* DateTime.now;
+        yield* unappliedSession.startTurn(
+          makeTurnInput({
+            threadId: unappliedThreadId,
+            providerThread: unappliedThread,
+            instanceId: unappliedInstanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection: unappliedSelection,
+            messageText: "prompt-1",
+          }),
+        );
+        const unappliedTurnEvents = yield* collectTurnEvents(unappliedEvents);
+        const unappliedFinal = unappliedTurnEvents
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(unappliedFinal.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(
+          unappliedFinal.contextUsage?.policyMeasurement,
+          "usage under an unconfirmed model must stay display-only",
+        );
+
+        // 2. Confirmed model option, native config_option_update drift, fork & resume basis isolation.
+        const instanceId = ProviderInstanceId.make("acp-policy-model-confirm");
+        const modelA: ModelSelection = { instanceId, model: "model-a" };
+        const modelB: ModelSelection = { instanceId, model: "model-b" };
+        let fake!: FakeAcpRuntimeControls;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-confirmed",
+                  initialCommands: ["compact"],
+                  modelOptions: {
+                    currentValue: "model-a",
+                    values: ["model-a", "model-b"],
+                    forkCurrentValue: "model-a",
+                  },
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    sendUpdate(sessionId, {
+                      sessionUpdate: "usage_update",
+                      used: 120_000,
+                      size: 200_000,
+                    }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+        const threadId = ThreadId.make("thread-acp-policy-confirmed");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-confirmed-1",
+          threadId,
+          providerSessionId: ProviderSessionId.make("ps-acp-policy-confirmed"),
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        assert.equal(
+          providerThread.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-a",
+        );
+
+        const runWith = (ordinal: number, selection: ModelSelection) =>
+          Effect.gen(function* () {
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal,
+                modelSelection: selection,
+                messageText: `prompt-${ordinal}`,
+              }),
+            );
+            const events = yield* collectTurnEvents(eventQueue);
+            const finalThread = events
+              .filter(
+                (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+                  event.type === "provider_thread.updated",
+              )
+              .at(-1)!.providerThread;
+            providerThread = finalThread;
+            return finalThread;
+          });
+
+        // Turn 1: the negotiation reflects the confirmed model.
+        const t1 = yield* runWith(1, modelA);
+        assert.equal(t1.contextPolicyNegotiation?.basis.modelSelection.model, "model-a");
+
+        // Native config_option_update switches live model to model-b -> invalidates confirmed model-a basis.
+        yield* fake.setLiveModelOption("sess-confirmed", "model-b");
+        const drifted = yield* Queue.take(eventQueue);
+        assert.equal(drifted.type, "provider_thread.updated");
+        if (drifted.type === "provider_thread.updated") {
+          assert.isUndefined(
+            drifted.providerThread.contextPolicyNegotiation,
+            "native model drift must withdraw unconfirmed negotiation basis",
+          );
+        }
+
+        // Turn 2 requesting model-a (without re-confirming because activeSelection still thought model-a): display-only.
+        const t2 = yield* runWith(2, modelA);
+        assert.equal(t2.contextUsage?.usedTokens, 120_000);
+        assert.isUndefined(
+          t2.contextUsage?.policyMeasurement,
+          "turn after native model drift must not stamp stale model-a",
+        );
+
+        // Turn 3 switches explicitly to model-b -> configureSession confirms model-b -> qualifies.
+        const t3 = yield* runWith(3, modelB);
+        assert.equal(t3.contextPolicyNegotiation?.basis.modelSelection.model, "model-b");
+
+        // Fork without forkInput.modelSelection or with mismatched forkInput.modelSelection (fork starts on model-a):
+        const forkWithoutSelection = yield* session.forkThread!({
+          sourceProviderThread: t3,
+          targetThreadId: ThreadId.make("thread-acp-fork-no-sel"),
+        });
+        assert.isUndefined(
+          forkWithoutSelection.contextPolicyNegotiation,
+          "fork without modelSelection must not fabricate basis from opener input",
+        );
+
+        const forkMismatched = yield* session.forkThread!({
+          sourceProviderThread: t3,
+          targetThreadId: ThreadId.make("thread-acp-fork-mismatch"),
+          modelSelection: modelB,
+        });
+        assert.isUndefined(
+          forkMismatched.contextPolicyNegotiation,
+          "fork whose live model is model-a must not claim forkInput model-b",
+        );
+
+        const forkMatched = yield* session.forkThread!({
+          sourceProviderThread: t3,
+          targetThreadId: ThreadId.make("thread-acp-fork-match"),
+          modelSelection: modelA,
+        });
+        assert.equal(
+          forkMatched.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-a",
+          "fork whose live model matches forkInput.modelSelection establishes its own basis",
+        );
+
+        // Resume on the already-active forked session with a different requested model does not call configureSession,
+        // so it must not claim model-b without confirmation.
+        const resumedMismatched = yield* session.resumeThread({
+          providerThread: forkMatched,
+          modelSelection: modelB,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          resumedMismatched.contextPolicyNegotiation,
+          "resume without reconfiguration must not claim mismatched model-b",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "fences replaced-runtime provider thread, usage, and commands when a native session id repeats while preserving same-process A -> B -> A commands",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-replacement-fence");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const threadId = ThreadId.make("thread-acp-policy-replacement");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-replacement");
+        const runtimes: Array<FakeAcpRuntimeControls> = [];
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                const index = runtimes.length;
+                const fake = makeInMemoryAcpRuntime({
+                  // Replacement runtimes deliberately reuse the exact same native session id.
+                  initialSessionId: "sess-reused",
+                  initialCommands: index === 0 ? ["compact"] : ["plan"],
+                  modelOptions: { currentValue: "default", values: [] },
+                  loadedSessionCommands: {
+                    "sess-other": ["plan"],
+                    // Reloading sess-reused within the SAME runtime sends no new command list.
+                    "sess-reused": undefined,
+                  },
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    index === 0
+                      ? sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 170_000,
+                          size: 200_000,
+                        }).pipe(Effect.as({ stopReason: "end_turn" as const }))
+                      : Effect.succeed({ stopReason: "end_turn" as const }),
+                });
+                runtimes.push(fake);
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-replace-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        const initialThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(initialThread.contextPolicyNegotiation?.canCompact, true);
+
+        // Same-process A -> B -> A reactivation where A sends no fresh command list preserves A's commands.
+        const otherThread = yield* session.resumeThread({
+          providerThread: {
+            ...initialThread,
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: "sess-other",
+              strength: "strong",
+            },
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(otherThread.contextPolicyNegotiation?.canCompact, false);
+        const reactivatedA = yield* session.resumeThread({
+          providerThread: initialThread,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(
+          reactivatedA.contextPolicyNegotiation?.canCompact,
+          true,
+          "same-process A -> B -> A without fresh command list must retain A's advertised compact",
+        );
+
+        // Runtime #1 reports a display reading before the replacement.
+        const now = yield* DateTime.now;
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: reactivatedA,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection,
+            messageText: "turn-1",
+          }),
+        );
+        const turn1Events = yield* collectTurnEvents(eventQueue);
+        const turn1Final = turn1Events
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(turn1Final.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(turn1Final.contextUsage?.policyMeasurement);
+
+        // Force a replacement runtime reusing the exact same native session id "sess-reused".
+        const replacement = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+          forceNewNativeThread: true,
+          existingProviderThread: turn1Final,
+        });
+        assert.lengthOf(runtimes, 2);
+        assert.equal(replacement.id, turn1Final.id);
+        assert.equal(replacement.nativeThreadRef?.nativeId, "sess-reused");
+        assert.equal(replacement.contextPolicyNegotiation?.canCompact, false);
+        assert.isNull(replacement.contextUsage);
+
+        // Staged startup updates on Runtime #2 must NEVER republish Runtime #1's cached providerThread or sample.
+        const queuedAfterReplace = yield* Queue.clear(eventQueue);
+        assert.deepEqual(
+          queuedAfterReplace,
+          [],
+          "replacement startup must not emit retired provider_thread events",
+        );
+
+        // Turn 2 on Runtime #2 (no usage reported) must open and settle without Runtime #1's 170_000.
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: replacement,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            modelSelection,
+            messageText: "turn-2",
+          }),
+        );
+        const turn2Events = yield* collectTurnEvents(eventQueue);
+        const turn2ThreadUpdates = turn2Events.filter(
+          (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+            event.type === "provider_thread.updated",
+        );
+        assert.isNull(
+          turn2ThreadUpdates[0]?.providerThread.contextUsage,
+          "turn 2 opening update must not inherit retired runtime usage",
+        );
+        assert.isNull(
+          turn2ThreadUpdates.at(-1)?.providerThread.contextUsage,
+          "turn 2 settled update must not inherit retired runtime usage",
+        );
+
+        // Rollback reusing the same native session id also fences away Runtime #2's cached state.
+        yield* runtimes[1]!.sendUpdate("sess-reused", {
+          sessionUpdate: "usage_update",
+          used: 88_000,
+          size: 200_000,
+        });
+        yield* Queue.take(eventQueue);
+        const rolledBack = yield* session.rollbackThread({
+          providerThread: turn2ThreadUpdates.at(-1)!.providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp-replace-fence"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+        assert.lengthOf(runtimes, 3);
+        assert.equal(rolledBack.providerThread.nativeThreadRef?.nativeId, "sess-reused");
+        assert.isNull(rolledBack.providerThread.contextUsage);
+        assert.deepEqual(yield* Queue.clear(eventQueue), []);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "omits stale policy measurements from metadata and command updates, snapshots, and turn openings",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* openContextPolicyFixture();
+        const firstTurn = probe.turn(1, probe.providerThread);
+        const result = yield* probe.run(1, probe.providerThread);
+        const running = result.batch.find((event) => event.type === "provider_turn.updated")!;
+        const negotiation = result.finalThread.contextPolicyNegotiation!;
+        const withStaleUsage: OrchestrationV2ProviderThread = {
+          ...result.finalThread,
+          contextUsage: {
+            usedTokens: 170_000,
+            maxTokens: 200_000,
+            policyMeasurement: {
+              boundary: {
+                runId: firstTurn.runId,
+                attemptId: firstTurn.attemptId,
+                providerTurnId: running.providerTurn.id,
+              },
+              attachment: negotiation.attachment,
+              basis: negotiation.basis,
+              quality: "exact",
+              sampleOrdinal: 1,
+              source: "session",
+            },
+          },
+        };
+        yield* probe.session.resumeThread({
+          providerThread: withStaleUsage,
+          modelSelection: probe.modelSelection,
+          runtimePolicy: probe.runtimePolicy,
+        });
+        yield* probe.fake.sendUpdate("probe-root", {
+          sessionUpdate: "session_info_update",
+          title: "Updated title",
+        });
+        const metadata = yield* Queue.take(probe.events);
+        assert.equal(metadata.type, "provider_thread.updated");
+        yield* probe.fake.sendUpdate("probe-root", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "Plan" }],
+        });
+        const commands = yield* Queue.take(probe.events);
+        assert.equal(commands.type, "provider_thread.updated");
+        if (
+          metadata.type !== "provider_thread.updated" ||
+          commands.type !== "provider_thread.updated"
+        ) {
+          assert.fail("Expected provider thread updates");
+        }
+        assert.equal(commands.providerThread.contextPolicyNegotiation?.canCompact, false);
+        const snapshot = yield* probe.session.readThreadSnapshot({
+          providerThread: withStaleUsage,
+        });
+        const next = yield* probe.run(2, withStaleUsage);
+        const opening = next.batch.find((event) => event.type === "provider_thread.updated")!;
+        for (const thread of [
+          metadata.providerThread,
+          commands.providerThread,
+          snapshot.providerThread,
+          opening.providerThread,
+        ]) {
+          assert.deepEqual(thread.contextUsage, { usedTokens: 170_000, maxTokens: 200_000 });
+        }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect.each([
+    { name: "flavor without compaction negotiation", supported: false, advertised: true },
+    { name: "compact advertised on a thread without a policy", supported: true, advertised: true },
+    { name: "compact absent on a negotiating flavor", supported: true, advertised: false },
+  ])("keeps the baseline turn, Stop and idle trace with $name", (fixture) =>
+    Effect.gen(function* () {
+      const promptStarted = yield* Deferred.make<void>();
+      const cancelled = yield* Deferred.make<void>();
+      let prompts = 0;
+      const probe = yield* openContextPolicyFixture({
+        supported: fixture.supported,
+        advertised: fixture.advertised,
+        modelOptions: null,
+        runtime: ({ runtime }) => ({
+          ...runtime,
+          cancel: Deferred.succeed(cancelled, undefined).pipe(Effect.asVoid),
+        }),
+        onPrompt: ({ sessionId, sendUpdate }) =>
+          Effect.gen(function* () {
+            switch (++prompts) {
+              case 1:
+                yield* sendUpdate(sessionId, contextUsageUpdate(40_000));
+                yield* sendUpdate(sessionId, {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ordinary reply" },
+                });
+                return { stopReason: "end_turn" as const };
+              case 2:
+                yield* Deferred.succeed(promptStarted, undefined);
+                yield* Deferred.await(cancelled);
+                return { stopReason: "cancelled" as const };
+              default:
+                return { stopReason: "end_turn" as const };
+            }
+          }),
+      });
+      const summarize = (
+        event: ProviderAdapter.ProviderAdapterV2Event,
+      ): ReadonlyArray<string | number | boolean | null> => {
+        switch (event.type) {
+          case "provider_thread.updated":
+            return [
+              event.type,
+              event.sessionScoped ?? false,
+              event.providerThread.status,
+              event.providerThread.contextUsage?.usedTokens ?? null,
+              event.providerThread.contextUsage?.policyMeasurement?.quality ?? null,
+              event.providerThread.contextPolicyNegotiation?.canCompact ?? null,
+            ];
+          case "provider_turn.updated":
+            return [event.type, event.providerTurn.status];
+          case "turn.terminal":
+            return [event.type, event.status];
+          default:
+            return [event.type];
+        }
+      };
+      const usageRow = (used: number | null, sessionScoped = false) => [
+        "provider_thread.updated",
+        sessionScoped,
+        "active",
+        used,
+        null,
+        null,
+      ];
+      const ordinary = yield* probe.run(1, probe.providerThread);
+      assert.deepEqual(ordinary.batch.map(summarize), [
+        ["provider_turn.updated", "running"],
+        usageRow(null),
+        usageRow(40_000),
+        ["node.updated"],
+        ["message.updated"],
+        ["turn_item.updated"],
+        ["node.updated"],
+        ["message.updated"],
+        ["turn_item.updated"],
+        ["provider_turn.updated", "completed"],
+        usageRow(40_000),
+        ["turn.terminal", "completed"],
+      ]);
+      yield* probe.session.startTurn(probe.turn(2, ordinary.finalThread));
+      yield* Deferred.await(promptStarted);
+      const running = yield* Queue.take(probe.events);
+      if (running.type !== "provider_turn.updated") assert.fail("Expected a running turn");
+      yield* probe.session.interruptTurn({
+        providerThread: ordinary.finalThread,
+        providerTurnId: running.providerTurn.id,
+      });
+      const stopped = yield* collectTurnEvents(probe.events);
+      assert.deepEqual([running, ...stopped].map(summarize), [
+        ["provider_turn.updated", "running"],
+        usageRow(40_000),
+        ["provider_turn.updated", "interrupted"],
+        usageRow(40_000),
+        ["turn.terminal", "interrupted"],
+      ]);
+      yield* probe.fake.sendUpdate("probe-root", contextUsageUpdate(50_000));
+      assert.deepEqual(summarize(yield* Queue.take(probe.events)), usageRow(50_000, true));
+
+      const completion = {
+        sessionUpdate: "compaction_update",
+        compactionId: "idle-compaction",
+        status: "completed",
+      } as const;
+      for (const title of ["After compaction", "After duplicate completion"]) {
+        yield* probe.fake.sendUpdate("probe-root", completion);
+        yield* probe.fake.sendUpdate("probe-root", {
+          sessionUpdate: "session_info_update",
+          title,
+        });
+        const barrier = yield* Queue.take(probe.events);
+        if (barrier.type !== "provider_thread.updated") assert.fail("Expected a metadata update");
+        assert.deepEqual(
+          [barrier.providerThread.nativeMetadata?.title, summarize(barrier)],
+          [title, usageRow(50_000, true)],
+        );
+      }
+      const { providerThread, modelSelection, runtimePolicy } = probe;
+      yield* probe.session.resumeThread({
+        providerThread: {
+          ...providerThread,
+          nativeThreadRef: { ...providerThread.nativeThreadRef!, nativeId: "probe-other" },
+        },
+        modelSelection,
+        runtimePolicy,
+      });
+      const reloaded = yield* probe.session.resumeThread({
+        providerThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      const resumed = yield* probe.run(3, reloaded);
+      assert.deepEqual(resumed.batch.map(summarize), [
+        ["provider_turn.updated", "running"],
+        usageRow(50_000),
+        ["provider_turn.updated", "completed"],
+        usageRow(50_000),
+        ["turn.terminal", "completed"],
+      ]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("keeps manual compact, display and metadata after sixteen other native sessions", () =>
+    Effect.gen(function* () {
+      const probe = yield* openContextPolicyFixture({
+        onPrompt: ({ sessionId, sendUpdate, prompt }) =>
+          (prompt.some((block) => block.type === "text" && block.text.includes("probe-1"))
+            ? sendUpdate(sessionId, contextUsageUpdate(170_000))
+            : Effect.void
+          ).pipe(Effect.as({ stopReason: "end_turn" as const })),
+      });
+      const root = yield* probe.run(1, probe.providerThread);
+      let previous = root.finalThread;
+      for (let index = 1; index <= 16; index += 1) {
+        previous = yield* probe.session.forkThread!({
+          sourceProviderThread: previous,
+          targetThreadId: ThreadId.make(`thread-acp-fork-retention-${index}`),
+          modelSelection: probe.modelSelection,
+        });
+        assert.equal(previous.contextPolicyNegotiation?.canCompact, false);
+        const nativeId = `sess-fork-${index}`;
+        yield* probe.fake.sendUpdate(nativeId, {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compact" }],
+        });
+        const advertisement = yield* Queue.take(probe.events);
+        if (advertisement.type !== "provider_thread.updated") {
+          assert.fail("Expected a change to the fork's live capabilities");
+        }
+        assert.equal(advertisement.providerThread.contextPolicyNegotiation?.canCompact, true);
+        yield* probe.fake.sendUpdate(nativeId, contextUsageUpdate(index));
+        const display = yield* Queue.take(probe.events);
+        if (display.type !== "provider_thread.updated") assert.fail("Expected fork usage");
+        assert.equal(display.providerThread.contextUsage?.usedTokens, index);
+      }
+
+      yield* probe.fake.sendUpdate("probe-root", {
+        sessionUpdate: "session_info_update",
+        title: "Root title",
+      });
+      yield* probe.fake.sendUpdate("sess-fork-16", {
+        sessionUpdate: "session_info_update",
+        title: "Last fork title",
+      });
+      const firstTitle = yield* Queue.take(probe.events);
+      if (firstTitle.type !== "provider_thread.updated") assert.fail("Expected a title update");
+      const rootTitle =
+        firstTitle.providerThread.nativeThreadRef?.nativeId === "probe-root"
+          ? firstTitle.providerThread
+          : undefined;
+      const lastTitle = rootTitle === undefined ? firstTitle : yield* Queue.take(probe.events);
+      if (lastTitle.type !== "provider_thread.updated") assert.fail("Expected last fork title");
+      assert.equal(lastTitle.providerThread.nativeMetadata?.title, "Last fork title");
+
+      const reloaded = yield* probe.run(2, probe.providerThread);
+      const opening = reloaded.batch.find((event) => event.type === "provider_thread.updated")!;
+      const compact = yield* probe.session.compactThread!(probe.turn(3, probe.providerThread)).pipe(
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      yield* TestClock.adjust("2 seconds");
+      const compactResult = yield* Fiber.join(compact);
+      if (Exit.isSuccess(compactResult)) yield* collectTurnEvents(probe.events);
+      assert.deepEqual(
+        {
+          originalThreadTitle: rootTitle?.nativeMetadata?.title,
+          originalThreadDisplay: rootTitle?.contextUsage?.usedTokens,
+          displayOnReload: opening.providerThread.contextUsage?.usedTokens,
+          manualCompactStarted: Exit.isSuccess(compactResult),
+          promptSessions: probe.fake.prompts.map(({ sessionId }) => sessionId),
+        },
+        {
+          originalThreadTitle: "Root title",
+          originalThreadDisplay: 170_000,
+          displayOnReload: 170_000,
+          manualCompactStarted: true,
+          promptSessions: ["probe-root", "probe-root", "probe-root"],
+        },
+      );
+      assert.isTrue(
+        probe.fake.prompts
+          .at(-1)
+          ?.prompt.some((block) => block.type === "text" && block.text === "/compact"),
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+});

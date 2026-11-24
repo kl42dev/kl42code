@@ -50,6 +50,7 @@ import {
 } from "../../provider/acp/AntigravityProtocol.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
   makeAcpStaticProviderCapabilities,
@@ -77,6 +78,9 @@ export const antigravityStaticCapabilities = makeAcpStaticProviderCapabilities(
   AntigravityProviderCapabilitiesV2,
   {
     // Native steering and manual compaction are negotiated when agy opens an ACP session.
+    context: {
+      autoCompaction: { threadPolicy: ACP_NEGOTIATED_THREAD_CONTEXT_POLICY },
+    },
     delivery: {
       restart: AntigravityProviderCapabilitiesV2.turns.supportsSteeringByInterruptRestart,
       queue: AntigravityProviderCapabilitiesV2.turns.supportsQueuedMessages,
