@@ -10,6 +10,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   PROVIDER_DATA_OMITTED as DATA_OMITTED,
+  providerMediaKey,
   providerMediaTextBudget,
   rawProviderSvgSize,
   scanProviderMediaText,
@@ -435,8 +436,9 @@ export function stripProviderSessionImageBytes(
     session.extensionStatuses === undefined
       ? undefined
       : stripArray(session.extensionStatuses, budget, (entry) => {
+          const key = providerMediaKey(entry.key);
           const text = stripProviderMediaText(entry.text, budget);
-          return text === entry.text ? entry : { ...entry, text };
+          return key === entry.key && text === entry.text ? entry : { ...entry, key, text };
         });
   return lastError === session.lastError && extensionStatuses === session.extensionStatuses
     ? session
@@ -583,6 +585,10 @@ export function stripUnservedProviderTurnItemImageBytes(
   item: OrchestrationV2TurnItem,
   toolNameMirrorsTitle = false,
 ): OrchestrationV2TurnItem {
+  if (item.toolSource !== undefined) {
+    const key = providerMediaKey(item.toolSource.key);
+    if (key !== item.toolSource.key) item = { ...item, toolSource: { ...item.toolSource, key } };
+  }
   switch (item.type) {
     case "dynamic_tool": {
       const budget = inspectionBudget();

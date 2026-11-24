@@ -1026,6 +1026,23 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripped.result[0]).toBe(untouched);
   });
 
+  it.each([
+    ["mcp:weather", "mcp:weather"],
+    [
+      "mcp:data:image/png;base64,QUJD",
+      "sha256:8d192b14ab53526b16492e2a9328227a99fb6e33d638f246d2555d6ed07138fa",
+    ],
+  ])("preserves or hashes a provider tool grouping key: %s", (key, expected) => {
+    const item = {
+      ...toolItem("Done"),
+      toolSource: { key, name: "Weather", kind: "integration" as const },
+    };
+    const stripped = stripUnservedProviderTurnItemImageBytes(item);
+    expect(stripped.toolSource).toEqual({ ...item.toolSource, key: expected });
+    expect(item.toolSource.key).toBe(key);
+    expect(stripUnservedProviderTurnItemImageBytes(stripped)).toBe(stripped);
+  });
+
   it("strips image data URLs from provider session lastError and extensionStatuses", () => {
     const cleanStatus = { key: "ext:clean", text: "Ready" };
     const session: OrchestrationV2ProviderSession = {
@@ -1038,7 +1055,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       capabilities: CodexProviderCapabilitiesV2,
       extensionStatuses: [
         cleanStatus,
-        { key: "ext:1", text: "Status data:image/png;base64,RVhUQ0FOQVJZ==" },
+        {
+          key: "ext:data:image/png;base64,QUJD",
+          text: "Status data:image/png;base64,RVhUQ0FOQVJZ==",
+        },
       ],
       createdAt: now,
       updatedAt: now,
@@ -1049,7 +1069,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripped.lastError).toBe("Err [image omitted]");
     expect(stripped.extensionStatuses).toEqual([
       cleanStatus,
-      { key: "ext:1", text: "Status [image omitted]" },
+      {
+        key: "sha256:2423151edb355bc565579846cdeeddffbd2482ac992bf9a4bc7c4857b53fab89",
+        text: "Status [image omitted]",
+      },
     ]);
     expect(stripped.extensionStatuses?.[0]).toBe(cleanStatus);
 
@@ -1060,7 +1083,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const strippedStatusOnly = stripProviderSessionImageBytes(statusOnlySession);
     expect(strippedStatusOnly.extensionStatuses).toEqual([
       cleanStatus,
-      { key: "ext:1", text: "Status [image omitted]" },
+      {
+        key: "sha256:2423151edb355bc565579846cdeeddffbd2482ac992bf9a4bc7c4857b53fab89",
+        text: "Status [image omitted]",
+      },
     ]);
     expect(stripProviderSessionImageBytes(strippedStatusOnly)).toBe(strippedStatusOnly);
   });
