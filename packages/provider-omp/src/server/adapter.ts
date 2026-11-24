@@ -19,7 +19,11 @@ import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 import {
   isRuntimeModeAbove,
+  resolveContextPolicy,
   type ChatAttachment,
+  type ContextPolicyBinding,
+  type ContextPolicyCapability,
+  type ContextPolicySnapshot,
   PlanId,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
@@ -35,6 +39,7 @@ import {
   type OrchestrationV2UserInputQuestion,
   type ProviderApprovalDecision,
   type ProviderInstanceId,
+  type ProviderSessionId,
   type OrchestrationV2ProviderTurnTokenUsage,
   type RuntimeMode,
   type ThreadId,
@@ -46,6 +51,7 @@ import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
@@ -95,6 +101,7 @@ import {
 } from "./rpc.ts";
 import {
   buildOmpRpcLaunch,
+  materializeOmpContextPolicy,
   materializeOmpT3McpExtension,
   resolveOmpLaunchArgs,
   ompSessionLibrary,
@@ -213,10 +220,23 @@ const OmpProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const ompThreadContextPolicy = {
+  mode: "native",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "process",
+  applies: "nextSession",
+  nativeMayCompactEarlier: true,
+} satisfies ContextPolicyCapability;
+
 export const ompStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
   OmpProviderCapabilitiesV2,
   {
-    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    context: {
+      usageReporting: "live",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", threadPolicy: ompThreadContextPolicy },
+    },
     usage: {
       tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
       costSource: "none",
@@ -241,10 +261,136 @@ export interface OmpAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: OmpSettings;
   readonly environment: NodeJS.ProcessEnv;
+  readonly threadContextPolicy?: Effect.Effect<ContextPolicyCapability | undefined>;
   readonly continuationRequests?: {
     readonly offer: (
       request: ProviderContinuationRequests.ProviderContinuationRequest,
     ) => Effect.Effect<void>;
+  };
+}
+
+function ompPolicyResolution(policy: ContextPolicySnapshot, windowTokens: number | undefined) {
+  return resolveContextPolicy({
+    policy: policy.policy,
+    capability: policy.capability?.mode === "native" ? ompThreadContextPolicy : undefined,
+    windowTokens,
+    sessionQualified: true,
+  });
+}
+
+function ompLaunchThreshold(input: {
+  readonly modelSelection: ModelSelection;
+  readonly contextPolicy?: ContextPolicySnapshot;
+}): number | undefined {
+  const { contextPolicy: policy } = input;
+  if (
+    policy === undefined ||
+    !modelSelectionsEqual(policy.basis.modelSelection, input.modelSelection) ||
+    policy.resolution.status !== "ready"
+  )
+    return undefined;
+  const result = ompPolicyResolution(policy, policy.basis.windowTokens);
+  return result.status === "ready" && result.target.mode === "threshold"
+    ? result.target.atTokens
+    : undefined;
+}
+
+type OmpPolicyRestriction =
+  | { readonly reason: "providerDisabled" | "noConfiguredMethods" }
+  | {
+      readonly reason: "outOfRange";
+      readonly policy: ContextPolicySnapshot;
+      readonly model: string | null;
+      readonly baselineWindow: number;
+      readonly overlayWindow: number;
+    };
+
+function restrictsOmpPolicy(
+  restriction: OmpPolicyRestriction | undefined,
+  policy: ContextPolicySnapshot | undefined,
+  windowTokens: number | undefined,
+): boolean {
+  return (
+    restriction !== undefined &&
+    policy?.policy?.mode === "threshold" &&
+    (restriction.reason !== "outOfRange" ||
+      (Equal.equals(restriction.policy.key, policy.key) &&
+        modelSelectionsEqual(
+          restriction.policy.basis.modelSelection,
+          policy.basis.modelSelection,
+        ) &&
+        (windowTokens === restriction.baselineWindow ||
+          windowTokens === restriction.overlayWindow)))
+  );
+}
+
+function ompSettingsValues(response: unknown) {
+  const settings = recordField(response, "settings");
+  if (!Array.isArray(settings) || settings.length > 2_048) return new Map<string, unknown>();
+  const values = new Map<string, unknown>();
+  for (const entry of settings) {
+    const path = recordString(entry, "path");
+    if (
+      path === "compaction.enabled" ||
+      path === "compaction.methodOrder" ||
+      path === "compaction.thresholdTokens" ||
+      path === "compaction.asyncEnabled" ||
+      path === "compaction.idleEnabled"
+    ) {
+      if (values.has(path)) return new Map<string, unknown>();
+      values.set(path, recordField(entry, "value"));
+    }
+  }
+  return values;
+}
+
+function ompPolicyWindow(state: unknown, selection: ModelSelection): number | undefined {
+  const model = recordField(state, "model");
+  const slug = ompPolicyModel(state);
+  const window = recordNumber(model, "contextWindow");
+  const usageWindow = recordField(recordField(state, "contextUsage"), "contextWindow");
+  return slug !== null &&
+    (selection.model === OMP_INHERIT_MODEL_SLUG || selection.model === slug) &&
+    window !== undefined &&
+    Number.isSafeInteger(window) &&
+    window > 0 &&
+    (usageWindow === undefined || usageWindow === window)
+    ? window
+    : undefined;
+}
+
+function ompPolicyModel(state: unknown): string | null {
+  const model = recordField(state, "model");
+  const provider = recordString(model, "provider");
+  const id = recordString(model, "id");
+  return provider !== undefined && id !== undefined ? `${provider}/${id}` : null;
+}
+
+const ompCompactionMethods: ReadonlySet<unknown> = new Set([
+  "remote",
+  "snapcompact",
+  "handoff",
+  "shake",
+  "soft",
+]);
+
+function withOmpPolicyBinding(
+  providerThread: OrchestrationV2ProviderThread,
+  binding: ContextPolicyBinding | undefined,
+): OrchestrationV2ProviderThread {
+  if (binding === undefined && providerThread.contextPolicyBinding === undefined)
+    return providerThread;
+  const { contextPolicyBinding: _old, ...thread } = providerThread;
+  if (binding === undefined) return thread;
+  const window = binding.basis.windowTokens;
+  return {
+    ...thread,
+    contextPolicyBinding: binding,
+    ...(window !== undefined &&
+    thread.contextUsage != null &&
+    thread.contextUsage.maxTokens !== window
+      ? { contextUsage: null }
+      : {}),
   };
 }
 
@@ -534,9 +680,21 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
     });
 
   const inventories = new Map<string, ProviderCapabilityInventory>();
+  const contextPolicyRestrictions = new Map<
+    ProviderSessionId,
+    {
+      readonly cwd: string;
+      readonly threadId: ThreadId;
+      readonly nativeId: string;
+      readonly restriction: OmpPolicyRestriction;
+    }
+  >();
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: OMP_PROVIDER,
+    ...(options.threadContextPolicy === undefined
+      ? {}
+      : { threadContextPolicy: options.threadContextPolicy }),
     readCapabilityInventory: Effect.fn("ProviderAdapter.readCapabilityInventory")((cwd: string) =>
       Effect.sync(() => inventories.get(cwd) ?? unknownCapabilityInventory()),
     ),
@@ -551,6 +709,41 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
     ) {
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
+      const assessedPolicy = yield* options.threadContextPolicy ?? Effect.undefined;
+      const policyQualified =
+        input.continuationGeneration !== undefined && assessedPolicy?.mode === "native";
+      const policyRestriction = (nativeId: string | null | undefined) => {
+        const remembered = contextPolicyRestrictions.get(input.providerSessionId);
+        return remembered?.cwd === cwd &&
+          remembered.threadId === input.threadId &&
+          remembered.nativeId === nativeId
+          ? remembered.restriction
+          : undefined;
+      };
+      const rememberPolicyRestriction = (nativeId: string, restriction?: OmpPolicyRestriction) => {
+        contextPolicyRestrictions.delete(input.providerSessionId);
+        if (restriction !== undefined) {
+          contextPolicyRestrictions.set(input.providerSessionId, {
+            cwd,
+            threadId: input.threadId,
+            nativeId,
+            restriction,
+          });
+          if (contextPolicyRestrictions.size > 32)
+            contextPolicyRestrictions.delete(contextPolicyRestrictions.keys().next().value!);
+        }
+      };
+      const plannedThreshold = (
+        next: Parameters<typeof ompLaunchThreshold>[0],
+        nativeId: string | null | undefined,
+      ) =>
+        restrictsOmpPolicy(
+          policyRestriction(nativeId),
+          next.contextPolicy,
+          next.contextPolicy?.basis.windowTokens,
+        )
+          ? undefined
+          : ompLaunchThreshold(next);
       const library = yield* Effect.try({
         try: () => ompSessionLibrary(input.runtimePolicy),
         catch: (cause) =>
@@ -561,7 +754,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }),
       });
       const mcpSession = yield* mcpSessions.read(input.threadId, options.instanceId);
-      const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
+      const provideCacheFs = <A, E, R>(effect: Effect.Effect<A, E, FileSystem.FileSystem | R>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.mapError(
@@ -589,6 +782,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
       });
+      const launchThreshold = policyQualified
+        ? plannedThreshold(input, input.initialNativeThreadId)
+        : undefined;
+      const contextPolicyOverlay =
+        launchThreshold === undefined
+          ? undefined
+          : yield* provideCacheFs(
+              materializeOmpContextPolicy(host.paths.providerStatusCacheDir, launchThreshold),
+            );
       if (library !== undefined) {
         const inventory = yield* readOmpProjectedInventory(
           library.pluginDirs,
@@ -600,7 +802,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       }
       const scopedLaunch = yield* agentScope.wrap({
         command: options.settings.binaryPath || "omp",
-        args: launch.args,
+        args:
+          contextPolicyOverlay === undefined
+            ? launch.args
+            : [...launch.args, "--config", contextPolicyOverlay],
         name: "omp",
         threadId: input.threadId,
         env: launch.env,
@@ -665,6 +870,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const childReadPermit = yield* Semaphore.make(1);
       const childTranscripts = new Map<string, OmpSubagentTranscript>();
       let threadState: OmpThreadState | null = null;
+      let admittedPolicy = input.contextPolicy;
+      let policyModel: string | null = null;
+      let quietMaintenance: boolean | undefined;
       let registrationAttempted = false;
       let registrationInProgress = false;
       let lastNativeThreadId: string | null = null;
@@ -767,6 +975,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       // Omp rejects every prompt while it compacts, including compaction an
       // extension starts after the turn settled. Hold prompts until it ends.
       let nativeCompacting = false;
+      let manualCompacting = false;
       const heldPrompts: Array<OmpPromptSend> = [];
       // Prompts sent before the pump observed compaction_start are rejected
       // after it; they precede every prompt held since.
@@ -927,6 +1136,212 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const canCheckApproval = () =>
         requestsInFlight === 0 && unsettledCommand === null && pendingCompactResponses.length === 0;
 
+      const readPolicySettings = Effect.fn("OmpAdapter.readPolicySettings")(function* () {
+        const response = yield* request({ type: "get_settings" }, 2_000).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
+        const settings = ompSettingsValues(response);
+        // The pin cannot report speculative compaction, even in a settled session.
+        quietMaintenance =
+          quietMaintenance !== false &&
+          settings.get("compaction.asyncEnabled") === false &&
+          settings.get("compaction.idleEnabled") === false;
+        return settings;
+      });
+
+      const readPolicyBinding = Effect.fn("OmpAdapter.readPolicyBinding")(function* (
+        providerThread: OrchestrationV2ProviderThread,
+        policy: ContextPolicySnapshot | undefined,
+        nativeState: unknown,
+      ): Effect.fn.Return<ContextPolicyBinding | undefined> {
+        const generation = input.continuationGeneration;
+        const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
+        if (
+          !policyQualified ||
+          generation === undefined ||
+          nativeThreadId == null ||
+          nativeSessionId === undefined ||
+          providerThread.appThreadId !== input.threadId ||
+          !ompSessionIdentityMatches(nativeState, nativeThreadId, nativeSessionId)
+        )
+          return undefined;
+        const sessionId = nativeSessionId;
+        const settings = yield* readPolicySettings();
+        if (policy === undefined || sessionId !== nativeSessionId || closed || runtimeRetired)
+          return undefined;
+
+        const modelSelection = policy.basis.modelSelection;
+        const latestState =
+          launchThreshold === undefined
+            ? nativeState
+            : yield* request({ type: "get_state" }, 2_000).pipe(
+                Effect.orElseSucceed(() => undefined),
+              );
+        if (
+          sessionId !== nativeSessionId ||
+          !ompSessionIdentityMatches(latestState, nativeThreadId, sessionId)
+        )
+          return undefined;
+        const model = ompPolicyModel(latestState);
+        const windowTokens =
+          model === ompPolicyModel(nativeState)
+            ? ompPolicyWindow(latestState, modelSelection)
+            : undefined;
+        const basis = { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) };
+        const resolution = ompPolicyResolution(policy, windowTokens);
+        const autoCompaction = recordField(latestState, "autoCompactionEnabled");
+        const installedThreshold = settings.get("compaction.thresholdTokens");
+        const oldRestriction = policyRestriction(nativeThreadId);
+        const methodOrder = settings.get("compaction.methodOrder");
+        let restriction: OmpPolicyRestriction | undefined;
+        if (policy.policy?.mode === "threshold" && autoCompaction === false) {
+          restriction = {
+            reason:
+              settings.get("compaction.enabled") === true &&
+              Array.isArray(methodOrder) &&
+              !methodOrder.some((method) => ompCompactionMethods.has(method))
+                ? "noConfiguredMethods"
+                : "providerDisabled",
+          };
+        } else if (
+          oldRestriction?.reason === "outOfRange" &&
+          oldRestriction.model === model &&
+          restrictsOmpPolicy(oldRestriction, policy, windowTokens)
+        ) {
+          restriction = oldRestriction;
+        } else if (
+          launchThreshold !== undefined &&
+          resolution.status === "parked" &&
+          resolution.reason === "outOfRange" &&
+          windowTokens !== undefined &&
+          policy.basis.windowTokens !== undefined &&
+          windowTokens !== policy.basis.windowTokens
+        ) {
+          // Removing the overlay can restore a larger native model tier.
+          restriction = {
+            reason: "outOfRange",
+            policy,
+            model,
+            baselineWindow: policy.basis.windowTokens,
+            overlayWindow: windowTokens,
+          };
+        }
+        rememberPolicyRestriction(nativeThreadId, restriction);
+        let result: ContextPolicyBinding["result"];
+        if (restriction !== undefined) {
+          result = { status: "parked", reason: restriction.reason };
+        } else if (resolution.status !== "ready") {
+          result = resolution;
+        } else if (resolution.target.mode === "defaults") {
+          result =
+            launchThreshold === undefined
+              ? { status: "applied", target: resolution.target }
+              : { status: "pending", reason: "safeSession" };
+        } else if (
+          resolution.target.mode === "threshold" &&
+          resolution.target.atTokens !== launchThreshold
+        ) {
+          result = { status: "pending", reason: "safeSession" };
+        } else if (autoCompaction !== true || typeof installedThreshold !== "number") {
+          result = { status: "pending", reason: "sessionCheck" };
+        } else if (installedThreshold !== launchThreshold) {
+          result = { status: "failed", reason: "bindingFailed" };
+        } else {
+          result = { status: "applied", target: resolution.target };
+        }
+        const attachment = {
+          providerSessionId: input.providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId,
+          generation,
+        };
+        const current = providerThread.contextPolicyBinding;
+        const previous =
+          current?.result.status === "applied"
+            ? {
+                key: current.key,
+                ...(current.threadRevision === undefined
+                  ? {}
+                  : { threadRevision: current.threadRevision }),
+                basis: current.basis,
+                target: current.result.target,
+              }
+            : current?.previousApplied;
+        const previousApplied =
+          result.status !== "applied" &&
+          previous?.target.mode === "threshold" &&
+          autoCompaction === true &&
+          launchThreshold === previous.target.atTokens &&
+          launchThreshold === installedThreshold &&
+          policyModel === model &&
+          current?.attachment.nativeThreadId === nativeThreadId &&
+          current.attachment.providerThreadId === providerThread.id &&
+          current.attachment.providerSessionId === input.providerSessionId &&
+          current.attachment.generation === generation &&
+          modelSelectionsEqual(previous.basis.modelSelection, modelSelection) &&
+          windowTokens === previous.basis.windowTokens
+            ? previous
+            : undefined;
+        return {
+          key: policy.key,
+          ...(policy.threadRevision === undefined ? {} : { threadRevision: policy.threadRevision }),
+          basis,
+          attachment,
+          result,
+          ...(previousApplied === undefined ? {} : { previousApplied }),
+        };
+      });
+
+      const policyReopenIdle = Effect.fn("OmpAdapter.policyReopenIdle")(
+        function* () {
+          const owner = threadState;
+          const sessionId = nativeSessionId;
+          const nativeId = owner?.providerThread.nativeThreadRef?.nativeId;
+          const locallyIdle = () =>
+            owner?.activeTurn === null &&
+            !registrationInProgress &&
+            rollbackBarrier === null &&
+            pendingWake === null &&
+            !closed &&
+            !stopRequested &&
+            !runtimeRetired &&
+            !nativeCompacting &&
+            !manualCompacting &&
+            pendingPrompts.size === 0 &&
+            pendingPromptResponses.length === 0 &&
+            heldPrompts.length === 0 &&
+            canCheckApproval();
+          if (
+            owner?.providerThread.appThreadId !== input.threadId ||
+            nativeId == null ||
+            sessionId === undefined ||
+            quietMaintenance !== true ||
+            !locallyIdle()
+          )
+            return false;
+          yield* readPolicySettings();
+          if (quietMaintenance !== true || !locallyIdle()) return false;
+          const children = recordField(
+            yield* request({ type: "get_subagents" }, 2_000),
+            "subagents",
+          );
+          if (!Array.isArray(children) || children.length !== 0 || !locallyIdle()) return false;
+          const state = yield* request({ type: "get_state" }, 2_000);
+          return (
+            threadState === owner &&
+            nativeSessionId === sessionId &&
+            owner.providerThread.nativeThreadRef?.nativeId === nativeId &&
+            locallyIdle() &&
+            ompSessionIdentityMatches(state, nativeId, sessionId) &&
+            isOmpSessionSettled(state) &&
+            recordField(state, "queuedMessageCount") === 0 &&
+            recordField(state, "isCompacting") === false &&
+            recordField(state, "pendingPlanReview") === null
+          );
+        },
+        Effect.mapError((cause) => protocolError("Cannot confirm Omp session idleness", cause)),
+      );
+
       const nonNegativeInteger = (input: unknown, key: string): number | undefined => {
         const value = recordNumber(input, key);
         return value === undefined ? undefined : Math.max(0, Math.trunc(value));
@@ -999,14 +1414,35 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         }
       });
 
+      const syncPolicyBinding = Effect.fn("OmpAdapter.syncPolicyBinding")(function* (
+        state: OmpThreadState,
+        nativeState: unknown,
+      ) {
+        if (!policyQualified || admittedPolicy === undefined) return;
+        const thread = state.providerThread;
+        const binding = yield* readPolicyBinding(thread, admittedPolicy, nativeState);
+        if (
+          threadState !== state ||
+          state.providerThread !== thread ||
+          Equal.equals(thread.contextPolicyBinding, binding)
+        )
+          return;
+        state.providerThread = withOmpPolicyBinding(thread, binding);
+        if (binding?.result.status === "applied") policyModel = activeModel;
+        yield* updateProviderThread(state, {});
+      });
+
       // model_changed carries no model, and roles and fallbacks switch it without a config_update.
       const syncActiveModel = Effect.fnUntraced(function* () {
-        if (threadState === null) return;
+        const state = threadState;
+        if (state === null) return;
         const current = yield* request({ type: "get_state" }, 2_000).pipe(
           Effect.orElseSucceed(() => undefined),
         );
-        if (current === undefined) return;
+        if (threadState !== state) return;
         setActiveModel(recordField(current, "model"), recordString(current, "thinkingLevel"));
+        yield* syncPolicyBinding(state, current);
+        if (current === undefined) return;
         yield* publishActiveModel();
       });
 
@@ -1112,11 +1548,18 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         };
       };
 
-      const readTokenUsage = (fallbackUsedTokens: number | null, updatedAt: DateTime.Utc) =>
+      const readTokenUsage = (
+        fallbackUsedTokens: number | null,
+        updatedAt: DateTime.Utc,
+        policyOwner: OmpThreadState | undefined,
+      ) =>
         Effect.all([
           request({ type: "get_session_stats" }, 2_000),
           request({ type: "get_state" }, 2_000),
         ]).pipe(
+          Effect.tap(([, state]) =>
+            policyOwner === undefined ? Effect.void : syncPolicyBinding(policyOwner, state),
+          ),
           Effect.map(([stats, state]) =>
             tokenUsageFromStats(
               {
@@ -2400,8 +2843,14 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
         const tokenUsage = readUsage
-          ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
+          ? yield* readTokenUsage(
+              turn.latestCompactionAfterTokens,
+              completedAt,
+              treeRefs?.retainedNativeTurnIds === undefined ? state : undefined,
+            )
           : undefined;
+        if (treeRefs?.retainedNativeTurnIds !== undefined)
+          state.providerThread = withOmpPolicyBinding(state.providerThread, undefined);
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
         yield* emit({
@@ -2716,6 +3165,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           appliedSessionName = null;
           const nativeMetadata = { ...state.providerThread.nativeMetadata };
           delete nativeMetadata.ompImportSource;
+          contextPolicyRestrictions.delete(input.providerSessionId);
+          state.providerThread = withOmpPolicyBinding(state.providerThread, undefined);
           yield* updateProviderThread(state, {
             nativeThreadRef: providerRef(sessionFile),
             nativeConversationHeadRef: null,
@@ -2785,7 +3236,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             contextWindow = rememberModelContextWindow(model);
             pinnedModel = null;
             setActiveModel(model, baselineThinking ?? undefined);
-            yield* publishActiveModel();
+            if (policyQualified && admittedPolicy !== undefined) yield* syncActiveModel();
+            else yield* publishActiveModel();
             if (appliedModel !== null) {
               const updatedAt = yield* DateTime.now;
               sessionEntity = { ...sessionEntity, model: appliedModel, updatedAt };
@@ -3438,6 +3890,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               // Tracked here rather than in handleSessionEvent, which also
               // replays buffered wake events after they were observed.
               if (event["type"] === "compaction_start") nativeCompacting = true;
+              if (event["type"] === "manual_compaction_start") manualCompacting = true;
+              if (event["type"] === "manual_compaction_end") manualCompacting = false;
               if (event["type"] === "compaction_end") {
                 nativeCompacting = false;
                 // Send before the handler can probe settlement, so Omp sees the
@@ -3524,6 +3978,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         threadInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
         publish = true,
       ) {
+        if (launchThreshold !== undefined && threadInput.threadId !== input.threadId)
+          return yield* protocolError("Omp context policy belongs to a different app thread");
         if (rollbackBarrier !== null)
           return yield* protocolError("Cannot register a Omp thread during rollback");
         if (threadState !== null && threadState.activeTurn !== null) {
@@ -3781,7 +4237,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           Effect.orElseSucceed(() => undefined),
         );
         const createdAt = yield* DateTime.now;
-        const providerThread: OrchestrationV2ProviderThread =
+        let providerThread: OrchestrationV2ProviderThread =
           existing !== undefined
             ? {
                 ...existing,
@@ -3821,6 +4277,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         lastNativeThreadId = nativeId;
         threadState = { providerThread, activeTurn: null };
         nativeSessionId = recordString(stateData, "sessionId");
+        if (policyQualified) {
+          const state = threadState;
+          admittedPolicy = threadInput.contextPolicy ?? admittedPolicy;
+          const binding = yield* readPolicyBinding(providerThread, admittedPolicy, stateData);
+          if (threadState !== state || state.providerThread.nativeThreadRef?.nativeId !== nativeId)
+            return yield* protocolError("Omp session changed during context policy confirmation");
+          providerThread = withOmpPolicyBinding(state.providerThread, binding);
+          state.providerThread = providerThread;
+          if (binding?.result.status === "applied") policyModel = activeModel;
+        }
         syncApprovalSession(threadInput.threadId, nativeId, nativeSessionId);
         applyApprovalPolicy(threadInput.runtimePolicy);
         nativePlanReview = planReviewEnabled;
@@ -3962,6 +4428,21 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return sessionEntity;
         },
         events: Stream.fromQueue(events),
+        ...(policyQualified
+          ? {
+              contextPolicyReopen: {
+                launchKey: launchThreshold === undefined ? undefined : String(launchThreshold),
+                launchKeyFor: (next) => {
+                  const threshold = plannedThreshold(
+                    next,
+                    threadState?.providerThread.nativeThreadRef?.nativeId,
+                  );
+                  return threshold === undefined ? undefined : String(threshold);
+                },
+                isIdle: policyReopenIdle(),
+              },
+            }
+          : {}),
         readSubagentWork: Effect.fn("OmpAdapter.readSubagentWork")(function* (childInput) {
           const owner = threadState;
           const description = nativeChildDescriptions.get(childInput.nativeTaskId);
@@ -4112,6 +4593,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             modelSelection: threadInput.modelSelection ?? input.modelSelection,
             runtimePolicy: threadInput.runtimePolicy ?? approvalPolicy,
             existingProviderThread: threadInput.providerThread,
+            ...(threadInput.contextPolicy === undefined
+              ? {}
+              : { contextPolicy: threadInput.contextPolicy }),
           }).pipe(
             Effect.mapError(
               (cause) =>
@@ -4130,6 +4614,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }),
         startTurn: Effect.fn("OmpAdapter.startTurn")(
           function* (turnInput) {
+            if (launchThreshold !== undefined && turnInput.threadId !== input.threadId)
+              return yield* protocolError("Omp context policy belongs to a different app thread");
             if (rollbackBarrier !== null)
               return yield* protocolError("Cannot start a Omp turn during rollback");
             const state = threadState;
@@ -4198,6 +4684,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               recordField(todoState, "model"),
               recordString(todoState, "thinkingLevel"),
             );
+            const requestedPolicy = turnInput.contextPolicy ?? admittedPolicy;
+            const priorThread = state.providerThread;
+            const binding = yield* readPolicyBinding(priorThread, requestedPolicy, todoState);
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -4266,10 +4755,26 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 return yield* protocolError("Omp native wake belongs to a different app thread");
               }
               pendingWake = null;
-              state.providerThread = turnInput.providerThread;
+              admittedPolicy = requestedPolicy;
+              state.providerThread = withOmpPolicyBinding(
+                turnInput.providerThread,
+                state.providerThread === priorThread &&
+                  binding?.attachment.providerThreadId === turnInput.providerThread.id
+                  ? binding
+                  : undefined,
+              );
+              if (state.providerThread.contextPolicyBinding?.result.status === "applied")
+                policyModel = activeModel;
               state.activeTurn = activeTurn;
               // The orchestrator's row predates anything this start changed.
               yield* publishActiveModel();
+              if (
+                !Equal.equals(
+                  state.providerThread.contextPolicyBinding,
+                  turnInput.providerThread.contextPolicyBinding,
+                )
+              )
+                yield* updateProviderThread(state, {});
               activeTurn.adoptedWake = wake !== null && !continuation;
               if (openPlanReview) {
                 const result = yield* request({ type: "open_plan_review" });
@@ -4686,6 +5191,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             if (boundary.type === "nothing") {
               if (approvalSession !== null)
                 approvalSession = { ...approvalSession, grants: new Map() };
+              state.providerThread = withOmpPolicyBinding(state.providerThread, undefined);
               return ompThreadSnapshot(state.providerThread);
             }
             const forkEntryId = yield* ompForkEntry(
@@ -4779,6 +5285,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                       appliedSessionName = null;
                       lastKnownLeaf = leafId;
                       leafCursorStale = entriesData === undefined;
+                      contextPolicyRestrictions.delete(input.providerSessionId);
+                      state.providerThread = withOmpPolicyBinding(state.providerThread, undefined);
                       yield* updateProviderThread(state, {
                         nativeThreadRef: providerRef(forkSessionFile),
                         nativeConversationHeadRef: leafId === null ? null : providerRef(leafId),
@@ -4892,6 +5400,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 threadId: forkInput.targetThreadId,
                 modelSelection: forkInput.modelSelection ?? input.modelSelection,
                 runtimePolicy: forkInput.runtimePolicy ?? approvalPolicy,
+                ...(forkInput.contextPolicy === undefined
+                  ? {}
+                  : { contextPolicy: forkInput.contextPolicy }),
                 existingProviderThread: {
                   ...source,
                   id: idAllocator.derive.providerThread({
@@ -5158,12 +5669,15 @@ export type OmpAdapterV2DriverEnv =
   | Path.Path
   | ProviderHost.ProviderHost;
 
-export const OmpAdapterV2Driver: ProviderAdapterDriver<OmpSettings, OmpAdapterV2DriverEnv> = {
+export const OmpAdapterV2Driver = {
   driverKind: OMP_DRIVER_KIND,
   configSchema: OmpSettings,
   defaultConfig: (): OmpSettings => DEFAULT_OMP_SETTINGS,
   create: Effect.fn("OmpAdapterV2Driver.create")(
-    function* (input: ProviderAdapterDriverCreateInput<OmpSettings>) {
+    function* (
+      input: ProviderAdapterDriverCreateInput<OmpSettings> &
+        Pick<OmpAdapterV2Options, "threadContextPolicy">,
+    ) {
       const hostEnvironment = yield* HostProcess.Environment;
       const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
       return yield* makeOmpAdapterV2({
@@ -5174,6 +5688,9 @@ export const OmpAdapterV2Driver: ProviderAdapterDriver<OmpSettings, OmpAdapterV2
           input.config.agentDirectory,
         ),
         continuationRequests,
+        ...(input.threadContextPolicy === undefined
+          ? {}
+          : { threadContextPolicy: input.threadContextPolicy }),
       });
     },
     (effect, input) =>
@@ -5189,4 +5706,4 @@ export const OmpAdapterV2Driver: ProviderAdapterDriver<OmpSettings, OmpAdapterV2
         ),
       ),
   ),
-};
+} satisfies ProviderAdapterDriver<OmpSettings, OmpAdapterV2DriverEnv>;

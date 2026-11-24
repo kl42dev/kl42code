@@ -19,6 +19,7 @@ import { makeOmpConfiguration } from "./configuration.ts";
 import { makeOmpTextGeneration } from "./textGeneration.ts";
 import {
   ompStaticCapabilities,
+  ompThreadContextPolicy,
   OmpAdapterV2Driver,
   type OmpAdapterV2DriverEnv,
 } from "./adapter.ts";
@@ -51,6 +52,17 @@ import {
 const decodeOmpSettings = Schema.decodeSync(OmpSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("omp");
+
+// Admit only releases that passed the isolated, two-session native threshold gate.
+const qualifiedThreadPolicyVersions: ReadonlySet<string> = new Set();
+
+const assessOmpThreadPolicy = (snapshot: ServerProvider) =>
+  snapshot.enabled &&
+  snapshot.installed &&
+  snapshot.version !== null &&
+  qualifiedThreadPolicyVersions.has(snapshot.version)
+    ? ompThreadContextPolicy
+    : undefined;
 
 export type OmpDriverEnv =
   | OmpAdapterV2DriverEnv
@@ -192,6 +204,7 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
   configSchema: OmpSettings,
   defaultConfig: (): OmpSettings => decodeOmpSettings({}),
   getStaticCapabilities: () => ompStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot }) => assessOmpThreadPolicy(snapshot),
   create: Effect.fn("OmpDriver.create")(function* ({
     instanceId,
     displayName,
@@ -239,24 +252,6 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       ),
     );
 
-    const orchestrationAdapter = yield* OmpAdapterV2Driver.create({
-      instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
-      config,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build Omp orchestration adapter.",
-            cause,
-          }),
-      ),
-    );
     const textGeneration = yield* makeOmpTextGeneration(effectiveConfig, processEnv);
 
     const checkProvider = checkOmpProviderStatus(effectiveConfig, processEnv, cwd).pipe(
@@ -293,6 +288,26 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
             driver: DRIVER_KIND,
             instanceId,
             detail: "Failed to build Omp snapshot.",
+            cause,
+          }),
+      ),
+    );
+
+    const orchestrationAdapter = yield* OmpAdapterV2Driver.create({
+      instanceId,
+      displayName,
+      accentColor,
+      environment,
+      enabled,
+      config,
+      threadContextPolicy: snapshot.getSnapshot.pipe(Effect.map(assessOmpThreadPolicy)),
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderDriverError({
+            driver: DRIVER_KIND,
+            instanceId,
+            detail: "Failed to build Omp orchestration adapter.",
             cause,
           }),
       ),
