@@ -548,14 +548,15 @@ const make = Effect.gen(function* () {
       const runLocator: ThreadTaskLocator = { kind: "run", runId: run.id };
       const canAddressRun = locatorFits(runLocator);
 
-      // Exact unclaimed initial start candidate for WP2a/WP5 verification.
+      // Exact unclaimed initial start candidate for WP2a/WP5 verification (includes runs whose
+      // workspacePreparation succeeded and transitioned from preparing to starting).
       const matchingStarts = pendingStartsByRunId.get(run.id) ?? [];
       const hasUnclaimedInitialStart =
         run.status === "starting" &&
-        run.workspacePreparation === undefined &&
         run.restartContinuationOfRunId === undefined &&
         attempt !== undefined &&
         attempt.reason === "initial" &&
+        attempt.status === "pending" &&
         attempt.providerTurnId === null &&
         matchingStarts.length === 1;
       if (hasUnclaimedInitialStart && canAddressRun) {

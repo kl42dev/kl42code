@@ -49,6 +49,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as NativeChildWorkQuery from "./NativeChildWorkQuery.ts";
@@ -1079,7 +1080,7 @@ describe("ThreadTasksService", () => {
   );
 
   it.effect(
-    "invalidates unclaimed initial start immediately on outbox claim before native startup and keeps retry ineligible",
+    "includes prepared starting runs, wakes open readers on effects-only enqueue, invalidates on worker claim before native startup, and keeps retry ineligible",
     () =>
       Effect.gen(function* () {
         const now = yield* DateTime.now;
@@ -1093,7 +1094,9 @@ describe("ThreadTasksService", () => {
           const tasks = yield* ThreadTasksService.ThreadTasksService;
           const owner = { environmentId: envId, threadId };
 
-          yield* eventSink.writeWithEffects({
+          // 1. Write a prepared run (workspacePreparation retained after prep succeeds, status = "starting")
+          //    WITHOUT enqueuing provider-turn.start yet.
+          yield* eventSink.write({
             events: [
               {
                 id: EventId.make("e:claim:thread"),
@@ -1119,6 +1122,7 @@ describe("ThreadTasksService", () => {
                   rootNodeId: NodeId.make("node:claim:1"),
                   activeAttemptId: attemptId,
                   status: "starting",
+                  workspacePreparation: { type: "root" },
                   requestedAt: now,
                   startedAt: null,
                   completedAt: null,
@@ -1147,6 +1151,37 @@ describe("ThreadTasksService", () => {
                 },
               },
             ],
+          });
+
+          // 2. Open subscription BEFORE the effects-only enqueue (recovery resend path).
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const initialReady = yield* Deferred.make<void>();
+          const enqueuePatchReady = yield* Deferred.make<void>();
+          const claimPatchReady = yield* Deferred.make<void>();
+          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) =>
+              Effect.gen(function* () {
+                yield* Queue.offer(frames, frame);
+                if (frame.kind === "ready" && frame.revision === 1) {
+                  yield* Deferred.succeed(initialReady, undefined);
+                }
+                if (frame.kind === "ready" && frame.revision === 2) {
+                  yield* Deferred.succeed(enqueuePatchReady, undefined);
+                }
+                if (frame.kind === "ready" && frame.revision === 3) {
+                  yield* Deferred.succeed(claimPatchReady, undefined);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+
+          yield* Deferred.await(initialReady);
+
+          // 3. Effects-only enqueue via EventSink.writeWithEffects (no events) must wake the open reader
+          //    and expose the prepared run's unclaimed initial start candidate.
+          yield* eventSink.writeWithEffects({
+            events: [],
             effects: [
               {
                 id: "effect:start:1",
@@ -1157,57 +1192,72 @@ describe("ThreadTasksService", () => {
             ],
           });
 
-          const before = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+          const afterEnqueue = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
           assert.isTrue(
-            before.candidates.some(
+            afterEnqueue.candidates.some(
               (c) =>
                 c.kind === "row" &&
                 c.fence.kind === "initialStart" &&
                 c.fence.effectId === "effect:start:1",
             ),
-            "unclaimed pending start is a cancelStart candidate",
+            "prepared starting run with unclaimed pending start is a cancelStart candidate",
           );
 
-          // Subscribe and verify claim triggers a patch BEFORE native startup occurs.
-          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
-          const initialReady = yield* Deferred.make<void>();
-          const patchReady = yield* Deferred.make<void>();
-          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
-            Stream.runForEach((frame) =>
-              Effect.gen(function* () {
-                yield* Queue.offer(frames, frame);
-                if (frame.kind === "ready" && frame.revision === 1) {
-                  yield* Deferred.succeed(initialReady, undefined);
-                }
-                if (frame.kind === "ready" && frame.revision === 2) {
-                  yield* Deferred.succeed(patchReady, undefined);
-                }
-              }),
-            ),
-            Effect.forkScoped,
-          );
-
-          yield* Deferred.await(initialReady);
-          const claimed = yield* outbox.claimNext({ workerId: "worker:1" });
-          assert.isTrue(Option.isSome(claimed));
-
-          // Advance TestClock past the 250 ms coalescing floor so the patch flushes.
+          // Advance TestClock past the 250 ms coalescing floor so the enqueue patch flushes.
           yield* TestClock.adjust("300 millis");
-          yield* Deferred.await(patchReady);
+          assert.isTrue(
+            yield* Deferred.isDone(enqueuePatchReady),
+            "open reader must wake on effects-only writeWithEffects enqueue",
+          );
+
+          // 4. Drive the real EffectWorker and hold it at the native admission boundary.
+          const enteredNativeAdmission = yield* Deferred.make<void>();
+          const releaseNativeAdmission = yield* Deferred.make<void>();
+          const workerLayer = EffectWorker.layerWithOptions({
+            workerId: "worker:1",
+            maxAttempts: 3,
+          }).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(EffectOutbox.EffectOutboxV2, outbox),
+                Layer.succeed(
+                  EffectWorker.OrchestrationEffectExecutorV2,
+                  EffectWorker.OrchestrationEffectExecutorV2.of({
+                    execute: (effect) =>
+                      Effect.gen(function* () {
+                        yield* Deferred.succeed(enteredNativeAdmission, undefined);
+                        yield* Deferred.await(releaseNativeAdmission);
+                        return yield* new EffectWorker.OrchestrationEffectExecutionError({
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                          cause: new Error("transient provider startup failure"),
+                        });
+                      }),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
+            Effect.provide(workerLayer),
+          );
+
+          const workerFiber = yield* Effect.forkScoped(worker.runOnce());
+          yield* Deferred.await(enteredNativeAdmission);
+
+          // While held BEFORE native startup completes, claim has already invalidated the open stream.
+          yield* TestClock.adjust("300 millis");
+          yield* Deferred.await(claimPatchReady);
 
           const afterClaim = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
           assert.isFalse(
             afterClaim.candidates.some((c) => c.kind === "row" && c.fence.kind === "initialStart"),
-            "claimed start loses cancelStart eligibility immediately",
+            "claimed start loses cancelStart eligibility immediately before native startup",
           );
 
-          // Retry preserves attempt_count = 1, so the start never re-enters the cancellable set.
-          yield* outbox.retry({
-            effectId: "effect:start:1",
-            workerId: "worker:1",
-            error: "transient",
-            delayMs: 0,
-          });
+          // 5. Release worker so it fails retryably; retried effect keeps attempt_count = 1 and stays ineligible.
+          yield* Deferred.succeed(releaseNativeAdmission, undefined);
+          yield* Fiber.join(workerFiber);
           const afterRetry = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
           assert.isFalse(
             afterRetry.candidates.some((c) => c.kind === "row" && c.fence.kind === "initialStart"),

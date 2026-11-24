@@ -763,6 +763,12 @@ const layerBase: Layer.Layer<
           Effect.gen(function* () {
             if (input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
+              const startThreads = input.effects
+                .filter((effect) => effect.request.type === "provider-turn.start")
+                .map((effect) => effect.threadId);
+              if (startThreads.length > 0) {
+                yield* effectOutbox.notifyPendingStartChanged(startThreads);
+              }
             }
             yield* publishStoredEvents(committed, outcomes, tasksAffectedThreads);
           }),
