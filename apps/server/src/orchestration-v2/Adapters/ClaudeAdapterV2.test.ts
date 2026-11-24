@@ -3988,7 +3988,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly setModel?: (
       model: string,
       offerAndWait: (message: SDKMessage) => Effect.Effect<void>,
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly renameSession?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["renameSession"];
     readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
     readonly stopTask?: (
@@ -5743,6 +5743,124 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.deepEqual(binding(omlxHarness)?.result, {
             status: "pending",
             reason: "unknownWindow",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "skips live selection RPCs on a query doomed to reopen for a changed context policy",
+      () =>
+        Effect.gen(function* () {
+          const opus1m = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-opus-4-6",
+            options: [{ id: "contextWindow", value: "1m" }],
+          };
+          const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+            ...qualification,
+            models: new Map([
+              ...qualification.models,
+              ["claude-opus-4-6[1m]", new Set([1_000_000])],
+            ]),
+          };
+          let opened = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            beforeOpen: () =>
+              Effect.sync(() => {
+                opened += 1;
+              }),
+            readContextPolicy: () =>
+              Effect.succeed(
+                opened === 1
+                  ? enabled(model, 133_000, 100_000)
+                  : enabled("claude-opus-4-6[1m]", 533_000, 500_000),
+              ),
+            setModel: () =>
+              Effect.fail(
+                new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                  method: "setModel",
+                  cause: new Error("setModel should not run on a doomed query"),
+                }),
+              ),
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              policy(1, share(5_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+
+          // Switching to compatible 1M opus changes launchWindow 133000 -> 533000, requiring reopen.
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              2,
+              policy(1, share(5_000), {
+                modelSelection: opus1m,
+                windowTokens: 1_000_000,
+              }),
+            ),
+          );
+          yield* result(harness, 2);
+          assert.lengthOf(harness.openedQueries, 2);
+          assert.deepEqual(harness.liveSelectionChanges, []);
+          assert.equal(launchWindow(harness.getOpenedOptions()), "533000");
+          assert.deepEqual(binding(harness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 500_000 },
+          });
+
+          // Control: when background work forces reuse, the live selection change still runs.
+          const busyHarness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* busyHarness.runtime.startTurn(
+            turn(
+              busyHarness,
+              now,
+              1,
+              policy(1, share(5_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* busyHarness.offerAndWait(wakeTaskStarted);
+          yield* result(busyHarness, 1);
+          yield* busyHarness.runtime.startTurn(
+            turn(
+              busyHarness,
+              now,
+              2,
+              policy(1, share(5_000), {
+                modelSelection: opus1m,
+                windowTokens: 1_000_000,
+              }),
+            ),
+          );
+          yield* result(busyHarness, 2);
+          assert.lengthOf(busyHarness.openedQueries, 1);
+          assert.deepInclude(busyHarness.liveSelectionChanges, {
+            model: "claude-opus-4-6[1m]",
+          });
+          assert.deepEqual(binding(busyHarness)?.result, {
+            status: "pending",
+            reason: "safeSession",
           });
         }).pipe(Effect.provide(services)),
     );

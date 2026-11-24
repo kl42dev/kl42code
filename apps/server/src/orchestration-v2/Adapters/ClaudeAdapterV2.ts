@@ -14482,26 +14482,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
           let compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
           const policyLive = existing?.nativeThreadId === nativeThreadId ? existing : null;
-          if (
+          const canReuseSelection = (
+            live: ClaudeLiveQueryContext,
+            selection: CompiledClaudeModelSelection,
+          ) =>
+            live.selection.queryIdentity === selection.queryIdentity ||
+            (canApplyClaudeSelectionLive(live.selection, selection) &&
+              (live.selection.apiModelId === selection.apiModelId ||
+                live.openedPermissionMode === queryPolicy.permissionMode));
+          const reusableLive = (selection: CompiledClaudeModelSelection) =>
             !turnInput.resume &&
+            reuseLaunchSettings &&
             existing !== null &&
-            existing.nativeThreadId === nativeThreadId &&
-            existing.queryPolicyKey === queryPolicyKey &&
-            !existing.stopping &&
-            existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
-            canApplyClaudeSelectionLive(existing.selection, compiledSelection) &&
-            (existing.selection.apiModelId === compiledSelection.apiModelId ||
-              existing.openedPermissionMode === queryPolicy.permissionMode)
-          ) {
-            yield* applySelectionLive(existing, compiledSelection);
-          }
-          const reusable =
-            !turnInput.resume &&
-            existing !== null &&
-            existing.nativeThreadId === nativeThreadId &&
-            existing.queryPolicyKey === queryPolicyKey &&
-            !existing.stopping &&
-            existing.selection.queryIdentity === compiledSelection.queryIdentity;
+            canReuseSelection(existing, selection)
+              ? existing
+              : null;
+          let reusable = reusableLive(compiledSelection);
           let contextPolicyPlan = yield* resolveContextPolicyPlan(
             turnInput,
             compiledSelection,
@@ -14512,6 +14508,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const reuseQuery = Effect.fn("ClaudeAdapterV2.reuseQuery")(function* (
             live: ClaudeLiveQueryContext,
           ) {
+            if (live.selection.queryIdentity !== compiledSelection.queryIdentity) {
+              yield* applySelectionLive(live, compiledSelection);
+            }
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
             // Auto/default may reflect a policy restriction that forbids restoring bypass.
             if (live.permissionMode === "plan" && live.openedPermissionMode !== "plan") {
@@ -14533,18 +14532,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               yield* confirmContextPolicy(live, contextPolicyPlan);
             return live;
           });
-          if (reusable) {
+          if (reusable !== null) {
             const policyNeedsReopen =
               contextPolicyPlan !== undefined &&
-              contextPolicyPlan.launchWindow !== existing.contextPolicyLaunchWindow;
-            if (!policyNeedsReopen || (yield* hasContextPolicyReopenBlockers(existing))) {
-              return yield* reuseQuery(existing);
+              contextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow;
+            if (!policyNeedsReopen || (yield* hasContextPolicyReopenBlockers(reusable))) {
+              return yield* reuseQuery(reusable);
             }
           }
 
           // Replacing this thread's process kills its background work, even with a new native identity.
           if (
-            !reusable &&
+            reusable === null &&
             existing !== null &&
             (existing.nativeThreadId === nativeThreadId ||
               existing.lastTurn?.input.threadId === turnInput.threadId) &&
@@ -14557,7 +14556,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (reuseLaunchSettings) {
             const reloaded = yield* readLaunchSettings.pipe(Effect.result);
             if (reloaded._tag === "Failure") {
-              if (reusable) return yield* reuseQuery(existing);
+              if (reusable !== null) return yield* reuseQuery(reusable);
               return yield* reloaded.failure;
             }
             launchArgSettings = reloaded.success;
@@ -14567,6 +14566,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               launchArgSettings,
             );
             compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
+            reusable = reusableLive(compiledSelection);
             contextPolicyPlan = yield* resolveContextPolicyPlan(
               turnInput,
               compiledSelection,
@@ -14575,10 +14575,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               policyLive,
             );
             if (
-              reusable &&
-              contextPolicyPlan?.launchWindow === existing.contextPolicyLaunchWindow
+              reusable !== null &&
+              (contextPolicyPlan === undefined ||
+                contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow)
             ) {
-              return yield* reuseQuery(existing);
+              return yield* reuseQuery(reusable);
             }
           }
 
@@ -14596,20 +14597,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             { concurrency: "unbounded" },
           ).pipe(Effect.result);
           if (launchInputs._tag === "Failure") {
-            if (reusable) return yield* reuseQuery(existing);
+            if (reusable !== null) return yield* reuseQuery(reusable);
             return yield* launchInputs.failure;
           }
           const [appendSystemPromptFileText, toolSearchOverride] = launchInputs.success;
-          if (reusable) {
+          if (reusable !== null) {
+            const liveToClose = reusable;
             const closedForContextPolicy = yield* sdkMessageLock.withPermits(1)(
               Effect.gen(function* () {
-                if (yield* hasContextPolicyReopenBlockers(existing)) return false;
-                existing.stopping = true;
-                yield* existing.query.close;
+                if (yield* hasContextPolicyReopenBlockers(liveToClose)) return false;
+                liveToClose.stopping = true;
+                yield* liveToClose.query.close;
                 return true;
               }),
             );
-            if (!closedForContextPolicy) return yield* reuseQuery(existing);
+            if (!closedForContextPolicy) return yield* reuseQuery(liveToClose);
           } else if (existing !== null) {
             existing.stopping = true;
             yield* existing.query.close.pipe(Effect.ignore);
