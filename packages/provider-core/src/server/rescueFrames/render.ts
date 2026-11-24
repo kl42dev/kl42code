@@ -1,3 +1,4 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Finalize each buffer's digest synchronously while holding the raster slot.
 import * as NodeCrypto from "node:crypto";
 import * as NodeZlib from "node:zlib";
 

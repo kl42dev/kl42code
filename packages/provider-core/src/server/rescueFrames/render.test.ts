@@ -1,5 +1,3 @@
-import * as NodeCrypto from "node:crypto";
-
 import { TurnItemId } from "@t3tools/contracts";
 import { renderRescueFrames } from "@t3tools/provider-core/server/rescueFrames";
 import { PNG } from "pngjs";
@@ -17,6 +15,10 @@ function rendered(result: Awaited<ReturnType<typeof renderRescueFrames>>) {
 function decodeFrame(png: Buffer | undefined) {
   if (png === undefined) throw new Error("Missing PNG frame");
   return PNG.sync.read(png);
+}
+
+async function sha256(bytes: Uint8Array<ArrayBuffer>) {
+  return Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
 }
 
 function pixel(image: PNG, x: number, y: number) {
@@ -98,7 +100,7 @@ describe("renderRescueFrames", () => {
     expect(manifest.mimeType).toBe("image/png");
     expect(manifest.sourceUtf8Bytes).toBe(18);
     expect(manifest.frames.map((frame) => frame.sha256)).toEqual(
-      pngs.map((png) => NodeCrypto.createHash("sha256").update(png).digest("hex")),
+      await Promise.all(pngs.map((png) => sha256(new Uint8Array(png)))),
     );
     expect(manifest.totalPngBytes).toBe(pngs.reduce((total, png) => total + png.length, 0));
     expect(manifest.totalBase64Bytes).toBe(
@@ -137,7 +139,7 @@ describe("renderRescueFrames", () => {
     expect(manifest.sidecar).toEqual({
       lineNumbers: [2, 3, 4, 5],
       utf8Bytes: Buffer.byteLength(expected),
-      sha256: NodeCrypto.createHash("sha256").update(expected, "utf8").digest("hex"),
+      sha256: await sha256(new TextEncoder().encode(expected)),
     });
     const image = decodeFrame(pngs[0]);
     expect(cellBitmap(image, 9, 1)).toBe("00000810003c427e40423c0000");
