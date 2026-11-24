@@ -1,0 +1,327 @@
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  ThreadId,
+  type ThreadToolsReadCapabilities,
+  type ToolkitPolicySummary,
+} from "@t3tools/contracts";
+import type { AgentPanel } from "@t3tools/client-runtime/state/threads";
+import {
+  threadToolsReadFixtures,
+  type ThreadToolsReadFixture,
+} from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vite-plus/test";
+
+import {
+  applyDirectToolsGate,
+  resolveDirectFixtureState,
+  type ThreadToolsDirectReadRequest,
+} from "./agentTools.logic";
+
+const { mocks } = vi.hoisted(() => ({
+  mocks: {
+    directPanel: null as AgentPanel | null,
+    directCapabilities: { threadToolsReadVersion: 1 } as ThreadToolsReadCapabilities,
+    directHasReadScope: true,
+    directReadScopeDenied: false,
+    directCollapsedSummary: undefined as ToolkitPolicySummary | undefined,
+    directIsNativeChild: false,
+    linkedPanel: null as AgentPanel | null,
+    linkedSummary: undefined as ToolkitPolicySummary | undefined,
+    directPortCalls: [] as Array<ThreadToolsDirectReadRequest>,
+  },
+}));
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios" },
+  AccessibilityInfo: { announceForAccessibility: () => {} },
+  useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+  View: ({ children, testID }: { children?: ReactNode; testID?: string }) => (
+    <div data-testid={testID}>{children}</div>
+  ),
+  Pressable: ({
+    children,
+    onPress,
+    disabled,
+    accessibilityLabel,
+    accessibilityState,
+  }: {
+    children?: ReactNode;
+    onPress?: () => void;
+    disabled?: boolean;
+    accessibilityLabel?: string;
+    accessibilityState?: { expanded?: boolean; disabled?: boolean };
+  }) => (
+    <button
+      type="button"
+      aria-label={accessibilityLabel}
+      aria-expanded={accessibilityState?.expanded}
+      disabled={disabled ?? accessibilityState?.disabled}
+      onClick={onPress}
+    >
+      {children}
+    </button>
+  ),
+}));
+vi.mock("../../components/ui/AppBar", () => ({
+  AppBar: ({ title }: { title: string }) => <h1>{title}</h1>,
+}));
+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../components/ui/AppText", () => ({
+  AppText: ({
+    children,
+    accessibilityRole,
+  }: {
+    children?: ReactNode;
+    accessibilityRole?: string;
+  }) => (accessibilityRole === "header" ? <h2>{children}</h2> : <span>{children}</span>),
+}));
+vi.mock("../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    accessibilityLabel,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    accessibilityLabel?: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => (
+    <button
+      type="button"
+      aria-label={accessibilityLabel ?? label}
+      disabled={disabled}
+      onClick={onPress}
+    >
+      {label}
+    </button>
+  ),
+}));
+vi.mock("../../components/ui/Dialog", () => ({ alert: () => {} }));
+vi.mock("../../components/ui/IconButton", () => ({ IconButton: () => null }));
+vi.mock("../../components/ui/ScreenScrollView", () => ({
+  ScreenScrollView: ({ children }: { children?: ReactNode }) => <main>{children}</main>,
+}));
+vi.mock("../../lib/clock", () => ({ useDeadlinePassed: () => false }));
+vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: async () => true }));
+vi.mock("./agentPanel.logic", () => ({
+  useMobileAgentPanel: () => ({
+    panel: mocks.directPanel,
+    compactTarget: null,
+    environmentLabel: "Mac Studio",
+    toolsCapabilities: mocks.directCapabilities,
+    hasToolsReadScope: mocks.directHasReadScope,
+    toolsReadScopeDenied: mocks.directReadScopeDenied,
+    collapsedToolsSummary: mocks.directCollapsedSummary,
+    isNativeChild: mocks.directIsNativeChild,
+  }),
+  useLinkedAgentPanel: () => ({
+    panel: mocks.linkedPanel,
+    toolkitPolicySummary: mocks.linkedSummary,
+  }),
+  useDirectThreadTools: (request: ThreadToolsDirectReadRequest) => {
+    mocks.directPortCalls.push(request);
+    return {
+      state: applyDirectToolsGate(request, { status: "error", reason: "unavailable" }),
+    };
+  },
+}));
+
+import { AgentInspector, LinkedAgentInspector } from "./AgentInspector";
+
+const samplePanel: AgentPanel = {
+  session: {
+    title: "Inspect tools",
+    projectPath: "/repo",
+    environment: "Mac Studio",
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    providerName: "Claude Code",
+    account: { kind: "unknown" },
+    limits: undefined,
+    status: { kind: "known", value: "active" },
+    backgroundWork: { kind: "known", value: 0 },
+    model: { kind: "known", value: "claude-sonnet" },
+    options: [],
+    nativeSessionId: { kind: "unknown" },
+    selection: null,
+  },
+  context: {
+    window: { kind: "unknown" },
+    autoCompactThreshold: null,
+    lastCompaction: { kind: "unknown" },
+    manualCompaction: false,
+  },
+  stats: {
+    totals: {
+      tokens: [],
+      cost: { kind: "unknown" },
+    },
+    lastTurn: {
+      tokens: [],
+      usageStatus: undefined,
+      cost: { kind: "unknown" },
+      duration: { kind: "unknown" },
+      toolUses: { kind: "unknown" },
+    },
+  },
+};
+
+function setupMocks() {
+  const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previous = actEnv.IS_REACT_ACT_ENVIRONMENT;
+  actEnv.IS_REACT_ACT_ENVIRONMENT = true;
+  mocks.directPanel = samplePanel;
+  mocks.directCapabilities = { threadToolsReadVersion: 1 };
+  mocks.directHasReadScope = true;
+  mocks.directReadScopeDenied = false;
+  mocks.directCollapsedSummary = undefined;
+  mocks.directIsNativeChild = false;
+  mocks.linkedPanel = samplePanel;
+  mocks.linkedSummary = undefined;
+  mocks.directPortCalls = [];
+
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  return {
+    container,
+    render(element: ReactNode) {
+      act(() => root.render(element));
+    },
+    [Symbol.dispose]() {
+      act(() => root.unmount());
+      actEnv.IS_REACT_ACT_ENVIRONMENT = previous;
+    },
+  };
+}
+
+type DirectFixture = Extract<ThreadToolsReadFixture, { readonly target: "direct" }>;
+
+function makeFixturePort(fixture: DirectFixture, onRefresh = vi.fn()) {
+  const calls: Array<ThreadToolsDirectReadRequest> = [];
+  const port = (request: ThreadToolsDirectReadRequest) => {
+    calls.push(request);
+    return {
+      state: applyDirectToolsGate(request, resolveDirectFixtureState(fixture, request.expanded)),
+      refresh: onRefresh,
+    };
+  };
+  return { port, calls, onRefresh };
+}
+
+it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand, and drops owner data on downgrade or inactive layout", () => {
+  using screen = setupMocks();
+  const threadRef = {
+    environmentId: EnvironmentId.make("tools-owner"),
+    threadId: ThreadId.make("thread-tools-fixture"),
+  };
+  const { port, calls } = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      directToolsPort={port}
+    />,
+  );
+
+  // Starts collapsed below Session, Context, Stats and does not expand the direct port.
+  const headings = [...screen.container.querySelectorAll("h2")].map((node) => node.textContent);
+  expect(headings).toEqual(["Session", "Context", "Stats"]);
+  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+
+  // Expanding Tools triggers an expanded read for this exact target.
+  const disclosure = screen.container.querySelector(
+    'button[aria-label="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure).not.toBeNull();
+  act(() => disclosure!.click());
+  expect(calls.at(-1)).toMatchObject({
+    environmentId: threadRef.environmentId,
+    threadId: threadRef.threadId,
+    expanded: true,
+  });
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+
+  // Marking the layout inactive (e.g., folded sheet closing as column opens) immediately disables reads.
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active={false}
+      directToolsPort={port}
+    />,
+  );
+  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+
+  // Re-activating restores expanded view, then a grant downgrade drops owner-only payload immediately.
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+      directToolsPort={port}
+    />,
+  );
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+
+  mocks.directHasReadScope = false;
+  mocks.directReadScopeDenied = true;
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+      directToolsPort={port}
+    />,
+  );
+  expect(screen.container.textContent).toContain("This session cannot read thread tools.");
+  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+});
+
+it("shows passive SSE summary in LinkedAgentInspector with zero direct RPC calls even when expanded", () => {
+  using screen = setupMocks();
+  const target = {
+    viaEnvironmentId: EnvironmentId.make("via-env"),
+    environmentId: EnvironmentId.make("tools-owner"),
+    threadId: ThreadId.make("thread-tools-fixture"),
+    label: "Mac Studio",
+    title: "Remote work",
+  };
+  mocks.linkedSummary = threadToolsReadFixtures.linked.state.summary;
+
+  screen.render(<LinkedAgentInspector target={target} />);
+
+  // Collapsed header can show known off count without calling any direct read port.
+  expect(mocks.directPortCalls).toEqual([]);
+  const disclosure = screen.container.querySelector(
+    'button[aria-expanded="false"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
+
+  act(() => disclosure!.click());
+  expect(mocks.directPortCalls).toEqual([]);
+  expect(screen.container.textContent).toContain("Browser preview");
+  expect(screen.container.textContent).toContain(
+    "Connect to Mac Studio to inspect full thread tools.",
+  );
+
+  // Older peer with absent summary shows unknown and never fabricates a Default badge.
+  mocks.linkedSummary = undefined;
+  screen.render(<LinkedAgentInspector target={target} />);
+  expect(screen.container.textContent).toContain("Toolkit status is unknown on this linked view.");
+  expect(screen.container.textContent).not.toContain("Default");
+  expect(mocks.directPortCalls).toEqual([]);
+});

@@ -19,7 +19,9 @@ import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
+import { useDirectThreadTools, useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
+import type { ThreadToolsDirectReadRequest, UseDirectThreadToolsPort } from "./agentTools.logic";
+import { AgentToolsSection } from "./AgentToolsSection";
 
 function InspectorSection(props: {
   readonly title: string;
@@ -159,15 +161,42 @@ export function AgentInspector({
   projectPath,
   compactDisabled,
   onSendCommand,
+  active = true,
+  directToolsPort,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly projectPath: string | null;
   readonly compactDisabled: boolean;
   readonly onSendCommand: (text: string) => Promise<MessageId | null>;
+  readonly active?: boolean;
+  readonly directToolsPort?: UseDirectThreadToolsPort;
 }) {
   const gt = useGT();
-  const { panel, compactTarget } = useMobileAgentPanel(threadRef, projectPath);
+  const {
+    panel,
+    compactTarget,
+    environmentLabel,
+    toolsCapabilities,
+    hasToolsReadScope,
+    toolsReadScopeDenied,
+    collapsedToolsSummary,
+    isNativeChild,
+  } = useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
+  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const effectiveToolsExpanded = active && toolsExpanded;
+  const toolsRequest: ThreadToolsDirectReadRequest = {
+    environmentId: threadRef.environmentId,
+    threadId: threadRef.threadId,
+    expanded: effectiveToolsExpanded,
+    capabilities: toolsCapabilities,
+    hasReadScope: hasToolsReadScope,
+    readScopeDenied: toolsReadScopeDenied,
+  };
+  const defaultTools = useDirectThreadTools(
+    directToolsPort === undefined ? toolsRequest : { ...toolsRequest, expanded: false },
+  );
+  const tools = directToolsPort === undefined ? defaultTools : directToolsPort(toolsRequest);
   const compaction = selectAgentPanelCompaction(
     panel,
     compactTarget,
@@ -200,6 +229,18 @@ export function AgentInspector({
             />
           )
         }
+        toolsSection={
+          <AgentToolsSection
+            key={`${threadRef.environmentId}:${threadRef.threadId}`}
+            state={tools.state}
+            expanded={effectiveToolsExpanded}
+            onToggleExpanded={() => setToolsExpanded((open) => !open)}
+            onRefresh={tools.refresh}
+            collapsedSummary={collapsedToolsSummary}
+            environmentLabel={environmentLabel}
+            isNativeChild={isNativeChild}
+          />
+        }
       />
     </>
   );
@@ -207,11 +248,27 @@ export function AgentInspector({
 
 export function LinkedAgentInspector({ target }: { readonly target: LinkedThreadTarget }) {
   const resolve = useMessages();
-  const panel = useLinkedAgentPanel(target);
+  const { panel, toolkitPolicySummary } = useLinkedAgentPanel(target);
+  const [toolsExpanded, setToolsExpanded] = useState(false);
+  const toolsState = toolsExpanded
+    ? toolkitPolicySummary === undefined
+      ? ({ status: "linked" } as const)
+      : ({ status: "linked", summary: toolkitPolicySummary } as const)
+    : ({ status: "collapsed" } as const);
   return (
     <AgentInspectorDetails
       panel={panel}
       connectionNote={linkedAgentPanelNote(target.label, resolve)}
+      toolsSection={
+        <AgentToolsSection
+          key={`${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`}
+          state={toolsState}
+          expanded={toolsExpanded}
+          onToggleExpanded={() => setToolsExpanded((open) => !open)}
+          collapsedSummary={toolkitPolicySummary}
+          environmentLabel={target.label}
+        />
+      }
     />
   );
 }
@@ -220,10 +277,12 @@ function AgentInspectorDetails({
   panel,
   compactAction,
   connectionNote,
+  toolsSection,
 }: {
   readonly panel: AgentPanel | null;
   readonly compactAction?: ReactNode;
   readonly connectionNote?: string;
+  readonly toolsSection?: ReactNode;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -277,6 +336,7 @@ function AgentInspectorDetails({
               </Text>
             ))}
           </InspectorSection>
+          {toolsSection}
         </>
       )}
     </ScreenScrollView>
