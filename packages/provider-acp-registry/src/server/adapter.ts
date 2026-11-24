@@ -208,15 +208,61 @@ function isClaudeAcpAgent(settings: AcpRegistrySettings): boolean {
     : settings.agentId === "claude-acp";
 }
 
+const DEV_REPLAY_RUNTIME_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--env-file",
+  "--env-file-if-exists",
+  "--inspect-port",
+  "--title",
+  "--max-old-space-size",
+  "-c",
+  "--config",
+]);
+
 function isDevReplayPath(value: string): boolean {
   return /(?:^|[\\/])dev-replay-agent(?:\.(?:ts|js|mjs|cjs))?$/i.test(value.trim());
 }
 
+function isJsRuntimeLauncher(commandPath: string): boolean {
+  const trimmed = commandPath.trim();
+  if (trimmed === process.execPath) return true;
+  const basename = trimmed.split(/[\\/]/).pop() ?? "";
+  return /^(?:node|bun|deno|tsx|ts-node|electron)(?:\.exe|\.cmd)?$/i.test(basename);
+}
+
+function devReplayLauncherEntryArg(args: ReadonlyArray<string>): string | undefined {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!.trim();
+    if (arg.length === 0) continue;
+    if (arg === "--") {
+      return args[index + 1]?.trim();
+    }
+    if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
+      return undefined;
+    }
+    if (arg.startsWith("-")) {
+      if (DEV_REPLAY_RUNTIME_VALUE_FLAGS.has(arg)) {
+        index += 1;
+      }
+      continue;
+    }
+    return arg;
+  }
+  return undefined;
+}
+
 function isDevReplayAgent(settings: AcpRegistrySettings): boolean {
-  return (
-    settings.source === "local" &&
-    (isDevReplayPath(settings.commandPath) || settings.commandArgs.some(isDevReplayPath))
-  );
+  if (settings.source !== "local") return false;
+  if (isDevReplayPath(settings.commandPath)) return true;
+  if (!isJsRuntimeLauncher(settings.commandPath)) return false;
+  const entryArg = devReplayLauncherEntryArg(settings.commandArgs);
+  return entryArg !== undefined && isDevReplayPath(entryArg);
 }
 
 function acpRegistrySessionCapabilities(isCopilot: boolean) {

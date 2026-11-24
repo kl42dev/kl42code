@@ -4201,6 +4201,30 @@ describe("AcpRegistryAdapterV2 context policy", () => {
       devReplay?.context?.autoCompaction?.threadPolicy,
       ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
     );
+
+    const unrelatedWithReplayArg = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({
+        source: "local",
+        commandPath: "node",
+        commandArgs: ["my-acp.js", "--trace-file", "/tmp/dev-replay-agent.js"],
+      }),
+    );
+    assert.deepEqual(
+      unrelatedWithReplayArg?.context?.autoCompaction?.threadPolicy,
+      ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+    );
+
+    const unrelatedBinaryWithReplayArg = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({
+        source: "local",
+        commandPath: "/usr/local/bin/my-acp",
+        commandArgs: ["/tmp/dev-replay-agent.ts"],
+      }),
+    );
+    assert.deepEqual(
+      unrelatedBinaryWithReplayArg?.context?.autoCompaction?.threadPolicy,
+      ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+    );
   });
 
   it.effect(
@@ -4417,6 +4441,40 @@ describe("AcpRegistryAdapterV2 context policy", () => {
         )?.providerThread;
         assert.equal(replayAfterTurn?.contextUsage?.usedTokens, 10_000);
         assert.isUndefined(replayAfterTurn?.contextUsage?.policyMeasurement);
+
+        // An unrelated local agent passing a dev-replay-agent path as a non-entry flag value
+        // must NOT be classified as Dev Replay: it keeps negotiated policy and manual compact.
+        const unrelatedInstanceId = ProviderInstanceId.make("acp-local-with-trace-arg");
+        const unrelatedSelection = { instanceId: unrelatedInstanceId, model: "default" } as const;
+        const unrelatedRuntime = makeInMemoryAcpRuntime({
+          sessionId: "unrelated-local-sess-1",
+          initialCommands: ["compact"],
+        });
+        const unrelatedAdapter = yield* makeAcpRegistryAdapterV2({
+          instanceId: unrelatedInstanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({
+            source: "local",
+            commandPath: "node",
+            commandArgs: ["my-acp.js", "--trace-file", "/tmp/dev-replay-agent.js"],
+          }),
+          environment: {},
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () => Effect.succeed(unrelatedRuntime.runtime),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const unrelatedSession = yield* unrelatedAdapter.openSession({
+          threadId: ThreadId.make("thread-unrelated-local"),
+          providerSessionId: ProviderSessionId.make("provider-session-unrelated-local"),
+          continuationGeneration: "gen-unrelated-1",
+          modelSelection: unrelatedSelection,
+          runtimePolicy,
+        });
+        assert.isDefined(unrelatedSession.compactThread);
+        const unrelatedThread = yield* unrelatedSession.ensureThread({
+          threadId: ThreadId.make("thread-unrelated-local"),
+          modelSelection: unrelatedSelection,
+          runtimePolicy,
+        });
+        assert.equal(unrelatedThread.contextPolicyNegotiation?.canCompact, true);
       }).pipe(
         Effect.scoped,
         Effect.provide(Layer.merge(layerTest, AcpRegistryRuntimeCoordinator.layer)),
