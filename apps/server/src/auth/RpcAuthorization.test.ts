@@ -231,6 +231,7 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
         WS_METHODS.assetsCreateUrl,
         WS_METHODS.guestShareCreate,
         WS_METHODS.serverProbe,
+        WS_METHODS.serverUpdateSettings,
         WS_METHODS.threadInstructionsRead,
         WS_METHODS.threadContextFilesList,
       ] as const;
@@ -253,6 +254,9 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
               Effect.die("Team access cannot mint a guest link."),
             ),
             group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
+            group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+              Effect.succeed(DEFAULT_SERVER_SETTINGS),
+            ),
             group.toLayerHandler(WS_METHODS.threadInstructionsRead, () =>
               Effect.die("Team access cannot read thread instructions."),
             ),
@@ -317,6 +321,15 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
         expect(yield* client[dispatch](command).pipe(Effect.isSuccess)).toBe(profile !== "viewer");
       }
       expect(dispatches).toBe(profile === "viewer" ? 0 : process.length);
+      expect(
+        yield* client[WS_METHODS.serverUpdateSettings]({
+          patch: {
+            projectContextDefaults: {
+              [ProjectId.make("team-project")]: { contextPolicy: { mode: "off" } },
+            },
+          },
+        }).pipe(Effect.isSuccess),
+      ).toBe(profile === "owner");
       if (profile === "owner") return;
       expect(
         yield* client[dispatch]({ type: "thread.guest-share.close", threadId, commandId }).pipe(
@@ -643,6 +656,14 @@ describe("settings mutation authorization", () => {
       expect(
         yield* client[WS_METHODS.serverUpdateSettings]({
           patch: { defaultRuntimeMode: "full-access" },
+          providerInstanceMutation,
+        }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      expect(
+        yield* client[WS_METHODS.serverUpdateSettings]({
+          patch: {
+            projectContextDefaults: { [ProjectId.make("project-a")]: { contextPolicy: null } },
+          },
           providerInstanceMutation,
         }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });

@@ -50,6 +50,10 @@ import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./Peer
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
 const boxProject = ProjectId.make("project:box");
+const boxContextDefaults = {
+  contextPolicy: { mode: "off" },
+  contextRescueOrder: ["promotion", "shake", "handoff", "snapcompact", "soft"],
+} as const;
 const boxThread = ThreadId.make("thread:box-auto");
 const boxRun = RunId.make("run:box-auto");
 
@@ -266,7 +270,6 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-      Layer.provide(ServerSettings.layerTest()),
       Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
       Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
       Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
@@ -347,7 +350,14 @@ const makeLaptop = Effect.gen(function* () {
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
         Layer.mock(SecretRequests.SecretRequests)({}),
-        ServerSettings.layerTest(),
+        ServerSettings.layerTest({
+          projectSettingsOverrides: {
+            [boxProject]: {
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 10_000 } },
+              contextPolicyRevision: "laptop-policy",
+            },
+          },
+        }),
         // No thread here delegated to the box, so a send there is no follow-up.
         Layer.mock(RemoteDelegation.RemoteDelegation)({
           followUp: (_scope, _environmentId, _request, sent) => Effect.succeed(sent),
@@ -665,6 +675,39 @@ it.effect("runs any tool that takes a linked environment there", () =>
         threadId: "thread:laptop-full",
         runtimeMode: "full-access",
       });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("reads the owning project's defaults through a read-only link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox(yield* Ref.make<Seen>(nothingSeen), yield* Ref.make(""));
+      const committed = yield* b.settings.updateSettings({
+        projectContextDefaults: { [boxProject]: boxContextDefaults },
+      });
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "read-only");
+      const read = yield* a.call("thread:laptop-full", "t3_project_read", {
+        environmentId: box.environmentId,
+        projectId: boxProject,
+      });
+      expect(read.isError).toBe(false);
+      expect(read.structuredContent).toMatchObject({
+        id: boxProject,
+        ...committed.projectSettingsOverrides[boxProject],
+        ...boxContextDefaults,
+      });
+
+      const refused = yield* a
+        .call("thread:laptop-full", "t3_project_update", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          contextPolicy: null,
+        })
+        .pipe(Effect.flip);
+      expect(refused).toBeInstanceOf(McpSchema.InvalidParams);
+      expect(refused.message).toContain("contextPolicy");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

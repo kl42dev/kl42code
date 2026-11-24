@@ -480,7 +480,7 @@ const inheritsForkConversation = ({
 
 export type ProjectionRecordField = Exclude<
   keyof OrchestrationV2ThreadProjection,
-  "thread" | "updatedAt" | "visibleTurnItems" | "usageTotals"
+  "thread" | "updatedAt" | "visibleTurnItems" | "usageTotals" | "effectiveContextPolicy"
 >;
 export type ProjectionRecords<K extends ProjectionRecordField> = Pick<
   OrchestrationV2ThreadProjection,

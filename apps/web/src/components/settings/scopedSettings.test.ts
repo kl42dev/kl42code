@@ -597,9 +597,17 @@ describe("scoped settings writes", () => {
 
     // regression: #18426 rapid project saves rebuilt overrides from a copy that trailed them
     it("keeps every edit and reset while the client's copy trails its saves", async () => {
+      const contextDefaults = {
+        contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+        contextPolicyRevision: "server-policy",
+        contextRescueOrder: ["soft", "shake", "handoff", "snapcompact", "promotion"],
+        contextRescueOrderRevision: "server-order",
+      } as const;
       let copy: ServerSettings = {
         ...DEFAULT_SERVER_SETTINGS,
-        projectSettingsOverrides: { [projectId]: { enableAgentBrowserAccess: false } },
+        projectSettingsOverrides: {
+          [projectId]: { ...contextDefaults, enableAgentBrowserAccess: false },
+        },
       };
       const host = saving(copy);
       // No config push arrives, so the client's copy stays as it was before the first save.
@@ -614,6 +622,7 @@ describe("scoped settings writes", () => {
         ),
       ]);
       expect(host.stored().projectSettingsOverrides[projectId]).toEqual({
+        ...contextDefaults,
         defaultAutoPull: true,
         removeAgentCreditsOnMerge: true,
       });
@@ -623,6 +632,7 @@ describe("scoped settings writes", () => {
         planScopedSettingsPatch(checkout, current, { defaultThreadEnvMode: "worktree" }),
       );
       expect(host.stored().projectSettingsOverrides[projectId]).toEqual({
+        ...contextDefaults,
         defaultAutoPull: true,
         removeAgentCreditsOnMerge: true,
         defaultThreadEnvMode: "worktree",

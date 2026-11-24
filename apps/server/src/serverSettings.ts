@@ -53,6 +53,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import type { WsConnectClientConfig } from "@t3tools/contracts/wsConnectAuth";
@@ -61,6 +62,7 @@ import { hasHostRecord, supportsPiDurableHost } from "@t3tools/provider-pi-durab
 import { PI_DURABLE_CONTROL_DIRECTORY } from "@t3tools/contracts/piDurableHost";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
+import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
   applyServerSettingsPatch,
@@ -97,6 +99,78 @@ const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function normalizeProjectSettingsOverrides(
+  settings: ServerSettings,
+  view: "stored" | "effective",
+): ServerSettings {
+  const entries = new Map(Object.entries(settings.projectSettingsOverrides));
+  let changed = false;
+  for (const [projectId, entry] of entries) {
+    const next = view === "effective" ? withoutIncompleteProjectContextDefaults(entry) : entry;
+    if (Object.values(next).every((value) => value === undefined)) {
+      entries.delete(projectId);
+      changed = true;
+    } else if (next !== entry) {
+      entries.set(projectId, next);
+      changed = true;
+    }
+  }
+  return changed
+    ? { ...settings, projectSettingsOverrides: Object.fromEntries(entries) }
+    : settings;
+}
+
+const applySettingsPatch = Effect.fn("serverSettings.applySettingsPatch")(function* (
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  clearingDeletedProjects = false,
+) {
+  const settings = applyServerSettingsPatch(current, patch);
+  if (patch.projectContextDefaults === undefined) return settings;
+
+  const entries = new Map(Object.entries(settings.projectSettingsOverrides));
+  for (const [projectId, { contextPolicy, contextRescueOrder }] of Object.entries(
+    patch.projectContextDefaults,
+  )) {
+    const entry = { ...entries.get(projectId) };
+    // Automatic cleanup clears committed pairs so hand-edited values stay on disk.
+    if (contextPolicy === null) {
+      if (
+        !clearingDeletedProjects ||
+        (entry.contextPolicy !== undefined && entry.contextPolicyRevision !== undefined)
+      ) {
+        delete entry.contextPolicy;
+        delete entry.contextPolicyRevision;
+      }
+    } else if (
+      contextPolicy !== undefined &&
+      (entry.contextPolicyRevision === undefined ||
+        !Equal.equals(entry.contextPolicy, contextPolicy))
+    ) {
+      entry.contextPolicy = contextPolicy;
+      entry.contextPolicyRevision = yield* randomUuidV4;
+    }
+    if (contextRescueOrder === null) {
+      if (
+        !clearingDeletedProjects ||
+        (entry.contextRescueOrder !== undefined && entry.contextRescueOrderRevision !== undefined)
+      ) {
+        delete entry.contextRescueOrder;
+        delete entry.contextRescueOrderRevision;
+      }
+    } else if (
+      contextRescueOrder !== undefined &&
+      (entry.contextRescueOrderRevision === undefined ||
+        !Equal.equals(entry.contextRescueOrder, contextRescueOrder))
+    ) {
+      entry.contextRescueOrder = contextRescueOrder;
+      entry.contextRescueOrderRevision = yield* randomUuidV4;
+    }
+    entries.set(projectId, entry);
+  }
+  return { ...settings, projectSettingsOverrides: Object.fromEntries(entries) };
+});
 
 // Conflicting flags resolve to false to preserve user disables.
 const foldProviderInstanceEnabledFlags = (settings: ServerSettings): ServerSettings => {
@@ -142,6 +216,7 @@ const normalizeServerSettings = (
 ): Effect.Effect<ServerSettings, ServerSettingsError> =>
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
+    Effect.map((settings) => normalizeProjectSettingsOverrides(settings, "stored")),
     Effect.map(foldProviderInstanceEnabledFlags),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
@@ -551,6 +626,7 @@ export class ServerSettingsService extends Context.Service<
     readonly updateSettings: (
       patch: ServerSettingsPatch,
       precondition?: (current: ServerSettings) => boolean,
+      options?: { readonly clearDeletedProjectContextDefaults?: true },
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
@@ -572,6 +648,14 @@ export class ServerSettingsService extends Context.Service<
 
     /** Subscribe before reading a snapshot to retain changes before lazy stream startup. */
     readonly subscribeChanges: Effect.Effect<Stream.Stream<ServerSettings>, never, Scope.Scope>;
+    readonly subscribeProjectContextPolicies: Effect.Effect<
+      {
+        readonly current: Effect.Effect<ProjectContextPolicySettings, ServerSettingsError>;
+        readonly changes: Stream.Stream<ProjectContextPolicySettings>;
+      },
+      never,
+      Scope.Scope
+    >;
   }
 >()("t3/serverSettings/ServerSettingsService") {
   static readonly layerTest = (
@@ -579,6 +663,24 @@ export class ServerSettingsService extends Context.Service<
     managedPolicy?: ManagedPolicySummary,
   ) => layerTest(overrides, managedPolicy);
 }
+
+export type ProjectContextPolicySettings = Pick<ServerSettings, "projectSettingsOverrides">;
+
+const observeProjectContextPolicies = Effect.fn("serverSettings.observeProjectContextPolicies")(
+  function* (
+    current: Effect.Effect<ServerSettings, ServerSettingsError>,
+    changes: PubSub.PubSub<ServerSettings>,
+  ) {
+    const subscription = yield* PubSub.subscribe(changes);
+    const projectSettings = ({ projectSettingsOverrides }: ServerSettings) => ({
+      projectSettingsOverrides,
+    });
+    return {
+      current: current.pipe(Effect.map(projectSettings)),
+      changes: Stream.fromSubscription(subscription).pipe(Stream.map(projectSettings)),
+    };
+  },
+);
 
 const makeWsConnectClientConfig = Effect.fn("serverSettings.wsConnectClientConfig")(function* (
   read: Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -614,7 +716,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   });
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const writeSemaphore = yield* Semaphore.make(1);
-  const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
+  const changes = yield* PubSub.unbounded<ServerSettings>();
+  const visibleProjectSettings = (settings: ServerSettings) =>
+    normalizeProjectSettingsOverrides(settings, "effective");
+  const toEffective = (settings: ServerSettings) =>
+    visibleProjectSettings(resolveTextGenerationProvider(settings));
+  const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(toEffective));
 
   const updateTestSettings = <E = never>(
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -625,10 +732,13 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         Effect.flatMap(update),
         Effect.flatMap(normalizeServerSettings),
         Effect.flatMap((next) => {
-          const commit = Ref.set(currentSettingsRef, next).pipe(Effect.as(next));
+          const commit = Ref.set(currentSettingsRef, next).pipe(
+            Effect.andThen(PubSub.publish(changes, next)),
+            Effect.as(next),
+          );
           return (gateway?.commitWithKey?.(commit) ?? commit).pipe(
             Effect.tap(() => gateway?.afterCommit ?? Effect.void),
-            Effect.map(resolveTextGenerationProvider),
+            Effect.map(toEffective),
           );
         }),
       ),
@@ -640,23 +750,27 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     ready: Effect.void,
     getSettings,
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
-    updateSettings: (patch, precondition) =>
+    updateSettings: (patch, precondition, options) =>
       updateTestSettings((currentSettings) =>
-        precondition && !precondition(currentSettings)
+        precondition && !precondition(visibleProjectSettings(currentSettings))
           ? Effect.fail(
               new ServerSettingsError({ settingsPath: "test settings", operation: "write-file" }),
             )
-          : ensureGatewayRowsUnchanged(
+          : applySettingsPatch(
               currentSettings,
-              applyServerSettingsPatch(currentSettings, patch),
-              "test settings",
+              patch,
+              options?.clearDeletedProjectContextDefaults,
+            ).pipe(
+              Effect.flatMap((candidate) =>
+                ensureGatewayRowsUnchanged(currentSettings, candidate, "test settings"),
+              ),
             ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
+          const patched = yield* applySettingsPatch(currentSettings, patch);
           return yield* ensureGatewayRowsUnchanged(
             currentSettings,
             applyProviderInstanceMutation(
@@ -674,8 +788,16 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
-    streamChanges: Stream.empty,
-    subscribeChanges: Effect.succeed(Stream.empty),
+    streamChanges: Stream.fromPubSub(changes).pipe(Stream.map(visibleProjectSettings)),
+    subscribeChanges: PubSub.subscribe(changes).pipe(
+      Effect.map((subscription) =>
+        Stream.fromSubscription(subscription).pipe(Stream.map(visibleProjectSettings)),
+      ),
+    ),
+    subscribeProjectContextPolicies: observeProjectContextPolicies(
+      Ref.get(currentSettingsRef),
+      changes,
+    ),
   } satisfies ServerSettingsService["Service"];
 });
 
@@ -1028,15 +1150,18 @@ const make = Effect.gen(function* () {
   } = yield* ManagedPolicy.ManagedPolicy;
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
-    resolveTextGenerationProvider(
-      protectKeptEndpointCredentials(
-        settings,
-        restrictPiDurable(
-          managedProviders.applyLimits(managed.applyLocks(settings)),
-          piDurableGate === undefined,
+    normalizeProjectSettingsOverrides(
+      resolveTextGenerationProvider(
+        protectKeptEndpointCredentials(
+          settings,
+          restrictPiDurable(
+            managedProviders.applyLimits(managed.applyLocks(settings)),
+            piDurableGate === undefined,
+          ),
         ),
+        managedProviders.isDriverAllowed,
       ),
-      managedProviders.isDriverAllowed,
+      "effective",
     );
   const writeSemaphore = yield* Semaphore.make(1);
   const cacheKey = "settings" as const;
@@ -1271,6 +1396,29 @@ const make = Effect.gen(function* () {
     const migrated = settingsFileTrusted
       ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
       : folded;
+    if (settingsFileTrusted) {
+      const projects = Object.entries(migrated.projectSettingsOverrides).flatMap(
+        ([projectId, entry]) => {
+          const keys = [];
+          if (entry.contextPolicy !== undefined && entry.contextPolicyRevision === undefined) {
+            keys.push("contextPolicy");
+          }
+          if (
+            entry.contextRescueOrder !== undefined &&
+            entry.contextRescueOrderRevision === undefined
+          ) {
+            keys.push("contextRescueOrder");
+          }
+          return keys.length === 0 ? [] : [{ projectId, keys }];
+        },
+      );
+      if (projects.length > 0) {
+        yield* Effect.logWarning(
+          "Ignoring project context defaults without revisions. Save them through Settings to apply them.",
+          { settingsPath, projects },
+        );
+      }
+    }
     if (
       migrated !== loaded ||
       (settingsFileTrusted && legacyProviders !== undefined) ||
@@ -1541,11 +1689,45 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const requireActiveContextProjects = Effect.fn("serverSettings.requireActiveContextProjects")(
+    function* (patch: ServerSettingsPatch, clearingDeletedProjects: boolean) {
+      const projectIds = Object.entries(patch.projectContextDefaults ?? {})
+        .filter(
+          ([, { contextPolicy, contextRescueOrder }]) =>
+            !(clearingDeletedProjects && contextPolicy === null && contextRescueOrder === null),
+        )
+        .map(([projectId]) => projectId);
+      if (projectIds.length === 0) return;
+
+      const active = yield* sql<{ readonly projectId: string }>`
+        SELECT project_id AS "projectId"
+        FROM projection_projects
+        WHERE deleted_at IS NULL AND ${sql.in("project_id", projectIds)}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({ settingsPath, operation: "read-project-settings", cause }),
+        ),
+      );
+      const activeIds = new Set(active.map(({ projectId }) => projectId));
+      const missing = projectIds.find((projectId) => !activeIds.has(projectId));
+      if (missing !== undefined) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          operation: "write-project-context-defaults",
+          projectId: ProjectId.make(missing),
+        });
+      }
+    },
+  );
+
   const updateAndPersistSettings = <E = never>(
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
     gateway?: GatewayPresetWrite<E>,
     mutation?: ProviderInstanceMutation,
+    clearingDeletedProjects = false,
   ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1557,6 +1739,7 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
+        yield* requireActiveContextProjects(patch, clearingDeletedProjects);
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const candidate = yield* update(current);
@@ -1824,22 +2007,31 @@ const make = Effect.gen(function* () {
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(
       getSettingsFromCache.pipe(Effect.map(managed.applyLocks)),
     ),
-    updateSettings: (patch, precondition) =>
-      updateAndPersistSettings(patch, (current) =>
-        (precondition
-          ? materializeSettingsSecrets(current).pipe(
-              Effect.map(toEffective),
-              Effect.flatMap((effective) =>
-                precondition(effective)
-                  ? Effect.void
-                  : Effect.fail(new ServerSettingsError({ settingsPath, operation: "write-file" })),
-              ),
-            )
-          : Effect.void
-        ).pipe(
-          Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
-          Effect.as(applyServerSettingsPatch(current, patch)),
-        ),
+    updateSettings: (patch, precondition, options) =>
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          (precondition
+            ? materializeSettingsSecrets(current).pipe(
+                Effect.map(toEffective),
+                Effect.flatMap((effective) =>
+                  precondition(effective)
+                    ? Effect.void
+                    : Effect.fail(
+                        new ServerSettingsError({ settingsPath, operation: "write-file" }),
+                      ),
+                ),
+              )
+            : Effect.void
+          ).pipe(
+            Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
+            Effect.andThen(
+              applySettingsPatch(current, patch, options?.clearDeletedProjectContextDefaults),
+            ),
+          ),
+        undefined,
+        undefined,
+        options?.clearDeletedProjectContextDefaults,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateAndPersistSettings(
@@ -1848,7 +2040,7 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
             yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-            const patched = applyServerSettingsPatch(current, patch);
+            const patched = yield* applySettingsPatch(current, patch);
             return applyProviderInstanceMutation(
               patched,
               yield* updateProviderEndpoint(mutation, current, settingsPath),
@@ -1872,6 +2064,10 @@ const make = Effect.gen(function* () {
         Effect.map((subscription) => materializeChanges(Stream.fromSubscription(subscription))),
       );
     },
+    subscribeProjectContextPolicies: observeProjectContextPolicies(
+      getSettingsFromCache,
+      changesPubSub,
+    ),
   } satisfies ServerSettingsService["Service"];
 });
 

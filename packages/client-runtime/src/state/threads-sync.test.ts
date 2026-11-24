@@ -938,6 +938,31 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect("refreshes a warm thread policy without advancing its replay cursor", () =>
+    Effect.gen(function* () {
+      const { projectId } = BASE_PROJECTION.thread;
+      const cached = {
+        ...BASE_PROJECTION,
+        effectiveContextPolicy: {
+          key: { source: "project", projectId, revision: "old" },
+          policy: { mode: "off" },
+        },
+      } as const;
+      const harness = yield* makeHarness({ cached, completionMarker: true });
+      const effectiveContextPolicy = { key: { source: "baseline" } } as const;
+      const update = {
+        kind: "synchronized",
+        contextPolicyUpdate: { projectId, effectiveContextPolicy },
+      } as const;
+      yield* Queue.offer(harness.inputs, update);
+      const live = yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      expect(Option.getOrThrow(live.data).effectiveContextPolicy).toEqual(effectiveContextPolicy);
+      expect(live.sequence).toBe(CACHED_SNAPSHOT_SEQUENCE);
+      expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE);
+      expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
+    }),
+  );
+
   it.effect("resumes a warm cache via afterSequence without an HTTP fetch", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ cached: BASE_PROJECTION });

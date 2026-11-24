@@ -2401,9 +2401,18 @@ export const OrchestrationV2DomainEvent = Schema.Union([
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 
+const EffectiveContextPolicy = ContextPolicySnapshot.mapFields(
+  ({ key, policy, threadRevision }) => ({
+    key,
+    policy,
+    threadRevision,
+  }),
+);
+
 export const OrchestrationV2ThreadProjection = Schema.Struct({
   thread: OrchestrationV2AppThread,
   usageTotals: Schema.optionalKey(ThreadUsageTotals),
+  effectiveContextPolicy: Schema.optionalKey(EffectiveContextPolicy),
   runs: Schema.Array(OrchestrationV2Run),
   attempts: Schema.Array(OrchestrationV2RunAttempt),
   nodes: Schema.Array(OrchestrationV2ExecutionNode),
@@ -4550,6 +4559,9 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
   Schema.Union([
     Schema.Struct({
       kind: Schema.Literal("synchronized"),
+      contextPolicyUpdate: Schema.optionalKey(
+        Schema.Struct({ projectId: ProjectId, effectiveContextPolicy: EffectiveContextPolicy }),
+      ),
     }),
     Schema.Struct({
       kind: Schema.Literal("snapshot"),
@@ -4565,6 +4577,7 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
       kind: Schema.Literal("event"),
       sequence: NonNegativeInt,
       event: OrchestrationV2DomainEvent,
+      effectiveContextPolicy: Schema.optionalKey(EffectiveContextPolicy),
     }),
     OrchestrationV2UnknownThreadStreamEvent,
   ]),

@@ -55,6 +55,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2ThreadShell,
   type OrchestrationProjectShell,
   type ServerConfig,
@@ -93,6 +94,7 @@ import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./assets/AssetSigner.ts";
+import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testkit.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -337,6 +339,192 @@ it.effect("runs editor, remote open target and direct endpoint discovery side by
 
 const ReplayTestLayer = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provideMerge(ServerSettings.layerTest()),
+);
+
+it.effect("refreshes the policy on an empty direct replay after a project edit", () =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const thread = idleThreadProjection(liveThreadShell(ThreadId.make("thread:idle-policy"), {}));
+    const { projectId } = thread.thread;
+    const saved = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const items = yield* subscribeOrchestrationV2Thread({
+      threadId: thread.thread.id,
+      afterSequence: 0,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap(Stream.runHead),
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: () => Effect.succeed(thread),
+          getThreadSnapshot: () => Effect.die("an idle replay must not load a snapshot"),
+          streamStoredEventsFrom: () => Stream.empty,
+        }),
+      ),
+    );
+    assert.deepEqual(Option.getOrUndefined(items), {
+      kind: "synchronized",
+      contextPolicyUpdate: {
+        projectId,
+        effectiveContextPolicy: {
+          key: {
+            source: "project",
+            projectId,
+            revision: saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+          },
+          policy: { mode: "off" },
+        },
+      },
+    });
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("streams the owning project's context policy in a Team Host view", () =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const threadId = ThreadId.make("thread:team-policy");
+    const original = idleThreadProjection(liveThreadShell(threadId, {}));
+    const projectId = ProjectId.make("project:team-destination");
+    const saved = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const updates = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+    const projection = {
+      ...original,
+      effectiveContextPolicy: { key: { source: "baseline" } },
+    } as const;
+    const stream = yield* subscribeOrchestrationV2Thread(
+      { threadId, acceptBoundedSnapshot: true, requestCompletionMarker: true },
+      true,
+    ).pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadSnapshotWindow: () =>
+            Effect.succeed({ schemaVersion: 2, snapshotSequence: 1, projection }),
+          streamStoredEventsFrom: () => Stream.fromQueue(updates),
+        }),
+      ),
+    );
+    yield* stream.pipe(
+      Stream.runForEach((item) => Queue.offer(received, item)),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    assert.include(yield* Queue.take(received), { kind: "snapshot" });
+    assert.deepEqual(yield* Queue.take(received), { kind: "synchronized" });
+    const rename = {
+      sequence: 2,
+      commandId: null,
+      event: {
+        id: EventId.make("event:team-rename"),
+        type: "thread.metadata-updated",
+        threadId,
+        payload: { ...projection.thread, title: "Renamed" },
+        occurredAt: DateTime.makeUnsafe(0),
+      },
+    } satisfies OrchestrationV2StoredEvent;
+    yield* Queue.offer(updates, rename);
+    assert.deepEqual(yield* Queue.take(received), {
+      kind: "event",
+      sequence: rename.sequence,
+      event: rename.event,
+    });
+    yield* Queue.offer(updates, {
+      sequence: 3,
+      commandId: null,
+      event: {
+        id: EventId.make("event:team-policy"),
+        type: "thread.metadata-updated",
+        threadId,
+        payload: { ...projection.thread, projectId },
+        occurredAt: DateTime.makeUnsafe(0),
+      },
+    });
+    assert.deepNestedInclude(yield* Queue.take(received), {
+      kind: "event",
+      sequence: 3,
+      effectiveContextPolicy: {
+        key: {
+          source: "project",
+          projectId,
+          revision: saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+        },
+        policy: { mode: "off" },
+      },
+    });
+    yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: null } },
+    });
+    assert.deepEqual(yield* Queue.take(received), {
+      kind: "synchronized",
+      contextPolicyUpdate: {
+        projectId,
+        effectiveContextPolicy: { key: { source: "baseline" } },
+      },
+    });
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("uses thread metadata committed during the replay's initial row read", () =>
+  Effect.gen(function* () {
+    const events = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const threadId = ThreadId.make("thread:resume-move");
+    const original = idleThreadProjection(liveThreadShell(threadId));
+    const projectId = ProjectId.make("project:resume-destination");
+    const saved = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const move = {
+      id: EventId.make("event:resume-move"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: DateTime.makeUnsafe(0),
+      payload: { ...original.thread, projectId },
+    } satisfies OrchestrationV2DomainEvent;
+    const items = yield* subscribeOrchestrationV2Thread({
+      threadId,
+      afterSequence: 0,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: () =>
+            events.appendAgentEvents({ events: [move] }).pipe(Effect.as(original), Effect.orDie),
+          streamStoredEventsFrom: (input) => events.readAgentEvents(input).pipe(Stream.orDie),
+        }),
+      ),
+    );
+    assert.deepEqual(
+      items.map((item) => item.kind),
+      ["event", "synchronized"],
+    );
+    assert.deepEqual(items[1], {
+      kind: "synchronized",
+      contextPolicyUpdate: {
+        projectId,
+        effectiveContextPolicy: {
+          key: {
+            source: "project",
+            projectId,
+            revision: saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+          },
+          policy: { mode: "off" },
+        },
+      },
+    });
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
@@ -414,6 +602,7 @@ const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
         getShellSnapshot: () => Effect.die("shell resume must not load a full snapshot"),
+        getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
         listActiveSubagentThreadIds: () => Effect.succeed([]),
         streamStoredEventsFrom: (
           input: Parameters<
@@ -499,6 +688,7 @@ it.effect("coalesces streaming replay before synchronization and the live tail",
       Effect.flatMap(Stream.runCollect),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
+        getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
         streamStoredEventsFrom: () =>
           Stream.unwrap(
             insert(4, "Next", false).pipe(
@@ -724,6 +914,7 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
         Effect.map((items) => Array.from(items)),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
           streamStoredEventsFrom: () => Stream.fromIterable(live),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );

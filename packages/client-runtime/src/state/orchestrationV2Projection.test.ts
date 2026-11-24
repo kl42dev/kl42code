@@ -8,6 +8,8 @@ import {
   type OrchestrationV2TurnItem,
   type ThreadUsageTotals,
   MessageId,
+  CommandId,
+  EventId,
   ProjectId,
   ProviderInstanceId,
   NodeId,
@@ -20,6 +22,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import { applyThreadStreamItem, initialThreadStreamState } from "./threadStream.ts";
 
 const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
 const threadId = ThreadId.make("thread-reducer");
@@ -106,6 +109,101 @@ const emptyProjection = {
   visibleTurnItems: [],
   updatedAt: now,
 } as OrchestrationV2ThreadProjection;
+
+it("keeps a relayed thread's effective policy current through edits and moves", () => {
+  const thread = emptyProjection.thread;
+  const destination = ProjectId.make("other-project");
+  const override = CommandId.make("set-policy");
+  const reset = CommandId.make("reset-policy");
+  const off = { mode: "off" } as const;
+  const policy = { mode: "threshold", at: { unit: "tokens", value: 10_000 } } as const;
+  const startingPolicy = {
+    key: { source: "project", projectId: thread.projectId, revision: "first-project" },
+    policy: off,
+  } as const;
+  const overridePolicy = {
+    key: { source: "thread", revision: override },
+    policy: { mode: "providerDefaults" },
+    threadRevision: override,
+  } as const;
+  const movedPolicy = {
+    key: { source: "project", projectId: destination, revision: "other-project" },
+    policy,
+    threadRevision: reset,
+  } as const;
+  let state = applyThreadStreamItem(initialThreadStreamState, {
+    kind: "snapshot",
+    snapshotSequence: 1,
+    projection: { ...emptyProjection, effectiveContextPolicy: startingPolicy },
+  });
+  const edit = (
+    sequence: number,
+    payload: typeof thread,
+    effectiveContextPolicy: NonNullable<OrchestrationV2ThreadProjection["effectiveContextPolicy"]>,
+  ) => {
+    const item = {
+      kind: "event",
+      sequence,
+      event: {
+        id: EventId.make(`edit-${sequence}`),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload,
+      },
+      effectiveContextPolicy,
+    } as const;
+    state = applyThreadStreamItem(state, item);
+    expect(state.projection?.effectiveContextPolicy).toEqual(effectiveContextPolicy);
+  };
+  edit(
+    2,
+    { ...thread, contextPolicy: overridePolicy.policy, contextPolicyRevision: override },
+    overridePolicy,
+  );
+  edit(
+    3,
+    { ...thread, contextPolicyRevision: reset },
+    { ...startingPolicy, threadRevision: reset },
+  );
+  edit(4, { ...thread, projectId: destination, contextPolicyRevision: reset }, movedPolicy);
+
+  const baseline = { key: { source: "baseline" }, threadRevision: reset } as const;
+  const update = {
+    kind: "synchronized",
+    contextPolicyUpdate: { projectId: destination, effectiveContextPolicy: baseline },
+  } as const;
+  const outOfOrder = {
+    ...update,
+    contextPolicyUpdate: { ...update.contextPolicyUpdate, projectId: thread.projectId },
+  };
+  expect(applyThreadStreamItem(state, outOfOrder)).toBe(state);
+  expect(
+    applyThreadStreamItem(state, {
+      ...update,
+      contextPolicyUpdate: {
+        projectId: destination,
+        effectiveContextPolicy: { ...baseline, threadRevision: override },
+      },
+    }),
+  ).toBe(state);
+  const updated = applyThreadStreamItem(state, update);
+  expect(updated.projection?.effectiveContextPolicy).toEqual(baseline);
+  expect(updated.sequence).toBe(4);
+
+  const legacyMove = applyThreadStreamItem(updated, {
+    kind: "event",
+    sequence: 5,
+    event: {
+      id: EventId.make("legacy-move"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...thread, contextPolicyRevision: reset },
+    },
+  });
+  expect(legacyMove.projection?.effectiveContextPolicy).toBeUndefined();
+});
 
 describe("applyOrchestrationV2ProjectionEvent", () => {
   it("applies a compact PR sync without replacing other links or thread metadata", () => {

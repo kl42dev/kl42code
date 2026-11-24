@@ -153,6 +153,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   usageModelAliases: Schema.optionalKey(Schema.Boolean),
   threadUsageTotals: Schema.optionalKey(Schema.Boolean),
   threadContextPolicy: Schema.optionalKey(Schema.Boolean),
+  projectContextPolicy: Schema.optionalKey(Schema.Boolean),
   threadPinning: Schema.optionalKey(Schema.Boolean),
   threadPinReorder: Schema.optionalKey(Schema.Boolean),
   threadActiveReorder: Schema.optionalKey(Schema.Boolean),

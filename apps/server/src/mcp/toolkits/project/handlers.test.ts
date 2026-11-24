@@ -2,8 +2,10 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  type AuthMcpClientAccess,
   GitCommandError,
   ProjectId,
+  type ProjectContextDefaults,
   ProviderInstanceId,
   ProviderDriverKind,
   type ServerProvider,
@@ -50,6 +52,7 @@ import { ProjectToolkit } from "./tools.ts";
 
 const clientLaunchHarness = (input: {
   readonly runtimeModeCeiling: RuntimeMode;
+  readonly clientAccess?: AuthMcpClientAccess;
   readonly defaultRuntimeMode?: RuntimeMode;
   readonly newWorktreesStartFromOrigin?: boolean;
   readonly defaultThreadEnvMode?: "local" | "worktree";
@@ -58,6 +61,7 @@ const clientLaunchHarness = (input: {
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
   readonly overrideScripts?: readonly ProjectScript[];
+  readonly contextDefaults?: typeof ProjectContextDefaults.Type;
   readonly launched: Array<ThreadLaunch.ThreadLaunchInput>;
   readonly workspaceRoot?: string;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
@@ -97,6 +101,7 @@ const clientLaunchHarness = (input: {
             projectSettingsOverrides: {
               [projectId]: {
                 defaultModelSelection: input.overrideModel,
+                ...input.contextDefaults,
                 ...(input.overrideScripts === undefined
                   ? {}
                   : { defaultProjectScripts: input.overrideScripts }),
@@ -111,7 +116,7 @@ const clientLaunchHarness = (input: {
       client: {
         sessionId: "session-1",
         label: "Claude Code",
-        access: input.runtimeModeCeiling,
+        access: input.clientAccess ?? input.runtimeModeCeiling,
         hostedAppUrl: input.hostedAppUrl,
       },
       issuedAt: 0,
@@ -1193,60 +1198,79 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
   }),
 );
 
-it.effect("reading a project shows the default model and actions saved in Settings", () =>
-  Effect.gen(function* () {
-    const overrideModel = {
-      instanceId: ProviderInstanceId.make("claudeAgent"),
-      model: "claude-sonnet",
-    };
-    const overrideScripts = [
-      { id: "test", name: "Test", command: "pnpm test", icon: "test", runOnWorktreeCreate: false },
-    ] satisfies ProjectScript[];
-    const harness = clientLaunchHarness({
-      runtimeModeCeiling: "full-access",
-      overrideModel,
-      overrideScripts,
-      launched: [],
-    });
-    const dependencies = Layer.merge(
-      harness.dependencies,
-      Layer.mock(Project.ProjectService)({
-        getById: (projectId) =>
-          Effect.succeedSome({
-            id: projectId,
-            title: "Client target",
-            workspaceRoot: "/projects/client-target",
-            defaultModelSelection: null,
-            scripts: [
-              {
-                id: "stale",
-                name: "Stale",
-                command: "true",
-                icon: "play",
-                runOnWorktreeCreate: false,
-              },
-            ],
-            createdAt: "2026-01-01T00:00:00.000Z",
-            updatedAt: "2026-01-01T00:00:00.000Z",
-            deletedAt: null,
-          }),
-      }),
-    );
-    const toolkit = yield* ProjectToolkit.pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
-      ),
-    );
+it.effect.each(["full-access", "read-only"] as const)(
+  "a %s project read shows the defaults saved in Settings",
+  (clientAccess) =>
+    Effect.gen(function* () {
+      const overrideModel = {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet",
+      };
+      const overrideScripts = [
+        {
+          id: "test",
+          name: "Test",
+          command: "pnpm test",
+          icon: "test",
+          runOnWorktreeCreate: false,
+        },
+      ] satisfies ProjectScript[];
+      const contextDefaults = {
+        contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+        contextPolicyRevision: "policy-revision",
+        contextRescueOrder: ["soft", "shake", "handoff", "snapcompact", "promotion"],
+        contextRescueOrderRevision: "order-revision",
+      } satisfies typeof ProjectContextDefaults.Type;
+      const harness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        clientAccess,
+        overrideModel,
+        overrideScripts,
+        contextDefaults,
+        launched: [],
+      });
+      const dependencies = Layer.merge(
+        harness.dependencies,
+        Layer.mock(Project.ProjectService)({
+          getById: (projectId) =>
+            Effect.succeedSome({
+              id: projectId,
+              title: "Client target",
+              workspaceRoot: "/projects/client-target",
+              defaultModelSelection: null,
+              scripts: [
+                {
+                  id: "stale",
+                  name: "Stale",
+                  command: "true",
+                  icon: "play",
+                  runOnWorktreeCreate: false,
+                },
+              ],
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+              deletedAt: null,
+            }),
+        }),
+      );
+      const toolkit = yield* ProjectToolkit.pipe(
+        Effect.provide(
+          McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
 
-    const read = yield* toolkit
-      .handle("t3_project_read", { projectId: harness.projectId })
-      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+      const read = yield* toolkit
+        .handle("t3_project_read", { projectId: harness.projectId })
+        .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
 
-    expect(read.at(-1)?.result).toMatchObject({
-      defaultModelSelection: overrideModel,
-      scripts: overrideScripts,
-    });
-  }),
+      expect(read.at(-1)?.result).toMatchObject({
+        defaultModelSelection: overrideModel,
+        scripts: overrideScripts,
+        ...contextDefaults,
+      });
+    }),
 );
 
 it.effect("a project update or create that is refused tells the agent why", () =>

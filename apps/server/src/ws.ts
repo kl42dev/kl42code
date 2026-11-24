@@ -175,10 +175,8 @@ import {
   type ShellApplicationEvent,
 } from "./orchestration-v2/ShellStream.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
-import {
-  coalesceLiveUpdatedEvents,
-  coalesceThreadLiveStream,
-} from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
+import { streamThreadWithContextPolicy } from "./orchestration-v2/ThreadContextPolicyStream.ts";
+import { coalesceLiveUpdatedEvents } from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
 import {
   buildBoundedThreadStreamSnapshot,
   decideThreadResume,
@@ -973,6 +971,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     teamHost = false,
   ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
     const dedupeBodies = input.acceptDedupedBodies === true;
     // Replay, snapshot, and live tail share one deduper: it must see every delivered record.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) =>
@@ -999,22 +998,32 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           threadId: input.threadId,
           afterSequence,
         })
-        .pipe(
-          Stream.map(threadStreamEventItem),
-          (stream) =>
-            teamHost
-              ? Stream.map(stream, (item) => ({ ...item, event: teamHostThreadEvent(item.event) }))
-              : stream,
-          coalesceThreadLiveStream,
-          Stream.mapError(
-            (cause) =>
-              new OrchestrationV2GetThreadProjectionError({
-                threadId: input.threadId,
-                message: `Failed while streaming orchestration V2 thread ${input.threadId}`,
-                cause,
-              }),
-          ),
+        .pipe(Stream.map(threadStreamEventItem), (stream) =>
+          teamHost
+            ? Stream.map(stream, (item) => ({ ...item, event: teamHostThreadEvent(item.event) }))
+            : stream,
         );
+
+    const withLiveTail = (
+      initial: Parameters<typeof streamThreadWithContextPolicy>[0],
+      sequence: number,
+    ) =>
+      streamThreadWithContextPolicy(
+        initial,
+        eventStreamFrom(sequence),
+        input.requestCompletionMarker === true,
+        serverSettings,
+      ).pipe(
+        Stream.mapError(
+          (cause) =>
+            new OrchestrationV2GetThreadProjectionError({
+              threadId: input.threadId,
+              message: `Failed while streaming orchestration V2 thread ${input.threadId}`,
+              cause,
+            }),
+        ),
+        withLiveDedupe,
+      );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
       applicationEvents
@@ -1045,11 +1054,6 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               }),
           ),
         );
-
-    const completionMarker =
-      input.requestCompletionMarker === true
-        ? Stream.make({ kind: "synchronized" as const })
-        : Stream.empty;
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
       const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
@@ -1091,15 +1095,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
             };
           })();
-      return rpcInitialItems([snapshotItem]).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(snapshotSequence)),
-        withLiveDedupe,
-      );
+      return withLiveTail({ snapshot: snapshotItem }, snapshotSequence);
     });
 
     // Subscribe before reading persisted events to retain concurrent publishes; clients dedupe overlap by sequence.
     if (input.afterSequence !== undefined) {
+      // Read the policy basis before the replay cut so it cannot include metadata still in the live tail.
+      let thread =
+        input.requestCompletionMarker === true
+          ? yield* threadManagement.getThreadRecords(input.threadId, []).pipe(
+              Effect.map(({ thread }) => (thread.deletedAt === null ? thread : null)),
+              Effect.orElseSucceed(() => null),
+            )
+          : null;
       const highWater = yield* applicationEvents.latestAgentSequence(input.threadId).pipe(
         Effect.mapError(
           (cause) =>
@@ -1193,11 +1201,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (plan.mode === "snapshot") {
         return yield* snapshotThenLive();
       }
-      return rpcInitialItems(replay).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(highWater)),
-        withLiveDedupe,
-      );
+      if (input.requestCompletionMarker === true) {
+        for (const { event } of replay) {
+          if (event.type === "thread.metadata-updated") thread = event.payload;
+          if (event.type === "thread.deleted") thread = null;
+        }
+      }
+      return withLiveTail({ replay, thread }, highWater);
     }
 
     return yield* snapshotThenLive();

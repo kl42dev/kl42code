@@ -351,7 +351,7 @@ describe("resolveEnvironmentMachineKind", () => {
   });
 });
 
-it("negotiates thread policy only when the owning environment advertises it", () => {
+it("negotiates thread and project context policy from the owning environment", () => {
   const decode = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
   const descriptor = {
     environmentId: "env-1",
@@ -362,9 +362,18 @@ it("negotiates thread policy only when the owning environment advertises it", ()
   expect(decode({ ...descriptor, capabilities: {} }).capabilities).not.toHaveProperty(
     "threadContextPolicy",
   );
+  const threadOnly = decode({
+    ...descriptor,
+    capabilities: { threadContextPolicy: true },
+  }).capabilities;
+  expect(threadOnly).toHaveProperty("threadContextPolicy", true);
+  expect(threadOnly).not.toHaveProperty("projectContextPolicy");
   expect(
-    decode({ ...descriptor, capabilities: { threadContextPolicy: true } }).capabilities,
-  ).toHaveProperty("threadContextPolicy", true);
+    decode({
+      ...descriptor,
+      capabilities: { threadContextPolicy: true, projectContextPolicy: true },
+    }).capabilities,
+  ).toHaveProperty("projectContextPolicy", true);
 });
 
 describe("OtlpEndpointCheckInput", () => {

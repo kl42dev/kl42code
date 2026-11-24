@@ -389,7 +389,7 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
@@ -399,6 +399,8 @@ const layerTest = Layer.mergeAll(
 it.effect("commits thread context policy as quiet metadata and replays saves and resets", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const settings = yield* ServerSettings.ServerSettingsService;
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const outbox = yield* EffectOutbox.EffectOutboxV2;
     const threadId = ThreadId.make("quiet-context-policy");
@@ -425,6 +427,22 @@ it.effect("commits thread context policy as quiet metadata and replays saves and
       worktreePath: null,
     });
     const before = yield* store.getThread(threadId);
+    const defaults = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const projectPolicy = {
+      key: {
+        source: "project",
+        projectId,
+        revision: defaults.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+      },
+      policy: { mode: "off" },
+    } as const;
+    const effectivePolicy = threads
+      .getThreadSnapshotWindow(threadId, { rowLimit: 1 })
+      .pipe(Effect.map(({ projection }) => projection.effectiveContextPolicy));
+    assert.deepEqual(yield* effectivePolicy, projectPolicy);
+    assert.deepEqual(yield* store.getThread(threadId), before);
     const save = {
       type: "thread.context-policy.set",
       commandId: CommandId.make("context-save"),
@@ -437,6 +455,11 @@ it.effect("commits thread context policy as quiet metadata and replays saves and
       ...before,
       contextPolicy: save.contextPolicy,
       contextPolicyRevision: save.commandId,
+    });
+    assert.deepEqual(yield* effectivePolicy, {
+      key: { source: "thread", revision: save.commandId },
+      threadRevision: save.commandId,
+      policy: save.contextPolicy,
     });
 
     const noChangeId = CommandId.make("context-same-value");
@@ -477,14 +500,34 @@ it.effect("commits thread context policy as quiet metadata and replays saves and
       contextPolicy: save.contextPolicy,
       contextPolicyRevision: save.commandId,
     });
+    const bypassId = CommandId.make("context-provider-defaults");
+    yield* orchestrator.dispatch({
+      ...save,
+      commandId: bypassId,
+      contextPolicy: { mode: "providerDefaults" },
+    });
+    assert.deepEqual(yield* effectivePolicy, {
+      key: { source: "thread", revision: bypassId },
+      threadRevision: bypassId,
+      policy: { mode: "providerDefaults" },
+    });
     const reset = { ...save, commandId: CommandId.make("context-reset"), contextPolicy: null };
     const cleared = yield* orchestrator.dispatch(reset);
     assert.deepEqual(yield* orchestrator.dispatch(reset), { ...cleared, replayed: true });
     assert.equal((yield* store.getThread(threadId)).contextPolicy, undefined);
     assert.equal((yield* store.getThread(threadId)).contextPolicyRevision, reset.commandId);
+    assert.deepEqual(yield* effectivePolicy, { ...projectPolicy, threadRevision: reset.commandId });
     yield* orchestrator.dispatch({ ...reset, commandId: CommandId.make("context-reset-again") });
     assert.equal(yield* orchestrator.getThreadEventSequence(threadId), cleared.sequence);
-    for (const id of [save.commandId, noChangeId, reset.commandId]) {
+    yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: null } },
+    });
+    assert.deepEqual(yield* effectivePolicy, {
+      key: { source: "baseline" },
+      threadRevision: reset.commandId,
+    });
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), cleared.sequence);
+    for (const id of [save.commandId, noChangeId, bypassId, reset.commandId]) {
       assert.deepEqual(yield* outbox.listByCommandId(id), []);
     }
   }).pipe(Effect.provide(layerTest)),
@@ -1644,7 +1687,7 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerPlatformTest),
@@ -10778,15 +10821,33 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     (newerSelection) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
         const threadId = ThreadId.make(
           `runtime-layer-queued-scheduled-selection-${newerSelection.instanceId}-${"options" in newerSelection}`,
         );
         const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        const projectId = ProjectId.make(`${threadId}:project`);
+        const saveThreshold = (value: number) =>
+          settings
+            .updateSettings({
+              projectContextDefaults: {
+                [projectId]: {
+                  contextPolicy: { mode: "threshold", at: { unit: "tokens", value } },
+                },
+              },
+            })
+            .pipe(
+              Effect.map(
+                (saved) => saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+              ),
+            );
+        const firstRevision = yield* saveThreshold(20_000);
         yield* orchestrator.dispatch({
           type: "thread.create",
           commandId: CommandId.make(`${threadId}:create`),
           threadId,
-          projectId: ProjectId.make(`${threadId}:project`),
+          projectId,
           createdBy: "user",
           creationSource: "web",
           title: "Scheduled delivery selection",
@@ -10809,6 +10870,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           creationSource: "web",
         });
         const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const firstKey = { source: "project", projectId, revision: firstRevision } as const;
+        assert.deepEqual(active.contextPolicy?.key, firstKey);
         // Bound scheduled tasks send like ScheduledTaskService: no model of their own.
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -10827,6 +10890,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         )!;
         assert.equal(queued.status, "queued");
         assert.deepEqual(queued.modelSelection, modelSelection);
+        assert.isUndefined(queued.contextPolicy);
+        const nextRevision = yield* saveThreshold(30_000);
+        const snapshot = yield* threads.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
+        const newKey = { source: "project", projectId, revision: nextRevision } as const;
+        assert.notDeepEqual(newKey, firstKey);
+        assert.deepEqual(snapshot.projection.effectiveContextPolicy?.key, newKey);
+        assert.deepEqual(
+          snapshot.projection.runs.find(({ id }) => id === active.id)?.contextPolicy,
+          active.contextPolicy,
+        );
         // Stop holds the queue; a thread changes instance only while no run is active.
         yield* orchestrator.dispatch({
           type: "run.interrupt",
@@ -10851,6 +10924,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const delivered = after.runs.find((run) => run.userMessageId === scheduledMessageId)!;
         assert.equal(delivered.status, "starting");
         assert.deepEqual(delivered.modelSelection, newerSelection);
+        assert.deepEqual(delivered.contextPolicy?.key, newKey);
+        assert.deepEqual(delivered.contextPolicy?.basis.modelSelection, newerSelection);
+        assert.deepEqual(delivered.contextPolicy?.policy, {
+          mode: "threshold",
+          at: { unit: "tokens", value: 30_000 },
+        });
         assert.equal(
           after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)
             ?.providerInstanceId,
@@ -13098,6 +13177,8 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
       const scratchProjectId = ProjectId.make("runtime-layer-adopt-scratch");
       const folderProjectId = ProjectId.make("runtime-layer-adopt-folder");
       const otherProjectId = ProjectId.make("runtime-layer-adopt-other");
@@ -13136,6 +13217,14 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       yield* createProject(otherProjectId, "/tmp/runtime-layer-adopt-other");
       const idleThreadId = ThreadId.make("runtime-layer-adopt-idle");
       const busyThreadId = ThreadId.make("runtime-layer-adopt-busy");
+      const configured = yield* settings.updateSettings({
+        projectContextDefaults: {
+          [scratchProjectId]: { contextPolicy: { mode: "off" } },
+          [folderProjectId]: {
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 10_000 } },
+          },
+        },
+      });
       yield* createThread(idleThreadId);
       yield* createThread(busyThreadId);
       yield* orchestrator.dispatch({
@@ -13166,7 +13255,48 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         `Thread ${busyThreadId} still has work in progress. Finish or stop it first.`,
       );
 
+      const read = threads.getThreadSnapshotWindow(idleThreadId, { rowLimit: 1 });
+      assert.deepEqual((yield* read).projection.effectiveContextPolicy?.key, {
+        source: "project",
+        projectId: scratchProjectId,
+        revision: configured.projectSettingsOverrides[scratchProjectId]!.contextPolicyRevision!,
+      });
       yield* adopt(idleThreadId, folderProjectId, "folder");
+      const { projection: movedDetail } = yield* read;
+      assert.isUndefined(movedDetail.thread.contextPolicy);
+      assert.deepEqual(movedDetail.effectiveContextPolicy, {
+        key: {
+          source: "project",
+          projectId: folderProjectId,
+          revision: configured.projectSettingsOverrides[folderProjectId]!.contextPolicyRevision!,
+        },
+        policy: { mode: "threshold", at: { unit: "tokens", value: 10_000 } },
+      });
+      for (const policy of [
+        { mode: "threshold", at: { unit: "tokens", value: 20_000 } },
+        { mode: "providerDefaults" },
+      ] as const) {
+        const threadId = ThreadId.make(`runtime-layer-adopt-${policy.mode}`);
+        const revision = CommandId.make(`${threadId}-context-policy`);
+        yield* createThread(threadId);
+        yield* orchestrator.dispatch({
+          type: "thread.context-policy.set",
+          commandId: revision,
+          threadId,
+          contextPolicy: policy,
+        });
+        yield* adopt(threadId, folderProjectId, "folder");
+
+        const { projection } = yield* threads.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
+        assert.equal(projection.thread.projectId, folderProjectId);
+        assert.deepEqual(projection.thread.contextPolicy, policy);
+        assert.equal(projection.thread.contextPolicyRevision, revision);
+        assert.deepEqual(projection.effectiveContextPolicy, {
+          key: { source: "thread", revision },
+          policy,
+          threadRevision: revision,
+        });
+      }
       const shell = yield* orchestrator.getShellSnapshot();
       const moved = shell.threads.find((thread) => thread.id === idleThreadId);
       assert.equal(moved?.projectId, folderProjectId);

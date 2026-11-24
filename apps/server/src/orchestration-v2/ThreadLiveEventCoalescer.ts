@@ -19,7 +19,10 @@ const COALESCE_WINDOW = Duration.millis(50);
 const MAX_PENDING_UPDATES = 512;
 
 type ThreadLiveEvent = Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }>;
-export type ThreadLiveInput = ThreadLiveEvent | { readonly kind: "synchronized" };
+export type ThreadLiveInput = Extract<
+  OrchestrationV2ThreadStreamItem,
+  { readonly kind: "event" | "synchronized" }
+>;
 
 function coalescibleUpdateKey(input: ThreadLiveEvent): string | null {
   const { event } = input;
@@ -182,7 +185,7 @@ export const makeThreadLiveEventCoalescer = Effect.fn(
             windowGeneration += 1;
             yield* flushPending();
             if (input.kind === "synchronized") {
-              yield* budget.retain({ kind: "synchronized" as const }).pipe(
+              yield* budget.retain(input).pipe(
                 Effect.flatMap((marker) => Queue.offer(output, marker)),
                 Effect.uninterruptible,
               );
@@ -240,7 +243,7 @@ export const makeThreadLiveEventCoalescer = Effect.fn(
   } as const;
 });
 
-export const coalesceThreadLiveStream = <E, R>(source: Stream.Stream<ThreadLiveEvent, E, R>) =>
+export const coalesceThreadLiveStream = <E, R>(source: Stream.Stream<ThreadLiveInput, E, R>) =>
   Stream.unwrap(
     Effect.gen(function* () {
       const coalescer = yield* makeThreadLiveEventCoalescer<E>();

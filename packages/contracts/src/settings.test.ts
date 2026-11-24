@@ -459,6 +459,42 @@ it("validates remote device hosts and rejects ambiguous host ids", () => {
 });
 
 describe("ServerSettings project overrides across versions", () => {
+  it("decodes context defaults only in a per-project patch and keeps revision input out", () => {
+    const projectId = ProjectId.make("project-a");
+    const contextPolicy = { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } };
+    const contextRescueOrder = ["promotion", "soft", "snapcompact", "handoff", "shake"];
+    const patch = decodeClientServerSettingsPatch({
+      contextPolicy,
+      contextRescueOrder,
+      projectContextDefaults: {
+        [projectId]: {
+          contextPolicy,
+          contextRescueOrder,
+          contextPolicyRevision: "caller-policy-revision",
+          contextRescueOrderRevision: "caller-order-revision",
+        },
+      },
+    });
+    expect(patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy, contextRescueOrder } },
+    });
+    expect(
+      decodeClientServerSettingsPatch({
+        projectContextDefaults: { [projectId]: { contextPolicy: null } },
+      }),
+    ).toEqual({ projectContextDefaults: { [projectId]: { contextPolicy: null } } });
+    expect(() =>
+      decodeClientServerSettingsPatch({
+        projectContextDefaults: { [projectId]: { contextPolicy: { mode: "providerDefaults" } } },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeClientServerSettingsPatch({
+        projectContextDefaults: { [projectId]: { contextRescueOrder: ["shake", "shake"] } },
+      }),
+    ).toThrow();
+  });
+
   it("sends back an override key from a newer server when an older client edits the entry", () => {
     const projectId = ProjectId.make("project-a");
     // As an older client reads a newer server's settings, with one key it does not know.

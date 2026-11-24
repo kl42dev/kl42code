@@ -25,6 +25,7 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { ContextPolicy, ContextRescueOrder } from "./contextPolicy.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import { UsageModelFilter } from "./usage.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
@@ -1393,9 +1394,17 @@ export const ProjectProviderInstanceOverride = Schema.Struct({
 });
 export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOverride.Type;
 
+export const ProjectContextDefaults = Schema.Struct({
+  contextPolicy: Schema.optionalKey(ContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(TrimmedNonEmptyString),
+  contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
+  contextRescueOrderRevision: Schema.optionalKey(TrimmedNonEmptyString),
+});
+
 /** Absent keys inherit; null is a value for nullable settings.
  * providerInstances overrides fields per instance; other keys replace the whole setting. */
 export const ProjectSettingsOverrides = Schema.Struct({
+  ...ProjectContextDefaults.fields,
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
@@ -1427,7 +1436,10 @@ export const ProjectSettingsOverrides = Schema.Struct({
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
-} satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
+} satisfies Record<
+  ProjectScopedServerSettingKey | keyof typeof ProjectContextDefaults.fields | "providerInstances",
+  unknown
+>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
 
 // Whole-entry writers must round-trip unknown keys; keep the type closed to catch misspellings.
@@ -1966,6 +1978,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "read-file",
   "read-provider-history",
   "read-project-settings",
+  "write-project-context-defaults",
   "read-secret",
   "remove-secret",
   "remove-stale-secret",
@@ -1988,6 +2001,7 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     settingsPath: Schema.String,
     operation: ServerSettingsOperation,
     providerInstanceId: Schema.optional(Schema.String),
+    projectId: Schema.optional(ProjectId),
     environmentVariable: Schema.optional(Schema.String),
     /** For `write-managed-setting`: the locked dot path and who manages it. */
     managedSetting: Schema.optional(Schema.String),
@@ -2020,6 +2034,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
         this.providerLabel ?? this.providerInstanceId ?? "this",
       );
     }
+    if (this.operation === "write-project-context-defaults") {
+      return `Project ${this.projectId} was not found.`;
+    }
     const provider =
       this.providerInstanceId === undefined ? "" : ` for provider ${this.providerInstanceId}`;
     const variable =
@@ -2040,6 +2057,11 @@ const ModelSelectionPatch = Schema.Struct({
   instanceId: Schema.optionalKey(ProviderInstanceId),
   model: Schema.optionalKey(TrimmedNonEmptyString),
   options: Schema.optionalKey(ProviderOptionSelections),
+});
+
+const ProjectContextDefaultsPatch = Schema.Struct({
+  contextPolicy: Schema.optionalKey(Schema.NullOr(ContextPolicy)),
+  contextRescueOrder: Schema.optionalKey(Schema.NullOr(ContextRescueOrder)),
 });
 
 export const ServerSettingsPatch = Schema.Struct({
@@ -2133,7 +2155,10 @@ export const ServerSettingsPatch = Schema.Struct({
       Schema.NullOr(
         keepUnknownOverrideKeys(
           Schema.Struct({
-            ...ProjectSettingsOverrides.fields,
+            ...Struct.omit(
+              ProjectSettingsOverrides.fields,
+              Struct.keys(ProjectContextDefaults.fields),
+            ),
             sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
             // Stored lists decode leniently; a write is held to the same rules as the environment's.
             defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
@@ -2142,6 +2167,8 @@ export const ServerSettingsPatch = Schema.Struct({
       ),
     ),
   ),
+  /** Patches project defaults independently. Null clears a choice, including its revision. */
+  projectContextDefaults: Schema.optionalKey(Schema.Record(ProjectId, ProjectContextDefaultsPatch)),
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
   deviceOnboardingCompleted: Schema.optionalKey(Schema.Boolean),
