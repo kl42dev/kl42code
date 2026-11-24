@@ -13295,11 +13295,14 @@ describe("AcpAdapterV2", () => {
           yield* Fiber.join(respondFiber);
 
           const terminalExit = yield* Effect.exit(
-            createTerminalHandler!({
-              sessionId: "sess-1",
-              command: "echo",
-              args: ["should-deny"],
-            }),
+            createTerminalHandler!(
+              {
+                sessionId: "sess-1",
+                command: "echo",
+                args: ["should-deny"],
+              },
+              { requestId: "req-term-r3-item1", method: "terminal/create" },
+            ),
           );
           assert.isTrue(
             Exit.isFailure(terminalExit),
@@ -13323,7 +13326,7 @@ describe("AcpAdapterV2", () => {
             cwd: null,
           });
           let permHandler: StubPermissionHandler | undefined;
-          const observed = yield* Deferred.make<"pending" | "failed" | "cancelled" | "selected">();
+          const observed = yield* Deferred.make<string>();
           const offered: Array<ThreadId> = [];
 
           const adapter = yield* makeAcpAdapterV2({
