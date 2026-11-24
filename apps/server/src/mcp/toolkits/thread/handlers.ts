@@ -447,7 +447,6 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
     readonly thread: OrchestrationV2AppThread;
     readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread> | undefined;
     readonly providerSessions?: ReadonlyArray<OrchestrationV2ProviderSession> | undefined;
-    readonly providerTurns?: ReadonlyArray<OrchestrationV2ProviderTurn> | undefined;
     readonly runs?: ReadonlyArray<OrchestrationV2Run> | undefined;
   }) {
     const settings = yield* readProjectContextPolicies().pipe(Effect.mapError(unavailable));
@@ -461,6 +460,22 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
       input.thread.activeProviderThreadId === null
         ? undefined
         : providerThreads.find((candidate) => candidate.id === input.thread.activeProviderThreadId);
+    const usageTurns =
+      activeProviderThread === undefined
+        ? []
+        : yield* input.threads
+            .getProjectThreadRecords(
+              { projectId: input.thread.projectId, threadId: input.thread.id },
+              ["providerTurns"],
+              {
+                providerTurnThreadIds: [activeProviderThread.id],
+                latestProviderTurnUsageOnly: true,
+              },
+            )
+            .pipe(
+              Effect.map((records) => records.providerTurns ?? []),
+              Effect.orElseSucceed(() => []),
+            );
     const latestRun = (input.runs ?? []).toSorted((left, right) => right.ordinal - left.ordinal)[0];
     const measurement = activeProviderThread?.contextUsage?.policyMeasurement;
     let boundaryAttempt: OrchestrationV2RunAttempt | undefined;
@@ -489,7 +504,7 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
       thread: input.thread,
       activeProviderThread,
       providerSessions: input.providerSessions ?? [],
-      providerTurns: input.providerTurns ?? [],
+      providerTurns: usageTurns,
       latestRun,
       boundaryAttempt,
       boundaryProviderTurns,
@@ -616,8 +631,8 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       Effect.gen(function* () {
         const { threads, projection } = yield* readThread(
           input.threadId,
-          ["providerThreads", "providerSessions", "providerTurns", "runs"],
-          { latestProviderTurnUsageOnly: true, latestRunLimit: 1 },
+          ["providerThreads", "providerSessions", "runs"],
+          { latestRunLimit: 1 },
         );
         const { thread } = projection;
         const contextPolicyState = yield* readThreadContextPolicyState({
@@ -650,8 +665,8 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           }
           const { threads, projection } = yield* readThread(
             input.threadId,
-            ["providerThreads", "providerSessions", "providerTurns", "runs"],
-            { latestProviderTurnUsageOnly: true, latestRunLimit: 1 },
+            ["providerThreads", "providerSessions", "runs"],
+            { latestRunLimit: 1 },
           );
           const { thread } = projection;
           if (thread.lineage?.relationshipToParent === "subagent") {

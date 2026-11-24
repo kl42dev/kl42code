@@ -3589,3 +3589,179 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "t3_thread_configure preserves active observedAutoCompactThreshold when a retired provider thread reports newer usage",
+  () => {
+    const activeInstanceId = ProviderInstanceId.make("native-p3-1-active");
+    const retiredInstanceId = ProviderInstanceId.make("native-p3-1-retired");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+    };
+    const projectId = ProjectId.make("project:cp-p3-1");
+    const targetId = ThreadId.make("thread:cp-p3-1");
+    const selection = { instanceId: activeInstanceId, model: "model-a" };
+    const activePtId = ProviderThreadId.make("pt:p3-1-active");
+    const retiredPtId = ProviderThreadId.make("pt:p3-1-retired");
+    const sessionId = ProviderSessionId.make("ps:p3-1");
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const t0 = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+      const t1 = DateTime.makeUnsafe("2026-01-01T00:00:01Z");
+      const read = () =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("p3-1-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: targetId,
+        projectId,
+        title: "Active usage isolation",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      const activePt = {
+        id: activePtId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: activeInstanceId,
+        providerSessionId: sessionId,
+        appThreadId: targetId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "native-p3-1-active",
+          strength: "strong" as const,
+        },
+        nativeConversationHeadRef: null,
+        status: "idle" as const,
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: t0,
+        updatedAt: t0,
+      };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p3-1-active-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: activeInstanceId,
+            occurredAt: t0,
+            payload: activePt,
+          },
+          {
+            id: EventId.make("p3-1-active-turn"),
+            type: "provider-turn.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: activeInstanceId,
+            occurredAt: t0,
+            payload: {
+              id: ProviderTurnId.make("pturn:p3-1-active"),
+              providerThreadId: activePtId,
+              nodeId: NodeId.make("node:p3-1-active"),
+              runAttemptId: null,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: t0,
+              completedAt: t0,
+              tokenUsage: {
+                usedTokens: 10_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 167_000,
+                updatedAt: DateTime.formatIso(t0),
+              },
+            },
+          },
+        ],
+      });
+
+      const beforeRetired = yield* read();
+      expect(beforeRetired.structuredContent).toMatchObject({
+        contextPolicyState: { observedAutoCompactThreshold: 167_000 },
+      });
+
+      // Late usage from a retired provider thread with a newer timestamp must not hide the active turn's threshold.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p3-1-retired-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: retiredInstanceId,
+            occurredAt: t1,
+            payload: {
+              ...activePt,
+              id: retiredPtId,
+              providerInstanceId: retiredInstanceId,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: "native-p3-1-retired",
+                strength: "strong",
+              },
+              status: "closed",
+              updatedAt: t1,
+            },
+          },
+          {
+            id: EventId.make("p3-1-retired-turn"),
+            type: "provider-turn.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: retiredInstanceId,
+            occurredAt: t1,
+            payload: {
+              id: ProviderTurnId.make("pturn:p3-1-retired"),
+              providerThreadId: retiredPtId,
+              nodeId: NodeId.make("node:p3-1-retired"),
+              runAttemptId: null,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: t1,
+              completedAt: t1,
+              tokenUsage: {
+                usedTokens: 10_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 88_000,
+                updatedAt: DateTime.formatIso(t1),
+              },
+            },
+          },
+        ],
+      });
+
+      const afterRetired = yield* read();
+      expect(afterRetired.structuredContent).toMatchObject({
+        contextPolicyState: { observedAutoCompactThreshold: 167_000 },
+      });
+    }).pipe(
+      Effect.provide(
+        layerRealContextPolicyConfigure([makeContextPolicyAdapter(activeInstanceId, cap)]),
+      ),
+    );
+  },
+);
