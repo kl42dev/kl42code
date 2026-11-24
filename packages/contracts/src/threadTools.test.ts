@@ -309,19 +309,21 @@ describe("thread Tools read contract", () => {
     ).toEqual({ ...summary, unknownOffCount: 1 });
   });
 
-  it("decodes an older linked thread payload with no Tools data", () => {
+  it("keeps the optional summary compatible with the existing linked thread decoder", () => {
     const LinkedThreadWithTools = Schema.Struct({
       ...OrchestrationV2AppThreadJson.fields,
       toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
     });
-    const encode = Schema.encodeSync(OrchestrationV2AppThreadJson);
-    const decode = Schema.decodeSync(LinkedThreadWithTools);
-    const olderPeer = encode(v2Projection.thread);
+    const encodeBefore = Schema.encodeSync(OrchestrationV2AppThreadJson);
+    const decodeBefore = Schema.decodeUnknownSync(OrchestrationV2AppThreadJson);
+    const decodeAfter = Schema.decodeUnknownSync(LinkedThreadWithTools);
+    const olderPeer = encodeBefore(v2Projection.thread);
+    const current = { ...olderPeer, toolkitPolicySummary: summary };
 
-    expect(decode(olderPeer)).not.toHaveProperty("toolkitPolicySummary");
-    expect(decode({ ...olderPeer, toolkitPolicySummary: summary }).toolkitPolicySummary).toEqual(
-      summary,
-    );
+    expect(decodeBefore(current)).toEqual(decodeBefore(olderPeer));
+    expect(decodeBefore(current)).not.toHaveProperty("toolkitPolicySummary");
+    expect(decodeAfter(olderPeer)).not.toHaveProperty("toolkitPolicySummary");
+    expect(decodeAfter(current).toolkitPolicySummary).toEqual(summary);
   });
 
   it.each([
