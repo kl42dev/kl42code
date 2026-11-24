@@ -1,23 +1,43 @@
+import { RegistryContext } from "@effect/atom-react";
+import type { LinkedThreadView } from "@t3tools/client-runtime/linked-thread";
+import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import {
-  EnvironmentId,
-  ProviderInstanceId,
-  ThreadId,
-  type ToolkitPolicySummary,
-} from "@t3tools/contracts";
-import type { AgentPanel } from "@t3tools/client-runtime/state/threads";
+  EMPTY_SHELL_STATE,
+  presentThreadShell,
+  type EnvironmentShellState,
+} from "@t3tools/client-runtime/state/shell";
+import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  type EnvironmentThreadState,
+} from "@t3tools/client-runtime/state/threads";
 import {
   threadToolsReadFixtures,
   threadToolsRevisionFixture,
   type ThreadToolsReadFixture,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
+  type ScopedThreadRef,
+  type ToolkitPolicySummary,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, createContext, use, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
+import { makeRawThreadShell } from "../../test-fixtures";
 import {
   isAgentInspectorReadActive,
+  readOptionalToolkitPolicySummary,
   resolveDirectFixtureState,
-  type ResolvedThreadToolsTarget,
   type ThreadToolsDirectReadRequest,
 } from "./agentTools.logic";
 
@@ -32,17 +52,86 @@ interface MockPaneSheetProps {
   readonly onNativeDismiss?: () => void;
 }
 
-const { mocks } = vi.hoisted(() => ({
-  mocks: {
-    directPanel: null as AgentPanel | null,
-    directCollapsedSummary: undefined as ToolkitPolicySummary | undefined,
-    directToolsTarget: null as ResolvedThreadToolsTarget | null,
-    linkedPanel: null as AgentPanel | null,
-    linkedSummary: undefined as ToolkitPolicySummary | undefined,
-    directPortCalls: [] as Array<ThreadToolsDirectReadRequest>,
-    lastPaneSheetProps: null as MockPaneSheetProps | null,
-  },
-}));
+const { mocks } = vi.hoisted(() => {
+  const indexAtoms = new Map<
+    EnvironmentId,
+    Atom.Writable<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>
+  >();
+  const shellStateAtoms = new Map<EnvironmentId, Atom.Writable<EnvironmentShellState>>();
+  const detailSequenceAtoms = new Map<string, Atom.Writable<number>>();
+  const threadStateAtoms = new Map<
+    string,
+    Atom.Writable<AsyncResult.AsyncResult<EnvironmentThreadState>>
+  >();
+  const linkedViewAtoms = new Map<string, Atom.Writable<LinkedThreadView | null>>();
+
+  return {
+    mocks: {
+      registry: null as AtomRegistry.AtomRegistry | null,
+      indexAtoms,
+      shellStateAtoms,
+      detailSequenceAtoms,
+      threadStateAtoms,
+      linkedViewAtoms,
+      detailStructures: new Map<string, EnvironmentThreadStructure>(),
+      directEnvironmentCalls: [] as Array<EnvironmentId>,
+      lastPaneSheetProps: null as MockPaneSheetProps | null,
+    },
+  };
+});
+
+function threadRefKey(ref: ScopedThreadRef): string {
+  return `${ref.environmentId}:${ref.threadId}`;
+}
+
+function getIndexAtom(environmentId: EnvironmentId) {
+  let atom = mocks.indexAtoms.get(environmentId);
+  if (atom === undefined) {
+    atom = Atom.make<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>(new Map());
+    mocks.indexAtoms.set(environmentId, atom);
+  }
+  return atom;
+}
+
+function getShellStateAtom(environmentId: EnvironmentId) {
+  let atom = mocks.shellStateAtoms.get(environmentId);
+  if (atom === undefined) {
+    atom = Atom.make<EnvironmentShellState>(EMPTY_SHELL_STATE);
+    mocks.shellStateAtoms.set(environmentId, atom);
+  }
+  return atom;
+}
+
+function getDetailSequenceAtom(ref: ScopedThreadRef) {
+  const key = threadRefKey(ref);
+  let atom = mocks.detailSequenceAtoms.get(key);
+  if (atom === undefined) {
+    atom = Atom.make(0);
+    mocks.detailSequenceAtoms.set(key, atom);
+  }
+  return atom;
+}
+
+function getThreadStateAtom(environmentId: EnvironmentId, threadId: ThreadId) {
+  const key = `${environmentId}:${threadId}`;
+  let atom = mocks.threadStateAtoms.get(key);
+  if (atom === undefined) {
+    atom = Atom.make<AsyncResult.AsyncResult<EnvironmentThreadState>>(
+      AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE),
+    );
+    mocks.threadStateAtoms.set(key, atom);
+  }
+  return atom;
+}
+
+function getLinkedViewAtom(key: string) {
+  let atom = mocks.linkedViewAtoms.get(key);
+  if (atom === undefined) {
+    atom = Atom.make<LinkedThreadView | null>(null);
+    mocks.linkedViewAtoms.set(key, atom);
+  }
+  return atom;
+}
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
@@ -147,29 +236,67 @@ vi.mock("../layout/inspector-host", () => ({
     return <div data-testid="inspector-panes">{active?.render() ?? null}</div>;
   },
 }));
-vi.mock("./agentPanel.logic", () => ({
-  useMobileAgentPanel: (threadRef: { readonly threadId: ThreadId }) => ({
-    panel: mocks.directPanel,
-    compactTarget: null,
-    environmentLabel: "Mac Studio",
-    collapsedToolsSummary: mocks.directCollapsedSummary,
-    toolsTarget: mocks.directToolsTarget ?? {
-      kind: "direct",
-      threadId: threadRef.threadId,
-      isNativeChild: false,
-    },
-  }),
-  useLinkedAgentPanel: () => ({
-    panel: mocks.linkedPanel,
-    toolkitPolicySummary: mocks.linkedSummary,
-  }),
-  useDirectThreadTools: (request: ThreadToolsDirectReadRequest) => {
-    mocks.directPortCalls.push(request);
-    return {
-      state: request.expanded
-        ? ({ status: "error", reason: "unavailable" } as const)
-        : ({ status: "collapsed" } as const),
-    };
+vi.mock("../../state/atom-registry", () => ({
+  appAtomRegistry: {
+    get: <A,>(atom: Atom.Atom<A>) => mocks.registry!.get(atom),
+    getNodes: () => mocks.registry!.getNodes(),
+  },
+}));
+vi.mock("../../state/entities", () => ({
+  useEnvironmentServerConfig: (environmentId: EnvironmentId | null) => {
+    if (environmentId !== null) mocks.directEnvironmentCalls.push(environmentId);
+    return null;
+  },
+  useQuietThreadShell: (ref: ScopedThreadRef | null) => {
+    if (ref === null) return null;
+    const raw = mocks.registry?.get(getIndexAtom(ref.environmentId)).get(ref.threadId) ?? null;
+    return raw === null ? null : presentThreadShell(ref.environmentId, raw);
+  },
+}));
+vi.mock("../../state/use-thread-detail", () => ({
+  useQuietThreadStructure: (ref: ScopedThreadRef | null) =>
+    ref === null ? null : (mocks.detailStructures.get(threadRefKey(ref)) ?? null),
+}));
+vi.mock("../../state/use-remote-environment-registry", () => ({
+  useRemoteEnvironmentRuntime: () => null,
+  useSavedRemoteConnection: () => ({ environmentLabel: "Mac Studio" }),
+}));
+vi.mock("../../state/threads", () => ({
+  environmentThreadShells: {
+    environmentThreadIndexAtom: (environmentId: EnvironmentId) => getIndexAtom(environmentId),
+  },
+  environmentThreadDetails: {
+    sequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
+  },
+  environmentThreads: {
+    stateAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
+      getThreadStateAtom(environmentId, threadId),
+  },
+}));
+vi.mock("../../state/shell", () => ({
+  environmentShell: {
+    stateValueAtom: (environmentId: EnvironmentId) => getShellStateAtom(environmentId),
+  },
+}));
+vi.mock("../../state/peerLinks", () => ({
+  peerLinkEnvironment: {
+    lastThreadView: (target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+    }) =>
+      getLinkedViewAtom(
+        `${target.environmentId}:${target.input.environmentId}:${target.input.threadId}`,
+      ),
+  },
+}));
+vi.mock("../../state/session", () => ({
+  useEnvironmentScope: (environmentId: EnvironmentId | null) => {
+    if (environmentId !== null) mocks.directEnvironmentCalls.push(environmentId);
+    return false;
+  },
+  useEnvironmentScopeDenied: (environmentId: EnvironmentId | null) => {
+    if (environmentId !== null) mocks.directEnvironmentCalls.push(environmentId);
+    return false;
   },
 }));
 
@@ -180,64 +307,198 @@ import {
 } from "../layout/workspace-inspector-sheet";
 import { AgentInspector, LinkedAgentInspector } from "./AgentInspector";
 
-const samplePanel: AgentPanel = {
-  session: {
-    title: "Inspect tools",
-    projectPath: "/repo",
-    environment: "Mac Studio",
-    instanceId: ProviderInstanceId.make("claudeAgent"),
-    providerName: "Claude Code",
-    account: { kind: "unknown" },
-    limits: undefined,
-    status: { kind: "known", value: "active" },
-    backgroundWork: { kind: "known", value: 0 },
-    model: { kind: "known", value: "claude-sonnet" },
-    options: [],
-    nativeSessionId: { kind: "unknown" },
-    selection: null,
+const sampleTimestamp = DateTime.makeUnsafe("2026-11-24T12:00:00.000Z");
+const sampleProjectId = ProjectId.make("project-tools");
+const sampleProviderInstanceId = ProviderInstanceId.make("claudeAgent");
+const sampleModelSelection = {
+  instanceId: sampleProviderInstanceId,
+  model: "claude-sonnet",
+} as const;
+
+function withToolkitPolicySummary<T extends object>(
+  thread: T,
+  summary: ToolkitPolicySummary | undefined,
+): T {
+  return summary === undefined ? thread : ({ ...thread, toolkitPolicySummary: summary } as T);
+}
+
+function makeThreadShell(
+  overrides: Partial<OrchestrationV2ThreadShell> & {
+    readonly id: ThreadId;
+    readonly toolkitPolicySummary?: ToolkitPolicySummary | undefined;
   },
-  context: {
-    window: { kind: "unknown" },
-    autoCompactThreshold: null,
-    lastCompaction: { kind: "unknown" },
-    manualCompaction: false,
-  },
-  stats: {
-    totals: {
-      tokens: [],
-      cost: { kind: "unknown" },
-    },
-    lastTurn: {
-      tokens: [],
-      usageStatus: undefined,
-      cost: { kind: "unknown" },
-      duration: { kind: "unknown" },
-      toolUses: { kind: "unknown" },
-    },
-  },
-};
+): OrchestrationV2ThreadShell {
+  const { toolkitPolicySummary, ...rest } = overrides;
+  return withToolkitPolicySummary(
+    makeRawThreadShell({
+      projectId: sampleProjectId,
+      title: "Inspect tools",
+      providerInstanceId: sampleProviderInstanceId,
+      modelSelection: sampleModelSelection,
+      createdAt: sampleTimestamp,
+      updatedAt: sampleTimestamp,
+      ...rest,
+    }),
+    toolkitPolicySummary,
+  );
+}
+
+function makeThreadProjection(thread: OrchestrationV2ThreadShell): OrchestrationV2ThreadProjection {
+  const toolkitPolicySummary = readOptionalToolkitPolicySummary(thread);
+  return {
+    thread: withToolkitPolicySummary(
+      {
+        id: thread.id,
+        projectId: thread.projectId,
+        title: thread.title,
+        providerInstanceId: thread.providerInstanceId,
+        modelSelection: thread.modelSelection,
+        runtimeMode: thread.runtimeMode,
+        interactionMode: thread.interactionMode,
+        branch: thread.branch,
+        worktreePath: thread.worktreePath,
+        activeProviderThreadId: thread.activeProviderThreadId,
+        lineage: thread.lineage,
+        forkedFrom: thread.forkedFrom,
+        createdAt: thread.createdAt,
+        updatedAt: thread.updatedAt,
+        archivedAt: thread.archivedAt,
+        settledOverride: thread.settledOverride,
+        settledAt: thread.settledAt,
+        lastVisitedAt: thread.lastVisitedAt ?? null,
+        pinnedAt: thread.pinnedAt ?? null,
+        deletedAt: thread.deletedAt,
+        createdBy: thread.createdBy,
+        creationSource: thread.creationSource,
+      },
+      toolkitPolicySummary,
+    ),
+    messages: [],
+    turnItems: [],
+    visibleTurnItems: [],
+    runs: [],
+    attempts: [],
+    providerThreads: [],
+    providerSessions: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    plans: [],
+    nodes: [],
+    subagents: [],
+    checkpoints: [],
+    checkpointScopes: [],
+    contextHandoffs: [],
+    contextTransfers: [],
+    updatedAt: sampleTimestamp,
+  };
+}
+
+function makeShellSnapshot(input: {
+  readonly sequence?: number;
+  readonly threads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+  readonly archivedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+}): OrchestrationV2ShellSnapshot {
+  return {
+    schemaVersion: 2,
+    snapshotSequence: input.sequence ?? 1,
+    projects: [],
+    threads: [...(input.threads ?? [])],
+    archivedThreads: [...(input.archivedThreads ?? [])],
+  };
+}
 
 function setupMocks() {
   const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
   const previous = actEnv.IS_REACT_ACT_ENVIRONMENT;
   actEnv.IS_REACT_ACT_ENVIRONMENT = true;
-  mocks.directPanel = samplePanel;
-  mocks.directCollapsedSummary = undefined;
-  mocks.directToolsTarget = null;
-  mocks.linkedPanel = samplePanel;
-  mocks.linkedSummary = undefined;
-  mocks.directPortCalls = [];
+
+  const registry = AtomRegistry.make();
+  mocks.registry = registry;
+  mocks.indexAtoms.clear();
+  mocks.shellStateAtoms.clear();
+  mocks.detailSequenceAtoms.clear();
+  mocks.threadStateAtoms.clear();
+  mocks.linkedViewAtoms.clear();
+  mocks.detailStructures.clear();
+  mocks.directEnvironmentCalls = [];
   mocks.lastPaneSheetProps = null;
 
   const container = document.createElement("div");
   const root = createRoot(container);
+
+  const setEnvironmentThreads = (
+    environmentId: EnvironmentId,
+    input: {
+      readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
+      readonly archivedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
+      readonly sequence?: number;
+    },
+  ) => {
+    const index = new Map(input.threads.map((thread) => [thread.id, thread] as const));
+    registry.set(getIndexAtom(environmentId), index);
+    registry.set(getShellStateAtom(environmentId), {
+      ...EMPTY_SHELL_STATE,
+      status: "live",
+      snapshot: Option.some(makeShellSnapshot(input)),
+    });
+  };
+
+  const setThreadDetail = (
+    ref: ScopedThreadRef,
+    thread: OrchestrationV2ThreadShell,
+    sequence = 1,
+  ) => {
+    const projection = makeThreadProjection(thread);
+    mocks.detailStructures.set(threadRefKey(ref), {
+      environmentId: ref.environmentId,
+      projection,
+    });
+    registry.set(getDetailSequenceAtom(ref), sequence);
+  };
+
+  const setLinkedProjection = (
+    target: {
+      readonly viaEnvironmentId: EnvironmentId;
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    },
+    summary: ToolkitPolicySummary | undefined,
+  ) => {
+    const thread = makeThreadShell({
+      id: target.threadId,
+      ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+    });
+    const key = `${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`;
+    registry.set(getLinkedViewAtom(key), {
+      thread: {
+        projection: makeThreadProjection(thread),
+        status: "live",
+        error: null,
+        hasEarlierHistory: false,
+      } as unknown as LinkedThreadView["thread"],
+      error: null,
+      history: { loading: false, failed: false },
+      loadEarlier: () => {},
+    });
+  };
+
   return {
+    registry,
     container,
+    setEnvironmentThreads,
+    setThreadDetail,
+    setLinkedProjection,
     render(element: ReactNode) {
-      act(() => root.render(element));
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>{element}</RegistryContext.Provider>,
+        ),
+      );
     },
     [Symbol.dispose]() {
       act(() => root.unmount());
+      registry.dispose();
+      mocks.registry = null;
       actEnv.IS_REACT_ACT_ENVIRONMENT = previous;
     },
   };
@@ -246,21 +507,23 @@ function setupMocks() {
 type DirectFixture = Extract<ThreadToolsReadFixture, { readonly target: "direct" }>;
 
 function makeFixturePort(initialFixture: DirectFixture, onRefresh = vi.fn()) {
-  let fixture = initialFixture;
   const calls: Array<ThreadToolsDirectReadRequest> = [];
-  const port = (request: ThreadToolsDirectReadRequest) => {
+  const createPort = (fixture: DirectFixture) => (request: ThreadToolsDirectReadRequest) => {
     calls.push(request);
     return {
       state: resolveDirectFixtureState(fixture, request.expanded),
       refresh: onRefresh,
     };
   };
+  let port = createPort(initialFixture);
   return {
-    port,
+    get port() {
+      return port;
+    },
     calls,
     onRefresh,
     setFixture(next: DirectFixture) {
-      fixture = next;
+      port = createPort(next);
     },
   };
 }
@@ -271,7 +534,10 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
     environmentId: EnvironmentId.make("tools-owner"),
     threadId: ThreadId.make("thread-tools-fixture"),
   };
-  const { port, calls, setFixture } = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+  screen.setEnvironmentThreads(threadRef.environmentId, {
+    threads: [makeThreadShell({ id: threadRef.threadId })],
+  });
+  const fixturePort = makeFixturePort(threadToolsReadFixtures.ownerWarm);
 
   screen.render(
     <AgentInspector
@@ -279,14 +545,14 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
       projectPath="/repo"
       compactDisabled={false}
       onSendCommand={async () => null}
-      directToolsPort={port}
+      directToolsPort={fixturePort.port}
     />,
   );
 
   // Starts collapsed below Session, Context, Stats and does not expand the direct port.
   const headings = [...screen.container.querySelectorAll("h2")].map((node) => node.textContent);
   expect(headings).toEqual(["Session", "Context", "Stats"]);
-  expect(calls.at(-1)).toEqual({
+  expect(fixturePort.calls.at(-1)).toEqual({
     environmentId: threadRef.environmentId,
     threadId: threadRef.threadId,
     expanded: false,
@@ -299,7 +565,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
   ) as HTMLButtonElement | null;
   expect(disclosure).not.toBeNull();
   act(() => disclosure!.click());
-  expect(calls.at(-1)).toEqual({
+  expect(fixturePort.calls.at(-1)).toEqual({
     environmentId: threadRef.environmentId,
     threadId: threadRef.threadId,
     expanded: true,
@@ -314,10 +580,10 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
       compactDisabled={false}
       onSendCommand={async () => null}
       active={false}
-      directToolsPort={port}
+      directToolsPort={fixturePort.port}
     />,
   );
-  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
   // Re-activating restores expanded view, then a grant downgrade in the shared query drops owner payload immediately.
@@ -328,12 +594,12 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
       compactDisabled={false}
       onSendCommand={async () => null}
       active
-      directToolsPort={port}
+      directToolsPort={fixturePort.port}
     />,
   );
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
-  setFixture(threadToolsReadFixtures.withoutReadScope);
+  fixturePort.setFixture(threadToolsReadFixtures.withoutReadScope);
   screen.render(
     <AgentInspector
       threadRef={threadRef}
@@ -341,7 +607,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
       compactDisabled={false}
       onSendCommand={async () => null}
       active
-      directToolsPort={port}
+      directToolsPort={fixturePort.port}
     />,
   );
   expect(screen.container.textContent).toContain("This session cannot read thread tools.");
@@ -357,30 +623,29 @@ it("shows passive SSE summary in LinkedAgentInspector with zero direct RPC calls
     label: "Mac Studio",
     title: "Remote work",
   };
-  mocks.linkedSummary = threadToolsReadFixtures.linked.state.summary;
+  screen.setLinkedProjection(target, threadToolsReadFixtures.linked.state.summary);
 
   screen.render(<LinkedAgentInspector target={target} />);
 
   // Collapsed header can show known off count without calling any direct read port.
-  expect(mocks.directPortCalls).toEqual([]);
+  expect(mocks.directEnvironmentCalls).toEqual([]);
   const disclosure = screen.container.querySelector(
     'button[aria-expanded="false"]',
   ) as HTMLButtonElement | null;
   expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
 
   act(() => disclosure!.click());
-  expect(mocks.directPortCalls).toEqual([]);
+  expect(mocks.directEnvironmentCalls).toEqual([]);
   expect(screen.container.textContent).toContain("Browser preview");
   expect(screen.container.textContent).toContain(
     "Connect to Mac Studio to inspect full thread tools.",
   );
 
   // Older peer with absent summary shows unknown and never fabricates a Default badge.
-  mocks.linkedSummary = undefined;
-  screen.render(<LinkedAgentInspector target={target} />);
+  act(() => screen.setLinkedProjection(target, undefined));
   expect(screen.container.textContent).toContain("Toolkit status is unknown on this linked view.");
   expect(screen.container.textContent).not.toContain("Default");
-  expect(mocks.directPortCalls).toEqual([]);
+  expect(mocks.directEnvironmentCalls).toEqual([]);
 });
 
 it("keeps folded sheet presentation mounted during dismissal while releasing an in-flight read and ignoring late completion", () => {
@@ -389,20 +654,26 @@ it("keeps folded sheet presentation mounted during dismissal while releasing an 
     environmentId: EnvironmentId.make("tools-owner"),
     threadId: ThreadId.make("thread-tools-fixture"),
   };
+  screen.setEnvironmentThreads(threadRef.environmentId, {
+    threads: [makeThreadShell({ id: threadRef.threadId })],
+  });
   let inFlightState: import("@t3tools/client-runtime/state/thread-tools-fixtures").ThreadToolsReadState =
     { status: "loading" };
   let activeReadGeneration = 0;
   let released = false;
   const calls: Array<ThreadToolsDirectReadRequest> = [];
-  const deferredPort = (request: ThreadToolsDirectReadRequest) => {
-    calls.push(request);
-    if (!request.expanded) {
-      if (activeReadGeneration > 0) released = true;
-      return { state: { status: "collapsed" as const } };
-    }
-    if (activeReadGeneration === 0) activeReadGeneration = 1;
-    return { state: inFlightState };
-  };
+  const createDeferredPort =
+    (state: import("@t3tools/client-runtime/state/thread-tools-fixtures").ThreadToolsReadState) =>
+    (request: ThreadToolsDirectReadRequest) => {
+      calls.push(request);
+      if (!request.expanded) {
+        if (activeReadGeneration > 0) released = true;
+        return { state: { status: "collapsed" as const } };
+      }
+      if (activeReadGeneration === 0) activeReadGeneration = 1;
+      return { state };
+    };
+  let deferredPort = createDeferredPort(inFlightState);
   const renderInFoldedSheet = (sheetOpen: boolean) => {
     const active = isAgentInspectorReadActive({
       inSheet: true,
@@ -441,6 +712,7 @@ it("keeps folded sheet presentation mounted during dismissal while releasing an 
 
   // Deferred read settles late while the dismissing sheet is still mounted: closing view ignores it.
   inFlightState = threadToolsReadFixtures.ownerWarm.state;
+  deferredPort = createDeferredPort(inFlightState);
   renderInFoldedSheet(false);
   expect(screen.container.textContent).toContain("Loading thread tools…");
   expect(screen.container.textContent).not.toContain("@scope/name:connector");
@@ -453,7 +725,10 @@ it("stops reads at programmatic close and native dismissal start while preservin
     environmentId: EnvironmentId.make("tools-owner"),
     threadId: ThreadId.make("thread-tools-fixture"),
   };
-  const { port, calls, setFixture } = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+  screen.setEnvironmentThreads(threadRef.environmentId, {
+    threads: [makeThreadShell({ id: threadRef.threadId })],
+  });
+  const fixturePort = makeFixturePort(threadToolsReadFixtures.ownerWarm);
 
   function SheetBoundAgentInspector() {
     const inSheet = use(InspectorSheetContext) !== null;
@@ -471,15 +746,22 @@ it("stops reads at programmatic close and native dismissal start while preservin
         compactDisabled={false}
         onSendCommand={async () => null}
         active={active}
-        directToolsPort={port}
+        directToolsPort={fixturePort.port}
       />
     );
   }
 
-  let filesClose: ((then?: () => void) => void) | null = null;
+  const afterClose = vi.fn();
   function OtherInspectorPane() {
-    filesClose = use(InspectorSheetContext);
-    return <div>Files pane body</div>;
+    const close = use(InspectorSheetContext);
+    return (
+      <div>
+        <span>Files pane body</span>
+        <button type="button" onClick={() => close?.(afterClose)}>
+          Close files pane
+        </button>
+      </div>
+    );
   }
 
   const onClose = vi.fn();
@@ -505,49 +787,51 @@ it("stops reads at programmatic close and native dismissal start while preservin
   ) as HTMLButtonElement | null;
   expect(disclosure).not.toBeNull();
   act(() => disclosure!.click());
-  expect(calls.at(-1)?.expanded).toBe(true);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
   // Native iOS drag dismissal starts while `open` is still true: reads stop immediately, body stays visible.
   expect(mocks.lastPaneSheetProps?.onWillDisappear).toBeTypeOf("function");
   act(() => mocks.lastPaneSheetProps!.onWillDisappear!());
-  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
   // Native drag dismissal is cancelled: sheet reappears, reads resume, and live updates apply.
   expect(mocks.lastPaneSheetProps?.onWillAppear).toBeTypeOf("function");
   act(() => mocks.lastPaneSheetProps!.onWillAppear!());
-  expect(calls.at(-1)?.expanded).toBe(true);
-  setFixture(threadToolsReadFixtures.withoutReadScope);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
+  fixturePort.setFixture(threadToolsReadFixtures.withoutReadScope);
   renderSheet(true);
   expect(screen.container.textContent).toContain("This session cannot read thread tools.");
   expect(screen.container.textContent).not.toContain("@scope/name:connector");
 
   // Restore warm fixture, then trigger programmatic close: reads stop immediately while body stays until onDismiss.
-  setFixture(threadToolsReadFixtures.ownerWarm);
+  fixturePort.setFixture(threadToolsReadFixtures.ownerWarm);
   renderSheet(true);
   expect(screen.container.textContent).toContain("@scope/name:connector");
   renderSheet(false);
-  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.textContent).toContain("@scope/name:connector");
   act(() => mocks.lastPaneSheetProps!.onDismiss!());
   expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
 
   // Reopen after dismissal finishes: fresh session starts collapsed with zero reads, then expands cleanly.
-  const callsBeforeReopen = calls.length;
+  const callsBeforeReopen = fixturePort.calls.length;
   renderSheet(true);
-  expect(calls.slice(callsBeforeReopen).every((call) => call.expanded === false)).toBe(true);
+  expect(fixturePort.calls.slice(callsBeforeReopen).every((call) => call.expanded === false)).toBe(
+    true,
+  );
   const freshDisclosure = screen.container.querySelector(
     'button[aria-label="Tools"]',
   ) as HTMLButtonElement | null;
   expect(freshDisclosure).not.toBeNull();
   act(() => freshDisclosure!.click());
-  expect(calls.at(-1)?.expanded).toBe(true);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
   // Complete a native dismissal on the reopened sheet: onWillDisappear stops reads, onNativeDismiss notifies onClose and unmounts.
   act(() => mocks.lastPaneSheetProps!.onWillDisappear!());
-  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.textContent).toContain("@scope/name:connector");
   act(() => mocks.lastPaneSheetProps!.onNativeDismiss!());
   expect(onClose).toHaveBeenCalledTimes(1);
@@ -557,9 +841,11 @@ it("stops reads at programmatic close and native dismissal start while preservin
   // Other inspector panes keep their existing close(then) callback behavior.
   renderSheet(true, "files");
   expect(screen.container.textContent).toContain("Files pane body");
-  const afterClose = vi.fn();
-  expect(filesClose).toBeTypeOf("function");
-  act(() => filesClose!(afterClose));
+  const closeFilesButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Close files pane"),
+  );
+  expect(closeFilesButton).toBeDefined();
+  act(() => closeFilesButton!.click());
   expect(onClose).toHaveBeenCalledTimes(2);
   expect(afterClose).not.toHaveBeenCalled();
   renderSheet(false, "files");
@@ -569,35 +855,162 @@ it("stops reads at programmatic close and native dismissal start while preservin
   expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
 });
 
-it("queries the owning thread for a provider-native child and shows unknown when attribution is unavailable", () => {
+it("resolves provider-native child attribution through the real resolver and blocks reads when any ancestor is missing, null, or cyclic", () => {
   using screen = setupMocks();
   const environmentId = EnvironmentId.make("tools-owner");
   const ownerThreadId = ThreadId.make("owner-thread-with-policy");
+  const archivedOwnerThreadId = ThreadId.make("archived-owner-thread");
   const childThreadId = ThreadId.make("native-child-no-attachment");
+  const nestedIntermediateId = ThreadId.make("native-intermediate-child");
+  const nestedGrandChildId = ThreadId.make("native-grandchild-resolved");
+  const missingIntermediateId = ThreadId.make("missing-native-parent");
+  const strandedGrandChildId = ThreadId.make("native-grandchild-missing-parent");
+  const orphanThreadId = ThreadId.make("native-orphan");
+  const cycleAId = ThreadId.make("native-cycle-a");
+  const cycleBId = ThreadId.make("native-cycle-b");
 
-  // Port returns unattached/default for child, and live connection + Browser Off for owner.
+  const ownerThread = makeThreadShell({
+    id: ownerThreadId,
+    creationSource: "mobile",
+    lineage: { rootThreadId: ownerThreadId, parentThreadId: null, relationshipToParent: null },
+    toolkitPolicySummary: threadToolsReadFixtures.linked.state.summary,
+  });
+  const archivedOwnerThread = makeThreadShell({
+    id: archivedOwnerThreadId,
+    creationSource: "mobile",
+    archivedAt: sampleTimestamp,
+    lineage: {
+      rootThreadId: archivedOwnerThreadId,
+      parentThreadId: null,
+      relationshipToParent: null,
+    },
+    toolkitPolicySummary: threadToolsReadFixtures.linked.state.summary,
+  });
+  const childThread = makeThreadShell({
+    id: childThreadId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: ownerThreadId,
+      parentThreadId: ownerThreadId,
+      relationshipToParent: "subagent",
+    },
+  });
+  const nestedIntermediateThread = makeThreadShell({
+    id: nestedIntermediateId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: archivedOwnerThreadId,
+      parentThreadId: archivedOwnerThreadId,
+      relationshipToParent: "subagent",
+    },
+  });
+  const nestedGrandChildThread = makeThreadShell({
+    id: nestedGrandChildId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: archivedOwnerThreadId,
+      parentThreadId: nestedIntermediateId,
+      relationshipToParent: "subagent",
+    },
+  });
+  const strandedGrandChildThread = makeThreadShell({
+    id: strandedGrandChildId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: ownerThreadId,
+      parentThreadId: missingIntermediateId,
+      relationshipToParent: "subagent",
+    },
+  });
+  const orphanThread = makeThreadShell({
+    id: orphanThreadId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: orphanThreadId,
+      parentThreadId: null,
+      relationshipToParent: "subagent",
+    },
+  });
+  const cycleAThread = makeThreadShell({
+    id: cycleAId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: cycleAId,
+      parentThreadId: cycleBId,
+      relationshipToParent: "subagent",
+    },
+  });
+  const cycleBThread = makeThreadShell({
+    id: cycleBId,
+    creationSource: "provider",
+    lineage: {
+      rootThreadId: cycleAId,
+      parentThreadId: cycleAId,
+      relationshipToParent: "subagent",
+    },
+  });
+
+  screen.setEnvironmentThreads(environmentId, {
+    threads: [
+      ownerThread,
+      childThread,
+      nestedIntermediateThread,
+      nestedGrandChildThread,
+      strandedGrandChildThread,
+      orphanThread,
+      cycleAThread,
+      cycleBThread,
+    ],
+    archivedThreads: [archivedOwnerThread],
+  });
+
+  // Port returns unattached/default for non-owner IDs, and live connection + Browser Off for verified owners.
   const calls: Array<ThreadToolsDirectReadRequest> = [];
   const port = (request: ThreadToolsDirectReadRequest) => {
     calls.push(request);
     if (!request.expanded) return { state: { status: "collapsed" as const } };
-    if (request.threadId === ownerThreadId) {
+    if (request.threadId === ownerThreadId || request.threadId === archivedOwnerThreadId) {
       return {
         state: {
           status: "ready" as const,
-          snapshot: { ...threadToolsRevisionFixture.current.snapshot, threadId: ownerThreadId },
+          snapshot: { ...threadToolsRevisionFixture.current.snapshot, threadId: request.threadId },
         },
       };
     }
     return {
       state: {
         status: "ready" as const,
-        snapshot: { ...threadToolsReadFixtures.stopped.state.snapshot, threadId: childThreadId },
+        snapshot: {
+          ...threadToolsReadFixtures.stopped.state.snapshot,
+          threadId: request.threadId,
+        },
       },
     };
   };
 
-  mocks.directToolsTarget = { kind: "direct", threadId: ownerThreadId, isNativeChild: true };
-  mocks.directCollapsedSummary = threadToolsReadFixtures.linked.state.summary;
+  // Nested native grandchild with a missing intermediate ancestor must NEVER query the missing parent
+  // or jump over it to rootThreadId; zero expanded reads occur and attribution-unavailable renders.
+  const callsBeforeMissing = calls.length;
+  screen.render(
+    <AgentInspector
+      threadRef={{ environmentId, threadId: strandedGrandChildId }}
+      projectPath="/repo"
+      compactDisabled
+      onSendCommand={async () => null}
+      directToolsPort={port}
+    />,
+  );
+  const missingDisclosure = screen.container.querySelector(
+    'button[aria-expanded="false"]',
+  ) as HTMLButtonElement | null;
+  expect(missingDisclosure?.getAttribute("aria-label")).toBe("Tools");
+  act(() => missingDisclosure!.click());
+  expect(calls.slice(callsBeforeMissing).every((call) => call.expanded === false)).toBe(true);
+  expect(calls.some((call) => call.threadId === missingIntermediateId)).toBe(false);
+  expect(screen.container.textContent).toContain("attribution is unavailable");
+  expect(screen.container.textContent).not.toContain("No active T3 tool connection");
+  expect(screen.container.textContent).not.toContain("Default");
+
   screen.render(
     <AgentInspector
       threadRef={{ environmentId, threadId: childThreadId }}
@@ -625,26 +1038,127 @@ it("queries the owning thread for a provider-native child and shows unknown when
   );
   expect(screen.container.textContent).not.toContain("No active T3 tool connection");
 
-  // When attribution is unavailable, zero expanded reads occur and an explicit unknown state renders.
-  const callsBeforeOrphan = calls.length;
-  mocks.directToolsTarget = { kind: "attribution_unavailable", isNativeChild: true };
-  mocks.directCollapsedSummary = undefined;
+  // Removing the owning thread from the scoped shell while expanded stops reads and falls back to unavailable.
+  const callsBeforeRemoval = calls.length;
+  act(() => {
+    screen.setEnvironmentThreads(environmentId, {
+      threads: [
+        childThread,
+        nestedIntermediateThread,
+        nestedGrandChildThread,
+        strandedGrandChildThread,
+        orphanThread,
+        cycleAThread,
+        cycleBThread,
+      ],
+      archivedThreads: [archivedOwnerThread],
+    });
+  });
+  expect(calls.slice(callsBeforeRemoval).every((call) => call.expanded === false)).toBe(true);
+  const removedOwnerDisclosure = screen.container.querySelector(
+    'button[aria-expanded="false"]',
+  ) as HTMLButtonElement | null;
+  expect(removedOwnerDisclosure?.getAttribute("aria-label")).toBe("Tools");
+  act(() => removedOwnerDisclosure!.click());
+  expect(calls.slice(callsBeforeRemoval).every((call) => call.expanded === false)).toBe(true);
+  expect(screen.container.textContent).toContain("attribution is unavailable");
+
+  // An already-warm parent detail projection still resolves attribution when the bounded shell omits the owner.
+  const warmOwnerAtom = getThreadStateAtom(environmentId, ownerThreadId);
+  const releaseWarmOwner = screen.registry.mount(warmOwnerAtom);
+  try {
+    act(() => {
+      screen.registry.set(
+        warmOwnerAtom,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          data: Option.some(makeThreadProjection(ownerThread)),
+        }),
+      );
+      screen.setEnvironmentThreads(environmentId, {
+        threads: [
+          childThread,
+          nestedIntermediateThread,
+          nestedGrandChildThread,
+          strandedGrandChildThread,
+          orphanThread,
+          cycleAThread,
+          cycleBThread,
+        ],
+        archivedThreads: [archivedOwnerThread],
+        sequence: 2,
+      });
+    });
+    const warmDisclosure = screen.container.querySelector(
+      'button[aria-expanded="false"]',
+    ) as HTMLButtonElement | null;
+    expect(warmDisclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
+    act(() => warmDisclosure!.click());
+    expect(calls.at(-1)).toEqual({ environmentId, threadId: ownerThreadId, expanded: true });
+  } finally {
+    releaseWarmOwner();
+  }
+
+  // Restore full scoped thread set for nested archived-owner and orphan/cycle checks.
+  act(() => {
+    screen.setEnvironmentThreads(environmentId, {
+      threads: [
+        ownerThread,
+        childThread,
+        nestedIntermediateThread,
+        nestedGrandChildThread,
+        strandedGrandChildThread,
+        orphanThread,
+        cycleAThread,
+        cycleBThread,
+      ],
+      archivedThreads: [archivedOwnerThread],
+      sequence: 3,
+    });
+  });
+
+  // Nested native grandchild resolves through active intermediate child to its archived non-native owner.
   screen.render(
     <AgentInspector
-      threadRef={{ environmentId, threadId: ThreadId.make("native-orphan") }}
+      threadRef={{ environmentId, threadId: nestedGrandChildId }}
       projectPath="/repo"
       compactDisabled
       onSendCommand={async () => null}
       directToolsPort={port}
     />,
   );
-  const orphanDisclosure = screen.container.querySelector(
+  const nestedDisclosure = screen.container.querySelector(
     'button[aria-expanded="false"]',
   ) as HTMLButtonElement | null;
-  expect(orphanDisclosure).not.toBeNull();
-  act(() => orphanDisclosure!.click());
-  expect(calls.slice(callsBeforeOrphan).every((call) => call.expanded === false)).toBe(true);
-  expect(screen.container.textContent).toContain("attribution is unavailable");
-  expect(screen.container.textContent).not.toContain("No active T3 tool connection");
-  expect(screen.container.textContent).not.toContain("Default");
+  expect(nestedDisclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
+  act(() => nestedDisclosure!.click());
+  expect(calls.at(-1)).toEqual({
+    environmentId,
+    threadId: archivedOwnerThreadId,
+    expanded: true,
+  });
+  expect(screen.container.textContent).toContain("Active T3 tool connection");
+
+  // Null-parent orphan and cyclic native chain both show attribution-unavailable with zero reads.
+  for (const unavailableThreadId of [orphanThreadId, cycleAId]) {
+    const callsBeforeUnavailable = calls.length;
+    screen.render(
+      <AgentInspector
+        threadRef={{ environmentId, threadId: unavailableThreadId }}
+        projectPath="/repo"
+        compactDisabled
+        onSendCommand={async () => null}
+        directToolsPort={port}
+      />,
+    );
+    const unavailableDisclosure = screen.container.querySelector(
+      'button[aria-expanded="false"]',
+    ) as HTMLButtonElement | null;
+    expect(unavailableDisclosure).not.toBeNull();
+    act(() => unavailableDisclosure!.click());
+    expect(calls.slice(callsBeforeUnavailable).every((call) => call.expanded === false)).toBe(true);
+    expect(screen.container.textContent).toContain("attribution is unavailable");
+    expect(screen.container.textContent).not.toContain("No active T3 tool connection");
+    expect(screen.container.textContent).not.toContain("Default");
+  }
 });

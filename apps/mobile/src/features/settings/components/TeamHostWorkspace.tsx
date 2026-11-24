@@ -117,11 +117,14 @@ function ThreadConversation({
   const result = useAtomValue(workspace.thread(threadId));
   const connected = workspace.phase === "connected";
   const projection = connected && result._tag === "Success" ? result.value : null;
-  const shellThread = shell?.threads.find((candidate) => candidate.id === threadId) ?? null;
+  const lookupShellThread = (id: ThreadId) =>
+    shell?.threads.find((candidate) => candidate.id === id) ??
+    shell?.archivedThreads.find((candidate) => candidate.id === id);
+  const shellThread = lookupShellThread(threadId) ?? null;
   const toolsTarget = resolveThreadToolsTarget({
     threadId,
     thread: projection?.thread ?? shellThread,
-    lookupThread: (id) => shell?.threads.find((candidate) => candidate.id === id),
+    lookupThread: lookupShellThread,
   });
   const attributionUnavailable = toolsTarget.kind === "attribution_unavailable";
   const targetThreadId = toolsTarget.kind === "direct" ? toolsTarget.threadId : threadId;

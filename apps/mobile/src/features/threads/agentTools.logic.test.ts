@@ -686,6 +686,185 @@ describe("agentTools.logic", () => {
       }),
     ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
 
+    // Missing immediate parent or absent lookup is never treated as a verified direct owner.
+    expect(
+      resolveThreadToolsTarget({
+        threadId: childId,
+        thread: childThread,
+        lookupThread: () => undefined,
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+    expect(
+      resolveThreadToolsTarget({
+        threadId: childId,
+        thread: childThread,
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+
+    // Nested native grandchild with an absent intermediate ancestor returns unavailable even when
+    // rootThreadId is present, because the missing row could be another native child or a separate owner.
+    const missingIntermediateId = ThreadId.make("missing-native-parent");
+    const strandedGrandChildId = ThreadId.make("native-grandchild-missing-parent");
+    const strandedGrandChild: NativeChildAttributionThread = {
+      id: strandedGrandChildId,
+      creationSource: "provider",
+      lineage: {
+        rootThreadId: ownerId,
+        parentThreadId: missingIntermediateId,
+        relationshipToParent: "subagent",
+      },
+    };
+    const indexWithOnlyOwner = new Map<ThreadId, NativeChildAttributionThread>([
+      [ownerId, ownerThread],
+      [strandedGrandChildId, strandedGrandChild],
+    ]);
+    expect(
+      resolveThreadToolsTarget({
+        threadId: strandedGrandChildId,
+        thread: strandedGrandChild,
+        lookupThread: () => undefined,
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+    expect(
+      resolveThreadToolsTarget({
+        threadId: strandedGrandChildId,
+        thread: strandedGrandChild,
+        lookupThread: (id) => indexWithOnlyOwner.get(id),
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+
+    // Multi-hop chain where an ancestor two hops up is missing still returns unavailable.
+    const greatGrandChildId = ThreadId.make("native-great-grandchild");
+    const greatGrandChild: NativeChildAttributionThread = {
+      id: greatGrandChildId,
+      creationSource: "provider",
+      lineage: {
+        rootThreadId: ownerId,
+        parentThreadId: strandedGrandChildId,
+        relationshipToParent: "subagent",
+      },
+    };
+    expect(
+      resolveThreadToolsTarget({
+        threadId: greatGrandChildId,
+        thread: greatGrandChild,
+        lookupThread: (id) => indexWithOnlyOwner.get(id),
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+
+    // Cyclic chains (self-cycle, 2-cycle, or cycle above the current child) return unavailable.
+    const selfCycleId = ThreadId.make("native-self-cycle");
+    const selfCycleThread: NativeChildAttributionThread = {
+      id: selfCycleId,
+      creationSource: "provider",
+      lineage: {
+        rootThreadId: selfCycleId,
+        parentThreadId: selfCycleId,
+        relationshipToParent: "subagent",
+      },
+    };
+    const cycleAId = ThreadId.make("native-cycle-a");
+    const cycleBId = ThreadId.make("native-cycle-b");
+    const cycleDescendantId = ThreadId.make("native-cycle-descendant");
+    const cycleIndex = new Map<ThreadId, NativeChildAttributionThread>([
+      [selfCycleId, selfCycleThread],
+      [
+        cycleAId,
+        {
+          id: cycleAId,
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: cycleAId,
+            parentThreadId: cycleBId,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+      [
+        cycleBId,
+        {
+          id: cycleBId,
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: cycleAId,
+            parentThreadId: cycleAId,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+      [
+        cycleDescendantId,
+        {
+          id: cycleDescendantId,
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: cycleAId,
+            parentThreadId: cycleAId,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+    ]);
+    expect(
+      resolveThreadToolsTarget({
+        threadId: selfCycleId,
+        thread: selfCycleThread,
+        lookupThread: (id) => cycleIndex.get(id),
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+    expect(
+      resolveThreadToolsTarget({
+        threadId: cycleAId,
+        thread: cycleIndex.get(cycleAId),
+        lookupThread: (id) => cycleIndex.get(id),
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+    expect(
+      resolveThreadToolsTarget({
+        threadId: cycleDescendantId,
+        thread: cycleIndex.get(cycleDescendantId),
+        lookupThread: (id) => cycleIndex.get(id),
+      }),
+    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+
+    // A non-native delegated subagent is its own verified owner; walking stops there rather than jumping to root.
+    const delegatedSubagentId = ThreadId.make("delegated-subagent");
+    const delegatedChildId = ThreadId.make("native-child-of-delegated");
+    const delegatedIndex = new Map<ThreadId, NativeChildAttributionThread>([
+      [ownerId, ownerThread],
+      [
+        delegatedSubagentId,
+        {
+          id: delegatedSubagentId,
+          creationSource: "mcp",
+          lineage: {
+            rootThreadId: ownerId,
+            parentThreadId: ownerId,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+      [
+        delegatedChildId,
+        {
+          id: delegatedChildId,
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: ownerId,
+            parentThreadId: delegatedSubagentId,
+            relationshipToParent: "subagent",
+          },
+        },
+      ],
+    ]);
+    expect(
+      resolveThreadToolsTarget({
+        threadId: delegatedChildId,
+        thread: delegatedIndex.get(delegatedChildId),
+        lookupThread: (id) => delegatedIndex.get(id),
+      }),
+    ).toEqual({ kind: "direct", threadId: delegatedSubagentId, isNativeChild: true });
+
     const unavailablePresented = presentThreadToolsState(
       { status: "collapsed" },
       { locale: "en", resolve: m, expanded: true, attributionUnavailable: true },

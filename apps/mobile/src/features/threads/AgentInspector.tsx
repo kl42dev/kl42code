@@ -7,7 +7,12 @@ import {
   selectAgentPanelCompaction,
 } from "@t3tools/client-runtime/state/threads";
 import type { ThreadToolsReadState } from "@t3tools/client-runtime/state/thread-tools-fixtures";
-import type { MessageId, ScopedThreadRef, ToolkitPolicySummary } from "@t3tools/contracts";
+import type {
+  MessageId,
+  ScopedThreadRef,
+  ThreadToolsSnapshot,
+  ToolkitPolicySummary,
+} from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState, type ReactNode } from "react";
 import { View, useWindowDimensions } from "react-native";
@@ -162,8 +167,8 @@ function InspectorStats({
 }
 
 function sameThreadToolsSnapshot(
-  left: Extract<ThreadToolsReadState, { readonly status: "ready" }>["snapshot"] | undefined,
-  right: Extract<ThreadToolsReadState, { readonly status: "ready" }>["snapshot"] | undefined,
+  left: ThreadToolsSnapshot | undefined,
+  right: ThreadToolsSnapshot | undefined,
 ): boolean {
   if (left === right) return true;
   if (left === undefined || right === undefined) return false;
@@ -180,6 +185,22 @@ function sameThreadToolsSnapshot(
     left.deviceReadiness === right.deviceReadiness &&
     left.provider.visibility === right.provider.visibility &&
     left.groups.length === right.groups.length
+  );
+}
+
+function sameToolkitPolicySummary(
+  left: ToolkitPolicySummary | undefined,
+  right: ToolkitPolicySummary | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.version === right.version &&
+    left.revision === right.revision &&
+    left.unknownOffCount === right.unknownOffCount &&
+    left.restrictedWork === right.restrictedWork &&
+    left.off.length === right.off.length &&
+    left.off.every((id, index) => id === right.off[index])
   );
 }
 
@@ -205,7 +226,7 @@ function sameThreadToolsReadState(
         sameThreadToolsSnapshot(left.previous, (right as typeof left).previous)
       );
     case "linked":
-      return left.summary === (right as typeof left).summary;
+      return sameToolkitPolicySummary(left.summary, (right as typeof left).summary);
   }
 }
 
@@ -255,7 +276,7 @@ export function AgentInspector({
       retainedToolsDisplay.key !== toolsTargetKey ||
       retainedToolsDisplay.expanded !== toolsExpanded ||
       !sameThreadToolsReadState(retainedToolsDisplay.state, tools.state) ||
-      retainedToolsDisplay.collapsedSummary !== collapsedToolsSummary)
+      !sameToolkitPolicySummary(retainedToolsDisplay.collapsedSummary, collapsedToolsSummary))
   ) {
     setRetainedToolsDisplay({
       key: toolsTargetKey,

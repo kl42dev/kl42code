@@ -441,7 +441,8 @@ export type ResolvedThreadToolsTarget =
 /**
  * Resolves the direct thread whose tool attachment and policy govern this view.
  * Provider-native subagents follow their owning thread's gate rather than their own
- * unattached row; missing or cyclic parent attribution resolves to an explicit unknown state.
+ * unattached row; attribution requires positively reaching a non-native ancestor, and
+ * a missing or cyclic chain resolves to an explicit unknown state.
  */
 export function resolveThreadToolsTarget(input: {
   readonly threadId: ThreadId;
@@ -460,8 +461,8 @@ export function resolveThreadToolsTarget(input: {
     }
     visited.add(parentId);
     const parent = lookupThread?.(parentId);
-    if (parent === undefined || parent === null) {
-      return { kind: "direct", threadId: parentId, isNativeChild: true };
+    if (parent === undefined || parent === null || parent.id !== parentId) {
+      return { kind: "attribution_unavailable", isNativeChild: true };
     }
     if (!isProviderNativeSubagentThread(parent)) {
       return { kind: "direct", threadId: parent.id, isNativeChild: true };

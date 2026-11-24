@@ -365,13 +365,21 @@ it("clears the collapsed Team Host badge when the shell publishes policy-summary
     AsyncResult.success<OrchestrationV2ShellSnapshot | null>({
       ...shellSnapshot,
       snapshotSequence: 10,
-      threads: [{ ...shellSnapshot.threads[0]!, toolkitPolicySummary: browserOff }],
+      threads: [
+        {
+          ...shellSnapshot.threads[0]!,
+          toolkitPolicySummary: browserOff,
+        } as (typeof shellSnapshot.threads)[number],
+      ],
     }),
   );
   const threadAtom = Atom.make(
     AsyncResult.success<OrchestrationV2ThreadProjection | null>({
       ...threadProjection,
-      thread: { ...threadProjection.thread, toolkitPolicySummary: browserOff },
+      thread: {
+        ...threadProjection.thread,
+        toolkitPolicySummary: browserOff,
+      } as OrchestrationV2ThreadProjection["thread"],
     }),
   );
   const summaryAtom = Atom.make({
@@ -431,4 +439,182 @@ it("clears the collapsed Team Host badge when the shell publishes policy-summary
     'button[aria-expanded="false"][aria-label^="Tools"]',
   ) as HTMLButtonElement | null;
   expect(updatedDisclosure?.getAttribute("aria-label")).toBe("Tools");
+});
+
+it("blocks Team Host Tools reads when a provider-native grandchild has a missing intermediate ancestor and resolves complete archived lineage", () => {
+  const registry = AtomRegistry.make();
+  const baseShellThread = shellSnapshot.threads[0]!;
+  const archivedOwnerId = ThreadId.make("team-host-archived-owner");
+  const intermediateChildId = ThreadId.make("team-host-native-child");
+  const resolvedGrandChildId = ThreadId.make("team-host-native-grandchild-resolved");
+  const missingIntermediateId = ThreadId.make("team-host-missing-native-parent");
+  const strandedGrandChildId = ThreadId.make("team-host-native-grandchild-stranded");
+
+  const archivedOwnerShell = {
+    ...baseShellThread,
+    id: archivedOwnerId,
+    title: "Archived owner",
+    archivedAt: now,
+    lineage: { rootThreadId: archivedOwnerId, parentThreadId: null, relationshipToParent: null },
+  };
+  const intermediateChildShell = {
+    ...baseShellThread,
+    id: intermediateChildId,
+    title: "Intermediate native child",
+    creationSource: "provider" as const,
+    lineage: {
+      rootThreadId: archivedOwnerId,
+      parentThreadId: archivedOwnerId,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+  const resolvedGrandChildShell = {
+    ...baseShellThread,
+    id: resolvedGrandChildId,
+    title: "Resolved native grandchild",
+    creationSource: "provider" as const,
+    lineage: {
+      rootThreadId: archivedOwnerId,
+      parentThreadId: intermediateChildId,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+  const strandedGrandChildShell = {
+    ...baseShellThread,
+    id: strandedGrandChildId,
+    title: "Stranded native grandchild",
+    creationSource: "provider" as const,
+    lineage: {
+      rootThreadId: threadId,
+      parentThreadId: missingIntermediateId,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+
+  const shellAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ShellSnapshot | null>({
+      ...shellSnapshot,
+      threads: [
+        baseShellThread,
+        intermediateChildShell,
+        resolvedGrandChildShell,
+        strandedGrandChildShell,
+      ],
+      archivedThreads: [archivedOwnerShell],
+    }),
+  );
+  const threadProjections = new Map<ThreadId, OrchestrationV2ThreadProjection>([
+    [
+      strandedGrandChildId,
+      {
+        ...threadProjection,
+        thread: {
+          ...threadProjection.thread,
+          id: strandedGrandChildId,
+          title: strandedGrandChildShell.title,
+          creationSource: "provider",
+          lineage: strandedGrandChildShell.lineage,
+        },
+      },
+    ],
+    [
+      resolvedGrandChildId,
+      {
+        ...threadProjection,
+        thread: {
+          ...threadProjection.thread,
+          id: resolvedGrandChildId,
+          title: resolvedGrandChildShell.title,
+          creationSource: "provider",
+          lineage: resolvedGrandChildShell.lineage,
+        },
+      },
+    ],
+  ]);
+  const threadAtoms = new Map<
+    ThreadId,
+    Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null>>
+  >();
+  const collapsedAtom = Atom.make<ThreadToolsReadState>({ status: "collapsed" });
+  const emptySummaryAtom = Atom.make<ToolkitPolicySummaryObservation>(
+    EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  );
+  const expandedCalls: Array<ThreadId> = [];
+  const expandedAtoms = new Map<ThreadId, Atom.Atom<ThreadToolsReadState>>();
+
+  const workspace: TeamHostWorkspaceView = {
+    key: 1,
+    label: "Team Lab",
+    teamLabel: "Alpha",
+    phase: "connected",
+    canSend: false,
+    shell: shellAtom,
+    thread: (id) => {
+      let atom = threadAtoms.get(id);
+      if (atom === undefined) {
+        atom = Atom.make(
+          AsyncResult.success<OrchestrationV2ThreadProjection | null>(
+            threadProjections.get(id) ?? null,
+          ),
+        );
+        threadAtoms.set(id, atom);
+      }
+      return atom;
+    },
+    tools: (id, expanded) => {
+      if (!expanded) return collapsedAtom;
+      let atom = expandedAtoms.get(id);
+      if (atom === undefined) {
+        atom = Atom.make(() => {
+          expandedCalls.push(id);
+          return threadToolsReadFixtures.teamViewer.state;
+        });
+        expandedAtoms.set(id, atom);
+      }
+      return atom;
+    },
+    toolsSummary: () => emptySummaryAtom,
+    send: null,
+  };
+
+  using screen = renderWorkspace(registry, workspace);
+
+  // Open stranded grandchild whose intermediate ancestor is missing from shell: zero Tools reads.
+  const strandedButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Stranded native grandchild"),
+  );
+  expect(strandedButton).toBeDefined();
+  act(() => strandedButton!.click());
+  const strandedDisclosure = screen.container.querySelector(
+    'button[aria-expanded="false"][aria-label^="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(strandedDisclosure).not.toBeNull();
+  act(() => strandedDisclosure!.click());
+  expect(expandedCalls).toEqual([]);
+  expect(screen.container.textContent).toContain("attribution is unavailable");
+  expect(screen.container.textContent).not.toContain("Default");
+
+  // Go back and open grandchild with complete lineage to an archived non-native owner: queries owner ID only.
+  const backButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Back to threads"),
+  );
+  expect(backButton).toBeDefined();
+  act(() => backButton!.click());
+
+  const resolvedButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Resolved native grandchild"),
+  );
+  expect(resolvedButton).toBeDefined();
+  act(() => resolvedButton!.click());
+  const resolvedDisclosure = screen.container.querySelector(
+    'button[aria-expanded="false"][aria-label^="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(resolvedDisclosure).not.toBeNull();
+  act(() => resolvedDisclosure!.click());
+  expect(expandedCalls).toEqual([archivedOwnerId]);
+  expect(screen.container.textContent).toContain("Browser preview");
+  expect(screen.container.textContent).toContain(
+    "Follows the owning thread's read-only tool gate.",
+  );
+  expect(screen.container.textContent).not.toContain("Provider");
 });
