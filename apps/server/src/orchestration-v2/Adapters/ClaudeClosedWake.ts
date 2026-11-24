@@ -11,7 +11,6 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
   ProviderDriverKind,
-  ProviderTurnId,
 } from "@t3tools/contracts";
 import {
   type BackgroundWorkReport,
@@ -19,10 +18,7 @@ import {
 } from "@t3tools/provider-core/server/notification";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
-import type {
-  ProviderAdapterV2TurnInput,
-  ProviderAdapterV2Event,
-} from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterV2Event } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -55,36 +51,6 @@ type ClosedWakeItemIdentity = Pick<
   Extract<OrchestrationV2TurnItem, { type: "reasoning" }>,
   "threadId" | "runId" | "nodeId" | "providerThreadId" | "providerTurnId"
 >;
-
-type ClosedWakeItemSink = ClosedWakeItemIdentity & {
-  readonly driver: ProviderDriverKind;
-  readonly itemId: (nativeId: string) => OrchestrationV2TurnItem["id"];
-  readonly itemOrdinal: (nativeId: string) => Effect.Effect<number>;
-  readonly writeItem: (item: OrchestrationV2TurnItem) => Effect.Effect<void>;
-};
-
-export function closedWakeItemSink(
-  driver: ProviderDriverKind,
-  turn: Pick<ProviderAdapterV2TurnInput, "threadId" | "runId" | "rootNodeId" | "providerThread">,
-  providerTurnId: ProviderTurnId,
-  idAllocator: IdAllocatorV2["Service"],
-  itemOrdinal: ClosedWakeItemSink["itemOrdinal"],
-  emit: (
-    event: Extract<ProviderAdapterV2Event, { type: "turn_item.updated" }>,
-  ) => Effect.Effect<void>,
-): ClosedWakeItemSink {
-  return {
-    driver,
-    threadId: turn.threadId,
-    runId: turn.runId,
-    nodeId: turn.rootNodeId,
-    providerThreadId: turn.providerThread.id,
-    providerTurnId,
-    itemId: (nativeItemId) => idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-    itemOrdinal,
-    writeItem: (turnItem) => emit({ type: "turn_item.updated", driver, turnItem }),
-  };
-}
 
 export const emitClosedClaudeWorkNotice = Effect.fn("ClaudeAdapterV2.emitClosedWorkNotice")(
   function* (input: {
@@ -167,7 +133,12 @@ export const projectClosedClaudeWake = Effect.fn("ClaudeAdapterV2.projectClosedC
       ) => ReadonlyArray<WakeToolUse<Input, Presentation>>;
       readonly toolResults: (frame: WakeFrame) => ReadonlyArray<WakeToolResult<Output>>;
       readonly writeText: (id: string, text: string) => Effect.Effect<void>;
-      readonly target: ClosedWakeItemSink;
+      readonly target: ClosedWakeItemIdentity & {
+        readonly driver: ProviderDriverKind;
+        readonly itemId: (nativeId: string) => OrchestrationV2TurnItem["id"];
+        readonly itemOrdinal: (nativeId: string) => Effect.Effect<number>;
+        readonly writeItem: (item: OrchestrationV2TurnItem) => Effect.Effect<void>;
+      };
       readonly writeTool: (tool: {
         readonly nativeItemId: string;
         readonly toolName: string;

@@ -271,7 +271,6 @@ import {
 
 import {
   type ClosedClaudeWake,
-  closedWakeItemSink,
   emitClosedClaudeWorkNotice,
   closedClaudeWakeNotice,
   isClaudeWakeSnapshot,
@@ -10274,14 +10273,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               })),
             writeText: (nativeItemId, text) =>
               emitAssistantTextArtifacts({ context, nativeItemId, text }).pipe(Effect.asVoid),
-            target: closedWakeItemSink(
-              CLAUDE_PROVIDER,
-              context.input,
-              context.providerTurnId,
-              idAllocator,
-              (id) => resolveItemOrdinal(context, id),
-              emitProviderEvent,
-            ),
+            target: {
+              driver: CLAUDE_PROVIDER,
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerThreadId: context.input.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              itemId: (nativeItemId) =>
+                idAllocator.derive.turnItemFromProviderItem({
+                  driver: CLAUDE_PROVIDER,
+                  nativeItemId,
+                }),
+              itemOrdinal: (id) => resolveItemOrdinal(context, id),
+              writeItem: (turnItem) =>
+                emitProviderEvent({ type: "turn_item.updated", driver: CLAUDE_PROVIDER, turnItem }),
+            },
             writeTool: ({ toolInput, output = NO_CLAUDE_NATIVE_TOOL_OUTPUT, ...tool }) =>
               emitToolCallArtifacts(
                 buildToolCallArtifacts({
@@ -14254,17 +14261,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               heldResult: undefined,
               executedModel: undefined,
             };
-            const attachTurn = Effect.gen(function* () {
+            const attachTurn = Effect.fnUntraced(function* (recordLiveTurn: boolean) {
               // Set before claiming: a query that exits after the claim finalizes this turn; one that exits before it fails the start.
               yield* Ref.set(activeTurn, context);
               const attached = yield* Ref.modify(queryContext, (current) => {
                 if (current?.query !== querySession.query || querySession.stopping) {
                   return [false, current];
                 }
-                if (
-                  (userMessage !== null && !turnInput.resume) ||
-                  !closedWakes.has(nativeThreadId)
-                ) {
+                if (recordLiveTurn) {
                   querySession.lastTurn = context;
                   // Continuations submit no prompt, but a compaction restore must use their block.
                   querySession.activePrompts.pending = turnInput.activePrompts;
@@ -14361,7 +14365,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ),
                   );
             if (userMessage !== null && !turnInput.resume) {
-              yield* attachTurn;
+              yield* attachTurn(true);
               yield* offerUserMessage;
               return;
             }
@@ -14371,7 +14375,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 const historical = yield* queryTransitionLock.withPermits(1)(
                   Effect.gen(function* () {
                     if (!closedWakes.has(nativeThreadId)) return false;
-                    yield* attachTurn;
+                    yield* attachTurn(false);
                     const wake = wakeHistory.take(nativeThreadId);
                     yield* releaseContinuationLatch(nativeThreadId);
                     yield* writeClosedWakeTerminal({
@@ -14395,7 +14399,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }).pipe(Effect.uninterruptible),
                 );
                 if (historical) return;
-                yield* attachTurn;
+                yield* attachTurn(true);
                 const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
                 const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
                 // A Monitor continuation leaves later wakes for their own run.
