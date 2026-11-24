@@ -156,6 +156,7 @@ function translateInput(
   const seenCalls = new Set<string>();
   const pendingCalls = new Set<string>();
   const images = createGatewayImageValidator();
+  let hasImage = false;
 
   function mediaParts(
     parts: readonly (typeof InputText.Type | typeof InputImage.Type)[],
@@ -169,6 +170,7 @@ function translateInput(
         if (!enabled) return Result.fail(unsupportedInput);
         const image = images.fromDataUrl(part.image_url, part.detail);
         if (Result.isFailure(image)) return Result.fail(image.failure);
+        hasImage = true;
         content.push(image.success);
       }
     }
@@ -271,7 +273,19 @@ function translateInput(
       }
     }
   }
-  return pendingCalls.size === 0 ? Result.succeed(messages) : Result.fail(invalidInput);
+  if (pendingCalls.size > 0) return Result.fail(invalidInput);
+  // Text-only histories retain the v1 instruction prefix on Messages.
+  if (!hasImage) return Result.succeed(messages);
+  let sawConversation = false;
+  return Result.succeed(
+    messages.map((message) => {
+      if (message.role === "system" || message.role === "developer") {
+        return sawConversation ? { ...message, inConversation: true as const } : message;
+      }
+      sawConversation = true;
+      return message;
+    }),
+  );
 }
 
 export function decodeResponsesRequest(

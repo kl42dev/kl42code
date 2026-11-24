@@ -476,6 +476,62 @@ it("translates representable Responses images to Messages and refuses captured h
   ]);
 });
 
+it.each(["system", "developer"])(
+  "keeps a late Responses %s between image-bearing Messages user blocks",
+  (role) => {
+    const { image_url } = flashImages.trailingAttachment;
+    const attachment = { type: "input_image", image_url };
+    const [, data] = image_url.split(",");
+    const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data } };
+    const encode = (content: unknown, support?: typeof images) => {
+      const decoded = Result.getOrThrow(
+        decodeResponsesRequest(
+          {
+            model: kimi,
+            input: [
+              { role: "developer", content: "Leading instruction." },
+              { role: "user", content },
+              { role, content: "Positional instruction." },
+              { role: "user", content: "After instruction." },
+            ],
+          },
+          "kimi",
+          support,
+        ),
+      );
+      return Result.getOrThrow(encodeUpstreamMessagesBody(kimi, decoded.request));
+    };
+    const media = encode([attachment], images);
+    expect(media.system).toEqual([{ type: "text", text: "Leading instruction." }]);
+    expect(media.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          image,
+          { type: "text", text: "[System context]\nPositional instruction.\n[/System context]" },
+          { type: "text", text: "After instruction." },
+        ],
+      },
+    ]);
+
+    const legacy = encode("Before instruction.");
+    expect(encode("Before instruction.", images)).toEqual(legacy);
+    expect(legacy.system).toEqual([
+      { type: "text", text: "Leading instruction." },
+      { type: "text", text: "Positional instruction." },
+    ]);
+    expect(legacy.messages).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Before instruction." },
+          { type: "text", text: "After instruction." },
+        ],
+      },
+    ]);
+  },
+);
+
 it("rebuilds Messages attachment and nested result bytes in order and treats cache hints as advisory", () => {
   const attachment = nativeMessages.nativeRequests.mixedAttachment.body;
   const parsed = Result.getOrThrow(parseMessagesRequest("kimi", attachment, images));
