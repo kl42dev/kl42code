@@ -3203,4 +3203,123 @@ describe("MuseAdapterV2", () => {
         assert.isUndefined(wakeLateThread.sessionScoped);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "tracks Muse boundary qualification only for the active run and latest eligible boundary",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("p2-3-muse");
+        const harness = yield* makeHarness(fake);
+        let providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-p2-3",
+        };
+        const sourceRange = (streamId: string, sequence: number) => ({
+          first: { id: `evt-${streamId}-${sequence}`, sequence },
+          last: { id: `evt-${streamId}-${sequence}`, sequence },
+          stream: { kind: "run", id: streamId },
+        });
+        const runTurn = Effect.fnUntraced(function* (
+          ordinal: number,
+          seq: number,
+          usedTokens: number,
+        ) {
+          const base = yield* turnInput(providerThread, ordinal, harness.policy);
+          yield* harness.runtime.startTurn({
+            ...base,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-muse-p2-3") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: base.modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
+            contextPolicyAttachment: attachment,
+          });
+          const started = yield* fake.takeCall("turn/start");
+          const nativeId = started.commandId!;
+          yield* fake.emit("session/tokenUsage", {
+            turnId: nativeId,
+            modelId: base.modelSelection.model,
+            promptTokens: usedTokens - 1_000,
+            usage: {
+              inputTokens: usedTokens - 1_000,
+              outputTokens: 1_000,
+              cachedTokens: 0,
+              reasoningTokens: 0,
+            },
+            sourceRange: sourceRange(nativeId, seq),
+          });
+          yield* fake.emit("session/contextUsage", {
+            usedTokens,
+            windowTokens: 200_000,
+            sourceRange: sourceRange(nativeId, seq),
+          });
+          yield* fake.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+          const settled = yield* harness.takeEvent(
+            "provider_thread.updated",
+            (e) =>
+              e.providerThread.status === "idle" && e.providerThread.lastRunOrdinal === ordinal,
+          );
+          yield* harness.takeEvent("turn.terminal");
+          providerThread = settled.providerThread;
+          return { nativeId, model: base.modelSelection.model, settled };
+        });
+
+        const turn1 = yield* runTurn(1, 50, 70_000);
+        assert.equal(
+          turn1.settled.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal,
+          1,
+        );
+
+        // Turn 2 has a lower stream-local sequence than turn 1 and still qualifies cleanly.
+        const turn2 = yield* runTurn(2, 5, 80_000);
+        assert.equal(
+          turn2.settled.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal,
+          2,
+        );
+
+        // Late update for older turn 1 (even at sequence 51 > 50) cannot qualify once turn 2 settled.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.model,
+          promptTokens: 74_000,
+          usage: { inputTokens: 74_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn1.nativeId, 51),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 75_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn1.nativeId, 51),
+        });
+        const oldLate = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 75_000,
+        );
+        assert.isUndefined(oldLate.providerThread.contextUsage?.policyMeasurement);
+
+        // Late update for the latest boundary (turn 2, sequence 6) still qualifies via compact boundary state.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn2.nativeId,
+          modelId: turn2.model,
+          promptTokens: 84_000,
+          usage: { inputTokens: 84_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn2.nativeId, 6),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 85_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn2.nativeId, 6),
+        });
+        const latestLate = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 85_000,
+        );
+        assert.equal(latestLate.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal, 3);
+        assert.equal(latestLate.sessionScoped, true);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

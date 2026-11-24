@@ -290,6 +290,7 @@ interface ActiveTurn {
   modelChangedAway: boolean;
   unplacedCompactionBarrier: boolean;
   latestRunUsageSeq?: number | undefined;
+  compactionBarrierSeq?: number | undefined;
 }
 
 function museDurableFactKey(sourceRange: {
@@ -579,14 +580,17 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         });
       });
       let nextPolicySampleOrdinal = 0;
-      const lastQualifiedSeqByStream = new Map<string, number>();
-      const compactionBarrierSeqByStream = new Map<string, number>();
       let lastCompletedBoundary:
         | {
-            readonly turn: ActiveTurn;
             readonly nativeId: string;
+            readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"];
+            readonly attemptId: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
+            readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
+            readonly modelSelection: ModelSelection;
             readonly attachment: ContextPolicyAttachment;
-            readonly expectedModelId: string | undefined;
+            readonly expectedModelId: string;
+            lastQualifiedSeq: number;
+            compactionBarrierSeq: number;
             readonly tokenUsageModelByFact: Map<string, string | null | "ambiguous">;
           }
         | undefined;
@@ -1223,39 +1227,41 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           attachment !== undefined &&
           attachment.nativeThreadId === nativeSessionId
         ) {
+          const barrierSeq = turn.compactionBarrierSeq ?? -1;
+          let lastQualifiedSeq = -1;
+          const qualified = turn.qualifiedContextUsage;
+          if (qualified !== undefined && qualified.lastSequence > barrierSeq) {
+            lastQualifiedSeq = qualified.lastSequence;
+            nextPolicySampleOrdinal += 1;
+            policyMeasurement = {
+              boundary: {
+                runId: turn.input.runId,
+                attemptId: turn.input.attemptId,
+                providerTurnId: turn.providerTurn.id,
+              },
+              attachment,
+              basis: {
+                modelSelection: turn.input.modelSelection,
+                windowTokens: qualified.windowTokens,
+              },
+              quality: "lowerBound",
+              source: "session",
+              nativeHeadId: turn.nativeId,
+              sampleOrdinal: nextPolicySampleOrdinal,
+            };
+          }
           lastCompletedBoundary = {
-            turn,
             nativeId: turn.nativeId,
+            runId: turn.input.runId,
+            attemptId: turn.input.attemptId,
+            providerTurnId: turn.providerTurn.id,
+            modelSelection: turn.input.modelSelection,
             attachment,
             expectedModelId: turn.expectedModelId,
+            lastQualifiedSeq,
+            compactionBarrierSeq: barrierSeq,
             tokenUsageModelByFact: new Map(turn.tokenUsageModelByFact),
           };
-          const qualified = turn.qualifiedContextUsage;
-          if (qualified !== undefined) {
-            const streamKey = `run:${qualified.streamId}`;
-            const lastSeq = lastQualifiedSeqByStream.get(streamKey) ?? -1;
-            const barrierSeq = compactionBarrierSeqByStream.get(streamKey) ?? -1;
-            if (qualified.lastSequence > lastSeq && qualified.lastSequence > barrierSeq) {
-              lastQualifiedSeqByStream.set(streamKey, qualified.lastSequence);
-              nextPolicySampleOrdinal += 1;
-              policyMeasurement = {
-                boundary: {
-                  runId: turn.input.runId,
-                  attemptId: turn.input.attemptId,
-                  providerTurnId: turn.providerTurn.id,
-                },
-                attachment,
-                basis: {
-                  modelSelection: turn.input.modelSelection,
-                  windowTokens: qualified.windowTokens,
-                },
-                quality: "lowerBound",
-                source: "session",
-                nativeHeadId: turn.nativeId,
-                sampleOrdinal: nextPolicySampleOrdinal,
-              };
-            }
-          }
         }
         const clearedTurnUsage = stripUsagePolicyMeasurement(turn.providerTurn.tokenUsage);
         const qualifiedTokenUsage =
@@ -1697,12 +1703,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               usage.windowTokens !== undefined &&
               usage.windowTokens > 0
             ) {
-              const streamKey = `run:${usage.sourceRange.stream.id}`;
-              const lastSeq = lastQualifiedSeqByStream.get(streamKey) ?? -1;
-              const barrierSeq = compactionBarrierSeqByStream.get(streamKey) ?? -1;
+              const barrierSeq = active.compactionBarrierSeq ?? -1;
               if (
                 usage.sourceRange.last.sequence > (active.latestRunUsageSeq ?? -1) &&
-                usage.sourceRange.last.sequence > lastSeq &&
                 usage.sourceRange.last.sequence > barrierSeq
               ) {
                 const key = museDurableFactKey(usage.sourceRange);
@@ -1741,33 +1744,30 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             usage.windowTokens !== undefined &&
             usage.windowTokens > 0
           ) {
-            const streamKey = `run:${usage.sourceRange.stream.id}`;
-            const lastSeq = lastQualifiedSeqByStream.get(streamKey) ?? -1;
-            const barrierSeq = compactionBarrierSeqByStream.get(streamKey) ?? -1;
             const recordedModel = lastCompletedBoundary.tokenUsageModelByFact.get(
               museDurableFactKey(usage.sourceRange),
             );
             if (
               recordedModel === lastCompletedBoundary.expectedModelId &&
-              usage.sourceRange.last.sequence > lastSeq &&
-              usage.sourceRange.last.sequence > barrierSeq
+              usage.sourceRange.last.sequence > lastCompletedBoundary.lastQualifiedSeq &&
+              usage.sourceRange.last.sequence > lastCompletedBoundary.compactionBarrierSeq
             ) {
-              lastQualifiedSeqByStream.set(streamKey, usage.sourceRange.last.sequence);
+              lastCompletedBoundary.lastQualifiedSeq = usage.sourceRange.last.sequence;
               nextPolicySampleOrdinal += 1;
               policyMeasurement = {
                 boundary: {
-                  runId: lastCompletedBoundary.turn.input.runId,
-                  attemptId: lastCompletedBoundary.turn.input.attemptId,
-                  providerTurnId: lastCompletedBoundary.turn.providerTurn.id,
+                  runId: lastCompletedBoundary.runId,
+                  attemptId: lastCompletedBoundary.attemptId,
+                  providerTurnId: lastCompletedBoundary.providerTurnId,
                 },
                 attachment: lastCompletedBoundary.attachment,
                 basis: {
-                  modelSelection: lastCompletedBoundary.turn.input.modelSelection,
+                  modelSelection: lastCompletedBoundary.modelSelection,
                   windowTokens: usage.windowTokens,
                 },
                 quality: "lowerBound",
                 source: "session",
-                nativeHeadId: lastCompletedBoundary.turn.nativeId,
+                nativeHeadId: lastCompletedBoundary.nativeId,
                 sampleOrdinal: nextPolicySampleOrdinal,
               };
             }
@@ -1869,13 +1869,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             if (boundary !== undefined) {
               const range = decodedItemEvent?.sourceRange;
               if (range?.stream.kind === "run" && range.stream.id === boundary.nativeId) {
-                const streamKey = `run:${boundary.nativeId}`;
                 const compSeq = range.last.sequence;
-                compactionBarrierSeqByStream.set(
-                  streamKey,
-                  Math.max(compactionBarrierSeqByStream.get(streamKey) ?? -1, compSeq),
-                );
-                if (compSeq >= (lastQualifiedSeqByStream.get(streamKey) ?? -1)) {
+                boundary.compactionBarrierSeq = Math.max(boundary.compactionBarrierSeq, compSeq);
+                if (compSeq >= boundary.lastQualifiedSeq) {
                   lastCompletedBoundary = undefined;
                   if (thread?.contextUsage?.policyMeasurement !== undefined) {
                     yield* updateThread({
@@ -1922,12 +1918,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 range?.stream.kind === "run" && range.stream.id === turn.nativeId;
               let olderReplay = false;
               if (matchesRootRunRange) {
-                const streamKey = `run:${range.stream.id}`;
                 const compSeq = range.last.sequence;
-                compactionBarrierSeqByStream.set(
-                  streamKey,
-                  Math.max(compactionBarrierSeqByStream.get(streamKey) ?? -1, compSeq),
-                );
+                turn.compactionBarrierSeq = Math.max(turn.compactionBarrierSeq ?? -1, compSeq);
                 const newestSeq = Math.max(
                   turn.latestRunUsageSeq ?? -1,
                   turn.qualifiedContextUsage?.lastSequence ?? -1,

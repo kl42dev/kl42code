@@ -509,7 +509,7 @@ describe("CursorAdapterV2", () => {
             Effect.succeed({
               agentId: "native-cursor-failure",
               listMessages: Effect.succeed([]),
-              readContextUsage: Effect.succeed(contextFill),
+              readContextUsage: () => Effect.succeed(contextFill),
               close: Effect.void,
               send: (input) =>
                 Effect.gen(function* () {
@@ -828,7 +828,7 @@ describe("CursorAdapterV2", () => {
             Effect.succeed({
               agentId: "native-cursor-policy",
               listMessages: Effect.succeed([]),
-              readContextUsage: Effect.sync(() => nextContextUsage),
+              readContextUsage: () => Effect.sync(() => nextContextUsage),
               close: Effect.void,
               send: (input) =>
                 Effect.sync(() => {
@@ -1131,7 +1131,7 @@ describe("CursorAdapterV2", () => {
               Effect.succeed({
                 agentId: "native-cursor-model",
                 listMessages: Effect.succeed([]),
-                readContextUsage: Effect.sync(() => nextContextUsage),
+                readContextUsage: () => Effect.sync(() => nextContextUsage),
                 close: Effect.void,
                 send: () =>
                   Effect.sync(() => {
@@ -1323,7 +1323,10 @@ describe("CursorAdapterV2", () => {
             Effect.succeed({
               agentId: "native-cursor-policyless",
               listMessages: Effect.succeed([]),
-              readContextUsage: Effect.sync(() => nextContextUsage),
+              readContextUsage: (readOptions) => {
+                assert.isUndefined(readOptions);
+                return Effect.sync(() => nextContextUsage);
+              },
               close: Effect.void,
               send: (sendInput) =>
                 Effect.sync(() => {
@@ -1513,13 +1516,16 @@ describe("CursorAdapterV2", () => {
               Effect.succeed({
                 agentId: "native-cursor-p2-2",
                 listMessages: Effect.succeed([]),
-                readContextUsage: Effect.succeed({
-                  usedTokens: 110_000,
-                  maxTokens: 200_000,
-                  checkpointId: "cp-p2-2-1",
-                  runId: "native-cursor-p2-2-run-1",
-                  model: { id: "composer-2.5" },
-                }),
+                readContextUsage: (readOptions) => {
+                  assert.equal(readOptions?.runId, "native-cursor-p2-2-run-1");
+                  return Effect.succeed({
+                    usedTokens: 110_000,
+                    maxTokens: 200_000,
+                    checkpointId: "cp-p2-2-1",
+                    runId: "native-cursor-p2-2-run-1",
+                    model: { id: "composer-2.5" },
+                  });
+                },
                 close: Effect.void,
                 send: (sendInput) =>
                   Effect.gen(function* () {

@@ -1253,7 +1253,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         // A Stop or rollback bumps this, which drops wakes still queued behind another run.
         let wakeGeneration = 0;
         let nextPolicySampleOrdinal = 0;
-        const seenCheckpointIds = new Set<string>();
+        let lastQualifiedCheckpoint: {
+          readonly agentId: string;
+          readonly checkpointId: string;
+        } | null = null;
         const publishedProviderThread = yield* Ref.make<OrchestrationV2ProviderThread | null>(null);
         const planIds = yield* Ref.make(new Map<string, OrchestrationV2PlanArtifact["id"]>());
 
@@ -2950,7 +2953,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           }
           // The turn's billed totals count every step; only the checkpoint knows the context fill.
           const contextUsage = yield* (
-            input.context.session.readContextUsage ?? Effect.undefined
+            input.context.session.readContextUsage?.(
+              input.context.policyActive ? { runId: input.context.run.runId } : undefined,
+            ) ?? Effect.undefined
           ).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("orchestration-v2.cursor-context-usage-unavailable", {
@@ -2961,10 +2966,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           );
           const attachment = input.context.input.contextPolicyAttachment;
           const checkpointId = contextUsage?.checkpointId?.trim();
-          const checkpointKey =
-            checkpointId !== undefined && checkpointId.length > 0
-              ? `${input.context.run.agentId}:${checkpointId}`
-              : undefined;
           let policyMeasurement: ContextPolicyMeasurement | undefined;
           if (
             input.context.policyActive &&
@@ -2974,16 +2975,22 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             attachment !== undefined &&
             attachment.nativeThreadId === input.context.run.agentId &&
             checkpointId !== undefined &&
-            checkpointKey !== undefined &&
+            checkpointId.length > 0 &&
             contextUsage.runId === input.context.run.runId &&
-            !seenCheckpointIds.has(checkpointKey) &&
+            !(
+              lastQualifiedCheckpoint?.agentId === input.context.run.agentId &&
+              lastQualifiedCheckpoint.checkpointId === checkpointId
+            ) &&
             cursorActualModelMatchesAdmitted(
               input.context.input.modelSelection,
               input.runModel,
               contextUsage.model,
             )
           ) {
-            seenCheckpointIds.add(checkpointKey);
+            lastQualifiedCheckpoint = {
+              agentId: input.context.run.agentId,
+              checkpointId,
+            };
             nextPolicySampleOrdinal += 1;
             policyMeasurement = {
               boundary: {
@@ -4009,9 +4016,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   Ref.set(interruptedPrompt, null),
                   Ref.set(resumedAgent, null),
                   Effect.sync(() => {
-                    const prefix = `${agent}:`;
-                    for (const key of seenCheckpointIds) {
-                      if (key.startsWith(prefix)) seenCheckpointIds.delete(key);
+                    if (lastQualifiedCheckpoint?.agentId === agent) {
+                      lastQualifiedCheckpoint = null;
                     }
                   }),
                   // A shell the discarded runs left running must not wake the rewound thread.

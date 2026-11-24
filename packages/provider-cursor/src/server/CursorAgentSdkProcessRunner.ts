@@ -1064,16 +1064,22 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
                 }),
               ),
             ),
-            readContextUsage: worker
-              .request(
-                (id) => ({ id, type: "readContextUsage", sessionId }),
-                "agent.checkpoint.load",
-              )
-              .pipe(
-                Effect.map((result) =>
-                  result === null ? undefined : (result as CursorAgentSdk.CursorContextUsage),
+            readContextUsage: (readOptions) =>
+              worker
+                .request(
+                  (id) => ({
+                    id,
+                    type: "readContextUsage",
+                    sessionId,
+                    ...(readOptions?.runId === undefined ? {} : { runId: readOptions.runId }),
+                  }),
+                  "agent.checkpoint.load",
+                )
+                .pipe(
+                  Effect.map((result) =>
+                    result === null ? undefined : (result as CursorAgentSdk.CursorContextUsage),
+                  ),
                 ),
-              ),
             runCheckpointed: (runId) =>
               worker
                 .request(

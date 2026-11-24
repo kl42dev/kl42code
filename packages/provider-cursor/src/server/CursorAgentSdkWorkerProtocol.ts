@@ -100,6 +100,7 @@ export type CursorWorkerRequest =
       readonly id: number;
       readonly type: "readContextUsage";
       readonly sessionId: number;
+      readonly runId?: string;
     }
   | {
       readonly id: number;

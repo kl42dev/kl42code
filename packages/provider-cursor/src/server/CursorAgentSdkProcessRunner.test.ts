@@ -126,7 +126,16 @@ rl.on("line", (line) => {
     return;
   }
   if (req.type === "readContextUsage") {
-    send({ type: "response", id: req.id, ok: true, result: { usedTokens: 120, maxTokens: 1000 } });
+    send({
+      type: "response",
+      id: req.id,
+      ok: true,
+      result: {
+        usedTokens: 120,
+        maxTokens: 1000,
+        ...(req.runId ? { runId: req.runId, checkpointId: "cp-worker-1" } : {}),
+      },
+    });
     return;
   }
   if (req.type === "runCheckpointed") {
@@ -336,8 +345,15 @@ describe("CursorAgentSdkProcessRunner", () => {
           );
           assert.lengthOf(messagesA, 1);
           assert.lengthOf(messagesB, 1);
-          const usage = yield* session.readContextUsage!;
+          const usage = yield* session.readContextUsage!();
           assert.deepEqual(usage, { usedTokens: 120, maxTokens: 1000 });
+          const keyedUsage = yield* session.readContextUsage!({ runId: "run-worker-1" });
+          assert.deepEqual(keyedUsage, {
+            usedTokens: 120,
+            maxTokens: 1000,
+            runId: "run-worker-1",
+            checkpointId: "cp-worker-1",
+          });
           assert.isTrue(yield* session.runCheckpointed!("run-worker-1"));
           assert.isFalse(yield* session.runCheckpointed!("other"));
           yield* session.rewindAfterRun!("run-worker-1");
