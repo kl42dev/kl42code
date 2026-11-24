@@ -31,6 +31,7 @@ import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -389,6 +390,77 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("keeps unstamped project defaults on disk and explains why they are ignored", () => {
+    const warnings: Array<Logger.Options<unknown>> = [];
+    return Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("hand-edited-context");
+      const unstamped = {
+        contextPolicy: projectContextPolicy,
+        contextRescueOrder: projectContextRescueOrder,
+      };
+      const raw = JSON.stringify({
+        projectSettingsFolded: true,
+        projectSettingsOverrides: { [projectId]: { defaultAutoPull: true, ...unstamped } },
+      });
+      yield* fs.writeFileString(settingsPath, raw);
+
+      const loaded = yield* service.getSettings;
+      const lines = warnings
+        .filter((entry) => entry.logLevel === "Warn")
+        .map(Logger.formatLogFmt.log);
+      assert.deepEqual(
+        {
+          project: loaded.projectSettingsOverrides[projectId],
+          contents: yield* fs.readFileString(settingsPath),
+          explained: lines.some(
+            (line) =>
+              line.includes(settingsPath) &&
+              line.includes(projectId) &&
+              line.includes("contextPolicy") &&
+              line.includes("contextRescueOrder") &&
+              line.includes("Settings"),
+          ),
+        },
+        { project: { defaultAutoPull: true }, contents: raw, explained: true },
+      );
+
+      const changes = yield* service.subscribeChanges;
+      const saved = yield* service.updateSettings({
+        projectSettingsOverrides: { [projectId]: null },
+      });
+      const received = Option.getOrThrow(yield* Stream.runHead(changes));
+      assert.isUndefined(saved.projectSettingsOverrides[projectId]);
+      assert.isUndefined(received.projectSettingsOverrides[projectId]);
+      const readStored = fs
+        .readFileString(settingsPath)
+        .pipe(Effect.flatMap(decodeServerSettingsJson));
+      assert.deepEqual((yield* readStored).projectSettingsOverrides[projectId], unstamped);
+
+      yield* service.updateSettings(
+        {
+          projectContextDefaults: {
+            [projectId]: { contextPolicy: null, contextRescueOrder: null },
+          },
+        },
+        undefined,
+        { clearDeletedProjectContextDefaults: true },
+      );
+      assert.deepEqual((yield* readStored).projectSettingsOverrides[projectId], unstamped);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerServerSettings(),
+          Logger.layer([Logger.make((entry) => warnings.push(entry))], {
+            mergeWithExisting: false,
+          }),
+        ),
+      ),
+    );
+  });
+
   it.effect("serializes sibling project context saves and stamps revisions only on changes", () =>
     Effect.gen(function* () {
       const { settingsPath } = yield* ServerConfig.ServerConfig;
@@ -402,16 +474,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         contextPolicy: projectContextPolicy,
         contextRescueOrder: projectContextRescueOrder,
       };
+      const orphaned = {
+        contextPolicyRevision: "orphan-policy",
+        contextRescueOrderRevision: "orphan-order",
+      };
       yield* recordContextProject(projectId);
       yield* fs.writeFileString(
         settingsPath,
         JSON.stringify({
           projectSettingsOverrides: {
             [projectId]: { ...siblings, ...unstamped },
-            [orphanId]: {
-              contextPolicyRevision: "orphan-policy",
-              contextRescueOrderRevision: "orphan-order",
-            },
+            [orphanId]: orphaned,
             [unstampedId]: unstamped,
           },
         }),
@@ -500,7 +573,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         orderRevision,
       );
       const persisted = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
-      assert.deepEqual(persisted.projectSettingsOverrides, bothRestored.projectSettingsOverrides);
+      assert.deepEqual(persisted.projectSettingsOverrides, {
+        ...bothRestored.projectSettingsOverrides,
+        [orphanId]: orphaned,
+        [unstampedId]: unstamped,
+      });
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
