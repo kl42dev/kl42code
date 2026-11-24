@@ -147,6 +147,10 @@
       "types": "./src/server/randomUuid.ts",
       "import": "./src/server/randomUuid.ts"
     },
+    "./server/rescueFrames": {
+      "types": "./src/server/rescueFrames/render.ts",
+      "import": "./src/server/rescueFrames/render.ts"
+    },
     "./server/runtimeInstructions": {
       "types": "./src/server/runtimeInstructions.ts",
       "import": "./src/server/runtimeInstructions.ts"
