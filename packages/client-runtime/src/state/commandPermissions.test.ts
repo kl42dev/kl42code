@@ -957,10 +957,9 @@ describe("Tasks command permissions", () => {
         expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
           "EnvironmentAuthorizationError",
         );
-        registry.set(
-          sessions(env),
-          AsyncResult.waiting(AsyncResult.failure(Cause.fail("offline"))),
-        );
+        const offlineFailure: AsyncResult.AsyncResult<AuthSessionState, string> =
+          AsyncResult.failure(Cause.fail("offline"));
+        registry.set(sessions(env), AsyncResult.waiting(offlineFailure));
         expect(registry.get(removeAtom)).toBe(false);
         expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
           "EnvironmentAuthorizationError",
@@ -1131,10 +1130,8 @@ describe("Tasks command permissions", () => {
               _id: EnvironmentId,
               stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor>,
             ) => stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
-            run: (
-              _id: EnvironmentId,
-              effect: Effect.Effect<unknown, unknown, EnvironmentSupervisor>,
-            ) => effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
+            run: <A, E>(_id: EnvironmentId, effect: Effect.Effect<A, E, EnvironmentSupervisor>) =>
+              effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
           } as unknown as EnvironmentRegistry["Service"]),
         );
 
