@@ -31,6 +31,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -203,7 +204,7 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
 });
 
 function assessedCapabilities(
-  snapshot: ServerProvider,
+  snapshot: ProviderSnapshot,
   capabilities: ServerProviderCapabilities,
   assess: AnyProviderDriver["assessNativeThreadContextPolicy"],
 ): ServerProviderCapabilities {
@@ -241,7 +242,7 @@ function withStaticCapabilities(
   assess: AnyProviderDriver["assessNativeThreadContextPolicy"],
 ): ProviderInstance {
   if (capabilities === undefined) return instance;
-  const attach = <Snapshot extends ServerProvider>(snapshot: Snapshot): Snapshot => ({
+  const attach = <Snapshot extends ProviderSnapshot>(snapshot: Snapshot): Snapshot => ({
     ...snapshot,
     capabilities: assessedCapabilities(snapshot, capabilities, assess),
   });

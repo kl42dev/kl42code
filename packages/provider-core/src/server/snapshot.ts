@@ -15,11 +15,23 @@ export type ProviderUsageLimitsReport = ProviderUsageLimitsUpdate & {
   readonly complete?: boolean;
 };
 
+/** Server-only effective route facts used to qualify native context policy. */
+export interface ProviderContextPolicyRoute {
+  /** Normalized `scheme://host[:port][/path]` without userinfo/query/hash; null when invalid or carrying extra URL components. */
+  readonly normalizedEndpoint: string | null;
+  /** Backend selector reported by the CLI probe (e.g. `firstParty`, `bedrock`, `vertex`, `foundry`). */
+  readonly apiProvider?: string | undefined;
+  /** True when effective settings or environment enable a cloud backend (Bedrock, Vertex, Foundry). */
+  readonly usesCloudBackendEnv: boolean;
+}
+
 /** Driver-only status that distinguishes a failed read from a successfully empty skill list. */
 export type ProviderSnapshot = ServerProvider & {
   readonly skillsUnread?: true;
   /** A readiness check published before its background skill discovery finished. */
   readonly skillsPending?: true;
+  /** Server-only effective route facts for qualifying native context policy. */
+  readonly contextPolicyRoute?: ProviderContextPolicyRoute;
 };
 
 export interface ManagedServerProvider {

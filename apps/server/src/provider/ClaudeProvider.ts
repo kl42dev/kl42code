@@ -1,4 +1,8 @@
-import { isolatesClaudeHomeAccount, resolveClaudeEndpointFlags } from "./providerEndpointStatus.ts";
+import {
+  isolatesClaudeHomeAccount,
+  readClaudeContextPolicyRoute,
+  resolveClaudeEndpointFlags,
+} from "./providerEndpointStatus.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
 import * as NodeChildProcess from "node:child_process";
 
@@ -65,6 +69,7 @@ import {
   readClaudeSettingsEnv,
 } from "./Drivers/ClaudeSkills.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
   type ClaudeScopedLimitNames,
@@ -670,7 +675,7 @@ const probeClaudeCapabilities = (
           subscriptionType: account?.subscriptionType,
           tokenSource: account?.tokenSource,
           apiKeySource: account?.apiKeySource,
-          apiProvider: account?.apiProvider,
+          apiProvider: init.account?.apiProvider,
           slashCommands: redact ? redact(slashCommands) : slashCommands,
           ...(models?.length ? { models: redact ? redact(models) : models } : {}),
           ...(usage ? { usage, usageCheckedAt } : {}),
@@ -714,7 +719,7 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
 
 export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnapshot")(function* (
   claudeSettings: ClaudeSettings,
-  machineSnapshot: ServerProvider,
+  machineSnapshot: ProviderSnapshot,
   cwd: string,
   environment?: NodeJS.ProcessEnv,
 ): Effect.fn.Return<ProviderWorkspaceSnapshot, never, FileSystem.FileSystem | Path.Path> {
@@ -728,8 +733,18 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
     : undefined;
   const capabilities =
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
+  const contextPolicyRoute =
+    machineSnapshot.contextPolicyRoute === undefined
+      ? undefined
+      : yield* readClaudeContextPolicyRoute({
+          config: claudeSettings,
+          environment: environment ?? process.env,
+          cwd,
+          apiProvider: capabilities?.apiProvider ?? machineSnapshot.contextPolicyRoute.apiProvider,
+        });
   return {
     ...machineSnapshot,
+    ...(contextPolicyRoute === undefined ? {} : { contextPolicyRoute }),
     skills,
     slashCommands: dedupeSlashCommands([
       COMPACT_SLASH_COMMAND,
@@ -914,20 +929,30 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
+  const contextPolicyRoute = yield* readClaudeContextPolicyRoute({
+    config: claudeSettings,
+    environment: resolvedEnvironment,
+    cwd,
+    apiProvider: capabilities.apiProvider,
+  });
+
   if (instanceEndpointAuth) {
-    return buildServerProvider({
-      ...provider,
-      probe: {
-        installed: true,
-        version: parsedVersion,
-        status: "ready",
-        auth: endpointFlags?.secretEnv
-          ? { ...instanceEndpointAuth, status: "authenticated" }
-          : instanceEndpointAuth,
-        usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
-        ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
-      },
-    });
+    return {
+      ...buildServerProvider({
+        ...provider,
+        probe: {
+          installed: true,
+          version: parsedVersion,
+          status: "ready",
+          auth: endpointFlags?.secretEnv
+            ? { ...instanceEndpointAuth, status: "authenticated" }
+            : instanceEndpointAuth,
+          usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+          ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
+        },
+      }),
+      contextPolicyRoute,
+    };
   }
 
   // First-party account fields cannot verify custom endpoint credentials.
@@ -986,22 +1011,25 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     parsedVersion
       ? yield* resolveResetCredits(parsedVersion)
       : undefined;
-  return buildServerProvider({
-    ...provider,
-    probe: {
-      installed: true,
-      version: parsedVersion,
-      status: "ready",
-      auth: {
-        status: "authenticated",
-        ...(capabilities.email ? { email: capabilities.email } : {}),
-        ...(capabilities.workspaceId ? { workspaceId: capabilities.workspaceId } : {}),
-        ...(authMetadata ? authMetadata : {}),
+  return {
+    ...buildServerProvider({
+      ...provider,
+      probe: {
+        installed: true,
+        version: parsedVersion,
+        status: "ready",
+        auth: {
+          status: "authenticated",
+          ...(capabilities.email ? { email: capabilities.email } : {}),
+          ...(capabilities.workspaceId ? { workspaceId: capabilities.workspaceId } : {}),
+          ...(authMetadata ? authMetadata : {}),
+        },
+        ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
+        usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
       },
-      ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
-      usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
-    },
-  });
+    }),
+    contextPolicyRoute,
+  };
 });
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

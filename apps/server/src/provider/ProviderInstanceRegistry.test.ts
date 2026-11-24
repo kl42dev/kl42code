@@ -9,8 +9,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AntigravitySettings,
+  ClaudeSettings,
   EnvironmentId,
-  type ClaudeSettings,
   type CodexSettings,
   ProviderDriverKind,
   type ContextPolicyCapability,
@@ -40,7 +40,9 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -54,6 +56,10 @@ import {
   qualifyClaudeContextPolicy,
   type ClaudeDriverEnv,
 } from "./Drivers/ClaudeDriver.ts";
+import { checkClaudeProviderStatus, type ClaudeCapabilitiesProbe } from "./ClaudeProvider.ts";
+import { readClaudeEndpointStatus } from "./providerEndpointStatus.ts";
+import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ResetCreditCoordinator from "./resetCreditCoordinator.ts";
@@ -85,6 +91,7 @@ const windowsHost = HostProcess.Platform.defaultValue() === "win32";
 
 const TEST_EPOCH = DateTime.makeUnsafe("1970-01-01T00:00:00.000Z");
 const decodeAcpRegistrySettings = Schema.decodeSync(AcpRegistryDriver.configSchema);
+const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const layerBackgroundPolicyAlwaysRun = Layer.mock(BackgroundPolicy.BackgroundPolicy)({
   reportClientActivity: () => Effect.void,
@@ -1428,87 +1435,297 @@ describe("ProviderInstanceRegistry secret environment", () => {
   });
 });
 
-it("rejects Bedrock and non-Anthropic endpointStatus snapshots in qualifyClaudeContextPolicy", () => {
-  const version = "2.1.321";
-  const verified = new Map([
-    [
-      version,
-      {
-        reserveTokens: 33_000,
-        models: new Map([["claude-sonnet-4-6", new Set([200_000])]]),
-      },
-    ],
-  ]);
-  const baseSnapshot = {
-    instanceId: ProviderInstanceId.make("claudeAgent"),
-    driver: ProviderDriverKind.make("claudeAgent"),
-    enabled: true,
-    installed: true,
-    version,
-    status: "ready" as const,
-    auth: { status: "authenticated" as const, type: "max", label: "Claude Max" },
-    models: [],
-    slashCommands: [],
-    skills: [],
-    checkedAt: DateTime.formatIso(TEST_EPOCH),
-  };
+it.effect(
+  "qualifies Claude context policy only for positive first-party routes produced by the snapshot producer",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const version = "2.1.321";
+      const verified = new Map([
+        [
+          version,
+          {
+            reserveTokens: 33_000,
+            models: new Map([["claude-sonnet-4-6", new Set([200_000])]]),
+          },
+        ],
+      ]);
+      const encoder = new TextEncoder();
+      const versionSpawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: Stream.make(encoder.encode(`${version}\n`)),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            }),
+          ),
+        ),
+      );
+      const stampIdentity = withInstanceIdentity({
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driverKind: ProviderDriverKind.make("claudeAgent"),
+        displayName: "Claude",
+        accentColor: undefined,
+        continuationGroupKey: "claude:test",
+      });
 
-  expect(
-    qualifyClaudeContextPolicy(
-      {
-        ...baseSnapshot,
-        endpointStatus: { hostname: "api.anthropic.com", source: "vendorDefault" },
-      },
-      verified,
-    ),
-  ).toBeDefined();
-  expect(
-    qualifyClaudeContextPolicy(
-      {
-        ...baseSnapshot,
-        auth: { status: "authenticated", type: "apiKey", label: "Claude API Key" },
-        endpointStatus: {
-          hostname: "api.anthropic.com",
-          source: "instance",
-          instanceEndpoint: { host: "api.anthropic.com", hasCredential: true },
+      const produceSnapshot = (input: {
+        readonly settings?: Partial<ClaudeSettings>;
+        readonly homeSettingsJson?: Record<string, unknown>;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly capabilities: Partial<ClaudeCapabilitiesProbe>;
+      }) =>
+        Effect.gen(function* () {
+          const homeDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-route-home-",
+          });
+          const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-route-state-",
+          });
+          if (input.homeSettingsJson !== undefined) {
+            yield* fileSystem.writeFileString(
+              path.join(homeDir, "settings.json"),
+              JSON.stringify(input.homeSettingsJson),
+            );
+          }
+          const config = {
+            ...decodeClaudeSettings({}),
+            homePath: homeDir,
+            ...input.settings,
+          } satisfies ClaudeSettings;
+          const processEnv: NodeJS.ProcessEnv = { HOME: homeDir, ...input.env };
+          const capabilities: ClaudeCapabilitiesProbe = {
+            email: undefined,
+            subscriptionType: undefined,
+            tokenSource: undefined,
+            apiKeySource: undefined,
+            apiProvider: undefined,
+            slashCommands: [],
+            ...input.capabilities,
+          };
+          const draft = yield* checkClaudeProviderStatus(
+            config,
+            () => Effect.succeed(capabilities),
+            processEnv,
+            stateDir,
+          ).pipe(
+            Effect.provide(versionSpawner),
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+            Effect.provideService(HostProcess.Environment, processEnv),
+          );
+          const launchSettings = yield* readClaudeLaunchArgSettings({
+            settings: config,
+            cwd: stateDir,
+            fileSystem,
+            path,
+          }).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+            Effect.orElseSucceed(() => undefined),
+          );
+          const endpointStatus = yield* readClaudeEndpointStatus(
+            config,
+            processEnv,
+            undefined,
+            launchSettings?.env?.ANTHROPIC_BASE_URL,
+            stateDir,
+          ).pipe(
+            Effect.provideService(HostProcess.HomeDirectory, homeDir),
+            Effect.provideService(HostProcess.Environment, processEnv),
+          );
+          return stampIdentity({ ...draft, endpointStatus });
+        });
+
+      const directSubscription = yield* produceSnapshot({
+        capabilities: {
+          apiProvider: "firstParty",
+          subscriptionType: "max",
+          tokenSource: "oauth",
         },
-      },
-      verified,
-    ),
-  ).toBeDefined();
+      });
+      expect(qualifyClaudeContextPolicy(directSubscription, verified)).toBeDefined();
+      expect(qualifyClaudeContextPolicy(directSubscription)).toBeUndefined();
 
-  for (const snapshot of [
-    {
-      ...baseSnapshot,
-      auth: { status: "authenticated" as const, type: "bedrock", label: "Amazon Bedrock" },
-    },
-    {
-      ...baseSnapshot,
-      auth: { status: "authenticated" as const, type: "vertex", label: "Google Vertex" },
-    },
-    {
-      ...baseSnapshot,
-      auth: { status: "authenticated" as const, type: "foundry", label: "Microsoft Foundry" },
-    },
-    {
-      ...baseSnapshot,
-      auth: { status: "unknown" as const },
-      endpointStatus: { hostname: "proxy.example", source: "harnessHome" as const },
-    },
-    {
-      ...baseSnapshot,
-      auth: { status: "authenticated" as const, type: "customEndpoint", label: "Custom" },
-    },
-    {
-      ...baseSnapshot,
-      endpointStatus: {
-        hostname: "api.anthropic.com",
-        source: "instance" as const,
-        instanceEndpoint: { host: "api.anthropic.com:8443", hasCredential: true },
-      },
-    },
-  ]) {
-    expect(qualifyClaudeContextPolicy(snapshot, verified)).toBeUndefined();
-  }
-  expect(qualifyClaudeContextPolicy(baseSnapshot)).toBeUndefined();
-});
+      for (const normalizedFirstPartyUrl of [
+        "https://api.anthropic.com",
+        "https://API.ANTHROPIC.COM:443/",
+      ]) {
+        const instanceApiKey = yield* produceSnapshot({
+          settings: {
+            endpointUrl: normalizedFirstPartyUrl,
+            endpointCredentialKind: "apiKey",
+            endpointCredential: Redacted.make("fake-instance-api-key"),
+          },
+          capabilities: {
+            isolatesHomeAccount: true,
+            apiProvider: "firstParty",
+          },
+        });
+        expect(qualifyClaudeContextPolicy(instanceApiKey, verified)).toBeDefined();
+      }
+
+      const rejectedCases: ReadonlyArray<{
+        readonly name: string;
+        readonly settings?: Partial<ClaudeSettings>;
+        readonly homeSettingsJson?: Record<string, unknown>;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly capabilities: Partial<ClaudeCapabilitiesProbe>;
+        readonly expectAuthTypeNot?: string;
+      }> = [
+        {
+          name: "non-default port in --settings launch arg",
+          settings: {
+            launchArgs: `--settings '{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com:8443"}}'`,
+          },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "non-default path in home settings.json",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com/v1" } },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "non-default scheme in process env",
+          env: { ANTHROPIC_BASE_URL: "http://api.anthropic.com" },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "non-default port in endpointUrl",
+          settings: {
+            endpointUrl: "https://api.anthropic.com:8443",
+            endpointCredentialKind: "apiKey",
+            endpointCredential: Redacted.make("fake-key"),
+          },
+          capabilities: { isolatesHomeAccount: true, apiProvider: "firstParty" },
+        },
+        {
+          name: "non-default path in endpointUrl",
+          settings: {
+            endpointUrl: "https://api.anthropic.com/proxy",
+            endpointCredentialKind: "apiKey",
+            endpointCredential: Redacted.make("fake-key"),
+          },
+          capabilities: { isolatesHomeAccount: true, apiProvider: "firstParty" },
+        },
+        {
+          name: "non-default scheme in endpointUrl",
+          settings: {
+            endpointUrl: "http://api.anthropic.com",
+            endpointCredentialKind: "apiKey",
+            endpointCredential: Redacted.make("fake-key"),
+          },
+          capabilities: { isolatesHomeAccount: true, apiProvider: "firstParty" },
+        },
+        {
+          name: "non-Anthropic hostname in home settings.json",
+          homeSettingsJson: { env: { ANTHROPIC_BASE_URL: "https://example.invalid" } },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "unreadable --settings launch arg",
+          settings: { launchArgs: "--settings missing.json" },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "Bedrock as production probe reports it",
+          capabilities: {
+            apiProvider: "bedrock",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+        },
+        {
+          name: "Vertex as production probe reports it",
+          capabilities: {
+            apiProvider: "vertex",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+          expectAuthTypeNot: "vertex",
+        },
+        {
+          name: "Vertex with leftover subscription fields",
+          capabilities: {
+            apiProvider: "vertex",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+          expectAuthTypeNot: "vertex",
+        },
+        {
+          name: "Foundry as production probe reports it",
+          capabilities: {
+            apiProvider: "foundry",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+          expectAuthTypeNot: "foundry",
+        },
+        {
+          name: "missing apiProvider without positive first-party proof",
+          capabilities: {
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "CLAUDE_CODE_USE_VERTEX in env despite firstParty probe",
+          env: { CLAUDE_CODE_USE_VERTEX: "1" },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "CLAUDE_CODE_USE_FOUNDRY in --settings despite firstParty probe",
+          settings: {
+            launchArgs: `--settings '{"env":{"CLAUDE_CODE_USE_FOUNDRY":"1"}}'`,
+          },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+      ];
+
+      for (const testCase of rejectedCases) {
+        const snapshot = yield* produceSnapshot(testCase);
+        if (testCase.expectAuthTypeNot !== undefined) {
+          expect(snapshot.auth.type).not.toBe(testCase.expectAuthTypeNot);
+        }
+        expect(qualifyClaudeContextPolicy(snapshot, verified), testCase.name).toBeUndefined();
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

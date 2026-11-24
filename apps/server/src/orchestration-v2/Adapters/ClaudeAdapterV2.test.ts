@@ -5856,6 +5856,68 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect.each([
+      {
+        name: "normalized default route applies",
+        baseUrl: "https://API.ANTHROPIC.COM:443/",
+        expectedApplied: true,
+      },
+      {
+        name: "non-default port parks",
+        baseUrl: "https://api.anthropic.com:8443",
+        expectedApplied: false,
+      },
+      {
+        name: "non-default path parks",
+        baseUrl: "https://api.anthropic.com/v1",
+        expectedApplied: false,
+      },
+      {
+        name: "non-default scheme parks",
+        baseUrl: "http://api.anthropic.com",
+        expectedApplied: false,
+      },
+    ])(
+      "applies the same normalized route check at turn time ($name)",
+      ({ baseUrl, expectedApplied }) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl } }))}`,
+            },
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              policy(1, fixed(100_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          if (expectedApplied) {
+            assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+            assert.deepEqual(binding(harness)?.result, {
+              status: "applied",
+              target: { mode: "threshold", atTokens: 100_000 },
+            });
+          } else {
+            assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+            assert.deepEqual(binding(harness)?.result, {
+              status: "parked",
+              reason: "unsupportedThreshold",
+            });
+          }
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {

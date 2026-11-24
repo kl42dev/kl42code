@@ -1,11 +1,14 @@
 import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
+  isClaudeContextPolicyRouteQualified,
   isolatesClaudeHomeAccount,
   readClaudeEndpointStatus,
   resolveClaudeEndpointFlags,
 } from "../providerEndpointStatus.ts";
 import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { claudeManagedSkillRoots, discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
-import { ClaudeSettings, type ServerProvider } from "@t3tools/contracts";
+import { ClaudeSettings } from "@t3tools/contracts";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -140,33 +143,25 @@ const verifiedClaudeContextPolicies: ReadonlyMap<
   Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
 > = new Map();
 
-const NON_FIRST_PARTY_CLAUDE_AUTH_TYPES = new Set([
-  "bedrock",
-  "vertex",
-  "foundry",
-  "customEndpoint",
-]);
-
 export function qualifyClaudeContextPolicy(
-  snapshot: ServerProvider,
+  snapshot: ProviderSnapshot,
   verified: ReadonlyMap<
     string,
     Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
   > = verifiedClaudeContextPolicies,
 ): ClaudeContextPolicyQualification | undefined {
-  const endpoint = "https://api.anthropic.com";
+  const endpoint = CLAUDE_FIRST_PARTY_ENDPOINT;
   const cliVersion = snapshot.version;
   if (
     !snapshot.enabled ||
     !snapshot.installed ||
+    snapshot.status !== "ready" ||
     cliVersion === null ||
-    (snapshot.auth.type !== undefined &&
-      NON_FIRST_PARTY_CLAUDE_AUTH_TYPES.has(snapshot.auth.type)) ||
-    (snapshot.auth.endpoint !== undefined && snapshot.auth.endpoint !== endpoint) ||
-    (snapshot.endpointStatus !== undefined &&
-      (snapshot.endpointStatus.hostname.toLowerCase() !== "api.anthropic.com" ||
-        (snapshot.endpointStatus.instanceEndpoint !== undefined &&
-          snapshot.endpointStatus.instanceEndpoint.host.toLowerCase() !== "api.anthropic.com")))
+    !isClaudeContextPolicyRouteQualified({
+      route: snapshot.contextPolicyRoute,
+      expectedEndpoint: endpoint,
+      requireFirstPartyApiProvider: true,
+    })
   )
     return undefined;
   const match = verified.get(cliVersion);

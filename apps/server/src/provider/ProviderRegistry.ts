@@ -587,6 +587,7 @@ const snapshotInstanceKey = (provider: ServerProvider): ProviderInstanceId => {
 const withoutSkillReadStatus = ({
   skillsUnread: _skillsUnread,
   skillsPending: _skillsPending,
+  contextPolicyRoute: _contextPolicyRoute,
   ...provider
 }: ProviderSnapshot) => provider;
 
