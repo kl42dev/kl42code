@@ -43,7 +43,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -6170,11 +6172,15 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
             } satisfies ThreadTaskActiveWork;
           });
 
+        const authSessions = yield* AuthSessions.AuthSessionRepository;
+        const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
         const tasksServiceLayer = Layer.fresh(layerThreadTaskStopService).pipe(
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
               Layer.succeed(ThreadTaskStopStore, stopStore),
+              Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+              Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
               Layer.succeed(
                 ThreadTasksService,
                 ThreadTasksService.of({

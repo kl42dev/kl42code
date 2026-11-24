@@ -511,6 +511,7 @@ interface ExecuteLocalDelegateStopInput<E> {
   readonly requestId: ThreadTaskRequestId;
   readonly ordinal: number;
   readonly fence: Extract<ThreadTaskRowFence, { readonly kind: "localDelegate" }>;
+  readonly authorize?: () => Effect.Effect<boolean, E>;
   readonly getRunQueueGeneration: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -18731,6 +18732,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               return {
                 kind: "outcome",
                 outcome: { state: "refused", reason: "thread_deleted" },
+              } as const;
+            }
+            if (input.authorize !== undefined && !(yield* input.authorize())) {
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "policy_denied" },
               } as const;
             }
             const childProjection = yield* loadTaskStopProjection(childThreadId);

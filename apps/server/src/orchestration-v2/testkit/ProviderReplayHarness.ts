@@ -19,7 +19,9 @@ import type { SqlError } from "effect/sql/SqlError";
 
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as AuthSessions from "../../persistence/AuthSessions.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../../persistence/TeamHostEnrollments.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../ThreadManagementService.ts";
@@ -313,6 +315,8 @@ export function layerWithRegistry<Error>(
   | ProviderSessionManager.ProviderSessionManagerV2
   | CommandOutputRecorder.CommandOutputRecorder
   | ThreadCommandExecutor.ThreadCommandExecutor
+  | AuthSessions.AuthSessionRepository
+  | TeamHostEnrollments.TeamHostEnrollments
   | ThreadTaskStopStore
   | ThreadTaskStopService.ThreadTaskStopService
   | ThreadTaskStopService.ThreadTaskStopWorker
@@ -595,11 +599,29 @@ export function layerWithRegistry<Error>(
   const layerThreadTaskStopStoreProvided = ThreadTaskStopStore.layer.pipe(
     Layer.provide(layerDatabase),
   );
+  const layerAuthSessionsProvided = AuthSessions.layer.pipe(Layer.provide(layerDatabase));
+  const layerTeamHostEnrollmentsProvided = TeamHostEnrollments.layer.pipe(
+    Layer.provide(layerDatabase),
+  );
   const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
-    Layer.provide(Layer.merge(layerOrchestratorProvided, layerThreadTaskStopStoreProvided)),
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerThreadTaskStopStoreProvided,
+        layerAuthSessionsProvided,
+        layerTeamHostEnrollmentsProvided,
+      ),
+    ),
   );
   const layerThreadTaskStopServiceProvided = ThreadTaskStopService.layer.pipe(
-    Layer.provide(Layer.merge(layerOrchestratorProvided, layerThreadTaskStopStoreProvided)),
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerThreadTaskStopStoreProvided,
+        layerAuthSessionsProvided,
+        layerTeamHostEnrollmentsProvided,
+      ),
+    ),
   );
   const layerEffectWorkerProvided = EffectWorker.layer.pipe(
     Layer.provide(
@@ -611,6 +633,8 @@ export function layerWithRegistry<Error>(
     layerEffectOutboxProvided,
     layerOrchestratorProvided,
     layerProviderSessionManagerProvided,
+    layerAuthSessionsProvided,
+    layerTeamHostEnrollmentsProvided,
     layerThreadTaskStopStoreProvided,
     layerThreadTaskStopWorkerProvided,
     layerThreadTaskStopServiceProvided,

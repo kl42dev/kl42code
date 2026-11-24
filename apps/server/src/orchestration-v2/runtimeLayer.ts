@@ -8,8 +8,10 @@ import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
@@ -386,16 +388,32 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
   ),
 );
 const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
-  Layer.provide(Layer.merge(layerOrchestratorProvided, ThreadTaskStopStore.layer)),
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+    ),
+  ),
 );
 const layerThreadTaskStopServiceBase = ThreadTaskStopService.layer.pipe(
-  Layer.provide(Layer.merge(layerOrchestratorProvided, ThreadTaskStopStore.layer)),
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
+    ),
+  ),
 );
 const layerThreadTaskStopServiceProvided = Layer.fresh(ThreadTaskStopService.layer).pipe(
   Layer.provide(
     Layer.mergeAll(
       layerOrchestratorProvided,
       ThreadTaskStopStore.layer,
+      AuthSessions.layer,
+      TeamHostEnrollments.layer,
       layerScheduledTaskProvided,
     ),
   ),
@@ -439,6 +457,8 @@ export const layer = Layer.mergeAll(
   layerMcpAppRequestsProvided,
   layerMcpSignInProvided,
   layerThreadManagementProvided,
+  AuthSessions.layer,
+  TeamHostEnrollments.layer,
   ThreadTaskStopStore.layer,
   layerThreadTaskStopWorkerProvided,
   layerThreadTaskStopServiceBase,

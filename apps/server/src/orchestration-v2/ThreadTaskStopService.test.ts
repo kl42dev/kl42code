@@ -25,6 +25,13 @@ import {
   type ThreadTasksError,
   threadTasksJsonBytes,
 } from "@t3tools/contracts";
+import {
+  TEAM_HOST_PERMISSIONS,
+  TeamHostApprovalId,
+  TeamHostEnrollmentId,
+  TeamHostTeamId,
+  type TeamHostEnrollment,
+} from "@t3tools/contracts/teamHostAccess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -43,7 +50,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -64,6 +73,7 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   ThreadTaskProviderStopIssuer,
+  ThreadTaskRemoteStopIssuer,
   ThreadTaskStopService,
   ThreadTaskStopWorker,
   computeThreadTaskGeneration,
@@ -800,8 +810,32 @@ function makeIntegrationHarness(options?: {
   const baseLayer = Layer.mergeAll(
     layerDatabase,
     ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+    AuthSessions.layer.pipe(Layer.provide(layerDatabase)),
+    TeamHostEnrollments.layer.pipe(Layer.provide(layerDatabase)),
     replayBase,
   );
+  const seedDefaultSession = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const authSessions = yield* AuthSessions.AuthSessionRepository;
+      const now = yield* DateTime.now;
+      yield* authSessions.createIfAbsent({
+        sessionId: defaultAuthority.sessionId,
+        subject: defaultAuthority.principal,
+        scopes: [...defaultAuthority.scopes],
+        method: "browser-session-cookie",
+        client: {
+          label: "Default test operator",
+          ipAddress: null,
+          userAgent: null,
+          deviceType: "unknown",
+          os: null,
+          browser: null,
+        },
+        issuedAt: now,
+        expiresAt: DateTime.add(now, { days: 30 }),
+      });
+    }),
+  ).pipe(Layer.provide(baseLayer));
   const overrideLayer = Layer.mergeAll(
     layerStopService,
     layerStopWorker,
@@ -810,7 +844,9 @@ function makeIntegrationHarness(options?: {
     layerTasksFixture,
   ).pipe(Layer.provide(baseLayer));
 
-  return Layer.merge(baseLayer, overrideLayer).pipe(Layer.provide(NodeCrypto.layer));
+  return Layer.mergeAll(baseLayer, seedDefaultSession, overrideLayer).pipe(
+    Layer.provide(NodeCrypto.layer),
+  );
 }
 
 const createThread = (threadId: ThreadId) =>
@@ -1129,6 +1165,8 @@ describe("ThreadTaskStopService integration", () => {
 
           const bEnteredRead = yield* Deferred.make<void>();
           const releaseB = yield* Deferred.make<void>();
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
           const racingStopService = yield* Effect.provide(
             ThreadTaskStopService,
             Layer.fresh(layerThreadTaskStopService).pipe(
@@ -1136,6 +1174,8 @@ describe("ThreadTaskStopService integration", () => {
                 Layer.mergeAll(
                   Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
                   Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
                   Layer.succeed(ScheduledTaskService.ScheduledTaskService, schedules),
                   Layer.succeed(
                     ThreadTasksService,
@@ -1453,6 +1493,8 @@ describe("ThreadTaskStopService integration", () => {
             return assert.fail("expected rbStart");
           }
           const rbStartEffectId = rbStart.fence.effectId;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
           const racingStopService = yield* Effect.provide(
             ThreadTaskStopService,
             Layer.fresh(layerThreadTaskStopService).pipe(
@@ -1460,6 +1502,8 @@ describe("ThreadTaskStopService integration", () => {
                 Layer.mergeAll(
                   Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
                   Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
                   Layer.succeed(
                     ThreadTasksService,
                     ThreadTasksService.of({
@@ -1694,6 +1738,8 @@ describe("ThreadTaskStopService integration", () => {
                 Layer.mergeAll(
                   Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
                   Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
                   Layer.succeed(
                     ThreadTasksService,
                     ThreadTasksService.of({
@@ -2174,6 +2220,502 @@ describe("ThreadTaskStopService integration", () => {
           assert.strictEqual(mixedSummary?.totals.unsupported, 1);
           assert.isAtLeast(mixedSummary?.totals.confirmed ?? 0, 1);
         }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "re-authorizes delayed stops against stored session, Team Host lease/link, and policy before execution and across restart",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-09-09T12:00:00.000Z"));
+        const providerIssueCalls = yield* Ref.make(0);
+        const remoteIssueCalls = yield* Ref.make(0);
+        const extraRef = yield* Ref.make<{
+          readonly rows: ReadonlyArray<ThreadTaskActiveWork["rows"][number]>;
+          readonly candidates: ReadonlyArray<ThreadTaskCandidate>;
+        }>({ rows: [], candidates: [] });
+
+        const providerIssuer: ThreadTaskProviderStopIssuer["Service"] = {
+          issue: () =>
+            Ref.update(providerIssueCalls, (n) => n + 1).pipe(
+              Effect.as({
+                state: "confirmed",
+                disposition: "interrupted",
+              } as const),
+            ),
+        };
+        const remoteIssuer: ThreadTaskRemoteStopIssuer["Service"] = {
+          issue: () =>
+            Ref.update(remoteIssueCalls, (n) => n + 1).pipe(
+              Effect.as({
+                state: "confirmed",
+                disposition: "cancelled",
+              } as const),
+            ),
+        };
+
+        const harness = makeIntegrationHarness({
+          extraCandidates: () => Ref.get(extraRef),
+          providerIssuer,
+        });
+        const layerWithAuth = Layer.mergeAll(
+          harness,
+          AuthSessions.layer.pipe(Layer.provide(harness)),
+          TeamHostEnrollments.layer.pipe(Layer.provide(harness)),
+          Layer.succeed(ThreadTaskRemoteStopIssuer, remoteIssuer),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+          const tasksRead = yield* ThreadTasksService;
+
+          // Build a fresh stopService + stopWorker with remoteIssuer included too.
+          const stopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(ThreadTasksService, tasksRead),
+                  Layer.succeed(ThreadTaskProviderStopIssuer, providerIssuer),
+                  Layer.succeed(ThreadTaskRemoteStopIssuer, remoteIssuer),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                ),
+              ),
+            ),
+          );
+          const stopWorker = yield* Effect.provide(
+            ThreadTaskStopWorker,
+            Layer.fresh(layerThreadTaskStopWorker).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(ThreadTaskProviderStopIssuer, providerIssuer),
+                  Layer.succeed(ThreadTaskRemoteStopIssuer, remoteIssuer),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                ),
+              ),
+            ),
+          );
+
+          const now0 = yield* DateTime.now;
+          const enrollmentId = TeamHostEnrollmentId.make("enr:reauth");
+          const teamId = TeamHostTeamId.make("team:linked-reauth");
+          const approvalId = TeamHostApprovalId.make("apr:reauth");
+          const enrollment: TeamHostEnrollment = {
+            teamId: "team:primary-reauth" as never,
+            environmentId: envId,
+            enrollmentId,
+            relayIssuer: "https://relay.example.com" as never,
+            relaySigningPublicKey:
+              "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n-----END PUBLIC KEY-----" as never,
+            origins: ["https://app.example.com" as never],
+            profile: "trusted-operator",
+            permissions: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+          };
+          assert.strictEqual(
+            yield* enrollments.enroll({
+              enrollment,
+              challengeDigest: "a".repeat(64),
+              expiresAtSeconds: Math.floor(now0.epochMilliseconds / 1000) + 3600,
+            }),
+            "accepted",
+          );
+          assert.strictEqual(
+            (yield* enrollments.approveLink({
+              link: {
+                enrollmentId,
+                teamId,
+                teamName: "Ops Team" as never,
+                approvalId,
+                profile: "trusted-operator",
+                permissions: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+                approvedAt: now0,
+              },
+              challengeJti: "jti-link-1",
+              challengeDigest: "b".repeat(64),
+              expiresAtSeconds: Math.floor(now0.epochMilliseconds / 1000) + 3600,
+              now: now0,
+            })).status,
+            "accepted",
+          );
+
+          const makeTeamSession = (id: string, ttlSeconds: number) =>
+            Effect.gen(function* () {
+              const issuedAt = yield* DateTime.now;
+              const sessionId = AuthSessionId.make(id);
+              const subject = `team-host:${enrollmentId}:${teamId}:user-${id}`;
+              yield* authSessions.create({
+                sessionId,
+                subject,
+                scopes: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+                method: "dpop-access-token",
+                client: {
+                  label: "Team Operator",
+                  ipAddress: null,
+                  userAgent: null,
+                  deviceType: "unknown",
+                  os: null,
+                  browser: null,
+                },
+                issuedAt,
+                expiresAt: DateTime.add(issuedAt, { seconds: ttlSeconds }),
+                teamEnrollmentId: enrollmentId,
+                teamId,
+                teamApprovalId: approvalId,
+              });
+              return {
+                audience: "trusted-operator" as const,
+                sessionId,
+                principal: subject,
+                scopes: [...TEAM_HOST_PERMISSIONS["trusted-operator"]],
+              } satisfies ThreadTasksAuthority;
+            });
+
+          const makeOrdinarySession = (id: string, ttlSeconds: number) =>
+            Effect.gen(function* () {
+              const issuedAt = yield* DateTime.now;
+              const sessionId = AuthSessionId.make(id);
+              const subject = `ordinary-${id}`;
+              yield* authSessions.create({
+                sessionId,
+                subject,
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                method: "browser-session-cookie",
+                client: {
+                  label: "Operator",
+                  ipAddress: null,
+                  userAgent: null,
+                  deviceType: "unknown",
+                  os: null,
+                  browser: null,
+                },
+                issuedAt,
+                expiresAt: DateTime.add(issuedAt, { seconds: ttlSeconds }),
+              });
+              return {
+                audience: "ordinary" as const,
+                sessionId,
+                principal: subject,
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              } satisfies ThreadTasksAuthority;
+            });
+
+          // Parent + real local delegated child with a pending start and a queued follow-up.
+          const parentId = ThreadId.make("thread:reauth-parent");
+          yield* createThread(parentId);
+          yield* sendMessage(parentId, "parent-run", "start_immediately");
+          const parentProj = yield* orchestrator.getThreadProjection(parentId);
+          const parentRun = parentProj.runs[0]!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("del:reauth-1"),
+            parentThreadId: parentId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Child work 1",
+            title: "Child 1",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+          const task1 = (yield* orchestrator.getThreadProjection(parentId)).subagents[0]!;
+          const childId = task1.childThreadId!;
+          const childStartRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+          const startEffectId = `effect:delegated-task:${task1.id}:initial-start:provider-turn.start:${childStartRun.id}`;
+          const sql = yield* SqlClient.SqlClient;
+          const actualStartRows = yield* sql<{ readonly effect_id: string }>`
+            SELECT effect_id FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${childId} AND effect_type = 'provider-turn.start' AND status = 'pending'
+          `;
+          const childStartEffectId = actualStartRows[0]?.effect_id ?? startEffectId;
+
+          // Case 1: Team Host trusted-operator lease expires between acceptance and worker execution.
+          const expAuth = yield* makeTeamSession("sess:team-exp", 60);
+          const delStartFence = {
+            kind: "localDelegate" as const,
+            taskId: task1.id,
+            child: { environmentId: envId, threadId: childId },
+            runId: childStartRun.id,
+            messageId: childStartRun.userMessageId,
+            execution: {
+              kind: "initialStart" as const,
+              runId: childStartRun.id,
+              attemptId: childStartRun.activeAttemptId!,
+              effectId: childStartEffectId,
+            },
+          };
+          const delStartKey = "a".repeat(64) as ThreadTaskKey;
+          const delStartSel = {
+            kind: "row" as const,
+            action: "cancelDelegateStart" as const,
+            locator: { kind: "subagent" as const, taskId: task1.id },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId: parentId,
+              action: "cancelDelegateStart",
+              fence: delStartFence,
+            }),
+          };
+          yield* Ref.set(extraRef, {
+            rows: [
+              { key: delStartKey, kind: "delegate", status: "starting", control: delStartSel },
+            ],
+            candidates: [
+              {
+                rowKey: delStartKey,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: delStartSel,
+                fence: delStartFence,
+              },
+            ],
+          });
+
+          const opExp = uuid(1401);
+          const expAccepted = yield* stopService.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: expAuth,
+            request: { threadId: parentId, requestId: opExp, selection: delStartSel },
+          });
+          assert.strictEqual(expAccepted.receipt.totals.accepted, 1);
+
+          // Advance TestClock past the 60s Team Host lease BEFORE the gated worker runs.
+          yield* TestClock.adjust("61 seconds");
+          assert.isTrue(yield* stopWorker.runOnce);
+          const expStored = yield* stopStore.getOperation(opExp);
+          if (Option.isNone(expStored)) return assert.fail("expected expStored");
+          assert.isTrue(expStored.value.operation.settled);
+          assert.deepStrictEqual(expStored.value.targets[0]?.outcome, {
+            state: "refused",
+            reason: "policy_denied",
+          });
+          // Child start must remain untouched!
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(childId)).runs[0]?.status,
+            "starting",
+          );
+
+          // Case 2: Session revoked between acceptance and issue -> refuses local_delegate,
+          // providerIssuer, and remoteIssuer without invoking either issuer!
+          const revAuth = yield* makeOrdinarySession("sess:ord-rev", 600);
+          const bgKey = "b".repeat(64) as ThreadTaskKey;
+          const bgFence = {
+            kind: "provider" as const,
+            handle: {
+              action: "stopBackgroundCommand" as const,
+              threadId: parentId,
+              providerInstanceId: instanceId,
+              providerSessionId: ProviderSessionId.make("session:reauth-bg"),
+              providerThreadId: ProviderThreadId.make("pt:reauth-bg"),
+              runtimeIncarnation: "rt:reauth",
+              bindingIncarnation: "bind:reauth",
+              registrationKey: bgKey,
+              incarnation: "inc:reauth",
+              nativeTaskId: "bg-reauth",
+            },
+          };
+          const bgSel = {
+            kind: "row" as const,
+            action: "stopBackgroundCommand" as const,
+            locator: { kind: "registration" as const, registrationKey: bgKey },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId: parentId,
+              action: "stopBackgroundCommand",
+              fence: bgFence,
+            }),
+          };
+          const remKey = "c".repeat(64) as ThreadTaskKey;
+          const remFence = {
+            kind: "remoteDelegate" as const,
+            taskId: task1.id,
+            child: {
+              environmentId: EnvironmentId.make("env-peer"),
+              threadId: ThreadId.make("t:peer"),
+            },
+            selection: {
+              kind: "row" as const,
+              action: "interruptTurn" as const,
+              locator: { kind: "run" as const, runId: RunId.make("run:peer") },
+              expectedGeneration: "7".repeat(64) as ThreadTaskGeneration,
+            },
+          };
+          const remSel = {
+            kind: "row" as const,
+            action: "interruptRemoteDelegatedTurn" as const,
+            locator: { kind: "subagent" as const, taskId: task1.id },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId: parentId,
+              action: "interruptRemoteDelegatedTurn",
+              fence: remFence,
+            }),
+          };
+          yield* Ref.set(extraRef, {
+            rows: [
+              {
+                key: bgKey,
+                kind: "background",
+                work: "command",
+                status: "running",
+                control: bgSel,
+              },
+              { key: remKey, kind: "delegate", status: "running", control: remSel },
+            ],
+            candidates: [
+              {
+                rowKey: bgKey,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: bgSel,
+                fence: bgFence,
+              },
+              {
+                rowKey: remKey,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: remSel,
+                fence: remFence,
+              },
+            ],
+          });
+
+          const opBg = uuid(1402);
+          const opRem = uuid(1403);
+          yield* stopService.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: revAuth,
+            request: { threadId: parentId, requestId: opBg, selection: bgSel },
+          });
+          yield* stopService.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: revAuth,
+            request: { threadId: parentId, requestId: opRem, selection: remSel },
+          });
+
+          // Revoke session before worker runs!
+          yield* authSessions.revoke({
+            sessionId: revAuth.sessionId,
+            revokedAt: yield* DateTime.now,
+          });
+          while (yield* stopWorker.runOnce) {
+            // drain
+          }
+          assert.strictEqual(yield* Ref.get(providerIssueCalls), 0);
+          assert.strictEqual(yield* Ref.get(remoteIssueCalls), 0);
+          const bgStored = yield* stopStore.getOperation(opBg);
+          const remStored = yield* stopStore.getOperation(opRem);
+          assert.deepStrictEqual(Option.getOrThrow(bgStored).targets[0]?.outcome, {
+            state: "refused",
+            reason: "policy_denied",
+          });
+          assert.deepStrictEqual(Option.getOrThrow(remStored).targets[0]?.outcome, {
+            state: "refused",
+            reason: "policy_denied",
+          });
+
+          // Direct ThreadTaskStopService.issue also enforces re-authorization for both optional issuers.
+          const directProvider = yield* stopService.issue({
+            target: {
+              kind: "tasks",
+              operationId: opBg,
+              ordinal: 0,
+              owner: { environmentId: envId, threadId: parentId },
+              authority: revAuth,
+              target: {
+                candidate: {
+                  rowKey: bgKey,
+                  owner: { environmentId: envId, threadId: parentId },
+                  kind: "row",
+                  selection: bgSel,
+                  fence: bgFence,
+                },
+                disposition: "apply",
+              },
+            },
+            recordEvidence: () => Effect.void,
+          });
+          assert.deepStrictEqual(directProvider, { state: "refused", reason: "policy_denied" });
+          const directRemote = yield* stopService.issue({
+            target: {
+              kind: "tasks",
+              operationId: opRem,
+              ordinal: 0,
+              owner: { environmentId: envId, threadId: parentId },
+              authority: revAuth,
+              target: {
+                candidate: {
+                  rowKey: remKey,
+                  owner: { environmentId: envId, threadId: parentId },
+                  kind: "row",
+                  selection: remSel,
+                  fence: remFence,
+                },
+                disposition: "apply",
+              },
+            },
+            recordEvidence: () => Effect.void,
+          });
+          assert.deepStrictEqual(directRemote, { state: "refused", reason: "policy_denied" });
+          assert.strictEqual(yield* Ref.get(providerIssueCalls), 0);
+          assert.strictEqual(yield* Ref.get(remoteIssueCalls), 0);
+
+          // Case 3: Post-restart recovery requeue of a claimed local_delegate target whose Team Host
+          // link was detached across restart -> must refuse without cancelling the child!
+          const restartAuth = yield* makeTeamSession("sess:team-restart", 600);
+          yield* Ref.set(extraRef, {
+            rows: [
+              { key: delStartKey, kind: "delegate", status: "starting", control: delStartSel },
+            ],
+            candidates: [
+              {
+                rowKey: delStartKey,
+                owner: { environmentId: envId, threadId: parentId },
+                kind: "row",
+                selection: delStartSel,
+                fence: delStartFence,
+              },
+            ],
+          });
+          const opRestart = uuid(1404);
+          yield* stopService.apply({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: restartAuth,
+            request: { threadId: parentId, requestId: opRestart, selection: delStartSel },
+          });
+          const claimedOld = yield* stopStore.claimNextTarget({ workerId: "crashed-worker" });
+          assert.isTrue(Option.isSome(claimedOld));
+          // Simulate restart: detach Team Host link, reconcile process loss (requeues T3 local_delegate),
+          // then run a fresh post-restart worker.
+          yield* enrollments.detachLink({
+            enrollmentId,
+            teamId,
+            now: yield* DateTime.now,
+          });
+          const rec = yield* stopStore.reconcileAfterProcessLoss();
+          assert.strictEqual(rec.requeued, 1);
+          assert.isTrue(yield* stopWorker.runOnce);
+          const restartStored = yield* stopStore.getOperation(opRestart);
+          assert.deepStrictEqual(Option.getOrThrow(restartStored).targets[0]?.outcome, {
+            state: "refused",
+            reason: "policy_denied",
+          });
+          assert.strictEqual(
+            (yield* orchestrator.getThreadProjection(childId)).runs[0]?.status,
+            "starting",
+          );
+        }).pipe(Effect.provide(layerWithAuth));
       }),
   );
 
