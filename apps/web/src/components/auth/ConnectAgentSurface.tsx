@@ -41,13 +41,15 @@ export const accessConfig: Record<
 > = {
   "read-only": {
     label: msg("Read only"),
-    description: msg(
-      "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
-    ),
+    description: msg("Read projects and threads. Cannot start, message or change anything."),
     icon: EyeIcon,
   },
   ...runtimeModeConfig,
 };
+
+const OUTSIDE_AGENT_READ_ONLY_DESCRIPTION = msg(
+  "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
+);
 
 const ARM_DELAY_MS = 700;
 const UNSAFE_REDIRECT = msg("The environment returned an address this page will not open.");
@@ -383,6 +385,9 @@ export function McpConsent({
                   access={option}
                   selected={option === access}
                   disabledReason={ceilingReason(details, option, messages)}
+                  {...(option === "read-only"
+                    ? { description: messages(OUTSIDE_AGENT_READ_ONLY_DESCRIPTION) }
+                    : {})}
                 />
               ))}
             </RadioGroup>

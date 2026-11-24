@@ -52,9 +52,7 @@ export const LINK_ACCESS_CHOICES: ReadonlyArray<{
   {
     access: "read-only",
     label: msg("Read only"),
-    description: msg(
-      "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
-    ),
+    description: msg("Read projects and threads. Cannot start, message or change anything."),
   },
   ...RUNTIME_MODE_CHOICES.map((choice) => ({ ...choice, access: choice.mode })),
 ];
