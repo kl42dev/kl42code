@@ -1282,6 +1282,94 @@ it.effect("reserves a protected chat steer without a live provider session", () 
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each(["placed", "follow-up"] as const)(
+  "settles protected Steer now as %s in its original queue slot",
+  (disposition) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sink = yield* EventSinkV2;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "promotion-target");
+      yield* orchestrator.dispatch(original);
+      const parent = yield* runFor(original);
+      const start = yield* claimStart(parent.id);
+      yield* useFixtureReceipt(parent, start, null, true);
+      const [before, selected, after] = yield* Effect.forEach(["Q1", "Q2", "Q3"], (text) =>
+        Effect.gen(function* () {
+          const queued = {
+            ...message(stoppedThread, text),
+            dispatchMode: { type: "queue_after_active" },
+          } as const;
+          yield* orchestrator.dispatch(queued);
+          return yield* runFor(queued);
+        }),
+      );
+      const promotion = {
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("protected-promotion"),
+        threadId: stoppedThread,
+        queuedRunId: selected!.id,
+        targetRunId: parent.id,
+      } as const;
+      yield* orchestrator.dispatch(promotion);
+      const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+      const reserved = yield* sink.getPiDurableProtectedSteer(claim.id);
+      assert.isTrue(reserved?.promoted);
+      assert.equal(reserved.followUp.runId, selected!.id);
+      assert.equal(reserved.followUp.queueOrdinal, selected!.queuePosition);
+      const owner = reserved.source.owner!;
+      assert.isTrue(
+        yield* sink.authorizePiDurableProtectedSteer(
+          { effectId: claim.id, attemptCount: claim.attemptCount, workerId },
+          owner,
+        ),
+      );
+      const sent = (yield* sink.getPiDurableDelivery(claim.id))!;
+      const common = {
+        version: 1,
+        revision: 2,
+        identity: reserved.request.identity,
+        binding: sent.binding,
+        fingerprint: sent.envelope!.fingerprint,
+      } as const;
+      const proof: PiDurableDeliveryProof =
+        disposition === "placed"
+          ? {
+              ...common,
+              kind: "admission",
+              receipt: {
+                id: 2,
+                identity: common.identity,
+                mode: "steer",
+                status: "placed",
+                afterEntry: 1,
+                entry: 2,
+              },
+            }
+          : {
+              ...common,
+              kind: "steer-seal",
+              reason: "unplaced",
+              linkedStartKey: piDurableLinkedStartKey(claim.id),
+            };
+      assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+      assert.isTrue((yield* orchestrator.dispatch(promotion)).replayed);
+      const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+      const run = projection.runs.find(({ id }) => id === selected!.id);
+      assert.equal(projection.runs.find(({ id }) => id === before!.id)?.queuePosition, 1);
+      assert.equal(projection.runs.find(({ id }) => id === after!.id)?.queuePosition, 3);
+      assert.include(
+        run,
+        disposition === "placed" ? { status: "cancelled" } : { status: "queued", queuePosition: 2 },
+      );
+      assert.equal(
+        projection.messages.find(({ id }) => id === selected!.userMessageId)?.runId,
+        disposition === "placed" ? parent.id : selected!.id,
+      );
+    }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect.each(["placed", "withdrawn", "follow-up"] as const)(
   "records a %s disposition after native queue admission while the original run is still active",
   (disposition) =>
