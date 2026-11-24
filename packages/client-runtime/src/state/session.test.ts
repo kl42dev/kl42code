@@ -8,6 +8,7 @@ import {
   type ServerConfig,
   ThreadId,
 } from "@t3tools/contracts";
+import { TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -125,7 +126,17 @@ const makeHarness = Effect.fn("TestSessionState.makeHarness")(function* (
       if (!result.waiting && result._tag !== "Initial") return result;
     }
   });
-  return { runtime, registry, atom, transport, nextSettled };
+  const mountTasks = Effect.fn("TestSessionState.mountTasks")(function* () {
+    const permissions = createCommandPermissions(
+      runtime,
+      ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
+    );
+    const env = TARGET.environmentId;
+    const permission = permissions.permissionAtom(env, REMOVE_QUEUED);
+    yield* AtomRegistry.mount(registry, permission);
+    return { permission, authorize: permissions.authorize(registry, env, REMOVE_QUEUED) };
+  });
+  return { registry, atom, transport, nextSettled, mountTasks };
 });
 
 const unreachable = () => Promise.reject(new TypeError("Network request failed"));
@@ -148,7 +159,7 @@ describe("environment session state", () => {
     Effect.gen(function* () {
       const refreshStarted = Promise.withResolvers<void>();
       const response = Promise.withResolvers<Response>();
-      const { runtime, registry, atom, transport, nextSettled } = yield* makeHarness(
+      const { registry, atom, transport, nextSettled, mountTasks } = yield* makeHarness(
         (requestNumber) => {
           if (requestNumber === 1) return Promise.resolve(Response.json(OPERATOR));
           refreshStarted.resolve();
@@ -165,16 +176,11 @@ describe("environment session state", () => {
         value: OPERATOR,
       });
 
-      const task = createCommandPermissions(
-        runtime,
-        ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
+      const { permission, authorize } = yield* mountTasks();
+      const caller = yield* authorize.pipe(
+        Effect.exit,
+        Effect.forkChild({ startImmediately: true }),
       );
-      const env = TARGET.environmentId;
-      const permission = task.permissionAtom(env, REMOVE_QUEUED);
-      yield* AtomRegistry.mount(registry, permission);
-      const caller = yield* task
-        .authorize(registry, env, REMOVE_QUEUED)
-        .pipe(Effect.exit, Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("6 seconds");
       const authorization = yield* Fiber.join(caller);
       expect({ enabled: registry.get(permission), authorization: authorization._tag }).toEqual({
@@ -186,6 +192,135 @@ describe("environment session state", () => {
       expect(yield* nextSettled()).toMatchObject({ _tag: "Success", value: SESSION });
       expect(registry.get(permission)).toBe(false);
     }),
+  );
+
+  it.effect("keeps the live socket's Tasks grant after a transient HTTP refresh failure", () =>
+    Effect.gen(function* () {
+      const refreshStarted = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<Response>();
+      const { registry, atom, nextSettled, mountTasks } = yield* makeHarness((requestNumber) => {
+        if (requestNumber === 1) return Promise.resolve(Response.json(OPERATOR));
+        refreshStarted.resolve();
+        return response.promise;
+      });
+      expect(yield* nextSettled()).toMatchObject({ _tag: "Success", value: OPERATOR });
+      const { permission, authorize } = yield* mountTasks();
+      yield* authorize;
+      expect(registry.get(permission)).toBe(true);
+
+      registry.refresh(atom);
+      yield* Effect.promise(() => refreshStarted.promise);
+      expect(registry.get(permission)).toBe(true);
+      yield* authorize;
+
+      response.reject(new TypeError("Network request failed"));
+      const result = yield* nextSettled();
+      expect(result._tag).toBe("Failure");
+      expect(sessionDeniesScope(result, "orchestration:operate")).toBe(false);
+      const authorization = yield* authorize.pipe(Effect.isSuccess);
+      expect({ enabled: registry.get(permission), authorization }).toEqual({
+        enabled: true,
+        authorization: true,
+      });
+    }),
+  );
+
+  it.effect.each([
+    {
+      revocation: "a credential rejection",
+      reply: () => new Response(null, { status: 401 }),
+      resultTag: "Failure",
+    },
+    {
+      revocation: "an ended session",
+      reply: () => Response.json({ ...OPERATOR, authenticated: false }),
+      resultTag: "Success",
+    },
+    {
+      revocation: "loss of the operate scope",
+      reply: () => Response.json(SESSION),
+      resultTag: "Success",
+    },
+    {
+      revocation: "a viewer downgrade with the same scopes",
+      reply: () =>
+        Response.json({
+          ...OPERATOR,
+          teamHost: { enrollmentId: TeamHostEnrollmentId.make("team"), profile: "viewer" },
+        } satisfies AuthSessionState),
+      resultTag: "Success",
+    },
+  ])(
+    "does not restore the Tasks grant after $revocation and a failed retry",
+    ({ reply, resultTag }) =>
+      Effect.gen(function* () {
+        const retryStarted = Promise.withResolvers<void>();
+        const retry = Promise.withResolvers<Response>();
+        const { registry, atom, nextSettled, mountTasks } = yield* makeHarness((requestNumber) => {
+          if (requestNumber === 2) return Promise.resolve(reply());
+          if (requestNumber === 3) {
+            retryStarted.resolve();
+            return retry.promise;
+          }
+          return Promise.resolve(Response.json(OPERATOR));
+        });
+        expect(yield* nextSettled()).toMatchObject({ _tag: "Success", value: OPERATOR });
+        const { permission, authorize } = yield* mountTasks();
+        yield* authorize;
+        expect(registry.get(permission)).toBe(true);
+
+        registry.refresh(atom);
+        expect((yield* nextSettled())._tag).toBe(resultTag);
+        expect(registry.get(permission)).toBe(false);
+        expect(yield* authorize.pipe(Effect.isSuccess)).toBe(false);
+
+        if (resultTag === "Failure") {
+          yield* TestClock.adjust("2 seconds");
+        } else {
+          registry.refresh(atom);
+        }
+        yield* Effect.promise(() => retryStarted.promise);
+        expect(registry.get(permission)).toBe(false);
+        expect(yield* authorize.pipe(Effect.isSuccess)).toBe(false);
+
+        retry.reject(new TypeError("Network request failed"));
+        expect((yield* nextSettled())._tag).toBe("Failure");
+        expect(registry.get(permission)).toBe(false);
+        expect(yield* authorize.pipe(Effect.isSuccess)).toBe(false);
+
+        registry.refresh(atom);
+        expect(yield* nextSettled()).toMatchObject({ _tag: "Success", value: OPERATOR });
+        yield* authorize;
+        expect(registry.get(permission)).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "clears the Tasks grant on disconnect and failed lookup on the replacement socket",
+    () =>
+      Effect.gen(function* () {
+        const { registry, transport, nextSettled, mountTasks } = yield* makeHarness(
+          (requestNumber) =>
+            requestNumber === 1 ? Promise.resolve(Response.json(OPERATOR)) : unreachable(),
+        );
+        expect(yield* nextSettled()).toMatchObject({ _tag: "Success", value: OPERATOR });
+        const { permission, authorize } = yield* mountTasks();
+        yield* authorize;
+        expect(registry.get(permission)).toBe(true);
+
+        yield* SubscriptionRef.set(transport, Option.none());
+        const disabled = yield* AtomRegistry.toStream(registry, permission).pipe(
+          Stream.filter((enabled) => !enabled),
+          Stream.runHead,
+        );
+        expect(disabled).toEqual(Option.some(false));
+        expect(yield* authorize.pipe(Effect.isSuccess)).toBe(false);
+
+        yield* SubscriptionRef.set(transport, Option.some(rpcSession()));
+        expect((yield* nextSettled())._tag).toBe("Failure");
+        expect(registry.get(permission)).toBe(false);
+        expect(yield* authorize.pipe(Effect.isSuccess)).toBe(false);
+      }),
   );
 
   it.effect("retries a failed permission check with backoff that restarts per connection", () =>

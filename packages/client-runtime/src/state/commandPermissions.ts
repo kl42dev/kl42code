@@ -90,9 +90,13 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
 
       const result = get(sessions.socketSessionStateAtom(environmentId));
       if (result._tag === "Initial") return Effect.never;
-      if (result._tag === "Failure") return Effect.succeed(null);
-      const { socket: checkedSocket, session } = result.value;
-      if (checkedSocket !== currentSocket) return Effect.never;
+      const checked = AsyncResult.getOrElse(result, () => null);
+      if (checked === null) return Effect.succeed(null);
+      if (checked.socket !== currentSocket) {
+        return result._tag === "Success" || result.waiting ? Effect.never : Effect.succeed(null);
+      }
+      if ("rejection" in checked) return Effect.succeed(null);
+      const { session } = checked;
       return sessionGrantsScope(session, AuthOrchestrationOperateScope)
         ? checkSupport(session.teamHost?.profile ?? "ordinary")
         : Effect.succeed(null);
