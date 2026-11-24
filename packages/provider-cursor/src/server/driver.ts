@@ -1,6 +1,8 @@
 import {
   ProviderDriverKind,
   ProviderSetupError,
+  type ContextPolicyCapability,
+  type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
 import { CursorSettings } from "../settings.ts";
@@ -17,6 +19,7 @@ import { readCursorUsageLimits } from "./usageLimits.ts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makeCursorTextGeneration } from "./textGeneration.ts";
 import {
+  CURSOR_THREAD_CONTEXT_POLICY,
   cursorStaticCapabilities,
   makeCursorAdapterV2,
   type CursorAdapterV2DriverEnv,
@@ -88,6 +91,18 @@ const CURSOR_CONTEXT_FILES: DriverContextFilesDeclaration = {
   sizeLimit: { kind: "unknown" },
 };
 
+function assessCursorThreadContextPolicy<
+  D extends Exclude<ContextPolicyCapability, { mode: "none" }>,
+>(snapshot: ServerProvider, declaration: D): D | undefined {
+  return snapshot.enabled &&
+    snapshot.installed &&
+    snapshot.status === "ready" &&
+    snapshot.auth.status === "authenticated" &&
+    snapshot.compatibilityAdvisory?.status !== "broken"
+    ? declaration
+    : undefined;
+}
+
 export const CursorDriver: ProviderDriver<
   CursorSettings,
   CursorDriverEnv,
@@ -102,6 +117,8 @@ export const CursorDriver: ProviderDriver<
   configSchema: CursorSettings,
   defaultConfig: (): CursorSettings => decodeCursorSettings({}),
   getStaticCapabilities: () => cursorStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    assessCursorThreadContextPolicy(snapshot, declaration),
   usage: {
     kind: "scan",
     provider: "cursor",
@@ -362,7 +379,14 @@ export const CursorDriver: ProviderDriver<
       ),
       managedSkillRoots: () =>
         cursorManagedSkillRoots(processEnv).pipe(Effect.provideService(Path.Path, path)),
-      orchestrationAdapter,
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        threadContextPolicy: snapshot.getSnapshot.pipe(
+          Effect.map((current) =>
+            assessCursorThreadContextPolicy(current, CURSOR_THREAD_CONTEXT_POLICY),
+          ),
+        ),
+      },
       textGeneration,
     } satisfies ProviderInstance;
   }),

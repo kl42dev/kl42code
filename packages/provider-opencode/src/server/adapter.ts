@@ -217,7 +217,7 @@ const OpenCodeProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
-const OPENCODE_THREAD_CONTEXT_POLICY = {
+export const OPENCODE_THREAD_CONTEXT_POLICY = {
   mode: "t3",
   thresholds: 1,
   canDisableRoutine: false,

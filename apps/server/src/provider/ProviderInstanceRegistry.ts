@@ -220,9 +220,7 @@ function assessedCapabilities(
 
   const { threadPolicy: _, ...baseline } = autoCompaction;
   const qualified =
-    snapshot.version === null || !snapshot.installed || !snapshot.enabled
-      ? undefined
-      : assess({ snapshot, declaration });
+    !snapshot.installed || !snapshot.enabled ? undefined : assess({ snapshot, declaration });
   return {
     ...capabilities,
     context: {

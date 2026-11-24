@@ -91,10 +91,20 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
   configSchema: PiSettings,
   defaultConfig: (): PiSettings => decodePiSettings({}),
   getStaticCapabilities: () => piStaticCapabilities,
-  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
-    snapshot.status !== "error" && parseSemver(snapshot.version ?? "") !== null
-      ? declaration
-      : undefined,
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) => {
+    if (
+      !snapshot.enabled ||
+      !snapshot.installed ||
+      snapshot.status !== "ready" ||
+      snapshot.auth.status !== "authenticated" ||
+      snapshot.compatibilityAdvisory?.status === "broken" ||
+      snapshot.version === null
+    ) {
+      return undefined;
+    }
+    const parsed = parseSemver(snapshot.version);
+    return parsed !== null && parsed.major === 1 ? declaration : undefined;
+  },
   create: Effect.fn("PiDriver.create")(function* ({
     instanceId,
     displayName,

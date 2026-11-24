@@ -253,9 +253,35 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
     expect(
       assess!({ snapshot: makeSnapshot("ready", "1.4.4-R2198.1"), declaration: expected }),
     ).toEqual(expected);
-    expect(assess!({ snapshot: makeSnapshot("warning", "1.4.4"), declaration: expected })).toEqual(
-      expected,
-    );
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.4.6-R5500.1"), declaration: expected }),
+    ).toEqual(expected);
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.0.3-R2198.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "1.4.3-R5018.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("ready", "2.0.0-R3000.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({ snapshot: makeSnapshot("warning", "1.4.4-R2198.1"), declaration: expected }),
+    ).toBeUndefined();
+    expect(
+      assess!({
+        snapshot: {
+          ...makeSnapshot("ready", "1.4.4-R2198.1"),
+          compatibilityAdvisory: {
+            status: "broken",
+            message: "Broken Muse release",
+            recommendedVersion: null,
+            recommendedRange: null,
+          },
+        },
+        declaration: expected,
+      }),
+    ).toBeUndefined();
     expect(
       assess!({ snapshot: makeSnapshot("error", "1.4.4-R2198.1"), declaration: expected }),
     ).toBeUndefined();

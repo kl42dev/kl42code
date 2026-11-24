@@ -291,6 +291,51 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
         PiDriver.assessNativeThreadContextPolicy?.({ snapshot: ready, declaration: declared }),
         declared,
       );
+      assert.deepEqual(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, version: "1.4.0" },
+          declaration: declared,
+        }),
+        declared,
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, version: "0.84.3" },
+          declaration: declared,
+        }),
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, version: "2.0.0" },
+          declaration: declared,
+        }),
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, status: "warning" },
+          declaration: declared,
+        }),
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, auth: { status: "unknown" } },
+          declaration: declared,
+        }),
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: {
+            ...ready,
+            compatibilityAdvisory: {
+              status: "broken",
+              message: "Broken Pi release",
+              recommendedVersion: null,
+              recommendedRange: null,
+            },
+          },
+          declaration: declared,
+        }),
+      );
       assert.isUndefined(
         PiDriver.assessNativeThreadContextPolicy?.({
           snapshot: { ...ready, status: "error" },

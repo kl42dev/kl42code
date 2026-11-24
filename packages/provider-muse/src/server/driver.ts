@@ -1,4 +1,5 @@
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
+import { parseSemver } from "@t3tools/shared/semver";
 import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -25,6 +26,7 @@ import { makeManagedServerProvider } from "@t3tools/provider-core/server/managed
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import { makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
+  compareMuseVersions,
   enrichMuseSnapshot,
   latestMuseVersion,
   museMaintenance,
@@ -77,10 +79,25 @@ export const MuseDriver: ProviderDriver<
   configSchema: MuseSettings,
   defaultConfig: () => decodeMuseSettings({}),
   getStaticCapabilities: () => museStaticCapabilities,
-  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
-    snapshot.status !== "error" && parseMuseVersion(snapshot.version ?? "") !== null
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) => {
+    if (
+      !snapshot.enabled ||
+      !snapshot.installed ||
+      snapshot.status !== "ready" ||
+      snapshot.compatibilityAdvisory?.status === "broken" ||
+      snapshot.version === null
+    ) {
+      return undefined;
+    }
+    const version = parseMuseVersion(snapshot.version);
+    if (version === null) {
+      return undefined;
+    }
+    const parsed = parseSemver(version.replace(/-R\d+(?:\.\d+)?$/, ""));
+    return parsed !== null && parsed.major === 1 && compareMuseVersions(version, "1.4.4") >= 0
       ? declaration
-      : undefined,
+      : undefined;
+  },
   create: Effect.fn("MuseDriver.create")(function* ({
     instanceId,
     displayName,
