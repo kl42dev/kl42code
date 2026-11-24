@@ -22,10 +22,12 @@ import {
   resolveCodexInstanceEndpoint,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
+import { claudeLocalSettingsDirectory } from "./Drivers/ClaudeHome.ts";
 import {
   claudeLaunchArgParseOptions,
   customClaudeApiEndpointHost,
   readClaudeSettingsEnv,
+  resolveClaudeConfigDirPath,
 } from "./Drivers/ClaudeSkills.ts";
 import {
   claudeEndpointFlagSettings,
@@ -122,7 +124,7 @@ function normalizeClaudeApiEndpoint(baseUrl: unknown): string | null {
   return `${url.protocol}//${url.host}${pathname}`;
 }
 
-export function buildClaudeContextPolicyRoute(input: {
+function buildClaudeContextPolicyRoute(input: {
   readonly baseUrl: unknown;
   readonly apiProvider?: string | undefined;
   readonly useBedrock?: unknown;
@@ -154,48 +156,120 @@ export function isClaudeContextPolicyRouteQualified(input: {
   return route.apiProvider === undefined || route.apiProvider === "firstParty";
 }
 
+const decodeRouteSettingsEnv = Schema.decodeUnknownEffect(
+  fromLenientJson(
+    Schema.Struct({
+      env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    }),
+  ),
+);
+
+/**
+ * Claude's workspace and user settings files in highest-to-lowest precedence order, including the
+ * enclosing repository root's `.claude/settings.local.json`. Shared by snapshot and turn checks.
+ */
+export const claudeWorkspaceSettingsFilesByPrecedence = Effect.fn(
+  "claudeWorkspaceSettingsFilesByPrecedence",
+)(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  cwd: string | null | undefined,
+  environment: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd ?? undefined);
+  const localDirectory = cwd == null ? null : yield* claudeLocalSettingsDirectory(cwd);
+  return [
+    ...(cwd == null || localDirectory === null
+      ? []
+      : [
+          path.join(localDirectory, ".claude", "settings.local.json"),
+          ...(localDirectory === cwd ? [] : [path.join(cwd, ".claude", "settings.local.json")]),
+          path.join(cwd, ".claude", "settings.json"),
+        ]),
+    path.join(configDirPath, "settings.json"),
+  ];
+});
+
+type ClaudeRouteFlagSettings = {
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly secretEnv?: Readonly<Record<string, string | undefined>>;
+};
+
 export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRoute")(
   function* (input: {
     readonly config: ClaudeSettings;
     readonly environment: NodeJS.ProcessEnv;
     readonly cwd: string | undefined;
     readonly apiProvider?: string | undefined;
+    readonly launchSettings?: ClaudeSdkSettings | undefined;
+    readonly providerFlagSettings?: ClaudeRouteFlagSettings | undefined;
+    readonly managedEnv?: Readonly<Record<string, unknown>> | undefined;
   }) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const launchSettingsResult = yield* readClaudeLaunchArgSettings({
-      settings: input.config,
-      cwd: input.cwd ?? null,
-      fileSystem,
-      path,
-    }).pipe(Effect.result);
-    if (launchSettingsResult._tag === "Failure") {
-      return {
-        normalizedEndpoint: null,
-        ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
-        usesCloudBackendEnv: false,
-      } satisfies ProviderContextPolicyRoute;
+    let launchSettingsEnv: Readonly<Record<string, unknown>> | undefined;
+    if ("launchSettings" in input) {
+      launchSettingsEnv = input.launchSettings?.env;
+    } else {
+      const launchSettingsResult = yield* readClaudeLaunchArgSettings({
+        settings: input.config,
+        cwd: input.cwd ?? null,
+        fileSystem,
+        path,
+      }).pipe(Effect.result);
+      if (launchSettingsResult._tag === "Failure") {
+        return {
+          normalizedEndpoint: null,
+          ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
+          usesCloudBackendEnv: false,
+          ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+        } satisfies ProviderContextPolicyRoute;
+      }
+      launchSettingsEnv = launchSettingsResult.success?.env;
     }
-    const launchSettingsEnv = launchSettingsResult.success?.env;
-    const managedEnv = yield* readClaudeSettingsEnv(
+
+    const readEnvFile = (filePath: string) =>
+      fileSystem.readFileString(filePath).pipe(
+        Effect.flatMap(decodeRouteSettingsEnv),
+        Effect.map((settings) => settings.env),
+        Effect.orElseSucceed(() => undefined),
+      );
+
+    const managedEnv: Readonly<Record<string, unknown>> =
+      input.managedEnv !== undefined
+        ? input.managedEnv
+        : yield* Effect.gen(function* () {
+            const configDirPath = yield* resolveClaudeConfigDirPath(
+              input.config,
+              input.environment,
+              input.cwd,
+            );
+            const remoteEnv = yield* readEnvFile(path.join(configDirPath, "remote-settings.json"));
+            const osManagedEnv = yield* readClaudeSettingsEnv(
+              input.config,
+              input.cwd,
+              input.environment,
+              "managed",
+            );
+            return { ...remoteEnv, ...osManagedEnv };
+          });
+
+    const providerFlags: ClaudeRouteFlagSettings | undefined =
+      "providerFlagSettings" in input
+        ? input.providerFlagSettings
+        : yield* resolveClaudeEndpointFlags(input.config, input.environment);
+
+    const settingsFiles = yield* claudeWorkspaceSettingsFilesByPrecedence(
       input.config,
       input.cwd,
       input.environment,
-      "managed",
     );
-    const endpointFlags = yield* resolveClaudeEndpointFlags(input.config, input.environment);
-    const homeEnv = yield* readClaudeSettingsEnv(
-      input.config,
-      input.cwd,
-      input.environment,
-      "home",
-    );
-    const endpointSecretEnv = endpointFlags?.secretEnv as
-      | Readonly<Record<string, string | undefined>>
-      | undefined;
-    const endpointEnv = endpointFlags?.env as
-      | Readonly<Record<string, string | undefined>>
-      | undefined;
+    const workspaceEnvs: Array<Readonly<Record<string, unknown>>> = [];
+    for (const settingsPath of settingsFiles) {
+      const env = yield* readEnvFile(settingsPath);
+      if (env !== undefined) workspaceEnvs.push(env);
+    }
+
     const effective = (
       name:
         | "ANTHROPIC_BASE_URL"
@@ -204,19 +278,24 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
         | "CLAUDE_CODE_USE_FOUNDRY",
     ): unknown => {
       if (managedEnv[name] !== undefined) return managedEnv[name];
-      if (endpointSecretEnv?.[name] !== undefined) return endpointSecretEnv[name];
-      if (endpointEnv?.[name] !== undefined) return endpointEnv[name];
+      if (providerFlags?.secretEnv?.[name] !== undefined) return providerFlags.secretEnv[name];
+      if (providerFlags?.env?.[name] !== undefined) return providerFlags.env[name];
       if (launchSettingsEnv?.[name] !== undefined) return launchSettingsEnv[name];
-      if (homeEnv[name] !== undefined) return homeEnv[name];
+      for (const settingsEnv of workspaceEnvs) {
+        if (settingsEnv[name] !== undefined) return settingsEnv[name];
+      }
       return input.environment[name];
     };
-    return buildClaudeContextPolicyRoute({
-      baseUrl: effective("ANTHROPIC_BASE_URL"),
-      ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
-      useBedrock: effective("CLAUDE_CODE_USE_BEDROCK"),
-      useVertex: effective("CLAUDE_CODE_USE_VERTEX"),
-      useFoundry: effective("CLAUDE_CODE_USE_FOUNDRY"),
-    });
+    return {
+      ...buildClaudeContextPolicyRoute({
+        baseUrl: effective("ANTHROPIC_BASE_URL"),
+        ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
+        useBedrock: effective("CLAUDE_CODE_USE_BEDROCK"),
+        useVertex: effective("CLAUDE_CODE_USE_VERTEX"),
+        useFoundry: effective("CLAUDE_CODE_USE_FOUNDRY"),
+      }),
+      ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    } satisfies ProviderContextPolicyRoute;
   },
 );
 

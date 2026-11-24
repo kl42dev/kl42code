@@ -1727,5 +1727,92 @@ it.effect(
         }
         expect(qualifyClaudeContextPolicy(snapshot, verified), testCase.name).toBeUndefined();
       }
+
+      // Nested working directory: repo-root .claude/settings.local.json must outrank lower-precedence
+      // leaf .claude/settings.json and home settings.json in the snapshot producer, matching turn-time resolution.
+      if (!(yield* HostProcess.isWindows)) {
+        const nestedBase = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-claude-nested-route-",
+        });
+        const nestedHome = path.join(nestedBase, "home");
+        const repoRoot = path.join(nestedBase, "repo");
+        const leafCwd = path.join(repoRoot, "packages", "leaf");
+        yield* fileSystem.makeDirectory(nestedHome, { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(repoRoot, ".claude"), { recursive: true });
+        yield* fileSystem.makeDirectory(path.join(leafCwd, ".claude"), { recursive: true });
+        yield* fileSystem.writeFileString(
+          path.join(nestedHome, "settings.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+        );
+        yield* fileSystem.writeFileString(
+          path.join(leafCwd, ".claude", "settings.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+        );
+        yield* fileSystem.writeFileString(
+          path.join(repoRoot, ".claude", "settings.local.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+        );
+
+        const nestedConfig: ClaudeSettings = {
+          ...decodeClaudeSettings({}),
+          homePath: nestedHome,
+        };
+        const nestedEnv: NodeJS.ProcessEnv = { HOME: nestedHome };
+        const firstPartyCapabilities: ClaudeCapabilitiesProbe = {
+          email: undefined,
+          subscriptionType: "max",
+          tokenSource: "oauth",
+          apiKeySource: undefined,
+          apiProvider: "firstParty",
+          slashCommands: [],
+        };
+        const leafDraft = yield* checkClaudeProviderStatus(
+          nestedConfig,
+          () => Effect.succeed(firstPartyCapabilities),
+          nestedEnv,
+          leafCwd,
+        ).pipe(
+          Effect.provide(versionSpawner),
+          Effect.provideService(HostProcess.HomeDirectory, nestedHome),
+          Effect.provideService(HostProcess.Environment, nestedEnv),
+        );
+        const leafSnapshot = stampIdentity(leafDraft);
+        expect(leafDraft.contextPolicyRoute?.normalizedEndpoint).toBe(
+          "https://api.anthropic.com:8443",
+        );
+        expect(qualifyClaudeContextPolicy(leafSnapshot, verified)).toBeUndefined();
+
+        // Reverse precedence: default URL in repo-root .claude/settings.local.json beats :8443 in leaf project settings.
+        yield* fileSystem.writeFileString(
+          path.join(leafCwd, ".claude", "settings.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+        );
+        yield* fileSystem.writeFileString(
+          path.join(repoRoot, ".claude", "settings.local.json"),
+          JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+        );
+        const leafDefaultDraft = yield* checkClaudeProviderStatus(
+          nestedConfig,
+          () => Effect.succeed(firstPartyCapabilities),
+          nestedEnv,
+          leafCwd,
+        ).pipe(
+          Effect.provide(versionSpawner),
+          Effect.provideService(HostProcess.HomeDirectory, nestedHome),
+          Effect.provideService(HostProcess.Environment, nestedEnv),
+        );
+        const leafDefaultSnapshot = stampIdentity(leafDefaultDraft);
+        expect(leafDefaultDraft.contextPolicyRoute?.normalizedEndpoint).toBe(
+          "https://api.anthropic.com",
+        );
+        expect(leafDefaultDraft.contextPolicyRoute?.cwd).toBe(leafCwd);
+        expect(qualifyClaudeContextPolicy(leafDefaultSnapshot, verified)?.route).toEqual({
+          normalizedEndpoint: "https://api.anthropic.com",
+          apiProvider: "firstParty",
+          usesCloudBackendEnv: false,
+          cwd: leafCwd,
+        });
+      }
     }).pipe(Effect.provide(NodeServices.layer)),
 );

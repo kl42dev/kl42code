@@ -740,7 +740,7 @@ export const probeClaudeWorkspaceSnapshot = Effect.fn("probeClaudeWorkspaceSnaps
           config: claudeSettings,
           environment: environment ?? process.env,
           cwd,
-          apiProvider: capabilities?.apiProvider ?? machineSnapshot.contextPolicyRoute.apiProvider,
+          ...(capabilities === undefined ? {} : { apiProvider: capabilities.apiProvider }),
         });
   return {
     ...machineSnapshot,

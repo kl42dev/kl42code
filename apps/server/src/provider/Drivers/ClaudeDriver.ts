@@ -165,7 +165,16 @@ export function qualifyClaudeContextPolicy(
   )
     return undefined;
   const match = verified.get(cliVersion);
-  return match === undefined ? undefined : { cliVersion, endpoint, ...match };
+  return match === undefined
+    ? undefined
+    : {
+        cliVersion,
+        endpoint,
+        ...(snapshot.contextPolicyRoute === undefined
+          ? {}
+          : { route: snapshot.contextPolicyRoute }),
+        ...match,
+      };
 }
 
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
@@ -291,6 +300,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         contextPolicyQualification: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map(qualifyClaudeContextPolicy),
         ),
+        recheckContextPolicyApiProvider: (cwd) =>
+          probeClaudeCapabilities(effectiveConfig, processEnv, cwd ?? undefined, false).pipe(
+            Effect.map((capabilities) => capabilities.apiProvider),
+            Effect.orElseSucceed(() => undefined),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
       },
     ).pipe(
       Effect.mapError(

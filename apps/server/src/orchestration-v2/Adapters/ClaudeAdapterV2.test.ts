@@ -4041,6 +4041,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly providerFlagSettings?: ClaudeAdapterV2.ClaudeProviderFlagSettings;
     readonly driver?: ClaudeAdapterV2.ClaudeAdapterV2Options["driver"];
     readonly contextPolicyQualification?: ClaudeAdapterV2.ClaudeAdapterV2Options["contextPolicyQualification"];
+    readonly recheckContextPolicyApiProvider?: ClaudeAdapterV2.ClaudeAdapterV2Options["recheckContextPolicyApiProvider"];
     readonly readContextPolicy?: (
       options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
     ) => NonNullable<ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readContextPolicy"]>;
@@ -4106,6 +4107,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ...(options?.contextPolicyQualification === undefined
           ? {}
           : { contextPolicyQualification: options.contextPolicyQualification }),
+        ...(options?.recheckContextPolicyApiProvider === undefined
+          ? {}
+          : { recheckContextPolicyApiProvider: options.recheckContextPolicyApiProvider }),
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
         ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
         environment: options?.environment ?? {},
@@ -6087,6 +6091,208 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               reason: "unsupportedThreshold",
             });
           }
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "resolves nested-cwd route precedence identically at turn time and rechecks observed apiProvider when route evidence no longer matches",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-nested-turn-route-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const repoRoot = path.join(baseDir, "repo");
+          const leafCwd = path.join(repoRoot, "packages", "leaf");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".claude"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(leafCwd, ".claude"), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(leafCwd, ".claude", "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+          );
+
+          const leafPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: leafCwd,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const leafSettings = { ...DEFAULT_CLAUDE_SETTINGS, homePath: homeDir };
+
+          // 1. Repo-root local :8443 beats lower-precedence leaf & home default URL -> parks.
+          const rejectedHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* rejectedHarness.runtime.startTurn(
+            turn(rejectedHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(rejectedHarness, 1);
+          assert.isUndefined(launchWindow(rejectedHarness.getOpenedOptions()));
+          assert.deepEqual(binding(rejectedHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 2. Reverse precedence: repo-root local default URL beats leaf :8443.
+          yield* fileSystem.writeFileString(
+            path.join(leafCwd, ".claude", "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+
+          // 2a. Matching workspace route evidence (apiProvider: "firstParty") applies without recheck.
+          let recheckCount = 0;
+          const matchingEvidenceHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                recheckCount += 1;
+                return "firstParty";
+              }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* matchingEvidenceHarness.runtime.startTurn(
+            turn(matchingEvidenceHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(matchingEvidenceHarness, 1);
+          assert.equal(recheckCount, 0);
+          assert.equal(launchWindow(matchingEvidenceHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(matchingEvidenceHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // 2b. Machine-level route evidence (cwd: undefined) no longer describes leafCwd -> rechecks apiProvider.
+          const recheckedCwds: Array<string | null> = [];
+          const vertexRecheckHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+              },
+            }),
+            recheckContextPolicyApiProvider: (recheckCwd) =>
+              Effect.sync(() => {
+                recheckedCwds.push(recheckCwd);
+                return "vertex";
+              }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* vertexRecheckHarness.runtime.startTurn(
+            turn(vertexRecheckHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(vertexRecheckHarness, 1);
+          assert.deepEqual(recheckedCwds, [leafCwd]);
+          assert.isUndefined(launchWindow(vertexRecheckHarness.getOpenedOptions()));
+          assert.deepEqual(binding(vertexRecheckHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 2c. Positive recheck applies and caches observed apiProvider for the same live process.
+          let firstPartyRechecks = 0;
+          const positiveRecheckHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+              },
+            }),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                firstPartyRechecks += 1;
+                return "firstParty";
+              }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* positiveRecheckHarness.runtime.startTurn(
+            turn(positiveRecheckHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(positiveRecheckHarness, 1);
+          yield* positiveRecheckHarness.runtime.startTurn(
+            turn(positiveRecheckHarness, now, 2, desired, leafPolicy),
+          );
+          yield* result(positiveRecheckHarness, 2);
+          assert.equal(firstPartyRechecks, 1);
+          assert.equal(launchWindow(positiveRecheckHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(positiveRecheckHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // 2d. Non-first-party apiProvider reported by live readback parks instead of claiming applied.
+          const liveVertexHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "vertex" }),
+          });
+          yield* liveVertexHarness.runtime.startTurn(
+            turn(liveVertexHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(liveVertexHarness, 1);
+          assert.deepEqual(binding(liveVertexHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
         }).pipe(Effect.provide(services)),
     );
 

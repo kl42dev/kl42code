@@ -1,9 +1,10 @@
 import {
-  buildClaudeContextPolicyRoute,
   ClaudeSettingsLaunchArgError,
+  claudeWorkspaceSettingsFilesByPrecedence,
   isClaudeContextPolicyRouteQualified,
   isClaudeEnvTruthy,
   isolatesClaudeHomeAccount,
+  readClaudeContextPolicyRoute,
   readClaudeLaunchArgSettings,
   resolveClaudeEndpointFlags,
 } from "../../provider/providerEndpointStatus.ts";
@@ -229,7 +230,6 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import {
-  claudeLocalSettingsDirectory,
   claudeSignedOutMessage,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
@@ -254,7 +254,10 @@ import {
   claudeRateLimitEventToUpdate,
   type ClaudeScopedLimitNames,
 } from "../../provider/claudeUsageLimits.ts";
-import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import type {
+  ManagedServerProvider,
+  ProviderContextPolicyRoute,
+} from "@t3tools/provider-core/server/snapshot";
 import {
   T3_INSTRUCTION_DRIVERS,
   t3InstructionSections,
@@ -349,6 +352,8 @@ export interface ClaudeContextPolicyQualification {
   readonly minLaunchWindowTokens?: number;
   readonly maxLaunchWindowTokens?: number;
   readonly models: ReadonlyMap<string, ReadonlySet<number>>;
+  /** Observed route evidence (endpoint, backend selector, workspace cwd) from the qualifying probe. */
+  readonly route?: ProviderContextPolicyRoute;
 }
 
 interface ClaudeContextPolicyModelQualification {
@@ -383,13 +388,17 @@ export function claudeThreadContextPolicyCapabilityFor(
 type ClaudeContextPolicyReadback = Pick<
   Awaited<ReturnType<ClaudeQuery["getContextUsage"]>>,
   "model" | "rawMaxTokens" | "autoCompactThreshold" | "isAutoCompactEnabled"
-> & { readonly cliVersion: string | undefined };
+> & {
+  readonly cliVersion: string | undefined;
+  readonly apiProvider?: string | undefined;
+};
 
 interface ClaudeContextPolicyPlan {
   readonly identity: Omit<ContextPolicyBinding, "result" | "previousApplied">;
   readonly resolution: ContextPolicySnapshot["resolution"];
   readonly qualification?: ClaudeContextPolicyModelQualification;
   readonly launchWindow?: string;
+  readonly observedApiProvider?: string;
 }
 
 const CLAUDE_MANAGED_FAMILY_PATTERN = /(?:^|[.-])claude-(opus|sonnet|haiku|fable)(?:-|$)/;
@@ -2137,11 +2146,12 @@ export const layerQueryRunner: Layer.Layer<
       return {
         readContextPolicy: Effect.tryPromise({
           try: async () => {
-            const { claude_code_version } = await queryRuntime.initializationResult();
+            const { claude_code_version, account } = await queryRuntime.initializationResult();
             const { model, rawMaxTokens, autoCompactThreshold, isAutoCompactEnabled } =
               await queryRuntime.getContextUsage({ detail: "summary" });
             return {
               cliVersion: claude_code_version,
+              ...(account?.apiProvider === undefined ? {} : { apiProvider: account.apiProvider }),
               model,
               rawMaxTokens,
               isAutoCompactEnabled,
@@ -5802,6 +5812,7 @@ interface ClaudeLiveQueryContext {
   contextPolicyBinding?: ContextPolicyBinding;
   contextPolicyQualification?: ClaudeContextPolicyModelQualification;
   contextPolicyWindow?: { readonly model: string; readonly tokens: number };
+  observedApiProvider?: string | undefined;
   selection: CompiledClaudeModelSelection;
   // The flag layer's env as this process last received it.
   flagEnvironment: Readonly<Record<string, string>> | undefined;
@@ -6234,6 +6245,10 @@ export interface ClaudeAdapterV2Options {
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   readonly libraryCliVersion?: Effect.Effect<string | null>;
   readonly contextPolicyQualification?: Effect.Effect<ClaudeContextPolicyQualification | undefined>;
+  /** Rechecks the CLI backend selector for a workspace when cached route evidence no longer describes it. */
+  readonly recheckContextPolicyApiProvider?: (
+    cwd: string | null,
+  ) => Effect.Effect<string | undefined>;
   readonly environment: NodeJS.ProcessEnv;
   readonly pinTierModelsToSelected?: boolean;
   readonly providerFlagSettings?: ClaudeProviderFlagSettings;
@@ -6400,25 +6415,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     );
   const settingsFilesByPrecedence = Effect.fn("ClaudeAdapterV2.settingsFilesByPrecedence")(
     function* (cwd: string | null) {
-      const localDirectory =
-        cwd === null
-          ? null
-          : yield* claudeLocalSettingsDirectory(cwd).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-              Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
-              Effect.provideService(HostProcess.Platform, hostPlatform),
-            );
-      return [
-        ...(cwd === null || localDirectory === null
-          ? []
-          : [
-              path.join(localDirectory, ".claude", "settings.local.json"),
-              ...(localDirectory === cwd ? [] : [path.join(cwd, ".claude", "settings.local.json")]),
-              path.join(cwd, ".claude", "settings.json"),
-            ]),
-        path.join(homePath, "settings.json"),
-      ];
+      return yield* claudeWorkspaceSettingsFilesByPrecedence(
+        adapterOptions.settings,
+        cwd,
+        environment,
+      ).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+        Effect.provideService(HostProcess.Platform, hostPlatform),
+      );
     },
   );
   // Settings env beats the process env, --settings over local over project over user, and a local
@@ -14186,21 +14192,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ) {
               return { identity, resolution: { status: "parked", reason: "managedRestriction" } };
             }
-            const effectiveEnv = (name: string) => {
-              const value =
-                managed.env?.[name] ??
-                providerFlagSettings?.secretEnv?.[name] ??
-                providerFlagSettings?.env[name];
-              return value === undefined
-                ? resolveClaudeEnv(cwd, launchSettings, name)
-                : Effect.succeed(value);
-            };
-            const turnRoute = buildClaudeContextPolicyRoute({
-              baseUrl: yield* effectiveEnv("ANTHROPIC_BASE_URL"),
-              useBedrock: yield* effectiveEnv("CLAUDE_CODE_USE_BEDROCK"),
-              useVertex: yield* effectiveEnv("CLAUDE_CODE_USE_VERTEX"),
-              useFoundry: yield* effectiveEnv("CLAUDE_CODE_USE_FOUNDRY"),
-            });
+            const turnRoute = yield* readClaudeContextPolicyRoute({
+              config: adapterOptions.settings,
+              environment,
+              cwd: cwd ?? undefined,
+              launchSettings,
+              providerFlagSettings,
+              managedEnv: managed.env,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+              Effect.provideService(HostProcess.Platform, hostPlatform),
+            );
             if (
               !isClaudeContextPolicyRouteQualified({
                 route: turnRoute,
@@ -14208,6 +14212,53 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               })
             ) {
               return { identity, resolution: { status: "parked", reason: "unsupportedThreshold" } };
+            }
+            let observedApiProvider: string | undefined;
+            if (CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent) {
+              const evidence = qualification.route;
+              const turnCwd = cwd ?? undefined;
+              const evidenceMatchesTurn =
+                evidence !== undefined &&
+                evidence.cwd === turnCwd &&
+                evidence.normalizedEndpoint === turnRoute.normalizedEndpoint &&
+                evidence.usesCloudBackendEnv === turnRoute.usesCloudBackendEnv;
+              let requireFirstParty = false;
+              if (evidenceMatchesTurn) {
+                observedApiProvider = evidence.apiProvider;
+                requireFirstParty = true;
+              } else if (adapterOptions.recheckContextPolicyApiProvider !== undefined) {
+                requireFirstParty = true;
+                observedApiProvider =
+                  live !== null &&
+                  live.settingsCwd === cwd &&
+                  Equal.equals(live.launchArgSettings, launchSettings) &&
+                  live.observedApiProvider !== undefined
+                    ? live.observedApiProvider
+                    : yield* adapterOptions.recheckContextPolicyApiProvider(cwd);
+              } else if (evidence !== undefined) {
+                return {
+                  identity,
+                  resolution: { status: "parked", reason: "unsupportedThreshold" },
+                };
+              }
+              if (
+                requireFirstParty &&
+                !isClaudeContextPolicyRouteQualified({
+                  route: {
+                    ...turnRoute,
+                    ...(observedApiProvider === undefined
+                      ? {}
+                      : { apiProvider: observedApiProvider }),
+                  },
+                  expectedEndpoint: qualification.endpoint,
+                  requireFirstPartyApiProvider: true,
+                })
+              ) {
+                return {
+                  identity,
+                  resolution: { status: "parked", reason: "unsupportedThreshold" },
+                };
+              }
             }
             const restriction = yield* resolveAutoCompactRestriction(
               cwd,
@@ -14220,6 +14271,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return {
               identity,
               resolution,
+              ...(observedApiProvider === undefined ? {} : { observedApiProvider }),
               qualification: {
                 cliVersion: qualification.cliVersion,
                 reserveTokens: qualification.reserveTokens,
@@ -14277,6 +14329,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ) ?? Effect.undefined
             );
             if (
+              CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent &&
+              readback?.apiProvider !== undefined
+            ) {
+              live.observedApiProvider = readback.apiProvider;
+            }
+            if (
+              CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent &&
+              readback?.apiProvider !== undefined &&
+              readback.apiProvider !== "firstParty"
+            ) {
+              result = { status: "parked", reason: "unsupportedThreshold" };
+            } else if (
               readback === undefined ||
               readback.cliVersion !== plan.qualification?.cliVersion ||
               readback.model !== live.selection.apiModelId
@@ -14294,6 +14358,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } else {
               result = { status: "failed", reason: "bindingFailed" };
             }
+          }
+          if (plan.observedApiProvider !== undefined && live.observedApiProvider === undefined) {
+            live.observedApiProvider = plan.observedApiProvider;
           }
           live.contextPolicyBinding = {
             ...identity,
@@ -16571,6 +16638,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       | "routeModelCatalog"
       | "libraryCliVersion"
       | "contextPolicyQualification"
+      | "recheckContextPolicyApiProvider"
       | "inventoryIdentity"
       | "pinTierModelsToSelected"
       | "providerFlagSettings"

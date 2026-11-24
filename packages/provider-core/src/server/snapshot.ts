@@ -23,6 +23,8 @@ export interface ProviderContextPolicyRoute {
   readonly apiProvider?: string | undefined;
   /** True when effective settings or environment enable a cloud backend (Bedrock, Vertex, Foundry). */
   readonly usesCloudBackendEnv: boolean;
+  /** Workspace cwd whose settings produced this route evidence (undefined for machine-level probes). */
+  readonly cwd?: string | undefined;
 }
 
 /** Driver-only status that distinguishes a failed read from a successfully empty skill list. */
