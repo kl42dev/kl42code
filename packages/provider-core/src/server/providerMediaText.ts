@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- provider IDs are derived synchronously.
+import * as NodeCrypto from "node:crypto";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
 import { rawSvgEnd, svgUrlQuotes } from "./rawSvg.ts";
@@ -146,6 +148,13 @@ export function scanProviderMediaText(
 
 export function stripProviderMediaText(value: string, budget = providerMediaTextBudget()): string {
   return scanProviderMediaText(value, budget) ?? PROVIDER_DATA_OMITTED;
+}
+
+export function providerMediaKey(value: string, maxLength = Infinity): string {
+  return value.length > maxLength ||
+    (/data:image/i.test(value) && scanProviderMediaText(value, providerMediaTextBudget()) !== value)
+    ? `sha256:${NodeCrypto.createHash("sha256").update(value).digest("hex")}`
+    : value;
 }
 
 type WebDisplay = Pick<
