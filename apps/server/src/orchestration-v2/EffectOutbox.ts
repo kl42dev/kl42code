@@ -189,6 +189,7 @@ export interface OrchestrationEffectV2 {
   readonly request: OrchestrationEffectRequestV2;
   readonly status: OrchestrationEffectStatusV2;
   readonly attemptCount: number;
+  readonly protectedPiDurable?: true;
   readonly availableAt: string;
   readonly leaseOwner: string | null;
   readonly createdAt: string;
@@ -276,6 +277,12 @@ export interface EffectOutboxV2Shape {
     readonly workerId: string;
     readonly error: string;
   }) => Effect.Effect<boolean, EffectOutboxError>;
+  readonly fencePiDurableClaim: (input: {
+    readonly effectId: string;
+    readonly workerId: string;
+    readonly attemptCount: number;
+  }) => Effect.Effect<boolean, EffectOutboxError>;
+  readonly signalPiDurableSettlement: (effectId: string) => Effect.Effect<void>;
   readonly pruneSettled: Effect.Effect<number, EffectOutboxError>;
 }
 
@@ -297,6 +304,7 @@ type EffectRow = {
   readonly updated_at: string;
   readonly completed_at: string | null;
   readonly last_error: string | null;
+  readonly protected_pi_durable?: number;
 };
 
 const encodeRequest = Schema.encodeSync(Schema.fromJsonString(OrchestrationEffectRequestV2));
@@ -313,6 +321,7 @@ const rowToEffect = (row: EffectRow) =>
       request,
       status: row.status as OrchestrationEffectStatusV2,
       attemptCount: row.attempt_count,
+      ...(row.protected_pi_durable === 1 ? { protectedPiDurable: true as const } : {}),
       availableAt: row.available_at,
       leaseOwner: row.lease_owner,
       createdAt: row.created_at,
@@ -345,6 +354,47 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         available,
         Array.from({ length: Math.min(64, Math.max(0, Math.floor(count))) }, () => undefined),
       ).pipe(Effect.asVoid);
+    const hasProtectedDelivery = sql`
+      EXISTS (
+        SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS delivery
+        WHERE delivery.effect_id = orchestration_v2_effect_outbox.effect_id
+      )
+    `;
+    const canPassPiDurableFence = sql`
+      (
+        (
+          candidate.effect_type = 'checkpoint.capture'
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS finished
+            JOIN orchestration_v2_projection_run_attempts AS attempt
+              ON attempt.attempt_id = json_extract(finished.payload_json, '$.activeAttemptId')
+            JOIN orchestration_v2_projection_nodes AS root ON root.node_id = attempt.root_node_id
+            WHERE finished.run_id = json_extract(candidate.payload_json, '$.runId')
+              AND finished.thread_id = candidate.thread_id
+              AND finished.status IN ('waiting', 'completed', 'interrupted', 'cancelled')
+              AND attempt.run_id = finished.run_id
+              AND attempt.status IN ('completed', 'interrupted', 'cancelled')
+              AND json_extract(root.payload_json, '$.checkpointScopeId') =
+                json_extract(candidate.payload_json, '$.scopeId')
+          )
+        )
+        OR (
+          candidate.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup', 'attachment.cleanup', 'delegated-tasks.stop')
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_threads AS live
+            WHERE live.thread_id = candidate.thread_id AND live.deleted_at IS NULL
+          )
+        )
+        OR (
+          candidate.effect_type = 'provider-turn.interrupt'
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_provider_threads AS target
+            WHERE target.provider_thread_id = json_extract(candidate.payload_json, '$.providerThreadId')
+              AND target.thread_id = candidate.thread_id AND target.driver != 'piDurable'
+          )
+        )
+      )
+    `;
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
       availableBefore?: string,
@@ -359,6 +409,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
         AND candidate.status = 'pending'
         AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS delivery
+          WHERE delivery.effect_id = candidate.effect_id AND delivery.fence IS NOT NULL
+        )
+        AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
           WHERE active.thread_id = candidate.thread_id
@@ -372,6 +426,27 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     ? sql`active.effect_type != 'provider-runtime.continue'`
                     : sql`1 = 1`
                 }
+                AND NOT (
+                  ${canPassPiDurableFence}
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS delivery
+                      WHERE delivery.effect_id = active.effect_id AND delivery.fence IS NOT NULL
+                    )
+                    OR (
+                      active.effect_type IN (
+                        'provider-turn.start', 'provider-turn.steer', 'provider-turn.restart',
+                        'provider-session.detach', 'provider-runtime.continue'
+                      )
+                      AND EXISTS (
+                        SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS delivery
+                        JOIN orchestration_v2_effect_outbox AS fence ON fence.effect_id = delivery.effect_id
+                        WHERE delivery.thread_id = candidate.thread_id AND delivery.fence IS NOT NULL
+                          AND fence.status = 'pending' AND fence.rowid < active.rowid
+                      )
+                    )
+                  )
+                )
               )
             )
             AND (
@@ -519,6 +594,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE thread_id = ${threadId}
               AND status IN ('pending', 'running')
               AND effect_type IN ${sql.in(effectTypes)}
+              AND NOT ${hasProtectedDelivery}
               ${runId === undefined ? sql`` : sql`AND json_extract(payload_json, '$.runId') = ${runId}`}
             RETURNING effect_id
           `;
@@ -553,39 +629,71 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
         yield* signalSettled([effectId]);
       }),
-      reconcileAfterProcessLoss: Effect.gen(function* () {
-        const now = DateTime.formatIso(yield* DateTime.now);
-        const cancelledRows = yield* sql<{ readonly effect_id: string }>`
-          UPDATE orchestration_v2_effect_outbox
-          SET
-            status = 'cancelled',
-            lease_owner = NULL,
-            completed_at = ${now},
-            updated_at = ${now},
-            last_error = 'Cancelled because the server process ended before the effect completed.'
-          WHERE status IN ('pending', 'running')
-            AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
-          RETURNING effect_id
-        `;
-        const requeuedRows = yield* sql<{ readonly effect_id: string }>`
-          UPDATE orchestration_v2_effect_outbox
-          SET
-            status = 'pending',
-            lease_owner = NULL,
-            available_at = ${now},
-            updated_at = ${now},
-            last_error = 'Requeued after the previous server process ended.'
-          WHERE status = 'running'
-            AND effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)}
-          RETURNING effect_id
-        `;
-        if (requeuedRows.length > 0) yield* notifyAvailable(requeuedRows.length);
-        return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
-      }).pipe(
-        Effect.mapError(
-          (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
+      reconcileAfterProcessLoss: sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const now = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+            UPDATE orchestration_v2_pi_durable_deliveries
+            SET fence = COALESCE(fence, 'recovery')
+            WHERE EXISTS (
+              SELECT 1 FROM orchestration_v2_effect_outbox AS active
+              WHERE active.effect_id = orchestration_v2_pi_durable_deliveries.effect_id
+                AND active.status IN ('pending', 'running')
+            )
+          `;
+            const cancelledRows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET status = 'cancelled', lease_owner = NULL, completed_at = ${now}, updated_at = ${now},
+              last_error = 'Cancelled because the server process ended before the effect completed.'
+            WHERE status IN ('pending', 'running')
+              AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
+              AND NOT ${hasProtectedDelivery}
+            RETURNING effect_id
+          `;
+            const requeuedRows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET status = 'pending', lease_owner = NULL, available_at = ${now}, updated_at = ${now},
+              last_error = 'Requeued after the previous server process ended.'
+            WHERE status = 'running'
+              AND (effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)} OR ${hasProtectedDelivery})
+            RETURNING effect_id
+          `;
+            return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
+          }),
+        )
+        .pipe(
+          Effect.tap(({ requeued }) => (requeued === 0 ? Effect.void : notifyAvailable(requeued))),
+          Effect.mapError(
+            (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
+          ),
         ),
+      fencePiDurableClaim: Effect.fn("EffectOutbox.fencePiDurableClaim")(
+        function* ({ effectId, workerId, attemptCount }) {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          return yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const rows = yield* sql`
+                UPDATE orchestration_v2_effect_outbox
+                SET status = 'pending', lease_owner = NULL, updated_at = ${now}
+                WHERE effect_id = ${effectId} AND status = 'running' AND lease_owner = ${workerId}
+                  AND attempt_count = ${attemptCount} AND ${hasProtectedDelivery}
+                RETURNING effect_id
+              `;
+              if (rows.length === 0) return false;
+              yield* sql`
+                UPDATE orchestration_v2_pi_durable_deliveries
+                SET fence = COALESCE(fence, 'recovery') WHERE effect_id = ${effectId}
+              `;
+              return true;
+            }),
+          );
+        },
+        Effect.tap((fenced) => (fenced ? notifyAvailable() : Effect.void)),
+        Effect.mapError((cause) => new EffectOutboxError({ operation: "fence-pi-durable", cause })),
       ),
+      signalPiDurableSettlement: (effectId) =>
+        signalSettled([effectId]).pipe(Effect.andThen(notifyAvailable())),
       // The worker polls for the next effect even when there is no work to claim.
       claimNext: Effect.fnUntraced(
         function* ({ workerId, excludeRestartContinuations = false, maxRunningTitleGenerations }) {
@@ -612,7 +720,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               ORDER BY candidate.available_at ASC, candidate.created_at ASC, candidate.effect_id ASC
               LIMIT 1
             )
-            RETURNING *
+            RETURNING *, ${hasProtectedDelivery} AS protected_pi_durable
           `;
           while (true) {
             const rows = yield* claimStatement.pipe(Effect.withTracerEnabled(false));
@@ -629,11 +737,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               effectType: row.effect_type,
               cause: decoded.failure,
             });
-            yield* service.fail({
-              effectId: row.effect_id,
-              workerId,
-              error: `This server build cannot decode the ${row.effect_type} effect.`,
-            });
+            if (row.protected_pi_durable === 1) {
+              yield* service.fencePiDurableClaim({
+                effectId: row.effect_id,
+                workerId,
+                attemptCount: row.attempt_count,
+              });
+            } else {
+              yield* service.fail({
+                effectId: row.effect_id,
+                workerId,
+                error: `This server build cannot decode the ${row.effect_type} effect.`,
+              });
+            }
           }
         },
         Effect.mapError((cause) =>
@@ -680,6 +796,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
+              AND NOT ${hasProtectedDelivery}
             RETURNING effect_id
           `;
           if (rows.length === 1) {
@@ -714,6 +831,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
+              AND NOT ${hasProtectedDelivery}
             RETURNING effect_id
           `;
           if (rows.length === 1) {
@@ -743,6 +861,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
+              AND NOT ${hasProtectedDelivery}
             RETURNING effect_id
           `;
           if (rows.length === 1) {
@@ -772,6 +891,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             FROM orchestration_v2_effect_outbox
             WHERE status IN ('succeeded', 'cancelled')
               AND completed_at < ${cutoff}
+              AND NOT ${hasProtectedDelivery}
               AND NOT (
                 effect_type = 'provider-runtime.continue'
                 AND EXISTS (
