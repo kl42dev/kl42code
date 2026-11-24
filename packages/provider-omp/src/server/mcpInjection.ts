@@ -1,7 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off - Overlay teardown needs identity checks and non-recursive rmdir.
+import * as NodeFS from "node:fs";
 import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
@@ -265,6 +269,108 @@ export const materializeOmpT3McpExtension = Effect.fn("materializeOmpT3McpExtens
     );
   }
   return dest;
+});
+
+const OmpContextThreshold = Schema.Struct({
+  thresholdTokens: Schema.Int,
+  thresholdPercent: Schema.optionalKey(Schema.Int),
+});
+export type OmpContextThreshold = typeof OmpContextThreshold.Type;
+
+const encodeContextOverlay = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      compaction: Schema.Struct({
+        ...OmpContextThreshold.fields,
+        modelThresholdsEnabled: Schema.Literal(false),
+      }),
+    }),
+  ),
+);
+
+class OmpContextOverlayError extends Schema.TaggedError<
+  OmpContextOverlayError,
+  { readonly brand: unique symbol }
+>()("OmpContextOverlayError", { directory: Schema.String, cause: Schema.Defect() }) {
+  override get message() {
+    return `Could not create OMP context overlay in '${this.directory}'.`;
+  }
+}
+
+function matchesOverlayEntry(path: string, created: NodeFS.BigIntStats): boolean {
+  const existing = NodeFS.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return (
+    created.ino !== 0n &&
+    existing?.ino === created.ino &&
+    existing.dev === created.dev &&
+    existing.birthtimeNs === created.birthtimeNs
+  );
+}
+
+export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
+  directory: string,
+  threshold: OmpContextThreshold,
+) {
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const contents = encodeContextOverlay({
+    compaction: { ...threshold, modelThresholdsEnabled: false },
+  });
+  const failure = (cause: unknown) => new OmpContextOverlayError({ directory, cause });
+  let fileInfo: NodeFS.BigIntStats | undefined;
+  const created = yield* Effect.acquireRelease(
+    Effect.try({
+      try: () => {
+        const parent = path.dirname(directory);
+        const parentInfo = NodeFS.lstatSync(parent, { bigint: true });
+        if (!parentInfo.isDirectory()) throw new Error("OMP overlay parent must be a directory.");
+
+        const stateDir = NodeFS.realpathSync(parent);
+        if (!matchesOverlayEntry(stateDir, parentInfo))
+          throw new Error("OMP overlay parent changed during allocation.");
+
+        const overlayDir = path.join(stateDir, path.basename(directory));
+        NodeFS.mkdirSync(overlayDir, { mode: 0o700 });
+        const directoryInfo = NodeFS.lstatSync(overlayDir, { bigint: true });
+        if (!directoryInfo.isDirectory())
+          throw new Error("OMP overlay directory changed during allocation.");
+
+        return {
+          overlayPath: path.join(overlayDir, "config.yml"),
+          overlayDir,
+          matchesDirectory: () =>
+            matchesOverlayEntry(stateDir, parentInfo) &&
+            matchesOverlayEntry(overlayDir, directoryInfo),
+        };
+      },
+      catch: failure,
+    }),
+    ({ overlayPath, overlayDir, matchesDirectory }) =>
+      Effect.try({
+        try: () => {
+          if (!matchesDirectory()) return;
+          if (fileInfo !== undefined && matchesOverlayEntry(overlayPath, fileInfo))
+            NodeFS.unlinkSync(overlayPath);
+          if (matchesDirectory()) NodeFS.rmdirSync(overlayDir);
+        },
+        catch: failure,
+      }).pipe(Effect.ignore),
+  );
+  yield* Effect.try({
+    try: () => {
+      if (!created.matchesDirectory())
+        throw new Error("OMP overlay directory changed before write.");
+      const fd = NodeFS.openSync(created.overlayPath, "wx", platform === "win32" ? 0o600 : 0o400);
+      try {
+        fileInfo = NodeFS.fstatSync(fd, { bigint: true });
+        NodeFS.writeFileSync(fd, contents);
+      } finally {
+        NodeFS.closeSync(fd);
+      }
+    },
+    catch: failure,
+  });
+  return created.overlayPath;
 });
 
 const OmpLibraryInput = Schema.Struct({
