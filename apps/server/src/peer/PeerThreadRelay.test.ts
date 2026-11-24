@@ -11,6 +11,7 @@ import {
   PEER_LINK_THREAD_STREAM_ROUTE,
   PEER_LINK_THREAD_TASKS_READ_V1_ROUTE,
   PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES,
+  type PeerThreadChildStatusFrameV1,
   type PeerThreadChildStatusV1,
   ThreadId,
   ThreadTasksFrameV1,
@@ -877,6 +878,187 @@ it.effect(
         yield* Deferred.await(recoveredClosed);
 
         yield* Fiber.interrupt(watchFiber);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect(
+  "rejects incomplete, out-of-order, or wrong-epoch peer child cuts and reopens with unverified retention",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeLaptop;
+        const parentThreadId = ThreadId.make("thread:parent-strict");
+        const c1 = ThreadId.make("thread:strict-c1");
+        const c2 = ThreadId.make("thread:strict-c2");
+        const epoch1 = "00000000-0000-4000-8000-000000000101" as ThreadTaskRequestId;
+        const epoch2 = "00000000-0000-4000-8000-000000000102" as ThreadTaskRequestId;
+        const epoch3 = "00000000-0000-4000-8000-000000000103" as ThreadTaskRequestId;
+
+        let attempts = 0;
+        const mockRelay = PeerThreadRelay.PeerThreadRelay.of({
+          ...a.relay,
+          subscribeChildStatuses: () =>
+            Stream.suspend((): Stream.Stream<PeerThreadChildStatusFrameV1> => {
+              attempts += 1;
+              if (attempts === 1) {
+                // QA probe: requested 2 children, delivered 1 at index 2 with ready finalChunkIndex 4.
+                return Stream.fromIterable([
+                  {
+                    version: 1 as const,
+                    epoch: epoch1,
+                    revision: 1,
+                    kind: "reset" as const,
+                    totalCount: 1,
+                  },
+                  {
+                    version: 1 as const,
+                    epoch: epoch1,
+                    revision: 1,
+                    kind: "rows" as const,
+                    index: 2,
+                    children: [{ threadId: c1, status: "idle" as const }],
+                  },
+                  {
+                    version: 1 as const,
+                    epoch: epoch1,
+                    revision: 1,
+                    kind: "ready" as const,
+                    totalCount: 1,
+                    finalChunkIndex: 4,
+                  },
+                ]).pipe(Stream.concat(Stream.never));
+              }
+              if (attempts === 2) {
+                // Valid rev 1, then mid-transfer reset interruption on rev 2.
+                return Stream.fromIterable([
+                  {
+                    version: 1 as const,
+                    epoch: epoch2,
+                    revision: 1,
+                    kind: "reset" as const,
+                    totalCount: 2,
+                  },
+                  {
+                    version: 1 as const,
+                    epoch: epoch2,
+                    revision: 1,
+                    kind: "rows" as const,
+                    index: 0,
+                    children: [
+                      {
+                        threadId: c1,
+                        status: "active" as const,
+                        activity: ["foreground" as const],
+                      },
+                      { threadId: c2, status: "idle" as const },
+                    ],
+                  },
+                  {
+                    version: 1 as const,
+                    epoch: epoch2,
+                    revision: 1,
+                    kind: "ready" as const,
+                    totalCount: 2,
+                    finalChunkIndex: 0,
+                  },
+                  {
+                    version: 1 as const,
+                    epoch: epoch2,
+                    revision: 2,
+                    kind: "reset" as const,
+                    totalCount: 2,
+                  },
+                  {
+                    version: 1 as const,
+                    epoch: epoch2,
+                    revision: 3,
+                    kind: "reset" as const,
+                    totalCount: 2,
+                  },
+                ]).pipe(Stream.concat(Stream.never));
+              }
+              return Stream.fromIterable([
+                {
+                  version: 1 as const,
+                  epoch: epoch3,
+                  revision: 1,
+                  kind: "reset" as const,
+                  totalCount: 2,
+                },
+                {
+                  version: 1 as const,
+                  epoch: epoch3,
+                  revision: 1,
+                  kind: "rows" as const,
+                  index: 0,
+                  children: [
+                    { threadId: c1, status: "idle" as const },
+                    { threadId: c2, status: "idle" as const },
+                  ],
+                },
+                {
+                  version: 1 as const,
+                  epoch: epoch3,
+                  revision: 1,
+                  kind: "ready" as const,
+                  totalCount: 2,
+                  finalChunkIndex: 0,
+                },
+              ]).pipe(Stream.concat(Stream.never));
+            }),
+        });
+
+        const observerCtx = yield* Layer.build(
+          PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+            Layer.provide(
+              Layer.merge(
+                Layer.succeed(PeerThreadRelay.PeerThreadRelay, mockRelay),
+                Layer.succeed(PeerLinks.PeerLinks, a.links),
+              ),
+            ),
+          ),
+        );
+        const observer = Context.get(
+          observerCtx,
+          ThreadTasksService.ThreadTasksRemoteChildObserver,
+        );
+
+        const obsQueue =
+          yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const fiber = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [c1, c2],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(obsQueue, obs)),
+            Effect.forkScoped,
+          );
+
+        // Attempt 1 invalid cut must emit incomplete (never complete) and reopen.
+        const first = yield* Queue.take(obsQueue);
+        expect(first.availability).toBe("incomplete");
+
+        yield* TestClock.adjust("1 second");
+        const second = yield* Queue.take(obsQueue);
+        expect(second.availability).toBe("complete");
+        expect(second.statuses?.get(c1)?.status).toBe("active");
+
+        // Mid-transfer reset on rev 2 must mark incomplete while keeping prior statuses only as unverified.
+        const interrupted = yield* Queue.take(obsQueue);
+        expect(interrupted.availability).toBe("incomplete");
+        expect(interrupted.statuses?.get(c1)?.status).toBe("active");
+
+        yield* TestClock.adjust("1 second");
+        const third = yield* Queue.take(obsQueue);
+        expect(third.availability).toBe("complete");
+        expect(third.statuses?.get(c1)?.status).toBe("idle");
+        expect(attempts).toBe(3);
+
+        yield* Fiber.interrupt(fiber);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

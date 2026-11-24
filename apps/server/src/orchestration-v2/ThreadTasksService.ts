@@ -61,6 +61,7 @@ import {
   enforceThreadTasksRowBudget,
   frameThreadTasksPatch,
   frameThreadTasksSnapshot,
+  peerChildStatusFitsFrame,
   sanitizeTasksTitle,
   threadTasksPacingDelayMs,
   threadTasksSha256,
@@ -236,7 +237,7 @@ function batchRemoteChildIds(input: {
     }) <= PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES;
 
   for (const id of unique) {
-    if (!fitsBody([id])) {
+    if (!fitsBody([id]) || !peerChildStatusFitsFrame(id)) {
       oversized.add(id);
       continue;
     }
@@ -1334,17 +1335,31 @@ const make = Effect.gen(function* () {
       }
     }
 
-    // Remote children & peer source availability entries
+    // Remote children & peer source availability entries (aggregate worst availability across all children per peer).
+    const peerSourceIndexByEnv = new Map<EnvironmentId, number>();
     const peerSourceKeys = new Map<EnvironmentId, ThreadTaskKey>();
+    const mergePeerAvailability = (
+      current: ThreadTasksAvailability,
+      next: ThreadTasksAvailability,
+    ): ThreadTasksAvailability => (current === "complete" ? next : current);
     const ensurePeerSource = (
       peerEnvId: EnvironmentId,
       fallbackLabel: string,
       availability: ThreadTasksAvailability,
     ): ThreadTaskKey => {
-      const existing = peerSourceKeys.get(peerEnvId);
-      if (existing !== undefined) return existing;
+      const existingKey = peerSourceKeys.get(peerEnvId);
+      const existingIndex = peerSourceIndexByEnv.get(peerEnvId);
+      if (existingKey !== undefined && existingIndex !== undefined) {
+        const current = sources[existingIndex]!;
+        const merged = mergePeerAvailability(current.availability, availability);
+        if (merged !== current.availability) {
+          sources[existingIndex] = { ...current, availability: merged };
+        }
+        return existingKey;
+      }
       const sourceKey = threadTasksSha256(["source", "peer", owner.environmentId, peerEnvId]);
       peerSourceKeys.set(peerEnvId, sourceKey);
+      peerSourceIndexByEnv.set(peerEnvId, sources.length);
       const label = sanitizeTasksTitle(fallbackLabel, { redactTeamHost: redact });
       sources.push({
         key: sourceKey,

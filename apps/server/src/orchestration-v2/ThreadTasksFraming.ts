@@ -6,6 +6,7 @@ import {
   threadTasksJsonBytes,
   type PeerThreadChildStatusFrameV1,
   type PeerThreadChildStatusV1,
+  type ThreadId,
   type ThreadTaskKey,
   type ThreadTaskRequestId,
   type ThreadTasksFrameV1,
@@ -368,6 +369,38 @@ export function frameThreadTasksPatch(input: {
   frames.push(ready);
   encodedBytes += encodedFrameBytes(ready);
   return { frames, encodedBytes };
+}
+
+const ALL_PEER_CHILD_ACTIVITIES = [
+  "foreground",
+  "draining",
+  "queue",
+  "background",
+  "pendingRequest",
+  "completionWake",
+  "watch",
+  "delegation",
+] as const;
+
+const WORST_CASE_EPOCH = "00000000-0000-4000-8000-000000000000" as ThreadTaskRequestId;
+
+/** Returns true only when a single child ID fits a worst-case 8-activity `rows` frame (<= 12 KiB). */
+export function peerChildStatusFitsFrame(threadId: ThreadId): boolean {
+  const probe: PeerThreadChildStatusFrameV1 = {
+    version: 1,
+    epoch: WORST_CASE_EPOCH,
+    revision: 999_999_999,
+    kind: "rows",
+    index: 999_999,
+    children: [
+      {
+        threadId,
+        status: "active",
+        activity: ALL_PEER_CHILD_ACTIVITIES,
+      },
+    ],
+  };
+  return threadTasksJsonBytes(probe) <= THREAD_TASKS_MAX_FRAME_BYTES;
 }
 
 export function framePeerChildStatuses(input: {

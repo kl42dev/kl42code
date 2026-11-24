@@ -137,6 +137,7 @@ function makeHarness(options?: {
     ReadonlyMap<ThreadId, ReadonlyArray<ScheduledTaskService.BoundThreadScheduleSummary>>
   >;
   readonly scheduleChanges?: PubSub.PubSub<ThreadId | "*">;
+  readonly remoteChildObserver?: Layer.Layer<never>;
 }) {
   const layerDb = Sqlite.layerMemory;
   const layerInfra = Layer.mergeAll(
@@ -230,6 +231,7 @@ function makeHarness(options?: {
         layerSessions,
         layerSchedules,
         NodeCrypto.layer,
+        ...(options?.remoteChildObserver === undefined ? [] : [options.remoteChildObserver]),
       ),
     ),
   );
@@ -1134,6 +1136,142 @@ describe("ThreadTasksService", () => {
           assert.isFalse(snap.rows.some((row) => row.kind === "delegate"));
           yield* Fiber.interrupt(subFiber);
         }).pipe(Effect.provide(makeHarness()));
+      }),
+  );
+
+  it.effect(
+    "aggregates peer source availability across all children and budgets remote IDs against worst-case response frames",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const parentId = ThreadId.make("thread:remote-agg-parent");
+        const peerEnv = EnvironmentId.make("env:remote-peer-agg");
+        const idleRemoteChild = ThreadId.make("thread:remote-1-idle");
+        const missingRemoteChild = ThreadId.make("thread:remote-2-missing");
+        // Fits in a 12,288-byte POST body, but exceeds 12,288 bytes in an 8-activity `rows` response frame.
+        const oversizedResponseChild = ThreadId.make(`thread:remote-3-${"x".repeat(12_060)}`);
+        const observedBatches: Array<ReadonlyArray<ThreadId>> = [];
+
+        const releasePeerObs = yield* Deferred.make<void>();
+        const observerLayer = Layer.succeed(ThreadTasksService.ThreadTasksRemoteChildObserver, {
+          observeBatch: ({ childThreadIds }) => {
+            observedBatches.push(childThreadIds);
+            return Stream.fromEffect(Deferred.await(releasePeerObs)).pipe(
+              Stream.map(() => ({
+                availability: "complete" as const,
+                label: "Peer Box",
+                statuses: new Map([
+                  [idleRemoteChild, { threadId: idleRemoteChild, status: "idle" as const }],
+                  [
+                    missingRemoteChild,
+                    { threadId: missingRemoteChild, status: "not_found" as const },
+                  ],
+                ]),
+              })),
+            );
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const owner = { environmentId: envId, threadId: parentId };
+
+          const makeRemoteSub = (id: string, remoteThreadId: ThreadId) => ({
+            id: EventId.make(`e:sub:${id}`),
+            type: "subagent.updated" as const,
+            threadId: parentId,
+            occurredAt: now,
+            payload: {
+              id: NodeId.make(`sub:${id}`),
+              threadId: parentId,
+              runId: null,
+              parentNodeId: NodeId.make("node:p:1"),
+              origin: "app_owned" as const,
+              createdBy: "agent" as const,
+              driver,
+              providerInstanceId: instanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              remoteChild: {
+                environmentId: peerEnv,
+                label: "Peer Box",
+                threadId: remoteThreadId,
+                title: `Remote ${id}`,
+                stoppedThere: true,
+              },
+              nativeTaskRef: null,
+              prompt: "remote",
+              title: `Remote ${id}`,
+              model: null,
+              status: "completed" as const,
+              result: "done",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:remote-agg:thread"),
+                type: "thread.created",
+                threadId: parentId,
+                occurredAt: now,
+                payload: makeThread(parentId, now),
+              },
+              makeRemoteSub("1", idleRemoteChild),
+              makeRemoteSub("2", missingRemoteChild),
+              makeRemoteSub("3", oversizedResponseChild),
+            ],
+          });
+
+          const initialReady = yield* Deferred.make<void>();
+          const readySeen = yield* Deferred.make<void>();
+          let latestSources: ReadonlyArray<ThreadTasksFrameV1> = [];
+          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) =>
+              Effect.gen(function* () {
+                latestSources = [...latestSources, frame];
+                if (frame.kind === "ready" && frame.revision === 1) {
+                  yield* Deferred.succeed(initialReady, undefined);
+                }
+                if (frame.kind === "ready" && frame.revision >= 2) {
+                  yield* Deferred.succeed(readySeen, undefined);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+          yield* Deferred.await(initialReady);
+          yield* Deferred.succeed(releasePeerObs, undefined);
+          yield* TestClock.adjust("1 millis");
+          yield* TestClock.adjust("300 millis");
+          yield* Deferred.await(readySeen);
+
+          // Oversized-for-response child ID must NOT have been sent in any peer batch!
+          assert.isTrue(observedBatches.length >= 1);
+          for (const batch of observedBatches) {
+            assert.isFalse(batch.includes(oversizedResponseChild));
+          }
+
+          // Peer source must NOT be masked as "complete" by the preceding idle child!
+          const peerSourceEntries = latestSources.flatMap((frame) =>
+            frame.kind === "rows"
+              ? frame.entries.filter((e) => e.kind === "source" && e.source.kind === "peer")
+              : frame.kind === "patch"
+                ? frame.upserts.filter((e) => e.kind === "source" && e.source.kind === "peer")
+                : [],
+          );
+          const lastPeerSource = peerSourceEntries.at(-1);
+          assert.isDefined(lastPeerSource);
+          assert.notEqual(
+            lastPeerSource?.kind === "source" ? lastPeerSource.source.availability : undefined,
+            "complete",
+          );
+          yield* Fiber.interrupt(subFiber);
+        }).pipe(Effect.provide(makeHarness({ remoteChildObserver: observerLayer })));
       }),
   );
 });

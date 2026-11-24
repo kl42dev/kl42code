@@ -39,6 +39,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   framePeerChildStatuses,
+  peerChildStatusFitsFrame,
   threadTasksPacingDelayMs,
 } from "../orchestration-v2/ThreadTasksFraming.ts";
 import * as ThreadTasksService from "../orchestration-v2/ThreadTasksService.ts";
@@ -318,6 +319,9 @@ const makeChildStatusRoute = (
       const parsed = yield* decodePeerChildStatusInput(rawBody).pipe(Effect.option);
       if (parsed._tag === "None") return refusal(400, "invalid_request");
       const requestInput = parsed.value;
+      if (requestInput.childThreadIds.some((id) => !peerChildStatusFitsFrame(id))) {
+        return refusal(413, "payload_too_large");
+      }
 
       const random = yield* SecureRandom.SecureRandom;
       const watchedIds = new Set<ThreadId>(requestInput.childThreadIds);
