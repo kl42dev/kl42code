@@ -1920,6 +1920,7 @@ function OpenCommandPaletteDialog(props: {
       kind: "action",
       value: "action:open-agent-panel",
       searchTerms: [
+        gt("Tasks"),
         "agent",
         "tasks",
         "stop",

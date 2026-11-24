@@ -7,6 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-tasks";
 import { threadTasksFixtures } from "@t3tools/client-runtime/state/thread-tasks-fixtures";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { GTProvider } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -15,6 +16,8 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
+import deTranslations from "../i18n/translations/de.json";
+import koTranslations from "../i18n/translations/ko.json";
 import { startWorkspaceFocus, workspaceAreaProps } from "../lib/workspaceFocus";
 import { useRightPanelStore } from "../rightPanelStore";
 import { ThreadTasksOverrideProvider } from "../state/threadTasks";
@@ -466,6 +469,53 @@ describe("CommandPalette open intents", () => {
     await expect.element(targetPanel).not.toBeInTheDocument();
     await vi.waitFor(() => expect(document.activeElement).toBe(keyboardOpener.element()));
   });
+
+  it.each([
+    ["de", "Aufgaben", deTranslations],
+    ["ko", "작업", koTranslations],
+  ] as const)(
+    "matches the localized Tasks label (%s: %s) in Command Palette search and opens the Agent panel (P3-2)",
+    async (locale, localizedTasksLabel, translations) => {
+      const environmentId = EnvironmentId.make("local");
+      const targetThreadId = ThreadId.make("thread-localized");
+      const targetRef = scopeThreadRef(environmentId, targetThreadId);
+
+      setup({
+        threads: [
+          makeThreadFixture({ environmentId, id: targetThreadId, title: "Localized thread" }),
+        ],
+        routeTarget: { kind: "server", threadRef: targetRef },
+      });
+      useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
+
+      await using screen = await render(
+        <GTProvider locale={locale} translations={{ [locale]: translations as never }}>
+          <CommandPalette>{null}</CommandPalette>
+        </GTProvider>,
+        { router: `/${environmentId}/${targetThreadId}` },
+      );
+
+      try {
+        openCommandPalette({ query: localizedTasksLabel });
+        const option = page.getByRole("option", { name: /Open agent panel/ });
+        await expect.element(option).toBeVisible();
+        await option.click();
+
+        await vi.waitFor(() => {
+          const panel = useRightPanelStore.getState().byThreadKey[scopedThreadKey(targetRef)];
+          expect(panel?.isOpen).toBe(true);
+          expect(panel?.activeSurfaceId).toBe("agent");
+        });
+      } finally {
+        // GTProvider updates a module-level locale singleton; restore English before subsequent tests.
+        await screen.rerender(
+          <GTProvider locale="en" translations={{ en: {} }}>
+            {null}
+          </GTProvider>,
+        );
+      }
+    },
+  );
 
   it("numbers filtered New thread in... rows from 1 and jumps to them", async () => {
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
