@@ -399,9 +399,13 @@ describe("AgentPanel read-only Tools section", () => {
     await expect.element(retryButton).not.toHaveAttribute("aria-disabled", "true");
     expect(document.activeElement).toBe(retryButton.element());
 
-    // Recovering to ready removes error and announces status.
+    // Recovering to ready keeps keyboard focus on the same stable action button (now labeled Refresh).
+    const actionElement = retryButton.element();
     appAtomRegistry.set(mockState.directToolsAtom!, threadToolsReadFixtures.ownerWarm.state);
     await expect.element(screen.getByRole("status")).toMatchTextContent(/Tools updated/);
+    const recoveredRefreshButton = screen.getByRole("button", { name: "Refresh", exact: true });
+    expect(recoveredRefreshButton.element()).toBe(actionElement);
+    expect(document.activeElement).toBe(actionElement);
 
     // Provider-native child attribution notice and unattributable unknown state.
     appAtomRegistry.set(mockState.directToolsAtom!, {

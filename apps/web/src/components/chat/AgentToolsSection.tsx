@@ -22,7 +22,7 @@ import { ChevronDownIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
-import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { useLinkedAgentTools, useWebAgentTools } from "./agentPanel.logic";
@@ -500,26 +500,23 @@ function DirectToolsDisclosure(props: {
   const presented =
     snapshot === undefined ? null : presentThreadToolsSnapshot(snapshot, locale, resolve);
   const isRefreshing = state.status === "loading";
-  const showRefreshButton =
+  const isRetryAction =
+    state.status === "error" ||
+    (retryInFlight && state.status === "loading" && state.previous === undefined);
+  const showActionButton =
     expanded &&
     (state.status === "ready" ||
       state.status === "stale" ||
-      (state.status === "loading" && state.previous !== undefined) ||
-      (state.status === "error" && state.previous !== undefined));
+      state.status === "error" ||
+      (state.status === "loading" && (state.previous !== undefined || retryInFlight)));
   const showRetryAlert =
     expanded &&
     (state.status === "error" ||
       (retryInFlight && state.status === "loading" && state.previous === undefined));
 
-  const handleRefresh = () => {
+  const handleAction = () => {
     if (isRefreshing) return;
-    setRetryInFlight(false);
-    refresh();
-  };
-
-  const handleRetry = () => {
-    if (isRefreshing) return;
-    setRetryInFlight(true);
+    setRetryInFlight(state.status === "error");
     refresh();
   };
 
@@ -596,15 +593,15 @@ function DirectToolsDisclosure(props: {
             <span className="truncate">{gt("Tools")}</span>
           </button>
         </h2>
-        {showRefreshButton ? (
+        {showActionButton ? (
           <Button
             type="button"
             variant="outline"
             size="xs"
             aria-disabled={isRefreshing || undefined}
-            onClick={handleRefresh}
+            onClick={handleAction}
           >
-            {gt("Refresh")}
+            {isRetryAction ? gt("Retry") : gt("Refresh")}
           </Button>
         ) : null}
       </div>
@@ -639,17 +636,6 @@ function DirectToolsDisclosure(props: {
                   ? describeThreadToolsError(state.reason, resolve)
                   : gt("Retrying…")}
               </AlertDescription>
-              <AlertAction>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  aria-disabled={isRefreshing || undefined}
-                  onClick={handleRetry}
-                >
-                  {gt("Retry")}
-                </Button>
-              </AlertAction>
             </Alert>
           ) : null}
 
