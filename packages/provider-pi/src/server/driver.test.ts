@@ -261,4 +261,48 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
         );
       }),
   );
+
+  it.effect("declares T3 thread context policy and qualifies probed versions only", () =>
+    Effect.gen(function* () {
+      const capabilities = PiDriver.getStaticCapabilities?.(PiDriver.defaultConfig());
+      const declared = capabilities?.context?.autoCompaction?.threadPolicy;
+      assert.deepEqual(capabilities?.context?.autoCompaction, {
+        mode: "native",
+        threadPolicy: {
+          mode: "t3",
+          thresholds: 1,
+          canDisableRoutine: false,
+          scope: "thread",
+          applies: "turnBoundary",
+          nativeMayCompactEarlier: true,
+        },
+      });
+      assert.isDefined(declared);
+      assert.isTrue(declared !== undefined && declared.mode === "t3");
+      if (declared === undefined || declared.mode === "none") return;
+      assert.isDefined(PiDriver.assessNativeThreadContextPolicy);
+
+      const { spawner } = yield* makePiSpawner();
+      const instance = yield* create().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      const ready = yield* instance.snapshot.refresh;
+      assert.deepEqual(
+        PiDriver.assessNativeThreadContextPolicy?.({ snapshot: ready, declaration: declared }),
+        declared,
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, status: "error" },
+          declaration: declared,
+        }),
+      );
+      assert.isUndefined(
+        PiDriver.assessNativeThreadContextPolicy?.({
+          snapshot: { ...ready, version: "unparseable" },
+          declaration: declared,
+        }),
+      );
+    }),
+  );
 });

@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { parseSemver } from "@t3tools/shared/semver";
 // User-wide ~/.pi/agent state makes continuation identity use default instance grouping.
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
@@ -90,6 +91,10 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
   configSchema: PiSettings,
   defaultConfig: (): PiSettings => decodePiSettings({}),
   getStaticCapabilities: () => piStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    snapshot.status !== "error" && parseSemver(snapshot.version ?? "") !== null
+      ? declaration
+      : undefined,
   create: Effect.fn("PiDriver.create")(function* ({
     instanceId,
     displayName,

@@ -9,6 +9,8 @@ import * as Predicate from "effect/Predicate";
 import {
   isRuntimeModeAbove,
   type ChatAttachment,
+  type ContextPolicyCapability,
+  type ContextPolicyMeasurement,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -28,6 +30,7 @@ import {
   type OrchestrationV2ProviderTurnTokenUsage,
   type RuntimeMode,
   type ThreadId,
+  type ThreadTokenUsageSnapshot,
 } from "@t3tools/contracts";
 import { PiSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
@@ -208,10 +211,23 @@ const PiProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+const PI_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
 export const piStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
   PiProviderCapabilitiesV2,
   {
-    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    context: {
+      usageReporting: "live",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", threadPolicy: PI_THREAD_CONTEXT_POLICY },
+    },
     usage: {
       tokens: {
         input: false,
@@ -1077,15 +1093,31 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           ),
       );
 
+      let nextPolicySampleOrdinal = 1;
+
+      const stripPolicyMeasurement = (
+        usage: ThreadTokenUsageSnapshot | null | undefined,
+      ): ThreadTokenUsageSnapshot | null => {
+        if (usage == null) return null;
+        if (usage.policyMeasurement === undefined) return usage;
+        const { policyMeasurement: _measurement, ...displayUsage } = usage;
+        return displayUsage;
+      };
+
       const tokenUsageFromStats = (
         stats: unknown,
         fallbackUsedTokens: number | null,
         updatedAt: DateTime.Utc,
-      ): OrchestrationV2ProviderTurnTokenUsage | undefined => {
+      ):
+        | {
+            readonly tokenUsage: OrchestrationV2ProviderTurnTokenUsage;
+            readonly fromStats: boolean;
+          }
+        | undefined => {
         const contextUsage = recordField(stats, "contextUsage");
         const maxTokens = nonNegativeInteger(contextUsage, "contextWindow");
-        const usedTokens =
-          nonNegativeInteger(contextUsage, "tokens") ?? fallbackUsedTokens ?? undefined;
+        const statsUsedTokens = nonNegativeInteger(contextUsage, "tokens");
+        const usedTokens = statsUsedTokens ?? fallbackUsedTokens ?? undefined;
         if (usedTokens === undefined || maxTokens === undefined || maxTokens === 0)
           return undefined;
 
@@ -1094,12 +1126,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const cachedInputTokens = nonNegativeInteger(totals, "cacheRead");
         const outputTokens = nonNegativeInteger(totals, "output");
         return {
-          usedTokens,
-          maxTokens,
-          ...(inputTokens === undefined ? {} : { inputTokens }),
-          ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
-          ...(outputTokens === undefined ? {} : { outputTokens }),
-          updatedAt: DateTime.formatIso(updatedAt),
+          fromStats: statsUsedTokens !== undefined,
+          tokenUsage: {
+            usedTokens,
+            maxTokens,
+            ...(inputTokens === undefined ? {} : { inputTokens }),
+            ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+            ...(outputTokens === undefined ? {} : { outputTokens }),
+            updatedAt: DateTime.formatIso(updatedAt),
+          },
         };
       };
 
@@ -2267,11 +2302,68 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
-        const tokenUsage = readUsage
+        const statsUsage = readUsage
           ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
+        const currentNativeId = state.providerThread.nativeThreadRef?.nativeId;
+        const attachment =
+          turn.turnInput.contextPolicyAttachment !== undefined &&
+          currentNativeId != null &&
+          currentNativeId.trim().length > 0
+            ? { ...turn.turnInput.contextPolicyAttachment, nativeThreadId: currentNativeId }
+            : undefined;
+        const nativeHeadId =
+          treeRefs?.leafId != null && treeRefs.leafId.trim().length > 0
+            ? treeRefs.leafId.trim()
+            : undefined;
+        const policyMeasurement: ContextPolicyMeasurement | undefined =
+          status === "completed" &&
+          statsUsage?.fromStats === true &&
+          statsUsage.tokenUsage.maxTokens != null &&
+          statsUsage.tokenUsage.maxTokens > 0 &&
+          attachment !== undefined
+            ? {
+                boundary: {
+                  runId: turn.turnInput.runId,
+                  attemptId: turn.turnInput.attemptId,
+                  providerTurnId: turn.providerTurn.id,
+                },
+                attachment,
+                basis: {
+                  modelSelection: turn.turnInput.modelSelection,
+                  windowTokens: statsUsage.tokenUsage.maxTokens,
+                },
+                quality: "exact",
+                source: "session",
+                ...(nativeHeadId === undefined ? {} : { nativeHeadId }),
+                sampleOrdinal: nextPolicySampleOrdinal++,
+              }
+            : undefined;
+        const tokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined =
+          statsUsage === undefined
+            ? undefined
+            : policyMeasurement === undefined
+              ? statsUsage.tokenUsage
+              : { ...statsUsage.tokenUsage, policyMeasurement };
+        const threadContextUsage: ThreadTokenUsageSnapshot | null =
+          tokenUsage !== undefined && tokenUsage.maxTokens != null && tokenUsage.maxTokens > 0
+            ? {
+                usedTokens: tokenUsage.usedTokens,
+                maxTokens: tokenUsage.maxTokens,
+                ...(tokenUsage.inputTokens === undefined
+                  ? {}
+                  : { inputTokens: tokenUsage.inputTokens }),
+                ...(tokenUsage.cachedInputTokens === undefined
+                  ? {}
+                  : { cachedInputTokens: tokenUsage.cachedInputTokens }),
+                ...(tokenUsage.outputTokens === undefined
+                  ? {}
+                  : { outputTokens: tokenUsage.outputTokens }),
+                ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
+              }
+            : stripPolicyMeasurement(state.providerThread.contextUsage);
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2295,6 +2387,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           state,
           {
             status: "idle",
+            contextUsage: threadContextUsage,
             ...(treeRefs === null
               ? {}
               : {
@@ -3729,6 +3822,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 pendingWake = null;
                 state.providerThread = {
                   ...turnInput.providerThread,
+                  contextUsage: stripPolicyMeasurement(turnInput.providerThread.contextUsage),
                   nativeThreadRef: state.providerThread.nativeThreadRef,
                 };
                 state.activeTurn = activeTurn;

@@ -6465,6 +6465,169 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "qualifies real Pi RPC context stats for policy decisions and excludes display-only estimates",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const attachment = {
+          providerSessionId: SESSION_ID,
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-pi-1",
+        };
+        const appThread = yield* makeAppThread("default", THREAD_ID);
+        const runTurn = (runOrdinal: number, text: string, compact = false) => {
+          const runId = RunId.make(`run:${THREAD_ID}:policy:${runOrdinal}`);
+          const turnInput: ProviderAdapter.ProviderAdapterV2TurnInput = {
+            appThread,
+            threadId: THREAD_ID,
+            runId,
+            runOrdinal,
+            providerTurnOrdinal: runOrdinal,
+            attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
+            rootNodeId: NodeId.make(`node:${runId}:root`),
+            providerThread,
+            contextPolicyAttachment: attachment,
+            message: {
+              messageId: MessageId.make(`message:${THREAD_ID}:policy:${runOrdinal}`),
+              text,
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: modelSelection("default"),
+            runtimePolicy,
+          };
+          return compact ? runtime.compactThread!(turnInput) : runtime.startTurn(turnInput);
+        };
+
+        // Turn 1: streaming live usage stays display-only; completed RPC stats qualify.
+        fake.queueStats({
+          contextUsage: { tokens: 120_000, contextWindow: 200_000 },
+          tokens: { input: 100_000, cacheRead: 15_000, output: 5_000 },
+        });
+        yield* runTurn(1, "First turn");
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_update",
+          usage: { totalTokens: 90_000, input: 80_000, output: 10_000 },
+          assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Working" },
+        });
+        const liveUsageTurn = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.completedAt === null &&
+            event.providerTurn.tokenUsage !== undefined,
+        );
+        assert(liveUsageTurn.type === "provider_turn.updated");
+        assert.isUndefined(liveUsageTurn.providerTurn.tokenUsage?.policyMeasurement);
+
+        yield* fake.emit({ type: "agent_settled" });
+        const turn1Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        const thread1Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+
+        assert(turn1Done.type === "provider_turn.updated");
+        assert(thread1Done.type === "provider_thread.updated");
+        const measurement1 = turn1Done.providerTurn.tokenUsage?.policyMeasurement;
+        assert.isDefined(measurement1);
+        assert.deepEqual(measurement1, {
+          boundary: {
+            runId: RunId.make(`run:${THREAD_ID}:policy:1`),
+            attemptId: RunAttemptId.make(`run-attempt:run:${THREAD_ID}:policy:1:1`),
+            providerTurnId: turn1Done.providerTurn.id,
+          },
+          attachment,
+          basis: { modelSelection: modelSelection("default"), windowTokens: 200_000 },
+          quality: "exact",
+          source: "session",
+          sampleOrdinal: 1,
+        });
+        assert.equal(thread1Done.providerThread.contextUsage?.usedTokens, 120_000);
+        assert.equal(thread1Done.providerThread.contextUsage?.maxTokens, 200_000);
+        assert.deepEqual(thread1Done.providerThread.contextUsage?.policyMeasurement, measurement1);
+
+        // Turn 2: compactThread uses native compact RPC without writing settings; display-only
+        // estimatedTokensAfter when get_session_stats omits contextUsage.tokens does not qualify.
+        fake.queueStats({ contextUsage: { tokens: null, contextWindow: 200_000 } });
+        yield* runTurn(2, "/compact", true);
+        const compactReq = yield* fake.takeRequest("compact");
+        assert.equal(compactReq["type"], "compact");
+        yield* fake.emit({ type: "compaction_start", reason: "manual" });
+        yield* fake.emit({
+          type: "compaction_end",
+          reason: "manual",
+          result: { summary: "compacted", tokensBefore: 120_000, estimatedTokensAfter: 18_000 },
+          aborted: false,
+          willRetry: false,
+        });
+        yield* fake.emit({ type: "response", command: "compact", success: true });
+        const turn2Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        const thread2Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+
+        assert(turn2Done.type === "provider_turn.updated");
+        assert(thread2Done.type === "provider_thread.updated");
+        assert.equal(turn2Done.providerTurn.tokenUsage?.usedTokens, 18_000);
+        assert.equal(turn2Done.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.isUndefined(turn2Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
+        assert.isFalse(
+          fake
+            .allRequests()
+            .some((req) => req["type"] === "set_auto_compaction" || req["type"] === "set_setting"),
+        );
+
+        // Turn 3: next ordinary turn with real RPC stats qualifies with an advancing sampleOrdinal.
+        fake.queueStats({ contextUsage: { tokens: 24_000, contextWindow: 200_000 } });
+        yield* runTurn(3, "After compact");
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "agent_settled" });
+        const turn3Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        const thread3Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+
+        assert(turn3Done.type === "provider_turn.updated");
+        assert(thread3Done.type === "provider_thread.updated");
+        assert.equal(turn3Done.providerTurn.tokenUsage?.usedTokens, 24_000);
+        assert.equal(turn3Done.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
+        assert.deepEqual(
+          thread3Done.providerThread.contextUsage?.policyMeasurement,
+          turn3Done.providerTurn.tokenUsage?.policyMeasurement,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("uses distinct compaction IDs for first turns in separate threads", () =>
     Effect.gen(function* () {
       const firstFake = yield* makeFakePi;
