@@ -957,7 +957,7 @@ describe("OmpAdapterV2", () => {
           }),
         };
       }
-      const { runtime, takeUiRequest, takeUiOutcome } = yield* openRuntime(source);
+      const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(source);
       const threadInput = {
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
@@ -1172,7 +1172,14 @@ describe("OmpAdapterV2", () => {
           ).pipe(Effect.forkScoped);
           yield* fake.takeRequest(command);
           if (interrupted) yield* Fiber.interrupt(operation);
-          if (!switching) yield* fake.emit({ ...confirmation("hook"), message: "Model hook" });
+          if (!switching) {
+            yield* fake.emit(confirmation("busy-repeat"));
+            const repeat = yield* takeUiOutcome("busy-repeat", "get_session_stats");
+            if (repeat.type !== "new approval")
+              assert.fail("A busy serial command must skip checking a root grant");
+            yield* respond("busy-repeat", repeat.request.id, "accept");
+            yield* fake.emit({ ...confirmation("hook"), message: "Model hook" });
+          }
           const hook = yield* takeUiOutcome("hook", "get_state", "get_session_stats");
           assert.equal(
             hook.type,
