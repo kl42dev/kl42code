@@ -15,6 +15,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   THREAD_TASKS_MAX_FRAME_BYTES,
   ThreadId,
   ThreadTaskGeneration,
@@ -31,6 +32,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -43,6 +45,11 @@ import { TestClock } from "effect/testing";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -52,6 +59,8 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
+import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   ThreadTaskProviderStopIssuer,
@@ -1021,6 +1030,223 @@ describe("ThreadTaskStopService integration", () => {
           assert.strictEqual(replayedRefusal.receipt.totals.refused, 1);
           assert.strictEqual(yield* Ref.get(readCount), readsAfterRefusal);
         }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "validates schedule request ID reservation and replay inside the schedule transaction across concurrent thread locks",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeIntegrationHarness();
+        const scheduleProjectId = ProjectId.make("project:sched-race");
+        const scheduleSupportLayer = Layer.mergeAll(
+          NodeCrypto.layer,
+          ManagedPolicy.layerTest(),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: () =>
+              Effect.succeed({
+                projectId: scheduleProjectId,
+                archivedAt: null,
+                deletedAt: null,
+              } as never),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+        );
+        const fullLayer = Layer.provideMerge(
+          ScheduledTaskService.layer,
+          Layer.mergeAll(harness, scheduleSupportLayer),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const schedules = yield* ScheduledTaskService.ScheduledTaskService;
+          const stopStore = yield* ThreadTaskStopStore;
+          const sql = yield* SqlClient.SqlClient;
+
+          const threadA = ThreadId.make("thread:sched-race-a");
+          const threadB = ThreadId.make("thread:sched-race-b");
+          const scheduleA = ScheduledTaskId.make("schedule:race-a");
+          const scheduleB = ScheduledTaskId.make("schedule:race-b");
+          const sharedRequestId = uuid(1150);
+
+          const workByThread = new Map<ThreadId, ThreadTaskActiveWork>();
+          const initialGenBySchedule = new Map<ScheduledTaskId, string>();
+          for (const [idx, pair] of [
+            [threadA, scheduleA] as const,
+            [threadB, scheduleB] as const,
+          ].entries()) {
+            const [tid, sid] = pair;
+            yield* createThread(tid);
+            yield* schedules.upsert({
+              id: sid,
+              title: `Schedule ${idx}`,
+              prompt: "Run check",
+              enabled: true,
+              schedule: { type: "interval", everyMs: 60_000 },
+              projectId: scheduleProjectId,
+              threadId: tid,
+              threadMode: "continue",
+              workspaceStrategy: { type: "root" },
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            });
+            const genRows = yield* sql<{ readonly config_generation: string }>`
+              SELECT config_generation FROM scheduled_tasks WHERE task_id = ${sid}
+            `;
+            const configGeneration = genRows[0]?.config_generation ?? "";
+            assert.isAbove(configGeneration.length, 0);
+            initialGenBySchedule.set(sid, configGeneration);
+            const owner = { environmentId: envId, threadId: tid };
+            const fence = { kind: "schedule" as const, scheduleId: sid, configGeneration };
+            const selection = {
+              kind: "row" as const,
+              action: "pauseSchedule" as const,
+              locator: { kind: "schedule" as const, scheduleId: sid },
+              expectedGeneration: computeThreadTaskGeneration({
+                destinationEnvironmentId: envId,
+                threadId: tid,
+                action: "pauseSchedule",
+                fence,
+              }),
+            };
+            const rowKey = String(idx + 1).repeat(64) as ThreadTaskKey;
+            workByThread.set(tid, {
+              owner,
+              ownerAvailability: "complete",
+              sources: [],
+              rows: [{ key: rowKey, kind: "schedule", status: "enabled", control: selection }],
+              candidates: [{ rowKey, owner, kind: "row", selection, fence }],
+              backgroundOwners: [],
+            });
+          }
+
+          const bEnteredRead = yield* Deferred.make<void>();
+          const releaseB = yield* Deferred.make<void>();
+          const racingStopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(ScheduledTaskService.ScheduledTaskService, schedules),
+                  Layer.succeed(
+                    ThreadTasksService,
+                    ThreadTasksService.of({
+                      readLocal: ({ owner }) =>
+                        owner.threadId === threadB
+                          ? Deferred.succeed(bEnteredRead, undefined).pipe(
+                              Effect.andThen(Deferred.await(releaseB)),
+                              Effect.as(workByThread.get(owner.threadId)!),
+                            )
+                          : Effect.succeed(workByThread.get(owner.threadId)!),
+                      readSnapshot: () => Effect.die("unused"),
+                      subscribe: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          const applyFor = (tid: ThreadId) => {
+            const w = workByThread.get(tid)!;
+            const candidate = w.candidates[0]!;
+            if (candidate.kind !== "row") return Effect.die("expected row candidate");
+            return racingStopService.apply({
+              owner: w.owner,
+              authority: defaultAuthority,
+              request: {
+                threadId: tid,
+                requestId: sharedRequestId,
+                selection: candidate.selection,
+              },
+            });
+          };
+
+          // B passes its outer replay check under thread B's lock and pauses in readLocal.
+          const fiberB = yield* applyFor(threadB).pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(bEnteredRead);
+
+          // A commits under thread A's lock with the same globally unique requestId.
+          const resA = yield* applyFor(threadA);
+          assert.strictEqual(resA.receipt.totals.confirmed, 1);
+
+          // Now B resumes and enters the schedule write transaction: must fail with request_conflict
+          // WITHOUT mutating schedule B's enabled flag or config_generation.
+          yield* Deferred.succeed(releaseB, undefined);
+          const errB = yield* Fiber.join(fiberB);
+          assert.strictEqual(errB.reason, "request_conflict");
+
+          const rows = yield* sql<{
+            readonly task_id: string;
+            readonly enabled: number;
+            readonly config_generation: string;
+          }>`
+            SELECT task_id, enabled, config_generation
+            FROM scheduled_tasks
+            WHERE task_id IN (${scheduleA}, ${scheduleB})
+            ORDER BY task_id ASC
+          `;
+          const rowA = rows.find((r) => r.task_id === scheduleA)!;
+          const rowB = rows.find((r) => r.task_id === scheduleB)!;
+          assert.strictEqual(rowA.enabled, 0);
+          assert.notStrictEqual(rowA.config_generation, initialGenBySchedule.get(scheduleA));
+          assert.strictEqual(rowB.enabled, 1);
+          assert.strictEqual(rowB.config_generation, initialGenBySchedule.get(scheduleB));
+
+          const storedOp = yield* stopStore.getOperation(sharedRequestId);
+          if (Option.isNone(storedOp)) return assert.fail("expected stored operation");
+          assert.strictEqual(storedOp.value.operation.threadId, threadA);
+
+          // A matching replay validated inside the schedule transaction returns before any write.
+          yield* schedules.setEnabled({ id: scheduleA, enabled: true });
+          const genAReEnabled = (yield* sql<{ readonly config_generation: string }>`
+            SELECT config_generation FROM scheduled_tasks WHERE task_id = ${scheduleA}
+          `)[0]!.config_generation;
+          let recordOutcomeCalled = false;
+          const replayedTx = yield* schedules.applyThreadTaskScheduleAction({
+            threadId: threadA,
+            scheduleId: scheduleA,
+            action: "pauseSchedule",
+            expectedConfigGeneration: genAReEnabled,
+            checkReplay: () =>
+              Effect.gen(function* () {
+                const existing = yield* stopStore.getOperationInTransaction(sharedRequestId);
+                if (Option.isNone(existing)) return Option.none();
+                return Option.some({
+                  outcome: existing.value.targets[0]!.outcome,
+                  receipt: existing.value.operation.operationId,
+                });
+              }),
+            recordOutcome: () =>
+              Effect.sync(() => {
+                recordOutcomeCalled = true;
+                return sharedRequestId;
+              }),
+          });
+          assert.isFalse(replayedTx.mutated);
+          assert.isFalse(recordOutcomeCalled);
+          assert.deepStrictEqual(replayedTx.outcome, {
+            state: "confirmed",
+            disposition: "paused",
+          });
+          const rowAAfterReplay = (yield* sql<{
+            readonly enabled: number;
+            readonly config_generation: string;
+          }>`
+            SELECT enabled, config_generation FROM scheduled_tasks WHERE task_id = ${scheduleA}
+          `)[0]!;
+          assert.strictEqual(rowAAfterReplay.enabled, 1);
+          assert.strictEqual(rowAAfterReplay.config_generation, genAReEnabled);
+        }).pipe(Effect.provide(fullLayer));
       }),
   );
 

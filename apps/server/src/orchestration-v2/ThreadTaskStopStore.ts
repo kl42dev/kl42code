@@ -175,6 +175,9 @@ export interface ThreadTaskStopStoreShape {
   readonly getOperation: (
     operationId: ThreadTaskRequestId,
   ) => Effect.Effect<Option.Option<ThreadTaskStopOperationWithTargets>, ThreadTasksError>;
+  readonly getOperationInTransaction: (
+    operationId: ThreadTaskRequestId,
+  ) => Effect.Effect<Option.Option<ThreadTaskStopOperationWithTargets>, ThreadTasksError>;
   readonly insertOperationInTransaction: (
     input: InsertThreadTaskStopOperationInput,
   ) => Effect.Effect<InsertThreadTaskStopOperationResult, ThreadTasksError>;
@@ -1012,6 +1015,8 @@ export class ThreadTaskStopStore extends Context.Service<
 
           getOperation: (operationId) =>
             loadOperationWithTargets(operationId).pipe(NodeSqliteClient.readOnly),
+
+          getOperationInTransaction: loadOperationWithTargets,
 
           insertOperationInTransaction,
 

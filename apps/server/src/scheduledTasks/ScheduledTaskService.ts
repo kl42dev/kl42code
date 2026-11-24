@@ -313,6 +313,13 @@ export class ScheduledTaskService extends Context.Service<
       readonly scheduleId: ScheduledTaskId;
       readonly action: "pauseSchedule" | "resumeSchedule";
       readonly expectedConfigGeneration: string;
+      readonly checkReplay?: () => Effect.Effect<
+        Option.Option<{
+          readonly outcome: ThreadTaskOutcomeV1;
+          readonly receipt: Receipt;
+        }>,
+        E
+      >;
       readonly recordOutcome: (outcome: ThreadTaskOutcomeV1) => Effect.Effect<Receipt, E>;
     }) => Effect.Effect<
       {
@@ -1788,6 +1795,13 @@ export const layer = Layer.effect(
         readonly scheduleId: ScheduledTaskId;
         readonly action: "pauseSchedule" | "resumeSchedule";
         readonly expectedConfigGeneration: string;
+        readonly checkReplay?: () => Effect.Effect<
+          Option.Option<{
+            readonly outcome: ThreadTaskOutcomeV1;
+            readonly receipt: Receipt;
+          }>,
+          E
+        >;
         readonly recordOutcome: (outcome: ThreadTaskOutcomeV1) => Effect.Effect<Receipt, E>;
       }) {
         const now = yield* localNow;
@@ -1797,6 +1811,21 @@ export const layer = Layer.effect(
         const txResult = yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              if (input.checkReplay !== undefined) {
+                const replayed = yield* input
+                  .checkReplay()
+                  .pipe(
+                    Effect.mapError((error) => new ScheduleTaskReceiptCallbackError({ error })),
+                  );
+                if (Option.isSome(replayed)) {
+                  return {
+                    outcome: replayed.value.outcome,
+                    receipt: replayed.value.receipt,
+                    mutated: false,
+                  };
+                }
+              }
+
               const rows = yield* sql<ScheduledTaskRow>`
                 SELECT
                   task_id,

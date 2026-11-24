@@ -1225,29 +1225,60 @@ export const layer: Layer.Layer<
                   scheduleId: scheduleFence.scheduleId,
                   action: scheduleAction,
                   expectedConfigGeneration: scheduleFence.configGeneration,
+                  checkReplay: Effect.fnUntraced(function* () {
+                    const existingInTx = yield* store.getOperationInTransaction(request.requestId);
+                    if (Option.isNone(existingInTx)) {
+                      return Option.none();
+                    }
+                    const resolved = yield* resolveSummaryOrConflict(
+                      {
+                        kind: "exists",
+                        operation: existingInTx.value.operation,
+                        targets: existingInTx.value.targets,
+                      },
+                      authority.audience,
+                      expectedReplay,
+                    );
+                    const replayedOutcome: ThreadTaskOutcomeV1 = existingInTx.value.targets[0]
+                      ?.outcome ?? {
+                      state: "refused",
+                      reason:
+                        existingInTx.value.operation.operationRefusalReason ?? "stale_generation",
+                    };
+                    return Option.some({
+                      outcome: replayedOutcome,
+                      receipt: resolved,
+                    });
+                  }),
                   recordOutcome: (outcome) =>
-                    store.insertOperationInTransaction({
-                      operationId: request.requestId,
-                      threadId: owner.threadId,
-                      operationKind: "tasks",
-                      selectionKind: "row",
-                      requestMethod: APPLY_REQUEST_METHOD,
-                      destinationEnvironmentId: owner.environmentId,
-                      principal: authority.principal,
-                      audience: authority.audience,
-                      canonicalRequestDigest,
-                      operationRefusalReason: outcome.state === "refused" ? outcome.reason : null,
-                      targets: [
-                        {
-                          ordinal: 0,
-                          rowKey: scheduleRowKey,
-                          action: scheduleAction,
-                          expectedGeneration: scheduleExpectedGeneration,
-                          targetKind: "sync",
-                          outcome,
-                        },
-                      ],
-                    }),
+                    store
+                      .insertOperationInTransaction({
+                        operationId: request.requestId,
+                        threadId: owner.threadId,
+                        operationKind: "tasks",
+                        selectionKind: "row",
+                        requestMethod: APPLY_REQUEST_METHOD,
+                        destinationEnvironmentId: owner.environmentId,
+                        principal: authority.principal,
+                        audience: authority.audience,
+                        canonicalRequestDigest,
+                        operationRefusalReason: outcome.state === "refused" ? outcome.reason : null,
+                        targets: [
+                          {
+                            ordinal: 0,
+                            rowKey: scheduleRowKey,
+                            action: scheduleAction,
+                            expectedGeneration: scheduleExpectedGeneration,
+                            targetKind: "sync",
+                            outcome,
+                          },
+                        ],
+                      })
+                      .pipe(
+                        Effect.flatMap((inserted) =>
+                          resolveSummaryOrConflict(inserted, authority.audience, expectedReplay),
+                        ),
+                      ),
                 })
                 .pipe(
                   Effect.mapError((error) =>
@@ -1255,11 +1286,7 @@ export const layer: Layer.Layer<
                   ),
                 );
 
-              const resolved = yield* resolveSummaryOrConflict(
-                applied.receipt,
-                authority.audience,
-                expectedReplay,
-              );
+              const resolved = applied.receipt;
               if (resolved.committedNew) {
                 pendingNotification = {
                   threadId: owner.threadId,
