@@ -631,6 +631,8 @@ it.effect(
         storesLayer,
         eventSinkLayer,
         IdAllocator.layer,
+        McpProviderSessions.layer,
+        McpCatalogEvidence.layer,
         sessionManagerLayer,
         toolsLayer,
       ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
@@ -638,6 +640,9 @@ it.effect(
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const catalogEvidence = yield* McpCatalogEvidence.McpCatalogEvidence;
         const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const tools = yield* ThreadToolsService.ThreadToolsService;
         const now = yield* DateTime.now;
@@ -844,9 +849,31 @@ it.effect(
 
         yield* Deferred.succeed(reopenRelease, undefined);
         yield* Fiber.join(reopening);
+        const replacementConfig = yield* mcpSessions.read(firstThreadId, instanceId);
+        expect(replacementConfig).toBeDefined();
+        const replacementInvocation = {
+          environmentId: EnvironmentId.make("env:tools-real-writers"),
+          capabilities: new Set(["preview"] as const),
+          issuedAt: DateTime.toEpochMillis(now),
+          requestNamespace: `tools:${firstThreadId}`,
+          thread: {
+            threadId: firstThreadId,
+            providerSessionId: replacementConfig!.providerSessionId,
+            providerInstanceId: instanceId,
+          },
+          client: undefined,
+          linkedEnvironments: false,
+        };
+        catalogEvidence.markListRequest(replacementInvocation, "plain");
+        catalogEvidence.observeList(
+          replacementInvocation,
+          ["preview_open", "preview_snapshot"],
+          DateTime.toEpochMillis(now),
+        );
         const liveReplacement = yield* tools.read({ threadId: firstThreadId }, owner);
         expect(liveReplacement.attachment.state).toBe("attached");
         expect(liveReplacement.attachment.issued.browser).toBe("granted");
+        expect(liveReplacement.catalog.provenance).toBe("server_list");
         expect(liveReplacement.provider).toMatchObject({
           visibility: "owner",
           delivery: "codex_split",
@@ -880,6 +907,36 @@ it.effect(
         expect(afterAttach.attachment.state).toBe("unknown");
         expect(afterAttach.attachment.issued.browser).toBe("granted");
         expect(hasNotAttached(afterAttach)).toBe(false);
+
+        // 6) Committed detach before the effect worker drains must not return the retired live runtime.
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: firstThreadId }),
+              type: "provider-session.detached",
+              threadId: firstThreadId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                providerSessionId: secondSessionId,
+                detachedAt: now,
+              },
+            },
+          ],
+        });
+        expect(yield* manager.isLive(secondSessionId)).toBe(true);
+        const projectedAfterDetach = yield* projectionStore.findThreadToolsContext(firstThreadId);
+        expect(projectedAfterDetach?.providerSessionId).toBe(null);
+        expect(projectedAfterDetach?.providerThreadId).toBe(providerThreadId);
+        const afterDetachCommit = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(afterDetachCommit.attachment.state).toBe("unattached");
+        expect(afterDetachCommit.attachment.issued.browser).toBe("unknown");
+        expect(afterDetachCommit.catalog.provenance).toBe("unknown");
+        expect(afterDetachCommit.attachmentGeneration).not.toBe(
+          liveReplacement.attachmentGeneration,
+        );
+        expect(hasNotAttached(afterDetachCommit)).toBe(true);
       }).pipe(Effect.provide(fullLayer));
     }),
 );

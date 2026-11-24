@@ -3615,58 +3615,22 @@ export const layerWithOptions = (
         },
       );
 
-      const findLiveToolsAttachment = (
-        current: ReadonlyMap<string, LiveSessionEntry>,
-        providerSessionId: ProviderSessionId | null,
-        threadId: ThreadId,
-        instanceId: ProviderInstanceId,
-      ) => {
-        if (providerSessionId !== null) {
-          const directKey = sessionKey(providerSessionId);
-          const direct = current.get(directKey);
-          const directAttachment = direct?.toolsIncarnations.get(threadId);
-          if (
-            direct !== undefined &&
-            directAttachment !== undefined &&
-            direct.runtime.instanceId === instanceId
-          ) {
-            return { key: directKey, entry: direct, attachment: directAttachment };
-          }
-        }
-        let replacement:
-          | {
-              readonly key: string;
-              readonly entry: LiveSessionEntry;
-              readonly attachment: ToolsAttachmentIncarnation;
-            }
-          | undefined;
-        for (const [candidateKey, candidate] of current) {
-          if (candidate.runtime.instanceId !== instanceId) continue;
-          const candidateAttachment = candidate.toolsIncarnations.get(threadId);
-          if (
-            candidateAttachment !== undefined &&
-            (replacement === undefined ||
-              candidateAttachment.incarnation > replacement.attachment.incarnation)
-          ) {
-            replacement = { key: candidateKey, entry: candidate, attachment: candidateAttachment };
-          }
-        }
-        return replacement;
-      };
-
       const peekThreadToolsAttachment: ProviderSessionManagerV2Shape["peekThreadToolsAttachment"] =
         Effect.fn("ProviderSessionManager.peekThreadToolsAttachment")(function* (input) {
           const { providerSessionId, threadId, providerThreadId, instanceId, cwd } = input;
-          const resolved = findLiveToolsAttachment(
-            yield* Ref.get(sessions),
-            providerSessionId,
-            threadId,
-            instanceId,
-          );
-          if (resolved === undefined) {
+          if (providerSessionId === null) {
             return hasPendingToolsOpen(threadId, instanceId) ? { pending: true } : undefined;
           }
-          const { key, entry, attachment } = resolved;
+          const key = sessionKey(providerSessionId);
+          const entry = (yield* Ref.get(sessions)).get(key);
+          const attachment = entry?.toolsIncarnations.get(threadId);
+          if (
+            entry === undefined ||
+            attachment === undefined ||
+            entry.runtime.instanceId !== instanceId
+          ) {
+            return hasPendingToolsOpen(threadId, instanceId) ? { pending: true } : undefined;
+          }
           const config = yield* mcpSessions.read(threadId, instanceId);
           const current = (yield* Ref.get(sessions)).get(key);
           if (current?.toolsIncarnations.get(threadId) !== attachment) {
