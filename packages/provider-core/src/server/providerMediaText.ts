@@ -167,20 +167,28 @@ function isRegionalIndicator(text: string, index: number): boolean {
 }
 
 function webSnippetGraphemeEnd(text: string, limit: number): number {
-  let start = Math.max(0, limit - 64);
-  const code = text.charCodeAt(start);
-  if (start > 0 && code >= 0xdc00 && code <= 0xdfff) start -= 1;
-  // Align to an even regional-indicator offset so a bounded window preserves flag pairing.
-  if (isRegionalIndicator(text, start)) {
-    let parity = 0;
-    for (let index = start - 2; index >= 0 && isRegionalIndicator(text, index); index -= 2) {
-      parity ^= 1;
+  for (let end = limit; end > 0;) {
+    let start = Math.max(0, end - 64);
+    const code = text.charCodeAt(start);
+    if (start > 0 && code >= 0xdc00 && code <= 0xdfff) start -= 1;
+    // Align to an even regional-indicator offset so a bounded window preserves flag pairing.
+    if (isRegionalIndicator(text, start)) {
+      let parity = 0;
+      for (let i = start - 2; i >= 0 && isRegionalIndicator(text, i); i -= 2) parity ^= 1;
+      if (parity === 1) start -= 2;
     }
-    if (parity === 1) start -= 2;
+    const segments = WEB_SNIPPET_SEGMENTER.segment(text.slice(start, end + 2));
+    const cluster = segments.containing(end - start);
+    if (cluster === undefined) return end;
+    if (
+      start === 0 ||
+      (cluster.index > 0 && (segments.containing(cluster.index - 1)?.index ?? 0) > 0)
+    ) {
+      return start + cluster.index;
+    }
+    end = start;
   }
-  const window = text.slice(start, limit + 2);
-  const cluster = WEB_SNIPPET_SEGMENTER.segment(window).containing(limit - start);
-  return cluster === undefined ? limit : start + cluster.index;
+  return 0;
 }
 
 export function boundProviderWebSnippet(value: string, budget = providerMediaTextBudget()): string {

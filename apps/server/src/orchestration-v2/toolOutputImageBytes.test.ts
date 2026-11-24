@@ -598,29 +598,55 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
   });
 
   it.each([
-    ["Japanese text", "日本語のテキスト".repeat(1_200)],
-    ["regional indicator flags", "🇺🇸".repeat(2_500)],
-    ["odd-offset regional indicator flags", "a" + "🇺🇸".repeat(2_500)],
-    ["long combining cluster", "a".repeat(7_940) + "e" + "\u0301".repeat(40) + "b".repeat(1_020)],
-  ] as const)("clips %s using a small bounded grapheme window", (label, text) => {
-    using segmentSpy = vi.spyOn(Intl.Segmenter.prototype, "segment");
-    const clipped = boundProviderWebSnippet(text);
-    const noteIndex = clipped.indexOf("\n[data omitted]");
-    expect(noteIndex).toBeGreaterThan(0);
-    expect(clipped.length).toBeLessThanOrEqual(8_000);
-    expect(segmentSpy).toHaveBeenCalledTimes(1);
-    const segmented = segmentSpy.mock.calls[0]?.[0] ?? "";
-    expect(segmented.length).toBeLessThanOrEqual(128);
-    const prefix = clipped.slice(0, noteIndex);
-    if (label.includes("flags")) {
-      const flagPrefix = label.startsWith("odd-offset") ? prefix.slice(1) : prefix;
-      expect(flagPrefix.length % 4).toBe(0);
-      expect(flagPrefix.endsWith("🇺🇸")).toBe(true);
-    }
-    if (label === "long combining cluster") {
-      expect(prefix).toBe("a".repeat(7_940));
-    }
-  });
+    ["Japanese text", "日本語のテキスト".repeat(1_200), undefined],
+    ["regional indicator flags", "🇺🇸".repeat(2_500), undefined],
+    ["odd-offset regional indicator flags", "a" + "🇺🇸".repeat(2_500), undefined],
+    [
+      "long combining cluster",
+      "a".repeat(7_940) + "e" + "\u0301".repeat(40) + "b".repeat(1_020),
+      7_940,
+    ],
+    [
+      "over-window combining run",
+      "a".repeat(7_900) + "e" + "\u0301".repeat(100) + "b".repeat(999),
+      7_900,
+    ],
+    [
+      "over-window emoji ZWJ cluster",
+      "a".repeat(7_890) + "👩" + "\u0301".repeat(79) + "\u200d💻" + "b".repeat(1_026),
+      7_890,
+    ],
+    [
+      "over-window Indic conjunct",
+      "a".repeat(7_890) + "क्".repeat(50) + "ष" + "b".repeat(1_009),
+      7_890,
+    ],
+  ] as const)(
+    "clips %s using a small bounded grapheme window",
+    (label, text, expectedPrefixLen) => {
+      using segmentSpy = vi.spyOn(Intl.Segmenter.prototype, "segment");
+      const clipped = boundProviderWebSnippet(text);
+      const noteIndex = clipped.indexOf("\n[data omitted]");
+      expect(noteIndex).toBeGreaterThan(0);
+      expect(clipped.length).toBeLessThanOrEqual(8_000);
+      expect(segmentSpy.mock.calls.length).toBeGreaterThan(0);
+      for (const [segmented] of segmentSpy.mock.calls) {
+        expect(segmented.length).toBeLessThanOrEqual(128);
+      }
+      if (!label.startsWith("over-window")) {
+        expect(segmentSpy).toHaveBeenCalledTimes(1);
+      }
+      const prefix = clipped.slice(0, noteIndex);
+      if (label.includes("flags")) {
+        const flagPrefix = label.startsWith("odd-offset") ? prefix.slice(1) : prefix;
+        expect(flagPrefix.length % 4).toBe(0);
+        expect(flagPrefix.endsWith("🇺🇸")).toBe(true);
+      }
+      if (expectedPrefixLen !== undefined) {
+        expect(prefix).toBe("a".repeat(expectedPrefixLen));
+      }
+    },
+  );
 
   it("shares the text budget across approval labels", () => {
     const label = "label-text".repeat(262_144);
