@@ -5281,7 +5281,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
           }
           const knownThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(rootSessionId);
-          if (knownThread !== undefined) {
+          if (knownThread !== undefined && knownThread.appThreadId !== null) {
             return {
               threadId: knownThread.appThreadId,
               providerThreadId: knownThread.id,
@@ -7847,7 +7847,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       },
                     });
               if (form === undefined) return { action: "decline" } as const;
-              const elicitationScopeId = elicitationSessionId ?? `request:${params.requestId}`;
+              const elicitationScopeId =
+                "sessionId" in params ? params.sessionId : `request:${params.requestId}`;
 
               const userInput = yield* requestUserInputWithAdmission(
                 handlerGeneration,
