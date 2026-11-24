@@ -267,6 +267,12 @@ export interface EventSinkV2Shape {
   /** Post-commit semantic Tasks invalidations (excluding text/reasoning/usage/visit/progress churn). */
   readonly tasksInvalidations: Stream.Stream<ThreadId>;
   readonly notifyTasksInvalidated: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<void>;
+  readonly writeProviderLiveness: (
+    input: Parameters<ProjectionStore.ProjectionStoreV2Shape["setProviderLiveness"]>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly clearProviderLiveness: (
+    input: Parameters<ProjectionStore.ProjectionStoreV2Shape["clearProviderLiveness"]>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
 }
 
 export class EventSinkV2 extends Context.Service<EventSinkV2, EventSinkV2Shape>()(
@@ -477,7 +483,14 @@ const layerBase: Layer.Layer<
     const notifyTasksInvalidated = Effect.fnUntraced(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
+      if (threadIds.length === 0) return;
       const expanded = yield* expandTasksInvalidatedThreads(threadIds);
+      if (expanded.length === 0) return;
+      const batch = yield* CurrentProviderBatch;
+      if (batch !== undefined) {
+        batch.publish.push(publishTasksInvalidated(expanded));
+        return;
+      }
       yield* publishTasksInvalidated(expanded);
     });
     const liveEventsByType = new Map<
@@ -1587,6 +1600,36 @@ const layerBase: Layer.Layer<
         ),
       tasksInvalidations: Stream.fromPubSub(tasksInvalidationPubSub),
       notifyTasksInvalidated,
+      writeProviderLiveness: (input) =>
+        commitThenPublish(
+          [input.threadId],
+          Effect.gen(function* () {
+            const changed = yield* projectionStore.setProviderLiveness(input);
+            const tasksAffectedThreads = changed
+              ? yield* expandTasksInvalidatedThreads([input.threadId])
+              : [];
+            return { changed, tasksAffectedThreads };
+          }),
+          ({ tasksAffectedThreads }) => publishTasksInvalidated(tasksAffectedThreads),
+        ).pipe(
+          Effect.map(({ changed }) => changed),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      clearProviderLiveness: (input) =>
+        commitThenPublish(
+          [input.threadId],
+          Effect.gen(function* () {
+            const changed = yield* projectionStore.clearProviderLiveness(input);
+            const tasksAffectedThreads = changed
+              ? yield* expandTasksInvalidatedThreads([input.threadId])
+              : [];
+            return { changed, tasksAffectedThreads };
+          }),
+          ({ tasksAffectedThreads }) => publishTasksInvalidated(tasksAffectedThreads),
+        ).pipe(
+          Effect.map(({ changed }) => changed),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
     } satisfies EventSinkV2Shape);
   }),
 );

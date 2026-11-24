@@ -73,6 +73,8 @@ const mockEventSink = (implementation: Partial<EventSink.EventSinkV2["Service"]>
         Stream.takeUntil(Boolean),
         Stream.runDrain,
       ),
+    writeProviderLiveness: () => Effect.succeed(false),
+    clearProviderLiveness: () => Effect.succeed(false),
     ...implementation,
   });
 

@@ -1939,4 +1939,367 @@ describe("ThreadTasksService", () => {
         }).pipe(Effect.provide(makeHarness({ liveSessions })));
       }),
   );
+
+  it.effect(
+    "guards provider liveness writes by owner generation, publishes only post-commit, survives foreground terminal, and transitions to unknown on restart",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:liveness-guards");
+        const run1Id = RunId.make("run:liveness:1");
+        const run2Id = RunId.make("run:liveness:2");
+        const attempt1Id = RunAttemptId.make("attempt:liveness:1");
+        const attempt2Id = RunAttemptId.make("attempt:liveness:2");
+        const ptId = ProviderThreadId.make("pt:liveness:shared");
+        const sessionId = ProviderSessionId.make("session:liveness:1");
+        const liveSessions = yield* Ref.make<
+          ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>
+        >(new Map([[sessionId, {} as ProviderAdapterV2SessionRuntime]]));
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const owner = { environmentId: envId, threadId };
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:live:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now, { activeProviderThreadId: ptId }),
+              },
+              {
+                id: EventId.make("e:live:session"),
+                type: "provider-session.attached",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: sessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "running",
+                  cwd: "/repo",
+                  model: "gpt-5.4",
+                  capabilities: CodexProviderCapabilitiesV2,
+                  extensionStatuses: [],
+                  lastError: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:live:run1"),
+                type: "run.created",
+                threadId,
+                runId: run1Id,
+                occurredAt: now,
+                payload: {
+                  id: run1Id,
+                  threadId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: ptId,
+                  userMessageId: MessageId.make("msg:live:1"),
+                  rootNodeId: NodeId.make("node:live:1"),
+                  activeAttemptId: attempt1Id,
+                  status: "completed",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:live:run2"),
+                type: "run.created",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: run2Id,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: ptId,
+                  userMessageId: MessageId.make("msg:live:2"),
+                  rootNodeId: NodeId.make("node:live:2"),
+                  activeAttemptId: attempt2Id,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:live:pt"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: ptId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: sessionId,
+                  nativeThreadRef: { driver, nativeId: "native-live", strength: "strong" },
+                  nativeConversationHeadRef: null,
+                  status: "active",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 2,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          // 1. Two runs sharing a provider thread: run2 sets pending: true, duplicate flag is a no-op,
+          //    and older run1's late false/true writes are rejected without deleting or stealing ownership.
+          const dirtySignals = yield* Queue.unbounded<ThreadId>();
+          const invalidationFiber = yield* eventSink.tasksInvalidations.pipe(
+            Stream.runForEach((tid) => Queue.offer(dirtySignals, tid)),
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+
+          const firstChanged = yield* eventSink.writeProviderLiveness({
+            threadId,
+            ownerKey: `provider_thread:${ptId}`,
+            source: "provider_thread",
+            providerThreadId: ptId,
+            providerTurnId: null,
+            runId: run2Id,
+            providerSessionId: sessionId,
+            pending: true,
+            updatedAt: now,
+            ownerGuard: {
+              providerThreadId: ptId,
+              runId: run2Id,
+              activeAttemptId: attempt2Id,
+              expectedLastRunOrdinal: 2,
+              enforceProviderThreadOwner: true,
+            },
+          });
+          assert.isTrue(firstChanged, "initial pending=true transition must change state");
+          yield* Effect.yieldNow;
+          assert.isTrue((yield* Queue.clear(dirtySignals)).includes(threadId));
+
+          const duplicateChanged = yield* eventSink.writeProviderLiveness({
+            threadId,
+            ownerKey: `provider_thread:${ptId}`,
+            source: "provider_thread",
+            providerThreadId: ptId,
+            providerTurnId: null,
+            runId: run2Id,
+            providerSessionId: sessionId,
+            pending: true,
+            updatedAt: now,
+            ownerGuard: {
+              providerThreadId: ptId,
+              runId: run2Id,
+              activeAttemptId: attempt2Id,
+              expectedLastRunOrdinal: 2,
+              enforceProviderThreadOwner: true,
+            },
+          });
+          assert.isFalse(duplicateChanged, "identical pending=true flag must be a no-op");
+          yield* Effect.yieldNow;
+          assert.lengthOf(yield* Queue.clear(dirtySignals), 0);
+
+          const staleFalseChanged = yield* eventSink.writeProviderLiveness({
+            threadId,
+            ownerKey: `provider_thread:${ptId}`,
+            source: "provider_thread",
+            providerThreadId: ptId,
+            providerTurnId: null,
+            runId: run1Id,
+            providerSessionId: sessionId,
+            pending: false,
+            updatedAt: now,
+            ownerGuard: {
+              providerThreadId: ptId,
+              runId: run1Id,
+              activeAttemptId: attempt1Id,
+              expectedLastRunOrdinal: 1,
+              enforceProviderThreadOwner: true,
+            },
+          });
+          assert.isFalse(staleFalseChanged, "stale run1 false must be rejected");
+          const afterStaleFalse = yield* projections.getThreadActiveWork(threadId);
+          const hintRowAfterFalse = afterStaleFalse.providerLiveness.find(
+            (r) => r.ownerKey === `provider_thread:${ptId}`,
+          );
+          assert.isDefined(hintRowAfterFalse, "stale run1 false must not delete run2 pending hint");
+          assert.equal(hintRowAfterFalse?.runId, run2Id);
+          assert.isTrue(hintRowAfterFalse?.pending);
+
+          const staleTrueChanged = yield* eventSink.writeProviderLiveness({
+            threadId,
+            ownerKey: `provider_thread:${ptId}`,
+            source: "provider_thread",
+            providerThreadId: ptId,
+            providerTurnId: null,
+            runId: run1Id,
+            providerSessionId: sessionId,
+            pending: true,
+            updatedAt: now,
+            ownerGuard: {
+              providerThreadId: ptId,
+              runId: run1Id,
+              activeAttemptId: attempt1Id,
+              expectedLastRunOrdinal: 1,
+              enforceProviderThreadOwner: true,
+            },
+          });
+          assert.isFalse(staleTrueChanged, "stale run1 true must be rejected");
+          const afterStaleTrue = yield* projections.getThreadActiveWork(threadId);
+          const hintRowAfterTrue = afterStaleTrue.providerLiveness.find(
+            (r) => r.ownerKey === `provider_thread:${ptId}`,
+          );
+          assert.equal(
+            hintRowAfterTrue?.runId,
+            run2Id,
+            "stale run1 true must not steal ownership from run2",
+          );
+          yield* Effect.yieldNow;
+          assert.lengthOf(yield* Queue.clear(dirtySignals), 0);
+
+          // 2. Liveness-only update held inside a provider batch must NOT notify before commit,
+          //    and a rolled-back liveness-only batch must persist nothing and emit zero invalidations.
+          const enteredBatch = yield* Deferred.make<void>();
+          const releaseBatch = yield* Deferred.make<void>();
+          const batchTurnId = ProviderTurnId.make("pturn:live:batch");
+          const batchFiber = yield* Effect.forkScoped(
+            eventSink.withProviderBatch(
+              Effect.gen(function* () {
+                yield* eventSink.writeProviderLiveness({
+                  threadId,
+                  ownerKey: `provider_turn:${batchTurnId}`,
+                  source: "provider_turn",
+                  providerThreadId: ptId,
+                  providerTurnId: batchTurnId,
+                  runId: run2Id,
+                  providerSessionId: sessionId,
+                  pending: true,
+                  updatedAt: now,
+                });
+                yield* Deferred.succeed(enteredBatch, undefined);
+                yield* Deferred.await(releaseBatch);
+              }),
+            ),
+          );
+          yield* Deferred.await(enteredBatch);
+          yield* Effect.yieldNow;
+          const signalsBeforeCommit = yield* Queue.clear(dirtySignals);
+          assert.lengthOf(
+            signalsBeforeCommit,
+            0,
+            "liveness invalidation must NOT fire before batch commit",
+          );
+
+          yield* Deferred.succeed(releaseBatch, undefined);
+          yield* Fiber.join(batchFiber);
+          yield* Effect.yieldNow;
+          const signalsAfterCommit = yield* Queue.clear(dirtySignals);
+          assert.isTrue(
+            signalsAfterCommit.includes(threadId),
+            "liveness invalidation must fire after batch commit",
+          );
+
+          // 3. Rollback of a liveness-only batch must persist nothing and emit zero signals.
+          const rbTurnId = ProviderTurnId.make("pturn:live:rollback");
+          const rollbackExit = yield* Effect.exit(
+            eventSink.withProviderBatch(
+              Effect.gen(function* () {
+                yield* eventSink.writeProviderLiveness({
+                  threadId,
+                  ownerKey: `provider_turn:${rbTurnId}`,
+                  source: "provider_turn",
+                  providerThreadId: ptId,
+                  providerTurnId: rbTurnId,
+                  runId: run2Id,
+                  providerSessionId: sessionId,
+                  pending: true,
+                  updatedAt: now,
+                });
+                return yield* Effect.fail("abort-batch");
+              }),
+            ),
+          );
+          assert.equal(rollbackExit._tag, "Failure");
+          yield* Effect.yieldNow;
+          const signalsAfterRollback = yield* Queue.clear(dirtySignals);
+          assert.lengthOf(
+            signalsAfterRollback,
+            0,
+            "rolled-back liveness batch must emit zero invalidations",
+          );
+          const workAfterRollback = yield* projections.getThreadActiveWork(threadId);
+          assert.isFalse(
+            workAfterRollback.providerLiveness.some(
+              (r) => r.ownerKey === `provider_turn:${rbTurnId}`,
+            ),
+            "rolled-back liveness write must not persist",
+          );
+
+          // 4. Foreground terminal event keeps the persisted background hint; restart transitions
+          //    persisted pending=true to unknown=true (lastReported).
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:live:run2-terminal"),
+                type: "run.updated",
+                threadId,
+                runId: run2Id,
+                occurredAt: now,
+                payload: {
+                  id: run2Id,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: ptId,
+                  userMessageId: MessageId.make("msg:live:2"),
+                  rootNodeId: NodeId.make("node:live:2"),
+                  activeAttemptId: attempt2Id,
+                  status: "completed",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+          const beforeRestart = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+          assert.isTrue(
+            beforeRestart.rows.some((r) => r.kind === "background" && r.status === "running"),
+            "background hint survives foreground terminal event as running while session is live",
+          );
+
+          const affectedOnRestart = yield* projections.markProviderLivenessUnknownForProcessLoss;
+          assert.deepStrictEqual(affectedOnRestart, [threadId]);
+          const afterRestart = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+          const afterRestartBg = afterRestart.rows.find((r) => r.kind === "background");
+          assert.isDefined(afterRestartBg);
+          assert.equal(
+            afterRestartBg?.kind === "background" ? afterRestartBg.status : undefined,
+            "lastReported",
+          );
+          yield* Fiber.interrupt(invalidationFiber);
+        }).pipe(Effect.provide(makeHarness({ liveSessions })));
+      }),
+  );
 });

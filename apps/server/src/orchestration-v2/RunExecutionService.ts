@@ -1965,7 +1965,7 @@ export const layer: Layer.Layer<
             if (nextPending !== undefined && Option.isSome(projectionStore)) {
               const now = yield* DateTime.now;
               yield* Effect.suspend(() =>
-                projectionStore.value.setProviderLiveness({
+                eventSink.writeProviderLiveness({
                   threadId: input.run.threadId,
                   ownerKey: `provider_thread:${event.providerThread.id}`,
                   source: "provider_thread",
@@ -1975,13 +1975,15 @@ export const layer: Layer.Layer<
                   providerSessionId: input.providerSessionId,
                   pending: nextPending,
                   updatedAt: now,
+                  ownerGuard: {
+                    providerThreadId: event.providerThread.id,
+                    runId: input.run.id,
+                    activeAttemptId: input.attempt.id,
+                    expectedLastRunOrdinal: input.run.ordinal,
+                    enforceProviderThreadOwner: event.providerThread.id === input.providerThread.id,
+                  },
                 }),
-              ).pipe(
-                Effect.andThen(
-                  Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
-                ),
-                Effect.ignoreCause,
-              );
+              ).pipe(Effect.ignoreCause);
             }
           }
           if (
@@ -1998,16 +2000,15 @@ export const layer: Layer.Layer<
             yield* finalizeRootRun(event);
           }
           if (event.type === "background_work.updated") {
-            const wasPending = pendingBackgroundProviderTurns.has(event.providerTurnId);
             if (event.pending) {
               pendingBackgroundProviderTurns.add(event.providerTurnId);
             } else {
               pendingBackgroundProviderTurns.delete(event.providerTurnId);
             }
-            if (wasPending !== event.pending && Option.isSome(projectionStore)) {
+            if (Option.isSome(projectionStore)) {
               const now = yield* DateTime.now;
               yield* Effect.suspend(() =>
-                projectionStore.value.setProviderLiveness({
+                eventSink.writeProviderLiveness({
                   threadId: input.run.threadId,
                   ownerKey: `provider_turn:${event.providerTurnId}`,
                   source: "provider_turn",
@@ -2017,13 +2018,15 @@ export const layer: Layer.Layer<
                   providerSessionId: input.providerSessionId,
                   pending: event.pending,
                   updatedAt: now,
+                  ownerGuard: {
+                    providerThreadId: input.providerThread.id,
+                    runId: input.run.id,
+                    activeAttemptId: input.attempt.id,
+                    expectedLastRunOrdinal: input.run.ordinal,
+                    enforceProviderThreadOwner: false,
+                  },
                 }),
-              ).pipe(
-                Effect.andThen(
-                  Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
-                ),
-                Effect.ignoreCause,
-              );
+              ).pipe(Effect.ignoreCause);
             }
           }
           yield* trackChildLifecycle(event, deliveredEvent !== null);
@@ -2069,16 +2072,11 @@ export const layer: Layer.Layer<
                 yield* finalizeRootRun(terminal);
                 if (Option.isSome(projectionStore)) {
                   yield* Effect.suspend(() =>
-                    projectionStore.value.clearProviderLiveness({
+                    eventSink.clearProviderLiveness({
                       threadId: input.run.threadId,
                       runId: input.run.id,
                     }),
-                  ).pipe(
-                    Effect.andThen(
-                      Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
-                    ),
-                    Effect.ignoreCause,
-                  );
+                  ).pipe(Effect.ignoreCause);
                 }
               }),
             ),

@@ -863,12 +863,19 @@ export interface ProjectionStoreV2Shape {
     readonly providerSessionId: ProviderSessionId | null;
     readonly pending: boolean;
     readonly updatedAt: DateTime.Utc;
-  }) => Effect.Effect<void, ProjectionStoreV2Error>;
+    readonly ownerGuard?: {
+      readonly providerThreadId: ProviderThreadId;
+      readonly runId: RunId;
+      readonly activeAttemptId: RunAttemptId;
+      readonly expectedLastRunOrdinal: number;
+      readonly enforceProviderThreadOwner?: boolean;
+    };
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly clearProviderLiveness: (input: {
     readonly threadId: ThreadId;
     readonly runId?: RunId;
     readonly providerThreadId?: ProviderThreadId;
-  }) => Effect.Effect<void, ProjectionStoreV2Error>;
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly markProviderLivenessUnknownForProcessLoss: Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreV2Error
@@ -7695,61 +7702,174 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       "ProjectionStore.setProviderLiveness",
     )(function* (input) {
       const updatedAt = DateTime.formatIso(input.updatedAt);
-      yield* (
-        input.pending
-          ? sql`
-              INSERT INTO orchestration_v2_thread_provider_liveness (
-                thread_id, owner_key, source, provider_thread_id, provider_turn_id,
-                run_id, provider_session_id, pending, unknown, updated_at
-              )
-              VALUES (
-                ${input.threadId}, ${input.ownerKey}, ${input.source},
-                ${input.providerThreadId}, ${input.providerTurnId},
-                ${input.runId}, ${input.providerSessionId}, 1, 0, ${updatedAt}
-              )
-              ON CONFLICT(thread_id, owner_key)
-              DO UPDATE SET
-                source = excluded.source,
-                provider_thread_id = excluded.provider_thread_id,
-                provider_turn_id = excluded.provider_turn_id,
-                run_id = excluded.run_id,
-                provider_session_id = excluded.provider_session_id,
-                pending = 1,
-                unknown = 0,
-                updated_at = excluded.updated_at
-            `
-          : sql`
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            // Check run and provider-thread ownership inside the same transaction.
+            const guard = input.ownerGuard;
+            if (guard !== undefined) {
+              const runRows = yield* sql<{
+                readonly status: string;
+                readonly active_attempt_id: string | null;
+              }>`
+                SELECT
+                  status,
+                  json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
+                FROM orchestration_v2_projection_runs
+                WHERE run_id = ${guard.runId}
+                  AND thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              const runRow = runRows[0];
+              if (
+                runRow === undefined ||
+                runRow.status === "rolled_back" ||
+                runRow.active_attempt_id !== guard.activeAttemptId
+              ) {
+                return false;
+              }
+              if (guard.enforceProviderThreadOwner === true) {
+                const ptRows = yield* sql<{ readonly last_run_ordinal: number | null }>`
+                  SELECT last_run_ordinal
+                  FROM orchestration_v2_projection_provider_threads
+                  WHERE provider_thread_id = ${guard.providerThreadId}
+                  LIMIT 1
+                `;
+                const ptRow = ptRows[0];
+                if (
+                  ptRow !== undefined &&
+                  ptRow.last_run_ordinal !== null &&
+                  ptRow.last_run_ordinal !== guard.expectedLastRunOrdinal
+                ) {
+                  return false;
+                }
+              }
+            } else if (input.runId !== null) {
+              const runRows = yield* sql<{ readonly status: string }>`
+                SELECT status
+                FROM orchestration_v2_projection_runs
+                WHERE run_id = ${input.runId}
+                  AND thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              if (runRows[0]?.status === "rolled_back") {
+                return false;
+              }
+            }
+
+            const existingRows = yield* sql<{
+              readonly pending: number;
+              readonly unknown: number;
+              readonly run_id: string | null;
+              readonly provider_session_id: string | null;
+            }>`
+              SELECT pending, unknown, run_id, provider_session_id
+              FROM orchestration_v2_thread_provider_liveness
+              WHERE thread_id = ${input.threadId}
+                AND owner_key = ${input.ownerKey}
+              LIMIT 1
+            `;
+            const existing = existingRows[0];
+
+            // An older run can never overwrite or clear a newer run's liveness row.
+            if (
+              existing !== undefined &&
+              existing.run_id !== null &&
+              input.runId !== null &&
+              existing.run_id !== input.runId
+            ) {
+              const ordRows = yield* sql<{ readonly run_id: string; readonly ordinal: number }>`
+                SELECT run_id, ordinal
+                FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${input.threadId}
+                  AND run_id IN (${existing.run_id}, ${input.runId})
+              `;
+              const existingOrd = ordRows.find((r) => r.run_id === existing.run_id)?.ordinal;
+              const incomingOrd = ordRows.find((r) => r.run_id === input.runId)?.ordinal;
+              if (
+                existingOrd !== undefined &&
+                incomingOrd !== undefined &&
+                incomingOrd < existingOrd
+              ) {
+                return false;
+              }
+            }
+
+            if (input.pending) {
+              if (
+                existing !== undefined &&
+                existing.pending === 1 &&
+                existing.unknown === 0 &&
+                existing.run_id === input.runId &&
+                existing.provider_session_id === input.providerSessionId
+              ) {
+                return false;
+              }
+              yield* sql`
+                INSERT INTO orchestration_v2_thread_provider_liveness (
+                  thread_id, owner_key, source, provider_thread_id, provider_turn_id,
+                  run_id, provider_session_id, pending, unknown, updated_at
+                )
+                VALUES (
+                  ${input.threadId}, ${input.ownerKey}, ${input.source},
+                  ${input.providerThreadId}, ${input.providerTurnId},
+                  ${input.runId}, ${input.providerSessionId}, 1, 0, ${updatedAt}
+                )
+                ON CONFLICT(thread_id, owner_key)
+                DO UPDATE SET
+                  source = excluded.source,
+                  provider_thread_id = excluded.provider_thread_id,
+                  provider_turn_id = excluded.provider_turn_id,
+                  run_id = excluded.run_id,
+                  provider_session_id = excluded.provider_session_id,
+                  pending = 1,
+                  unknown = 0,
+                  updated_at = excluded.updated_at
+              `;
+              return existing === undefined || existing.pending !== 1 || existing.unknown !== 0;
+            }
+
+            if (existing === undefined) {
+              return false;
+            }
+            yield* sql`
               DELETE FROM orchestration_v2_thread_provider_liveness
               WHERE thread_id = ${input.threadId} AND owner_key = ${input.ownerKey}
-            `
-      ).pipe(
-        Effect.asVoid,
-        Effect.mapError(
-          (cause) => new ProjectionStoreApplyEventError({ eventType: "provider.liveness", cause }),
-        ),
-      );
+            `;
+            return true;
+          }),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectionStoreApplyEventError({ eventType: "provider.liveness", cause }),
+          ),
+        );
     });
 
     const clearProviderLiveness: ProjectionStoreV2Shape["clearProviderLiveness"] = Effect.fn(
       "ProjectionStore.clearProviderLiveness",
     )(function* (input) {
-      yield* (
+      return yield* (
         input.runId !== undefined
-          ? sql`
+          ? sql<{ readonly owner_key: string }>`
               DELETE FROM orchestration_v2_thread_provider_liveness
               WHERE thread_id = ${input.threadId} AND run_id = ${input.runId}
+              RETURNING owner_key
             `
           : input.providerThreadId !== undefined
-            ? sql`
+            ? sql<{ readonly owner_key: string }>`
                 DELETE FROM orchestration_v2_thread_provider_liveness
                 WHERE thread_id = ${input.threadId} AND provider_thread_id = ${input.providerThreadId}
+                RETURNING owner_key
               `
-            : sql`
+            : sql<{ readonly owner_key: string }>`
                 DELETE FROM orchestration_v2_thread_provider_liveness
                 WHERE thread_id = ${input.threadId}
+                RETURNING owner_key
               `
       ).pipe(
-        Effect.asVoid,
+        Effect.map((rows) => rows.length > 0),
         Effect.mapError(
           (cause) => new ProjectionStoreApplyEventError({ eventType: "provider.liveness", cause }),
         ),
