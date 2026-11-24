@@ -6418,29 +6418,18 @@ describe("AcpAdapterV2", () => {
       ) {
         return yield* Effect.die("ACP runtime must register terminal handlers");
       }
-      const unknownTerminal = yield* createTerminal(
+      const unknownTerminalExit = yield* createTerminal(
         {
           sessionId: "mock-child-session-without-credential-scope",
           command: process.execPath,
           args: ["-e", "process.stdout.write(process.env.T3_ACP_MCP_AUTHORIZATION ?? '')"],
         },
         { requestId: "test-unknown-terminal-create", method: "terminal/create" },
+      ).pipe(Effect.exit);
+      assert.isTrue(
+        Exit.isFailure(unknownTerminalExit),
+        "unconfirmed session id must not inherit full-access for terminal/create",
       );
-      yield* waitForTerminalExit(
-        {
-          sessionId: "mock-child-session-without-credential-scope",
-          terminalId: unknownTerminal.terminalId,
-        },
-        { requestId: "test-unknown-terminal-wait", method: "terminal/wait_for_exit" },
-      );
-      const unknownTerminalOutput = yield* readTerminalOutput(
-        {
-          sessionId: "mock-child-session-without-credential-scope",
-          terminalId: unknownTerminal.terminalId,
-        },
-        { requestId: "test-unknown-terminal-output", method: "terminal/output" },
-      );
-      assert.equal(unknownTerminalOutput.output, "");
 
       const terminal = yield* createTerminal(
         {
