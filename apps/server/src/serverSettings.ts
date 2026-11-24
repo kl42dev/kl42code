@@ -47,6 +47,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import type { WsConnectClientConfig } from "@t3tools/contracts/wsConnectAuth";
@@ -88,6 +89,73 @@ const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function normalizeProjectContextDefaults(settings: ServerSettings): ServerSettings {
+  const entries = new Map(Object.entries(settings.projectSettingsOverrides));
+  let changed = false;
+  for (const [projectId, entry] of entries) {
+    const next = { ...entry };
+    if (next.contextPolicy === undefined && Object.hasOwn(next, "contextPolicyRevision")) {
+      delete next.contextPolicyRevision;
+      changed = true;
+    }
+    if (
+      next.contextRescueOrder === undefined &&
+      Object.hasOwn(next, "contextRescueOrderRevision")
+    ) {
+      delete next.contextRescueOrderRevision;
+      changed = true;
+    }
+    if (Object.values(next).every((value) => value === undefined)) {
+      entries.delete(projectId);
+      changed = true;
+    } else {
+      entries.set(projectId, next);
+    }
+  }
+  return changed
+    ? { ...settings, projectSettingsOverrides: Object.fromEntries(entries) }
+    : settings;
+}
+
+const applySettingsPatch = Effect.fn("serverSettings.applySettingsPatch")(function* (
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+) {
+  const settings = applyServerSettingsPatch(current, patch);
+  if (patch.projectContextDefaults === undefined) return settings;
+
+  const entries = new Map(Object.entries(settings.projectSettingsOverrides));
+  for (const [projectId, { contextPolicy, contextRescueOrder }] of Object.entries(
+    patch.projectContextDefaults,
+  )) {
+    const entry = { ...entries.get(projectId) };
+    if (contextPolicy === null) {
+      delete entry.contextPolicy;
+      delete entry.contextPolicyRevision;
+    } else if (
+      contextPolicy !== undefined &&
+      (entry.contextPolicyRevision === undefined ||
+        !Equal.equals(entry.contextPolicy, contextPolicy))
+    ) {
+      entry.contextPolicy = contextPolicy;
+      entry.contextPolicyRevision = yield* randomUuidV4;
+    }
+    if (contextRescueOrder === null) {
+      delete entry.contextRescueOrder;
+      delete entry.contextRescueOrderRevision;
+    } else if (
+      contextRescueOrder !== undefined &&
+      (entry.contextRescueOrderRevision === undefined ||
+        !Equal.equals(entry.contextRescueOrder, contextRescueOrder))
+    ) {
+      entry.contextRescueOrder = contextRescueOrder;
+      entry.contextRescueOrderRevision = yield* randomUuidV4;
+    }
+    entries.set(projectId, entry);
+  }
+  return { ...settings, projectSettingsOverrides: Object.fromEntries(entries) };
+});
 
 // Conflicting flags resolve to false to preserve user disables.
 const foldProviderInstanceEnabledFlags = (settings: ServerSettings): ServerSettings => {
@@ -133,6 +201,7 @@ const normalizeServerSettings = (
 ): Effect.Effect<ServerSettings, ServerSettingsError> =>
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
+    Effect.map(normalizeProjectContextDefaults),
     Effect.map(foldProviderInstanceEnabledFlags),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
@@ -389,6 +458,7 @@ export class ServerSettingsService extends Context.Service<
     readonly updateSettings: (
       patch: ServerSettingsPatch,
       precondition?: (current: ServerSettings) => boolean,
+      options?: { readonly clearDeletedProjectContextDefaults?: true },
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
@@ -472,13 +542,13 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           ? Effect.fail(
               new ServerSettingsError({ settingsPath: "test settings", operation: "write-file" }),
             )
-          : Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+          : applySettingsPatch(currentSettings, patch),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
+          const patched = yield* applySettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(
             patched,
             yield* updateProviderEndpoint(mutation, currentSettings, "<memory>"),
@@ -1067,7 +1137,9 @@ const make = Effect.gen(function* () {
       ? migrateLegacySourceControlSettings(folded, legacySourceControl)
       : { settings: folded, secretMoves: [] };
     const migrated = settingsFileTrusted
-      ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
+      ? normalizeProjectContextDefaults(
+          yield* moveInlineSettingsSecrets(sourceControlMigration.settings),
+        )
       : folded;
     if (
       migrated !== loaded ||
@@ -1339,9 +1411,43 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const requireActiveContextProjects = Effect.fn("serverSettings.requireActiveContextProjects")(
+    function* (patch: ServerSettingsPatch, clearingDeletedProjects: boolean) {
+      const projectIds = Object.entries(patch.projectContextDefaults ?? {})
+        .filter(
+          ([, { contextPolicy, contextRescueOrder }]) =>
+            !(clearingDeletedProjects && contextPolicy === null && contextRescueOrder === null),
+        )
+        .map(([projectId]) => projectId);
+      if (projectIds.length === 0) return;
+
+      const active = yield* sql<{ readonly projectId: string }>`
+        SELECT project_id AS "projectId"
+        FROM projection_projects
+        WHERE deleted_at IS NULL AND ${sql.in("project_id", projectIds)}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({ settingsPath, operation: "read-project-settings", cause }),
+        ),
+      );
+      const activeIds = new Set(active.map(({ projectId }) => projectId));
+      const missing = projectIds.find((projectId) => !activeIds.has(projectId));
+      if (missing !== undefined) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          operation: "write-project-context-defaults",
+          projectId: ProjectId.make(missing),
+        });
+      }
+    },
+  );
+
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    clearingDeletedProjects = false,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1353,6 +1459,7 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
+        yield* requireActiveContextProjects(patch, clearingDeletedProjects);
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const updated = withoutRedirectedSimlockTokens(
@@ -1570,29 +1677,34 @@ const make = Effect.gen(function* () {
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(
       getSettingsFromCache.pipe(Effect.map(managed.applyLocks)),
     ),
-    updateSettings: (patch, precondition) =>
-      updateAndPersistSettings(patch, (current) =>
-        (precondition
-          ? materializeSettingsSecrets(current).pipe(
-              Effect.map(toEffective),
-              Effect.flatMap((effective) =>
-                precondition(effective)
-                  ? Effect.void
-                  : Effect.fail(new ServerSettingsError({ settingsPath, operation: "write-file" })),
-              ),
-            )
-          : Effect.void
-        ).pipe(
-          Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
-          Effect.as(applyServerSettingsPatch(current, patch)),
-        ),
+    updateSettings: (patch, precondition, options) =>
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          (precondition
+            ? materializeSettingsSecrets(current).pipe(
+                Effect.map(toEffective),
+                Effect.flatMap((effective) =>
+                  precondition(effective)
+                    ? Effect.void
+                    : Effect.fail(
+                        new ServerSettingsError({ settingsPath, operation: "write-file" }),
+                      ),
+                ),
+              )
+            : Effect.void
+          ).pipe(
+            Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
+            Effect.andThen(applySettingsPatch(current, patch)),
+          ),
+        options?.clearDeletedProjectContextDefaults,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
+          const patched = yield* applySettingsPatch(current, patch);
           return applyProviderInstanceMutation(
             patched,
             yield* updateProviderEndpoint(mutation, current, settingsPath),

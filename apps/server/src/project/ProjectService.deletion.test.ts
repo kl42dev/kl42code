@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  type ContextRescueOrder,
   EventId,
   type OrchestrationV2AppThread,
   ProjectId,
@@ -512,12 +513,21 @@ it.effect.each([
     Effect.gen(function* () {
       const projectId = ProjectId.make("project:overrides-cleanup");
       const instanceId = ProviderInstanceId.make("codex_work");
+      const contextPolicy = { mode: "off" } as const;
+      const contextRescueOrder: ContextRescueOrder = [
+        "handoff",
+        "shake",
+        "snapcompact",
+        "soft",
+        "promotion",
+      ];
       yield* seedProject(projectId);
 
       yield* Effect.gen(function* () {
         const service = yield* ProjectService.make;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
         yield* serverSettings.updateSettings({
+          projectContextDefaults: { [projectId]: { contextPolicy, contextRescueOrder } },
           projectSettingsOverrides: {
             [projectId]: {
               providerInstances: { [instanceId]: { enabled: true } },
@@ -526,6 +536,11 @@ it.effect.each([
             },
           },
         });
+        assert.equal(
+          (yield* serverSettings.getSettings).projectSettingsOverrides[projectId]?.contextPolicy
+            ?.mode,
+          "off",
+        );
 
         yield* service.delete({
           commandId: CommandId.make("command:overrides-cleanup:project-delete"),
@@ -543,7 +558,12 @@ it.effect.each([
         const missingProjectId = ProjectId.make("project:missing");
         yield* seedProject(liveProjectId);
         // Older deletions or interrupted best-effort cleanup can leave the original overrides on restart.
-        yield* serverSettings.updateSettings({
+        const restored = yield* serverSettings.updateSettings({
+          projectContextDefaults: {
+            [projectId]: { contextPolicy, contextRescueOrder },
+            [liveProjectId]: { contextPolicy, contextRescueOrder },
+            [missingProjectId]: { contextPolicy, contextRescueOrder },
+          },
           projectSettingsOverrides: {
             [projectId]: {
               providerInstances: { [instanceId]: { enabled: true } },
@@ -556,7 +576,7 @@ it.effect.each([
         });
         yield* ProjectSettingsOverrideSweep.sweep;
         assert.deepStrictEqual((yield* serverSettings.getSettings).projectSettingsOverrides, {
-          [liveProjectId]: { defaultAutoPull: true },
+          [liveProjectId]: restored.projectSettingsOverrides[liveProjectId],
           ...(worktreeCleanup === undefined
             ? {}
             : { [projectId]: { worktreeCleanup, providerInstances: {} } }),

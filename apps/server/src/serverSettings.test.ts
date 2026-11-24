@@ -3,6 +3,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type ContextPolicy,
+  type ContextRescueOrder,
   globalIdleCompaction,
   type ManagedPolicyDocument,
   ModelSelection,
@@ -51,6 +53,34 @@ const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonStrin
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
 const encodeServerSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ServerSettings));
 const encodeServerSettingsError = Schema.encodeEffect(Schema.fromJsonString(ServerSettingsError));
+
+const recordContextProject = Effect.fn("ServerSettingsTest.recordContextProject")(function* (
+  projectId: ProjectId,
+  deletedAt: string | null = null,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO projection_projects (
+      project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+    )
+    VALUES (
+      ${projectId}, 'Project', ${`/projects/${projectId}`}, '[]',
+      '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ${deletedAt}
+    )
+  `;
+});
+
+const projectContextPolicy = {
+  mode: "threshold",
+  at: { unit: "windowShare", basisPoints: 8_000 },
+} satisfies ContextPolicy;
+const projectContextRescueOrder: ContextRescueOrder = [
+  "promotion",
+  "soft",
+  "snapcompact",
+  "handoff",
+  "shake",
+];
 
 const layerServerSettings = (policy?: ManagedPolicyDocument) =>
   ServerSettingsModule.layer.pipe(
@@ -285,6 +315,197 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         [projectId]: { defaultAutoPull: false, addedByNewerServer: 3 },
       });
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("serializes sibling project context saves and stamps revisions only on changes", () =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("project-context");
+      const orphanId = ProjectId.make("orphan-revision");
+      const siblings = { defaultAutoPull: true, addedByNewerServer: { setting: true } };
+      yield* recordContextProject(projectId);
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          projectSettingsOverrides: {
+            [projectId]: siblings,
+            [orphanId]: {
+              contextPolicyRevision: "orphan-policy",
+              contextRescueOrderRevision: "orphan-order",
+            },
+          },
+        }),
+      );
+      assert.isUndefined((yield* service.getSettings).projectSettingsOverrides[orphanId]);
+
+      const setPolicy = {
+        projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
+      };
+      const setOrder = {
+        projectContextDefaults: { [projectId]: { contextRescueOrder: projectContextRescueOrder } },
+      };
+      const [policySave, orderSave] = yield* Effect.all(
+        [
+          service.updateSettings(setPolicy),
+          service.updateProviderInstance(
+            { operation: "remove", instanceId: ProviderInstanceId.make("unused_fixture") },
+            setOrder,
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const saved = (yield* service.getSettings).projectSettingsOverrides[projectId]!;
+      assert.isString(saved.contextPolicyRevision);
+      assert.isString(saved.contextRescueOrderRevision);
+      assert.notEqual(saved.contextPolicyRevision, saved.contextRescueOrderRevision);
+      const policyRevision = saved.contextPolicyRevision!;
+      const orderRevision = saved.contextRescueOrderRevision!;
+      assert.equal(
+        policySave.projectSettingsOverrides[projectId]?.contextPolicyRevision,
+        saved.contextPolicyRevision,
+      );
+      assert.equal(
+        orderSave.projectSettingsOverrides[projectId]?.contextRescueOrderRevision,
+        saved.contextRescueOrderRevision,
+      );
+      assert.deepEqual(saved, {
+        ...siblings,
+        contextPolicy: projectContextPolicy,
+        contextPolicyRevision: policyRevision,
+        contextRescueOrder: projectContextRescueOrder,
+        contextRescueOrderRevision: orderRevision,
+      });
+      assert.notProperty(policySave, "projectContextDefaults");
+      const equalSave = yield* service.updateSettings({
+        projectContextDefaults: {
+          [projectId]: {
+            contextPolicy: { ...projectContextPolicy, at: { ...projectContextPolicy.at } },
+            contextRescueOrder: [...projectContextRescueOrder],
+          },
+        },
+      });
+      assert.deepEqual(equalSave.projectSettingsOverrides[projectId], saved);
+
+      const cleared = yield* service.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: null } },
+      });
+      assert.deepEqual(cleared.projectSettingsOverrides[projectId], {
+        ...siblings,
+        contextRescueOrder: projectContextRescueOrder,
+        contextRescueOrderRevision: orderRevision,
+      });
+      const restored = yield* service.updateSettings(setPolicy);
+      assert.notEqual(
+        restored.projectSettingsOverrides[projectId]?.contextPolicyRevision,
+        saved.contextPolicyRevision,
+      );
+      assert.equal(
+        restored.projectSettingsOverrides[projectId]?.contextRescueOrderRevision,
+        saved.contextRescueOrderRevision,
+      );
+      const orderCleared = yield* service.updateSettings({
+        projectContextDefaults: { [projectId]: { contextRescueOrder: null } },
+      });
+      const {
+        contextRescueOrder: _order,
+        contextRescueOrderRevision: _orderRevision,
+        ...policyOnly
+      } = restored.projectSettingsOverrides[projectId]!;
+      assert.deepEqual(orderCleared.projectSettingsOverrides[projectId], policyOnly);
+      const bothRestored = yield* service.updateSettings(setOrder);
+      assert.notEqual(
+        bothRestored.projectSettingsOverrides[projectId]?.contextRescueOrderRevision,
+        orderRevision,
+      );
+      const persisted = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
+      assert.deepEqual(persisted.projectSettingsOverrides, bothRestored.projectSettingsOverrides);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each(["settings", "providerInstance"] as const)(
+    "ignores whole-entry policy echoes and revision spoofs through the %s write path",
+    (branch) =>
+      Effect.gen(function* () {
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const projectId = ProjectId.make("project-legacy-echo");
+        yield* recordContextProject(projectId);
+        const saved = {
+          contextPolicy: projectContextPolicy,
+          contextPolicyRevision: "committed-policy",
+          contextRescueOrder: projectContextRescueOrder,
+          contextRescueOrderRevision: "committed-order",
+        };
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            projectSettingsOverrides: { [projectId]: { ...saved, defaultAutoPull: true } },
+          }),
+        );
+        const write = (patch: ServerSettingsPatch) =>
+          branch === "settings"
+            ? service.updateSettings(patch)
+            : service.updateProviderInstance(
+                { operation: "remove", instanceId: ProviderInstanceId.make("unused_fixture") },
+                patch,
+              );
+        const echo = yield* decodeServerSettingsPatch({
+          projectSettingsOverrides: {
+            [projectId]: {
+              ...saved,
+              defaultAutoPull: false,
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "spoofed-policy",
+              contextRescueOrderRevision: "spoofed-order",
+            },
+          },
+        });
+        assert.deepEqual((yield* write(echo)).projectSettingsOverrides[projectId], {
+          ...saved,
+          defaultAutoPull: false,
+        });
+        assert.deepEqual(
+          (yield* write({ projectSettingsOverrides: { [projectId]: null } }))
+            .projectSettingsOverrides[projectId],
+          saved,
+        );
+        assert.isUndefined(
+          (yield* write({
+            projectContextDefaults: {
+              [projectId]: { contextPolicy: null, contextRescueOrder: null },
+            },
+          })).projectSettingsOverrides[projectId],
+        );
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each([
+    { lifecycle: "missing", deletedAt: null },
+    { lifecycle: "deleted", deletedAt: "2026-01-02T00:00:00.000Z" },
+  ])(
+    "rejects a scoped context patch for a $lifecycle project before saving its siblings",
+    ({ deletedAt }) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const live = ProjectId.make("project-context-live");
+        const unavailable = ProjectId.make("project-context-unavailable");
+        yield* recordContextProject(live);
+        if (deletedAt !== null) yield* recordContextProject(unavailable, deletedAt);
+        const failure = yield* service
+          .updateSettings({
+            projectContextDefaults: {
+              [live]: { contextPolicy: projectContextPolicy },
+              [unavailable]: { contextRescueOrder: null },
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure.operation, "write-project-context-defaults");
+        assert.match(failure.message, /project-context-unavailable/);
+        assert.deepEqual((yield* service.getSettings).projectSettingsOverrides, {});
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("moves an idle compaction mode saved in the legacy switch to its own field", () =>
@@ -2693,6 +2914,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const config = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
         const projectId = ProjectId.make("project-locked");
+        yield* recordContextProject(projectId);
         yield* fs.writeFileString(
           config.settingsPath,
           JSON.stringify({
@@ -2723,9 +2945,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const projectRejected = yield* service
           .updateSettings({
             projectSettingsOverrides: { [projectId]: { enableAgentDeviceAccess: true } },
+            projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
           })
           .pipe(Effect.flip);
         assert.equal(projectRejected.managedSetting, "enableAgentDeviceAccess");
+        assert.isUndefined(
+          (yield* service.getSettings).projectSettingsOverrides[projectId]?.contextPolicy,
+        );
+
+        const scoped = yield* service.updateSettings({
+          projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
+        });
+        assert.deepEqual(
+          scoped.projectSettingsOverrides[projectId]?.contextPolicy,
+          projectContextPolicy,
+        );
+        assert.isFalse(scoped.projectSettingsOverrides[projectId]?.enableAgentDeviceAccess);
 
         // Unrelated writes, and writes that keep the locked value, go through.
         yield* service.updateSettings({ enableAgentDeviceAccess: false, defaultAutoPull: true });
@@ -2734,6 +2969,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         // The user's own value stays on disk, ready for when the policy is removed.
         const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
         assert.isTrue(stored.enableAgentDeviceAccess);
+        assert.isTrue(stored.projectSettingsOverrides[projectId].enableAgentDeviceAccess);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
     it.effect("accepts a project override that brings the locked value inside a new setting", () =>

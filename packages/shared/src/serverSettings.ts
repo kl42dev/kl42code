@@ -16,6 +16,7 @@ import {
   type ModelSelection,
   type ProjectId,
   type ProjectScopedServerSettingKey,
+  ProjectContextDefaults,
   ProjectSettingsOverrides,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -27,6 +28,7 @@ import {
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
 import { createModelSelection, readCustomModelEntries } from "./model.ts";
@@ -261,6 +263,7 @@ const byHost = (tokens: unknown) =>
   );
 
 const knownProjectOverrideKeys = new Set(Object.keys(ProjectSettingsOverrides.fields));
+const projectContextDefaultKeys = Struct.keys(ProjectContextDefaults.fields);
 
 function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: boolean) {
   return Object.fromEntries(
@@ -277,15 +280,19 @@ function mergeProjectSettingsOverridesPatch(
 ): Record<string, ProjectSettingsOverrides> {
   const next = new Map(Object.entries(current));
   for (const [projectId, entry] of Object.entries(patch)) {
+    const stored = next.get(projectId);
+    const contextDefaults =
+      stored === undefined ? {} : Struct.pick(stored, projectContextDefaultKeys);
     if (entry === null) {
-      next.delete(projectId);
+      next.set(projectId, contextDefaults);
       continue;
     }
-    const storedProviderInstances = current[projectId]?.providerInstances;
+    const storedProviderInstances = stored?.providerInstances;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
-      ...pickOverrideKeys(current[projectId], false),
-      ...pickOverrideKeys(entry, true),
+      ...pickOverrideKeys(stored, false),
+      ...pickOverrideKeys(Struct.omit(entry, projectContextDefaultKeys), true),
+      ...contextDefaults,
       ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
         ? {}
         : { providerInstances: storedProviderInstances }),
@@ -410,6 +417,8 @@ export function applyServerSettingsPatch(
     usageModelAliases: usageModelAliasesPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
+    // Only the server can apply this patch and stamp a revision.
+    projectContextDefaults: _projectContextDefaults,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,

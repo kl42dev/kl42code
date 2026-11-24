@@ -40,8 +40,13 @@ export function hasProjectSettingsOverrides(
   settings: Pick<ServerSettings, "projectSettingsOverrides">,
 ): boolean {
   for (const entry of Object.values(settings.projectSettingsOverrides)) {
+    const {
+      contextPolicyRevision: _policyRevision,
+      contextRescueOrderRevision: _orderRevision,
+      ...overrides
+    } = entry;
     // Forward-compatible decoding can leave a present undefined, which is not an override.
-    if (Object.values(entry).some((value) => value !== undefined)) return true;
+    if (Object.values(overrides).some((value) => value !== undefined)) return true;
   }
   return false;
 }

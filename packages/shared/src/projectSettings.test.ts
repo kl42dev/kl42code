@@ -296,6 +296,23 @@ describe("resolveNewThreadEnvMode", () => {
 });
 
 describe("projectSettingsOverrides patches", () => {
+  it("counts the project context choices without projecting them into environment settings", () => {
+    const revisions = { contextPolicyRevision: "policy", contextRescueOrderRevision: "order" };
+    const revisionOnly = {
+      ...DEFAULT_SERVER_SETTINGS,
+      projectSettingsOverrides: { [projectId]: revisions },
+    };
+    expect(hasProjectSettingsOverrides(revisionOnly)).toBe(false);
+
+    const override = { ...revisions, contextPolicy: { mode: "off" } as const };
+    const settings = { ...revisionOnly, projectSettingsOverrides: { [projectId]: override } };
+    expect(hasProjectSettingsOverrides(settings)).toBe(true);
+    const resolved = resolveProjectSettings(settings, projectId);
+    expect(resolved.overrides).toEqual(override);
+    expect(resolved.settings).not.toHaveProperty("contextPolicy");
+    expect(resolved.sources).not.toHaveProperty("contextPolicy");
+  });
+
   it("replaces a project's entry, removes it with null, and drops empty entries", () => {
     const first = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       projectSettingsOverrides: {
