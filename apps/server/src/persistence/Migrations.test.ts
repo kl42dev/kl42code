@@ -129,6 +129,7 @@ describe("runMigrations", () => {
               [112, "TaskFolders"],
               [113, "ThreadUsageTotals"],
               [114, "AuthTeamHostLinks"],
+              [119, "ThreadTaskStops"],
             ],
           );
           assert.deepStrictEqual(
@@ -371,6 +372,145 @@ describe("runMigrations", () => {
 
       assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "migration 119 backfills and maintains queue_generation and config_generation triggers",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 114 });
+
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_runs (
+          run_id, thread_id, ordinal, provider, provider_instance_id, provider_thread_id,
+          status, requested_at, completed_at, payload_json
+        ) VALUES
+          ('run-q1', 't-1', 1, 'codex', 'codex', NULL, 'queued', '2026-01-01T00:00:00.000Z', NULL, '{"id":"run-q1","userMessageId":"msg-1","queueHeld":false,"queuePosition":1}'),
+          ('run-r1', 't-1', 2, 'codex', 'codex', NULL, 'running', '2026-01-01T00:00:00.000Z', NULL, '{"id":"run-r1","userMessageId":"msg-2"}')
+      `;
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_messages (
+          message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json, search_text
+        ) VALUES
+          ('msg-1', 't-1', 'run-q1', NULL, 'user', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '{"id":"msg-1","text":"hello"}', 'hello')
+      `;
+        yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
+          workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, next_run_at, last_run_at,
+          last_run_status, last_run_error, run_count, webhook_token, webhook_secret
+        ) VALUES (
+          'sched-1', 'Daily', 'Check', 1, '{"type":"interval","everyMinutes":60}', 'p-1', 't-1', 'continue',
+          '{"type":"root"}', '{"provider":"codex","model":"gpt-5"}', 'full-access', 'default',
+          'user', 'user', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', NULL,
+          'idle', NULL, 0, NULL, NULL
+        )
+      `;
+
+        assert.deepStrictEqual(yield* runMigrations(), [[119, "ThreadTaskStops"]]);
+
+        // Backfill populated queued run and scheduled task, left non-queued run empty.
+        const runRows = yield* sql<{ readonly run_id: string; readonly queue_generation: string }>`
+        SELECT run_id, queue_generation FROM orchestration_v2_projection_runs ORDER BY run_id
+      `;
+        assert.strictEqual(runRows.length, 2);
+        const qGen0 = runRows.find((r) => r.run_id === "run-q1")!.queue_generation;
+        assert.match(qGen0, /^[0-9a-f]{32}$/);
+        assert.strictEqual(runRows.find((r) => r.run_id === "run-r1")!.queue_generation, "");
+
+        // Hold and reorder preserve queue_generation.
+        yield* sql`
+        UPDATE orchestration_v2_projection_runs
+        SET payload_json = '{"id":"run-q1","userMessageId":"msg-1","queueHeld":true,"queuePosition":3}'
+        WHERE run_id = 'run-q1'
+      `;
+        const qGenHeld = (yield* sql<{ readonly queue_generation: string }>`
+          SELECT queue_generation FROM orchestration_v2_projection_runs WHERE run_id = 'run-q1'
+        `)[0]?.queue_generation;
+        assert.strictEqual(qGenHeld, qGen0);
+
+        // Editing the queued user message rotates queue_generation.
+        yield* sql`
+        UPDATE orchestration_v2_projection_messages
+        SET payload_json = '{"id":"msg-1","text":"edited"}'
+        WHERE message_id = 'msg-1'
+      `;
+        const qGenEdited = (yield* sql<{ readonly queue_generation: string }>`
+          SELECT queue_generation FROM orchestration_v2_projection_runs WHERE run_id = 'run-q1'
+        `)[0]?.queue_generation;
+        assert.isDefined(qGenEdited);
+        assert.match(qGenEdited, /^[0-9a-f]{32}$/);
+        assert.notStrictEqual(qGenEdited, qGen0);
+
+        // Schedule backfill and bookkeeping / no-op preservation vs semantic config rotation.
+        const sGen0 = (yield* sql<{ readonly config_generation: string }>`
+          SELECT config_generation FROM scheduled_tasks WHERE task_id = 'sched-1'
+        `)[0]?.config_generation;
+        assert.isDefined(sGen0);
+        assert.match(sGen0, /^[0-9a-f]{32}$/);
+
+        // Bookkeeping updates preserve config_generation.
+        yield* sql`
+        UPDATE scheduled_tasks
+        SET updated_at = '2026-01-02T00:00:00.000Z',
+            next_run_at = '2026-01-02T01:00:00.000Z',
+            last_run_at = '2026-01-02T00:00:00.000Z',
+            last_run_status = 'running',
+            last_run_error = 'err',
+            run_count = 1,
+            webhook_token = 'tok',
+            webhook_secret = 'sec'
+        WHERE task_id = 'sched-1'
+      `;
+        const sGenBookkeeping = (yield* sql<{ readonly config_generation: string }>`
+          SELECT config_generation FROM scheduled_tasks WHERE task_id = 'sched-1'
+        `)[0]?.config_generation;
+        assert.strictEqual(sGenBookkeeping, sGen0);
+
+        // No-op config rewrite preserves config_generation.
+        yield* sql`
+        UPDATE scheduled_tasks
+        SET title = 'Daily', prompt = 'Check', enabled = 1, thread_id = 't-1'
+        WHERE task_id = 'sched-1'
+      `;
+        const sGenNoop = (yield* sql<{ readonly config_generation: string }>`
+          SELECT config_generation FROM scheduled_tasks WHERE task_id = 'sched-1'
+        `)[0]?.config_generation;
+        assert.strictEqual(sGenNoop, sGen0);
+
+        // Changing a semantic config column rotates config_generation.
+        yield* sql`UPDATE scheduled_tasks SET enabled = 0 WHERE task_id = 'sched-1'`;
+        const sGenPaused = (yield* sql<{ readonly config_generation: string }>`
+          SELECT config_generation FROM scheduled_tasks WHERE task_id = 'sched-1'
+        `)[0]?.config_generation;
+        assert.isDefined(sGenPaused);
+        assert.match(sGenPaused, /^[0-9a-f]{32}$/);
+        assert.notStrictEqual(sGenPaused, sGen0);
+
+        // Deleting and recreating with the same ID mints a fresh config_generation.
+        yield* sql`DELETE FROM scheduled_tasks WHERE task_id = 'sched-1'`;
+        yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
+          workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, next_run_at, last_run_at,
+          last_run_status, last_run_error, run_count, webhook_token, webhook_secret
+        ) VALUES (
+          'sched-1', 'Daily', 'Check', 0, '{"type":"interval","everyMinutes":60}', 'p-1', 't-1', 'continue',
+          '{"type":"root"}', '{"provider":"codex","model":"gpt-5"}', 'full-access', 'default',
+          'user', 'user', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', NULL, NULL,
+          'idle', NULL, 0, NULL, NULL
+        )
+      `;
+        const sGenRecreated = (yield* sql<{ readonly config_generation: string }>`
+          SELECT config_generation FROM scheduled_tasks WHERE task_id = 'sched-1'
+        `)[0]?.config_generation;
+        assert.isDefined(sGenRecreated);
+        assert.match(sGenRecreated, /^[0-9a-f]{32}$/);
+        assert.notStrictEqual(sGenRecreated, sGenPaused);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 });
 
