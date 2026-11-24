@@ -1,9 +1,11 @@
 import {
+  isModelGatewayInstanceId,
   PROVIDER_DISPLAY_NAMES,
   type ExecutionEnvironmentCapabilities,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ThreadProjection,
+  type ProviderInstanceId,
   type ProviderOptionSelectionValue,
   type ServerProvider,
   type ServerProviderCapabilities,
@@ -38,7 +40,14 @@ function reading<Value>(value: Value | null | undefined, supported = true): Read
 
 type Provider = Pick<
   ServerProvider,
-  "instanceId" | "driver" | "displayName" | "auth" | "usageLimits" | "models" | "capabilities"
+  | "instanceId"
+  | "driver"
+  | "displayName"
+  | "auth"
+  | "usageLimits"
+  | "models"
+  | "capabilities"
+  | "gatewayStatus"
 >;
 
 export interface AgentPanelConfig {
@@ -161,18 +170,35 @@ function observedToolUses(
 
 export function selectAgentPanelThreadCosts(
   config: Pick<AgentPanelConfig, "environment"> | null,
-  projection: Pick<ThreadStructure, "usageTotals"> | null,
+  projection: Pick<ThreadStructure, "thread" | "providerThreads" | "usageTotals"> | null,
+  shell: Pick<PanelShell, "modelSelection" | "providerInstanceHistory"> | null,
 ): AgentPanelCostReading {
+  const thread = projection?.thread ?? shell;
   return readThreadCosts(
     config?.environment.capabilities.threadUsageTotals === true
       ? projection?.usageTotals
       : undefined,
+    [
+      ...(thread === null ? [] : [thread.modelSelection.instanceId]),
+      ...(shell?.providerInstanceHistory ?? []),
+      ...(projection?.providerThreads ?? []).map(({ providerInstanceId }) => providerInstanceId),
+    ],
   );
 }
 
-function readThreadCosts(totals: ThreadUsageTotals | undefined): AgentPanelCostReading {
+// A coding plan's turns have no cost: they are neither priced nor unpriced.
+function readThreadCosts(
+  totals: ThreadUsageTotals | undefined,
+  instances: ReadonlyArray<ProviderInstanceId>,
+): AgentPanelCostReading {
+  if (instances.length > 0 && instances.every(isModelGatewayInstanceId)) {
+    return reading<Costs>(undefined, false);
+  }
   const costs = totals?.costs;
-  const hasUnpricedTurns = totals?.hasUnpricedTurns;
+  const hasUnpricedTurns =
+    totals?.hasUnpricedTurns === false && instances.some(isModelGatewayInstanceId)
+      ? undefined
+      : totals?.hasUnpricedTurns;
   return {
     ...reading(costs?.length ? costs : undefined),
     ...(hasUnpricedTurns === undefined ? {} : { hasUnpricedTurns }),
@@ -294,12 +320,13 @@ export function selectAgentPanel(
   const lastProviderThread = providerThreads.find(
     (candidate) => candidate.id === lastTurn?.providerThreadId,
   );
-  const lastCapabilities =
+  const lastProvider =
     lastTurn === undefined
-      ? provider?.capabilities
+      ? provider
       : config?.providers.find(
           (entry) => entry.instanceId === lastProviderThread?.providerInstanceId,
-        )?.capabilities;
+        );
+  const lastCapabilities = lastProvider?.capabilities;
   const totalsInstances = new Set([
     instanceId,
     ...(shell?.providerInstanceHistory ?? []),
@@ -308,22 +335,31 @@ export function selectAgentPanel(
   const totalsCapabilities = [...totalsInstances].map(
     (id) => config?.providers.find((entry) => entry.instanceId === id)?.capabilities?.usage?.tokens,
   );
-  const costs = usageTotalsSupported && lastTurn?.cost ? [lastTurn.cost] : undefined;
+  const codingPlanSubscription =
+    provider?.gatewayStatus !== undefined ||
+    lastProvider?.gatewayStatus !== undefined ||
+    [...totalsInstances].some((id) => isModelGatewayInstanceId(id));
+  const lastTurnSubscription = isModelGatewayInstanceId(
+    lastProviderThread?.providerInstanceId ?? instanceId,
+  );
+  const costs =
+    usageTotalsSupported && !lastTurnSubscription && lastTurn?.cost ? [lastTurn.cost] : undefined;
   const usage = usageTotalsSupported ? lastTurn?.turnTokenUsage : undefined;
   const stats = {
     totals: {
       tokens: tokenReadings(totals, (key) =>
         totalsCapabilities.every((capability) => capability?.[key] === false),
       ),
-      cost: readThreadCosts(totals),
+      cost: readThreadCosts(totals, [...totalsInstances]),
     },
     lastTurn: {
       tokens: tokenReadings(usage, (key) => lastCapabilities?.usage?.tokens?.[key] === false),
       usageStatus: usage?.usageStatus,
-      cost: reading(costs),
+      cost: reading(costs, !lastTurnSubscription),
       duration: reading(turnDuration(lastTurn)),
       toolUses: reading(observedToolUses(projection, lastTurn)),
     },
+    codingPlanSubscription,
   };
   return { session, context, stats };
 }

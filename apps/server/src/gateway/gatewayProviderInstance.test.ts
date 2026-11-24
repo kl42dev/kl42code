@@ -1,6 +1,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { expect, it } from "@effect/vitest";
+import type * as CodexClient from "effect-codex-app-server/client";
+import type * as CodexError from "effect-codex-app-server/errors";
 import {
   ClaudeSettings,
   MessageId,
@@ -967,4 +970,804 @@ it.live("overrides Claude's protocol switches only for the gateway preset", () =
       ),
     );
   }),
+);
+
+it.live("publishes gateway preset static capabilities per harness and upstream wire family", () =>
+  Effect.gen(function* () {
+    const cases = [
+      {
+        harness: "codex" as const,
+        preset: "kimi" as const,
+        tokens: { input: true, output: true, cacheRead: true, cacheWrite: false, reasoning: false },
+      },
+      {
+        harness: "codex" as const,
+        preset: "glm" as const,
+        tokens: { input: true, output: true, cacheRead: true, cacheWrite: false, reasoning: true },
+      },
+      {
+        harness: "claudeAgent" as const,
+        preset: "kimi" as const,
+        tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: false },
+      },
+      {
+        harness: "claudeAgent" as const,
+        preset: "glm" as const,
+        tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: false },
+      },
+    ];
+    for (const item of cases) {
+      const entry: GatewayPresetEntry = {
+        driver: "modelGateway",
+        displayName: `${item.harness}-${item.preset}`,
+        enabled: true,
+        config: { version: 1, harness: item.harness, preset: item.preset },
+      };
+      const instance = yield* GatewayProviderInstance.create(instanceId, entry);
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      expect(snapshot.capabilities?.context?.manualCompaction).toBe(false);
+      expect(snapshot.capabilities?.usage).toEqual({
+        tokens: item.tokens,
+        costSource: "none",
+      });
+    }
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        versionProbe(() => "codex-cli 0.171.0-alpha.13"),
+        ModelGateway.layer,
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+        ProviderInstallationGate.layer,
+        PortScanner.layerTest,
+        Layer.mock(Codex.CodexAppServerClientFactory)({}),
+        Layer.mock(Claude.ClaudeAgentSdkQueryRunner)({}),
+        Layer.mock(CodexInstallation.CodexInstallation)({ managedDirectory: "/fixture/managed" }),
+        GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+        ServerSettingsService.layerTest({ providerInstances: { [instanceId]: preset } }),
+        Layer.succeed(SpawnExecutableResolution, () => "/fixture/bin"),
+        Layer.succeed(HostProcess.Environment, {}),
+      ).pipe(
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-caps-" })),
+        Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.live(
+  "suppresses Claude local cost and enforces gateway token semantics while preserving direct Claude cost",
+  () =>
+    Effect.gen(function* () {
+      type Usage = {
+        readonly input_tokens: number;
+        readonly output_tokens: number;
+        readonly cache_read_input_tokens?: number;
+        readonly cache_creation_input_tokens?: number;
+      };
+      type Assistant = {
+        readonly id: string;
+        readonly model?: string;
+        readonly parentToolUseId?: string;
+        readonly stopReason?: "tool_use" | "end_turn" | null;
+        readonly usage?: Usage;
+      };
+      const messagesUsage = {
+        input_tokens: 120,
+        cache_read_input_tokens: 40,
+        cache_creation_input_tokens: 20,
+        output_tokens: 35,
+      };
+      const scenarios: ReadonlyArray<{
+        readonly label: string;
+        readonly gateway: boolean;
+        readonly model: string;
+        readonly usage: Usage & {
+          readonly output_tokens_details?: { readonly thinking_tokens: number };
+        };
+        readonly totalCostUsd: number;
+        readonly assistants?: ReadonlyArray<Assistant>;
+        readonly streamedUsage?: Usage;
+        readonly numTurns?: number;
+        readonly interrupted?: boolean;
+      }> = [
+        {
+          label: "gateway-messages-single-response",
+          gateway: true,
+          model: "glm-5.3",
+          usage: { ...messagesUsage, output_tokens_details: { thinking_tokens: 7 } },
+          totalCostUsd: 0.42,
+        },
+        {
+          label: "gateway-chat-completions-omits-synthetic-cache-write",
+          gateway: true,
+          model: "glm-5.3-flash",
+          usage: {
+            input_tokens: 80,
+            cache_read_input_tokens: 20,
+            cache_creation_input_tokens: 0,
+            output_tokens: 15,
+          },
+          totalCostUsd: 0,
+        },
+        {
+          label: "gateway-placeholder-zero-is-unavailable",
+          gateway: true,
+          model: "glm-5.3-flash",
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+          },
+          totalCostUsd: 0,
+        },
+        {
+          label: "gateway-interrupted-after-completed-responses",
+          gateway: true,
+          model: "glm-5.3",
+          usage: messagesUsage,
+          totalCostUsd: 0,
+          interrupted: true,
+          assistants: [
+            { id: "msg_tool", stopReason: "tool_use", usage: messagesUsage },
+            { id: "msg_tool", stopReason: "tool_use", usage: messagesUsage },
+            { id: "msg_subagent", parentToolUseId: "tool_child", usage: messagesUsage },
+            { id: "msg_synthetic", model: "<synthetic>", usage: messagesUsage },
+            { id: "msg_unfinished", stopReason: null, usage: messagesUsage },
+          ],
+          streamedUsage: {
+            input_tokens: 15,
+            cache_read_input_tokens: 2,
+            cache_creation_input_tokens: 1,
+            output_tokens: 4,
+          },
+        },
+        {
+          label: "gateway-tool-loop-missing-response-counters",
+          gateway: true,
+          model: "glm-5.3",
+          usage: { ...messagesUsage, input_tokens: 135, output_tokens: 39 },
+          totalCostUsd: 0,
+          numTurns: 2,
+          assistants: [
+            { id: "msg_tool", stopReason: "tool_use", usage: messagesUsage },
+            { id: "msg_answer", usage: { input_tokens: 15, output_tokens: 4 } },
+          ],
+        },
+        {
+          label: "direct-claude-keeps-provider-reported-cost",
+          gateway: false,
+          model: "claude-sonnet-4-6",
+          usage: {
+            ...messagesUsage,
+          },
+          totalCostUsd: 0.42,
+        },
+      ];
+
+      let activeScenario = scenarios[0]!;
+      const unused = () => Effect.die("Unexpected fixture query method.");
+      const runner = Layer.mock(Claude.ClaudeAgentSdkQueryRunner, {
+        allocateSessionId: Effect.sync(() => SecureRandom.uuidV4Unsafe()),
+        assertComplete: Effect.void,
+        open: ({ options }) =>
+          Effect.gen(function* () {
+            const sent = yield* Deferred.make<void>();
+            const done = yield* Deferred.make<void>();
+            const scenario = activeScenario;
+            const sessionId = options.sessionId ?? options.resume ?? SecureRandom.uuidV4Unsafe();
+            const initMessage = {
+              type: "system",
+              subtype: "init",
+              session_id: sessionId,
+              uuid: SecureRandom.uuidV4Unsafe(),
+              model: scenario.model,
+              cwd: process.cwd(),
+              tools: [],
+              mcp_servers: [],
+              permissionMode: "default",
+              slash_commands: [],
+              output_style: "default",
+              skills: [],
+              plugins: [],
+              apiKeySource: "user",
+              claude_code_version: "2.1.330",
+            } as unknown as SDKMessage;
+            const assistants: ReadonlyArray<Assistant> = scenario.assistants ?? [
+              { id: "msg_single", usage: scenario.usage },
+            ];
+            const turnMessages = assistants.map(
+              (assistant) =>
+                ({
+                  type: "assistant",
+                  session_id: sessionId,
+                  uuid: SecureRandom.uuidV4Unsafe(),
+                  parent_tool_use_id: assistant.parentToolUseId ?? null,
+                  message: {
+                    id: assistant.id,
+                    type: "message",
+                    role: "assistant",
+                    model: assistant.model ?? scenario.model,
+                    content: [{ type: "text", text: "ok" }],
+                    stop_reason:
+                      assistant.stopReason === undefined ? "end_turn" : assistant.stopReason,
+                    usage: assistant.usage,
+                  },
+                }) as unknown as SDKMessage,
+            );
+            if (scenario.streamedUsage !== undefined) {
+              const frames = [
+                {
+                  type: "message_start",
+                  message: {
+                    id: "msg_streamed",
+                    model: scenario.model,
+                    usage: { input_tokens: 0, output_tokens: 0 },
+                  },
+                },
+                {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn", stop_sequence: null },
+                  usage: scenario.streamedUsage,
+                },
+                { type: "message_stop" },
+              ];
+              turnMessages.push(
+                ...frames.map(
+                  (event) =>
+                    ({
+                      type: "stream_event",
+                      session_id: sessionId,
+                      uuid: SecureRandom.uuidV4Unsafe(),
+                      parent_tool_use_id: null,
+                      event,
+                    }) as unknown as SDKMessage,
+                ),
+              );
+            }
+            if (!scenario.interrupted) {
+              turnMessages.push({
+                type: "result",
+                subtype: "success",
+                is_error: false,
+                session_id: sessionId,
+                uuid: SecureRandom.uuidV4Unsafe(),
+                duration_ms: 10,
+                duration_api_ms: 10,
+                num_turns: scenario.numTurns ?? 1,
+                result: "ok",
+                total_cost_usd: scenario.totalCostUsd,
+                usage: scenario.usage,
+                modelUsage: {},
+                permission_denials: [],
+              } as unknown as SDKMessage);
+            }
+            return {
+              messages: Stream.make(initMessage).pipe(
+                Stream.concat(
+                  Stream.fromEffect(Deferred.await(sent)).pipe(
+                    Stream.flatMap(() => Stream.fromIterable(turnMessages)),
+                  ),
+                ),
+                Stream.concat(
+                  scenario.interrupted
+                    ? Stream.empty
+                    : Stream.fromEffect(Deferred.await(done)).pipe(Stream.drain),
+                ),
+              ),
+              offer: (_message, onQueued) =>
+                Effect.sync(() => onQueued?.()).pipe(
+                  Effect.andThen(Deferred.succeed(sent, undefined)),
+                  Effect.asVoid,
+                ),
+              setModel: () => Effect.void,
+              applyFlagSettings: () => Effect.void,
+              setPermissionMode: unused,
+              renameSession: () => Effect.void,
+              stopTask: unused,
+              backgroundTasks: () => Effect.succeed(false),
+              mcpServerStatus: Effect.succeed([]),
+              readMcpResource: unused,
+              mcpAuthenticate: unused,
+              mcpSubmitOAuthCallbackUrl: unused,
+              reconnectMcpServer: unused,
+              callMcpTool: unused,
+              listPermissionRules: Effect.succeed([]),
+              interrupt: Effect.void,
+              close: Deferred.succeed(done, undefined).pipe(Effect.asVoid),
+            } satisfies Claude.ClaudeAgentSdkQuerySession;
+          }),
+      });
+
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const path = yield* Path.Path;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        yield* store.set(
+          "model-gateway-glm",
+          new TextEncoder().encode(SecureRandom.uuidV4Unsafe()),
+        );
+        const gatewayInstance = yield* GatewayProviderInstance.create(instanceId, claudePreset);
+        const directId = ProviderInstanceId.make("claude-direct-fixture");
+        const directAdapter = yield* Claude.createClaudeAdapterV2(
+          {
+            instanceId: directId,
+            displayName: "Direct Claude",
+            enabled: true,
+            environment: [],
+            config: decodeClaudeSettings({ homePath: path.join(config.baseDir, "direct-claude") }),
+          },
+          {},
+        );
+
+        const observed = new Map<
+          string,
+          Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "provider_turn.updated" }>
+        >();
+        for (const scenario of scenarios) {
+          activeScenario = scenario;
+          const adapter = scenario.gateway ? gatewayInstance.orchestrationAdapter : directAdapter;
+          const modelSelection = {
+            instanceId: scenario.gateway ? instanceId : directId,
+            model: scenario.model,
+          };
+          const runtimePolicy = { ...sessionInput.runtimePolicy, cwd: config.baseDir };
+          const input = {
+            ...sessionInput,
+            threadId: ThreadId.make(`thread-${scenario.label}`),
+            providerSessionId: ProviderSessionId.make(`session-${scenario.label}`),
+            modelSelection,
+            runtimePolicy,
+          };
+          const session = yield* adapter.openSession(input);
+          const providerThread = yield* session.ensureThread(input);
+          const terminalFiber = yield* Effect.forkChild(
+            session.events.pipe(
+              Stream.filter(
+                (
+                  event,
+                ): event is Extract<
+                  ProviderAdapter.ProviderAdapterV2Event,
+                  { type: "provider_turn.updated" }
+                > =>
+                  event.type === "provider_turn.updated" && event.providerTurn.status !== "running",
+              ),
+              Stream.runHead,
+            ),
+            { startImmediately: true },
+          );
+          yield* session.startTurn({
+            ...claudeTurn(providerThread, runtimePolicy),
+            threadId: input.threadId,
+            modelSelection,
+            appThread: {
+              ...claudeTurn(providerThread, runtimePolicy).appThread,
+              id: input.threadId,
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: input.threadId,
+              },
+            },
+          });
+          observed.set(scenario.label, Option.getOrThrow(yield* Fiber.join(terminalFiber)));
+        }
+
+        const gatewayMessages = observed.get("gateway-messages-single-response")!.providerTurn;
+        expect(gatewayMessages.cost).toBeUndefined();
+        expect(gatewayMessages.turnTokenUsage).toEqual({
+          usageStatus: "complete",
+          usageScope: "main_agent",
+          hasSubagents: false,
+          inputTokens: 180,
+          cachedInputTokens: 40,
+          cacheCreationTokens: 20,
+          outputTokens: 35,
+          models: ["glm-5.3"],
+        });
+
+        const interrupted = observed.get(
+          "gateway-interrupted-after-completed-responses",
+        )!.providerTurn;
+        expect(interrupted.status).toBe("failed");
+        expect(interrupted.cost).toBeUndefined();
+        expect(interrupted.turnTokenUsage).toMatchObject({
+          usageStatus: "partial",
+          inputTokens: 198,
+          cachedInputTokens: 42,
+          cacheCreationTokens: 21,
+          outputTokens: 39,
+        });
+
+        const incomplete = observed.get(
+          "gateway-tool-loop-missing-response-counters",
+        )!.providerTurn;
+        expect(incomplete.status).toBe("completed");
+        expect(incomplete.turnTokenUsage).toMatchObject({
+          usageStatus: "partial",
+          inputTokens: 195,
+          cachedInputTokens: 40,
+          cacheCreationTokens: 20,
+          outputTokens: 39,
+        });
+
+        const gatewayChat = observed.get(
+          "gateway-chat-completions-omits-synthetic-cache-write",
+        )!.providerTurn;
+        expect(gatewayChat.cost).toBeUndefined();
+        expect(gatewayChat.turnTokenUsage).toEqual({
+          usageStatus: "complete",
+          usageScope: "main_agent",
+          hasSubagents: false,
+          inputTokens: 100,
+          cachedInputTokens: 20,
+          outputTokens: 15,
+          models: ["glm-5.3-flash"],
+        });
+
+        const gatewayUnavailable = observed.get(
+          "gateway-placeholder-zero-is-unavailable",
+        )!.providerTurn;
+        expect(gatewayUnavailable.cost).toBeUndefined();
+        expect(gatewayUnavailable.turnTokenUsage).toEqual({
+          usageStatus: "unavailable",
+          usageScope: "main_agent",
+          hasSubagents: false,
+          models: ["glm-5.3-flash"],
+        });
+
+        const directTurn = observed.get("direct-claude-keeps-provider-reported-cost")!.providerTurn;
+        expect(directTurn.cost).toEqual({
+          amount: 0.42,
+          currency: "USD",
+          source: "providerReported",
+        });
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            runner,
+            versionProbe(() => "2.1.330 (Claude Code)"),
+            ModelGateway.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ProviderInstallationGate.layer,
+            PortScanner.layerTest,
+            Layer.mock(Codex.CodexAppServerClientFactory)({}),
+            Layer.mock(CodexInstallation.CodexInstallation)({
+              managedDirectory: "/fixture/managed",
+            }),
+            GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+            ServerSettingsService.layerTest({
+              providerInstances: {
+                [instanceId]: { ...claudePreset, driver: MODEL_GATEWAY_DRIVER },
+              },
+            }),
+            Layer.succeed(SpawnExecutableResolution, () => "/fixture/claude"),
+            Layer.succeed(HostProcess.Environment, {}),
+          ).pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-claude-usage-" }),
+            ),
+            Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+    }),
+);
+
+it.live(
+  "normalizes Codex gateway token counts once per turn with standard speed and wire-aware breakdowns",
+  () =>
+    Effect.gen(function* () {
+      const cases = [
+        {
+          label: "glm-messages-tool-loop",
+          model: "glm-5.3",
+          notifications: [
+            // Request 1 (tool call)
+            {
+              total: {
+                totalTokens: 150,
+                inputTokens: 120,
+                cachedInputTokens: 30,
+                cacheWriteInputTokens: 0,
+                outputTokens: 30,
+                reasoningOutputTokens: 0,
+              },
+              last: {
+                totalTokens: 150,
+                inputTokens: 120,
+                cachedInputTokens: 30,
+                cacheWriteInputTokens: 0,
+                outputTokens: 30,
+                reasoningOutputTokens: 0,
+              },
+            },
+            // Duplicate of request 1 must not double-count.
+            {
+              total: {
+                totalTokens: 150,
+                inputTokens: 120,
+                cachedInputTokens: 30,
+                cacheWriteInputTokens: 0,
+                outputTokens: 30,
+                reasoningOutputTokens: 0,
+              },
+              last: {
+                totalTokens: 150,
+                inputTokens: 120,
+                cachedInputTokens: 30,
+                cacheWriteInputTokens: 0,
+                outputTokens: 30,
+                reasoningOutputTokens: 0,
+              },
+            },
+            // Request 2 (final answer)
+            {
+              total: {
+                totalTokens: 340,
+                inputTokens: 280,
+                cachedInputTokens: 110,
+                cacheWriteInputTokens: 0,
+                outputTokens: 60,
+                reasoningOutputTokens: 0,
+              },
+              last: {
+                totalTokens: 190,
+                inputTokens: 160,
+                cachedInputTokens: 80,
+                cacheWriteInputTokens: 0,
+                outputTokens: 30,
+                reasoningOutputTokens: 0,
+              },
+            },
+          ],
+        },
+        {
+          label: "glm-chat-completions-reasoning",
+          model: "glm-5.3-flash",
+          notifications: [
+            {
+              total: {
+                totalTokens: 140,
+                inputTokens: 100,
+                cachedInputTokens: 0,
+                cacheWriteInputTokens: 0,
+                outputTokens: 40,
+                reasoningOutputTokens: 12,
+              },
+              last: {
+                totalTokens: 140,
+                inputTokens: 100,
+                cachedInputTokens: 0,
+                cacheWriteInputTokens: 0,
+                outputTokens: 40,
+                reasoningOutputTokens: 12,
+              },
+            },
+          ],
+        },
+      ] as const;
+
+      let activeCase: (typeof cases)[number] = cases[0];
+      const clientFactory = Layer.succeed(Codex.CodexAppServerClientFactory, {
+        open: () =>
+          Effect.gen(function* () {
+            const currentCase = activeCase;
+            const nativeThreadId = `thread-${currentCase.label}`;
+            const nativeTurnId = `turn-${currentCase.label}`;
+            const handlers = new Map<
+              string,
+              (payload: unknown) => Effect.Effect<void, CodexError.CodexAppServerError>
+            >();
+            const closed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+            const emit = (method: string, params: unknown) =>
+              handlers.get(method)?.(params) ?? Effect.void;
+            const requestImpl = (method: string) => {
+              if (method === "config/read") {
+                return Effect.succeed({ config: { mcp_servers: {} } });
+              }
+              if (method === "initialize") {
+                return Effect.succeed({
+                  userAgent: "T3 Code/0.171.0-alpha.13",
+                  codexHome: "/fixture/codex",
+                  platformFamily: "unix",
+                  platformOs: "macos",
+                });
+              }
+              if (method === "thread/start") {
+                return Effect.succeed({
+                  thread: {
+                    id: nativeThreadId,
+                    sessionId: nativeThreadId,
+                    projectId: null,
+                    forkedFromId: null,
+                    preview: "",
+                    ephemeral: false,
+                    modelProvider: "openai",
+                    createdAt: 1_782_622_440,
+                    updatedAt: 1_782_622_440,
+                    status: { type: "idle" },
+                    path: `/fixture/${nativeThreadId}.jsonl`,
+                    cwd: process.cwd(),
+                    cliVersion: "0.171.0-alpha.13",
+                    source: "vscode",
+                    threadSource: null,
+                    agentNickname: null,
+                    agentRole: null,
+                    gitInfo: null,
+                    name: null,
+                    turns: [],
+                  },
+                  model: currentCase.model,
+                  modelProvider: "openai",
+                  serviceTier: null,
+                  cwd: process.cwd(),
+                  instructionSources: [],
+                  approvalPolicy: "on-request",
+                  approvalsReviewer: "user",
+                  sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false },
+                  reasoningEffort: "medium",
+                });
+              }
+              if (method === "turn/start") {
+                return Effect.gen(function* () {
+                  yield* Effect.forkScoped(
+                    Effect.gen(function* () {
+                      yield* emit("turn/started", {
+                        threadId: nativeThreadId,
+                        turn: { id: nativeTurnId, items: [], status: "inProgress", error: null },
+                      });
+                      for (const tokenUsage of currentCase.notifications) {
+                        yield* emit("thread/tokenUsage/updated", {
+                          threadId: nativeThreadId,
+                          turnId: nativeTurnId,
+                          tokenUsage: { ...tokenUsage, modelContextWindow: 1_000_000 },
+                        });
+                      }
+                      yield* emit("turn/completed", {
+                        threadId: nativeThreadId,
+                        turn: { id: nativeTurnId, items: [], status: "completed", error: null },
+                      });
+                    }).pipe(Effect.ignore),
+                  );
+                  return {
+                    turn: { id: nativeTurnId, items: [], status: "inProgress", error: null },
+                  };
+                });
+              }
+              return Effect.succeed({});
+            };
+            const client: CodexClient.CodexAppServerClient["Service"] = {
+              raw: {
+                request: (method: string) => requestImpl(method),
+                notify: () => Effect.void,
+              } as unknown as CodexClient.CodexAppServerClient["Service"]["raw"],
+              awaitTermination: Deferred.await(closed),
+              request: ((method: string) =>
+                requestImpl(method)) as CodexClient.CodexAppServerClient["Service"]["request"],
+              notify: () => Effect.void,
+              handleServerRequest: () => Effect.void,
+              handleServerNotification: (method, handler) =>
+                Effect.sync(() => {
+                  handlers.set(
+                    method,
+                    handler as (
+                      payload: unknown,
+                    ) => Effect.Effect<void, CodexError.CodexAppServerError>,
+                  );
+                }),
+              handleUnknownServerRequest: () => Effect.void,
+              handleUnknownServerNotification: () => Effect.void,
+            };
+            return client;
+          }),
+      });
+
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        yield* store.set(
+          "model-gateway-glm",
+          new TextEncoder().encode(SecureRandom.uuidV4Unsafe()),
+        );
+        const instance = yield* GatewayProviderInstance.create(instanceId, preset);
+        for (const item of cases) {
+          activeCase = item;
+          const modelSelection = { instanceId, model: item.model };
+          const runtimePolicy = { ...sessionInput.runtimePolicy, cwd: config.baseDir };
+          const input = {
+            ...sessionInput,
+            threadId: ThreadId.make(`codex-${item.label}`),
+            providerSessionId: ProviderSessionId.make(`codex-session-${item.label}`),
+            modelSelection,
+            runtimePolicy,
+          };
+          const session = yield* instance.orchestrationAdapter.openSession(input);
+          const providerThread = yield* session.ensureThread(input);
+          const terminalFiber = yield* Effect.forkChild(
+            session.events.pipe(
+              Stream.filter(
+                (
+                  event,
+                ): event is Extract<
+                  ProviderAdapter.ProviderAdapterV2Event,
+                  { type: "provider_turn.updated" }
+                > =>
+                  event.type === "provider_turn.updated" && event.providerTurn.status !== "running",
+              ),
+              Stream.runHead,
+            ),
+            { startImmediately: true },
+          );
+          yield* session.startTurn({
+            ...claudeTurn(providerThread, runtimePolicy),
+            threadId: input.threadId,
+            modelSelection,
+            appThread: {
+              ...claudeTurn(providerThread, runtimePolicy).appThread,
+              id: input.threadId,
+              providerInstanceId: instanceId,
+              modelSelection,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: input.threadId,
+              },
+            },
+          });
+          const terminal = Option.getOrThrow(yield* Fiber.join(terminalFiber));
+          expect(terminal.usageSpeed).toBeUndefined();
+          expect(terminal.requestTokenUsage).toBeUndefined();
+          expect(terminal.providerTurn.cost).toBeUndefined();
+          if (item.label === "glm-messages-tool-loop") {
+            expect(terminal.providerTurn.turnTokenUsage).toEqual({
+              usageStatus: "partial",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              inputTokens: 280,
+              cachedInputTokens: 110,
+              outputTokens: 60,
+            });
+          } else {
+            expect(terminal.providerTurn.turnTokenUsage).toEqual({
+              usageStatus: "partial",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              inputTokens: 100,
+              outputTokens: 40,
+              reasoningTokens: 12,
+            });
+          }
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            clientFactory,
+            versionProbe(() => "codex-cli 0.171.0-alpha.13"),
+            ModelGateway.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ProviderInstallationGate.layer,
+            PortScanner.layerTest,
+            Layer.mock(Claude.ClaudeAgentSdkQueryRunner)({}),
+            Layer.mock(CodexInstallation.CodexInstallation)({
+              managedDirectory: "/fixture/managed",
+            }),
+            GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+            ServerSettingsService.layerTest({
+              providerInstances: { [instanceId]: { ...preset, driver: MODEL_GATEWAY_DRIVER } },
+            }),
+            Layer.succeed(SpawnExecutableResolution, () => "/fixture/codex"),
+            Layer.succeed(HostProcess.Environment, {}),
+          ).pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-codex-usage-" }),
+            ),
+            Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+    }),
 );

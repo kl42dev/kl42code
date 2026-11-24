@@ -1,6 +1,7 @@
 import {
   NodeId,
   CommandId,
+  isModelGatewayInstanceId,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
   type OrchestrationV2PlanArtifact,
@@ -47,7 +48,7 @@ import {
   stripRuntimeRequestImageBytes,
   stripUnservedProviderTurnItemImageBytes,
 } from "./toolOutputImageBytes.ts";
-import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
+import { isTerminalProviderTurn, withoutProviderTurnCost } from "./threadUsageTotals.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -533,28 +534,31 @@ export const layer: Layer.Layer<
             case "provider_turn.updated": {
               const { providerTurn, driver, threadId } = input.event;
               const terminal = isTerminalProviderTurn(providerTurn);
-              const cost =
-                !terminal || providerTurn.cost !== undefined
-                  ? providerTurn.cost
-                  : yield* priceTurn({
-                      driver,
-                      turn: providerTurn,
-                      selection:
-                        input.analyticsContext?.segment === "native_child"
-                          ? undefined
-                          : input.analyticsContext?.modelSelection,
-                      ...(input.event.usageSpeed === undefined
-                        ? {}
-                        : { usageSpeed: input.event.usageSpeed }),
-                      ...(input.event.requestTokenUsage === undefined
-                        ? {}
-                        : { requestTokenUsage: input.event.requestTokenUsage }),
-                    });
+              let normalizedTurn = providerTurn;
+              if (isModelGatewayInstanceId(input.providerInstanceId)) {
+                normalizedTurn = withoutProviderTurnCost(providerTurn);
+              } else if (terminal && providerTurn.cost === undefined) {
+                const cost = yield* priceTurn({
+                  driver,
+                  turn: providerTurn,
+                  selection:
+                    input.analyticsContext?.segment === "native_child"
+                      ? undefined
+                      : input.analyticsContext?.modelSelection,
+                  ...(input.event.usageSpeed === undefined
+                    ? {}
+                    : { usageSpeed: input.event.usageSpeed }),
+                  ...(input.event.requestTokenUsage === undefined
+                    ? {}
+                    : { requestTokenUsage: input.event.requestTokenUsage }),
+                });
+                if (cost !== undefined) normalizedTurn = { ...providerTurn, cost };
+              }
               return [
                 ...(terminal
                   ? yield* dismissNativeUserInputs(
                       input,
-                      providerTurn.id,
+                      normalizedTurn.id,
                       threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
@@ -562,8 +566,8 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(threadId === undefined ? {} : { threadId }),
-                  payload: cost === undefined ? providerTurn : { ...providerTurn, cost },
-                  nodeId: providerTurn.nodeId,
+                  payload: normalizedTurn,
+                  nodeId: normalizedTurn.nodeId,
                 }),
               ];
             }

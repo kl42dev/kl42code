@@ -4068,6 +4068,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       );
       assert.equal(completed?.type, "provider_turn.updated");
       if (completed?.type === "provider_turn.updated") {
+        assert.equal(completed.driver, "codex");
+        assert.equal(completed.usageSpeed, "standard");
+        assert.deepEqual(completed.requestTokenUsage, [
+          {
+            uncachedInputTokens: 7,
+            cachedInputTokens: 2,
+            cacheCreationTokens: 1,
+            outputTokens: 5,
+            reasoningTokens: 1,
+          },
+        ]);
+        assert.isUndefined(completed.providerTurn.cost);
         assert.deepEqual(completed.providerTurn.turnTokenUsage, {
           usageStatus: "complete",
           usageScope: "main_agent",

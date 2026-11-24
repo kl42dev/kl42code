@@ -364,6 +364,19 @@ function createUpstreamChatCompletionsDecoder(
         if (stopReason === undefined) {
           return fail({ code: "invalid-upstream-response" });
         }
+        // The totals and their subsets can arrive in separate usage frames.
+        const { inputTokens, cachedInputTokens, outputTokens, reasoningTokens } =
+          observedUsage ?? {};
+        if (
+          (inputTokens !== undefined &&
+            cachedInputTokens !== undefined &&
+            cachedInputTokens > inputTokens) ||
+          (outputTokens !== undefined &&
+            reasoningTokens !== undefined &&
+            reasoningTokens > outputTokens)
+        ) {
+          return fail({ code: "invalid-upstream-response" });
+        }
         const events: GatewayEvent[] = [];
         if (!closeOpenBlocks(events)) {
           return fail({ code: "invalid-upstream-response" });

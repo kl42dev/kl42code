@@ -864,6 +864,7 @@
   "0eb8cb19daf61b59": "{ms} мс",
   "39d81537a3b31373": "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
   "5d044fecdf8000dc": "The last turn reported partial token usage.",
+  "701f182753d92734": "Coding plans are subscriptions. T3 shows token usage.",
   "e5fd422e445391fc": "Ошибка загрузки. Нажмите, чтобы повторить.",
   "b2bc6bd92ea24e5c": "{size} МБ",
   "5a78fd0a1d8e9945": "{count} МБ",

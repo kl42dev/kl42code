@@ -1375,4 +1375,46 @@ describe("upstreamChatCompletions", () => {
         ).toBe(`${"a".repeat(30)}${"b".repeat(30)}${"c".repeat(30)}`);
       }),
   );
+
+  it.live(
+    "rejects Chat Completions usage where cached or reasoning subsets exceed their totals",
+    () =>
+      Effect.gen(function* () {
+        let scenario = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          scenario += 1;
+          const usage =
+            scenario === 1
+              ? {
+                  prompt_tokens: 10,
+                  completion_tokens: 5,
+                  prompt_tokens_details: { cached_tokens: 11 },
+                }
+              : {
+                  prompt_tokens: 10,
+                  completion_tokens: 5,
+                  completion_tokens_details: { reasoning_tokens: 6 },
+                };
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            [
+              `data: ${JSON.stringify({ id: "c_bad", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+              `data: ${JSON.stringify({ id: "c_bad", object: "chat.completion.chunk", choices: [], usage })}`,
+              "data: [DONE]",
+            ].join("\n\n") + "\n\n",
+          );
+        });
+
+        for (const label of ["cached-overflow", "reasoning-overflow"]) {
+          const events = yield* Effect.scoped(
+            callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+          expect(events, label).toEqual([
+            { type: "failed", failure: { code: "invalid-upstream-response" } },
+          ]);
+        }
+      }),
+  );
 });

@@ -8,7 +8,7 @@ import {
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ProviderInstanceEnvironment,
-  type ProviderDriverKind,
+  ProviderDriverKind,
   type ResolvedProviderInstanceEnvironment,
   type SecretReference,
   secretReferencesInSettings,
@@ -34,6 +34,7 @@ import * as Stream from "effect/Stream";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
+import { gatewayStaticCapabilities } from "../gateway/gatewayProviderInstance.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { ProviderAdapterDriverCreateError } from "@t3tools/provider-core/server/adapterDriver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -296,6 +297,14 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
         instanceId,
         displayName: entry.displayName,
         reason: "The model gateway preset could not be loaded.",
+        ...(Option.isSome(saved)
+          ? {
+              capabilities: gatewayStaticCapabilities(
+                saved.value.config.harness,
+                saved.value.config.preset,
+              ),
+            }
+          : {}),
       }),
     };
   }

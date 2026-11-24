@@ -654,6 +654,70 @@ describe("messages frontend", () => {
       }),
   );
 
+  it.effect("rejects inconsistent Messages usage and preserves the native zero placeholders", () =>
+    Effect.gen(function* () {
+      const invalidSplitSse = yield* Stream.runCollect(
+        encodeMessagesStream(
+          Stream.fromArray<GatewayEvent>([
+            { type: "text-start", index: 0 },
+            { type: "text-delta", index: 0, text: "hi" },
+            { type: "block-end", index: 0 },
+            {
+              type: "completed",
+              stopReason: "end-turn",
+              usage: {
+                inputTokens: 10,
+                outputTokens: 5,
+                cachedInputTokens: 7,
+                cacheCreationTokens: 4,
+              },
+            },
+          ]),
+          { model: "glm-5.3", messageId: "msg_bad_cache" },
+        ),
+      );
+      expect(parseSseFrames(invalidSplitSse).at(-1)?.event).toBe("error");
+
+      const invalidReasoningJson = yield* encodeMessagesResponse(
+        Stream.fromArray<GatewayEvent>([
+          {
+            type: "completed",
+            stopReason: "end-turn",
+            usage: { inputTokens: 10, outputTokens: 5, reasoningTokens: 6 },
+          },
+        ]),
+        { model: "glm-5.3-flash", messageId: "msg_bad_reasoning" },
+      ).pipe(Effect.result);
+      expect(invalidReasoningJson).toEqual(Result.fail({ code: "invalid-upstream-response" }));
+
+      for (const [usage, expected] of [
+        [undefined, { input_tokens: 0, output_tokens: 0 }],
+        [{ outputTokens: 4 }, { input_tokens: 0, output_tokens: 4 }],
+      ] as const) {
+        const exchange = Stream.fromArray<GatewayEvent>([
+          { type: "text-start", index: 0 },
+          { type: "text-delta", index: 0, text: "ok" },
+          { type: "block-end", index: 0 },
+          {
+            type: "completed",
+            stopReason: "end-turn",
+            ...(usage === undefined ? {} : { usage }),
+          },
+        ]);
+        const options = { model: "glm-5.3", messageId: "msg_no_usage" } as const;
+        const frames = parseSseFrames(
+          yield* Stream.runCollect(encodeMessagesStream(exchange, options)),
+        );
+        expect(frames.at(-2)?.data).toEqual({
+          type: "message_delta",
+          delta: { stop_reason: "end_turn", stop_sequence: null },
+          usage: expected,
+        });
+        expect((yield* encodeMessagesResponse(exchange, options)).usage).toEqual(expected);
+      }
+    }),
+  );
+
   it.effect(
     "handles non-streaming JSON mode and pre-stream 429 errors through executeMessagesExchange",
     () =>

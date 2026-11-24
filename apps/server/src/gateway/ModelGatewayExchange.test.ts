@@ -253,6 +253,61 @@ it.live.each(scenarios)(
     }),
 );
 
+it.live.each(["responses", "messages"] as const)(
+  "checks split Chat Completions usage at the end of the %s stream",
+  (protocol) =>
+    Effect.gen(function* () {
+      const apiKey = Redacted.make(SecureRandom.uuidV4Unsafe());
+      const early = [
+        {
+          choices: [{ index: 0, delta: { content: "Fixture result is 42." }, finish_reason: null }],
+          usage: { prompt_tokens: 10, completion_tokens: 1 },
+        },
+        { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+        { choices: [], usage: { completion_tokens_details: { reasoning_tokens: 2 } } },
+      ];
+      const { origin } = yield* startStub([
+        {
+          apiKey,
+          sse: sse([...early, { choices: [], usage: { completion_tokens: 4 } }, "[DONE]"]),
+        },
+        { apiKey, sse: sse([...early, "[DONE]"]) },
+      ]);
+      yield* Effect.gen(function* () {
+        const gateway = yield* ModelGateway;
+        const { baseUrl, credential } = yield* gateway.acquireGrant({
+          instanceId: ProviderInstanceId.make("split-usage-fixture"),
+          protocol,
+          routeIds: ["glm-5.3-flash"],
+        });
+        const fixture = protocol === "responses" ? responses : messages;
+        const body = JSON.stringify({
+          ...fixture.nativeRequests.text,
+          stream: true,
+          model: "glm-5.3-flash",
+        });
+        const terminal = protocol === "responses" ? "response.completed" : "message_stop";
+        const reply = yield* submitRequest(baseUrl, credential, fixture.request.path, body);
+        const wire = yield* Effect.promise(() => NodeStreamConsumers.text(reply));
+        expect(wire).toContain(`event: ${terminal}\n`);
+        expect(wire).toContain('"input_tokens":10,"output_tokens":4');
+        if (protocol === "responses") expect(wire).toContain('"reasoning_tokens":2');
+
+        const invalid = yield* submitRequest(baseUrl, credential, fixture.request.path, body);
+        const failure = yield* Effect.promise(() => NodeStreamConsumers.text(invalid));
+        const failedEvent = protocol === "responses" ? "response.failed" : "error";
+        expect(failure).toContain(`event: ${failedEvent}\n`);
+        expect(failure).not.toContain(`event: ${terminal}\n`);
+      }).pipe(
+        Effect.provide(
+          ModelGatewayExchange.layerWith(() => Effect.succeed(apiKey)).pipe(
+            Layer.provide(Layer.succeed(GatewayUpstreamTestLoopbackOrigin, origin)),
+          ),
+        ),
+      );
+    }),
+);
+
 it.live(
   "replaces a shared key at admission, restores failed writes, and revokes open streams on clear",
   () =>

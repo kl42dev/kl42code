@@ -1,4 +1,6 @@
 import {
+  MODEL_GATEWAY_INSTANCE_PREFIX,
+  type ProviderThreadId,
   type OrchestrationV2ProviderTurn,
   type ThreadId,
   ThreadUsageTotals,
@@ -9,6 +11,12 @@ import type * as SqlClient from "effect/sql/SqlClient";
 
 export function isTerminalProviderTurn(turn: Pick<OrchestrationV2ProviderTurn, "status">) {
   return turn.status !== "pending" && turn.status !== "running";
+}
+
+export function withoutProviderTurnCost(turn: OrchestrationV2ProviderTurn) {
+  if (turn.cost === undefined) return turn;
+  const { cost: _cost, ...usage } = turn;
+  return usage;
 }
 
 const tokenFields = [
@@ -59,6 +67,7 @@ function addUsageTotals(left: ThreadUsageTotals, right: ThreadUsageTotals): Thre
 
 function turnContribution(
   turn: OrchestrationV2ProviderTurn | undefined,
+  subscription: boolean,
 ): ThreadUsageTotals | undefined {
   if (turn === undefined || !isTerminalProviderTurn(turn)) return undefined;
   const tokens: Partial<Record<TokenField, number>> = {};
@@ -67,7 +76,7 @@ function turnContribution(
     if (count !== undefined) tokens[field] = count;
   }
   return turn.cost === undefined
-    ? { ...tokens, hasUnpricedTurns: true }
+    ? { ...tokens, hasUnpricedTurns: !subscription }
     : { ...tokens, hasUnpricedTurns: false, costs: [turn.cost] };
 }
 
@@ -87,31 +96,48 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
   });
 
   // The thread_id index bounds legacy work to one thread. SUM preserves an entirely unknown counter.
-  const sumTurns = Effect.fn("ProjectionStore.sumThreadUsage")(function* (threadId: ThreadId) {
+  const sumTurns = Effect.fn("ProjectionStore.sumThreadUsage")(function* (
+    threadId: ThreadId,
+    subscriptionThreadId: ProviderThreadId | null = null,
+  ) {
     const rows = yield* sql<
       Record<TokenField, number | null> & {
         readonly amount: number | null;
         readonly currency: string | null;
         readonly source: NonNullable<ThreadUsageTotals["costs"]>[number]["source"] | null;
+        readonly unpriced: number;
       }
     >`
+      WITH terminal_turns AS (
+        SELECT turn.payload_json,
+          (COALESCE(provider_thread.provider_instance_id GLOB ${MODEL_GATEWAY_INSTANCE_PREFIX + "*"}, 0)
+            OR turn.provider_thread_id IS ${subscriptionThreadId}) AS subscription
+        FROM orchestration_v2_projection_provider_turns AS turn
+        LEFT JOIN orchestration_v2_projection_provider_threads AS provider_thread
+          USING (provider_thread_id)
+        WHERE turn.thread_id = ${threadId}
+          AND turn.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+          AND json_valid(turn.payload_json)
+      ), usage AS (
+        SELECT payload_json, subscription,
+          CASE WHEN NOT subscription THEN json_extract(payload_json, '$.cost') END AS cost
+        FROM terminal_turns
+      )
       SELECT
         SUM(json_extract(payload_json, '$.turnTokenUsage.inputTokens')) AS inputTokens,
         SUM(json_extract(payload_json, '$.turnTokenUsage.cachedInputTokens')) AS cachedInputTokens,
         SUM(json_extract(payload_json, '$.turnTokenUsage.cacheCreationTokens')) AS cacheCreationTokens,
         SUM(json_extract(payload_json, '$.turnTokenUsage.outputTokens')) AS outputTokens,
         SUM(json_extract(payload_json, '$.turnTokenUsage.reasoningTokens')) AS reasoningTokens,
-        SUM(json_extract(payload_json, '$.cost.amount')) AS amount,
-        json_extract(payload_json, '$.cost.currency') AS currency,
-        CASE WHEN MIN(json_extract(payload_json, '$.cost.source')) <>
-                  MAX(json_extract(payload_json, '$.cost.source'))
+        SUM(json_extract(cost, '$.amount')) AS amount,
+        json_extract(cost, '$.currency') AS currency,
+        MAX(NOT subscription AND json_extract(cost, '$.currency') IS NULL) AS unpriced,
+        CASE WHEN MIN(json_extract(cost, '$.source')) <>
+                  MAX(json_extract(cost, '$.source'))
              THEN 'mixed'
-             ELSE MIN(json_extract(payload_json, '$.cost.source'))
+             ELSE MIN(json_extract(cost, '$.source'))
         END AS source
-      FROM orchestration_v2_projection_provider_turns
-      WHERE thread_id = ${threadId}
-        AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-        AND json_valid(payload_json)
+      FROM usage
       GROUP BY currency
       ORDER BY currency
     `;
@@ -125,7 +151,7 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
       const hasCost = amount !== null && currency !== null && source !== null;
       totals = addUsageTotals(totals, {
         ...tokens,
-        hasUnpricedTurns: !hasCost,
+        hasUnpricedTurns: row.unpriced === 1,
         ...(hasCost ? { costs: [{ amount, currency, source }] } : {}),
       });
     }
@@ -143,9 +169,10 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
     threadId: ThreadId,
     current: OrchestrationV2ProviderTurn | undefined,
     next: OrchestrationV2ProviderTurn,
+    subscription: boolean,
   ) {
-    const before = turnContribution(current);
-    const after = turnContribution(next);
+    const before = turnContribution(current, subscription);
+    const after = turnContribution(next, subscription);
     const previousCost = before?.costs?.[0];
     const nextCost = after?.costs?.[0];
     if (
@@ -162,7 +189,7 @@ export function makeThreadUsageTotals(sql: SqlClient.SqlClient) {
     // Replacement is rare; a scoped sum also handles removing the last observation of a token type.
     const totals =
       stored?.hasUnpricedTurns === undefined || before !== undefined || after === undefined
-        ? yield* sumTurns(threadId)
+        ? yield* sumTurns(threadId, subscription ? next.providerThreadId : null)
         : addUsageTotals(stored, after);
     const json = yield* encodeTotals(totals);
     yield* sql`

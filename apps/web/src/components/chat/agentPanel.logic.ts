@@ -47,5 +47,6 @@ export function useWebAgentPanelThreadCosts(
   config: Pick<AgentPanelConfig, "environment"> | null,
 ) {
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
-  return selectAgentPanelThreadCosts(config, projection);
+  const shell = useQuietThreadShell(threadRef);
+  return selectAgentPanelThreadCosts(config, projection, shell);
 }

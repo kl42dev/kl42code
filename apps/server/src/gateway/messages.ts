@@ -651,19 +651,37 @@ export function formatMessagesError(failure: GatewayFailure): FormattedMessagesE
   }
 }
 
-function encodeMessagesUsage(usage: GatewayUsage | undefined): MessagesWireUsage {
-  const cachedRead = usage?.cachedInputTokens;
-  const cacheCreation = usage?.cacheCreationTokens;
+function isUsageCount(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0;
+}
+
+function encodeMessagesUsage(
+  usage: GatewayUsage | undefined,
+): Result.Result<MessagesWireUsage, GatewayFailure> {
+  const { inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens } =
+    usage ?? {};
+  if (
+    [inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens].some(
+      (value) => value !== undefined && !isUsageCount(value),
+    ) ||
+    (inputTokens !== undefined &&
+      (cachedInputTokens ?? 0) + (cacheCreationTokens ?? 0) > inputTokens) ||
+    (reasoningTokens !== undefined && outputTokens !== undefined && reasoningTokens > outputTokens)
+  ) {
+    return Result.fail({ code: "invalid-upstream-response" });
+  }
   const uncachedInput =
-    usage?.inputTokens !== undefined
-      ? Math.max(0, usage.inputTokens - (cachedRead ?? 0) - (cacheCreation ?? 0))
-      : 0;
-  return {
+    inputTokens === undefined
+      ? 0
+      : inputTokens - (cachedInputTokens ?? 0) - (cacheCreationTokens ?? 0);
+  return Result.succeed({
     input_tokens: uncachedInput,
-    output_tokens: usage?.outputTokens ?? 0,
-    ...(cachedRead !== undefined ? { cache_read_input_tokens: cachedRead } : {}),
-    ...(cacheCreation !== undefined ? { cache_creation_input_tokens: cacheCreation } : {}),
-  };
+    output_tokens: outputTokens ?? 0,
+    ...(cachedInputTokens !== undefined ? { cache_read_input_tokens: cachedInputTokens } : {}),
+    ...(cacheCreationTokens !== undefined
+      ? { cache_creation_input_tokens: cacheCreationTokens }
+      : {}),
+  });
 }
 
 function mapStopReasonOut(event: Extract<GatewayEvent, { readonly type: "completed" }>): {
@@ -977,6 +995,10 @@ export function encodeMessagesStream(
           if (activeKind !== undefined || bufferedBlocks.size > 0) {
             return failStream(frames, { code: "invalid-upstream-response" });
           }
+          const usage = encodeMessagesUsage(event.usage);
+          if (Result.isFailure(usage)) {
+            return failStream(frames, usage.failure);
+          }
           ensureStart(frames);
           terminated = true;
           const stop = mapStopReasonOut(event);
@@ -984,7 +1006,7 @@ export function encodeMessagesStream(
             formatSseFrame("message_delta", {
               type: "message_delta",
               delta: stop,
-              usage: encodeMessagesUsage(event.usage),
+              usage: usage.success,
             }),
           );
           frames.push(formatSseFrame("message_stop", { type: "message_stop" }));
@@ -1111,6 +1133,11 @@ export const encodeMessagesResponse = Effect.fn("GatewayMessages.encodeResponse"
     .map(([, block]) => block);
   const stop = mapStopReasonOut(terminal);
 
+  const usage = encodeMessagesUsage(terminal.usage);
+  if (Result.isFailure(usage)) {
+    return yield* Effect.fail(usage.failure);
+  }
+
   return {
     id: options.messageId ?? createMessageId(),
     type: "message",
@@ -1119,7 +1146,7 @@ export const encodeMessagesResponse = Effect.fn("GatewayMessages.encodeResponse"
     content: orderedContent,
     stop_reason: stop.stop_reason,
     stop_sequence: stop.stop_sequence,
-    usage: encodeMessagesUsage(terminal.usage),
+    usage: usage.success,
   } satisfies MessagesJsonResponse;
 });
 

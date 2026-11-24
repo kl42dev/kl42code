@@ -20,9 +20,10 @@ import {
   agentPanelCompactionBlocked,
   selectAgentPanel,
   selectAgentPanelCompaction,
+  selectAgentPanelThreadCosts,
   type AgentPanelConfig,
 } from "./agentPanel.ts";
-import { presentAgentPanel } from "./agentPanelCopy.ts";
+import { formatAgentPanelCosts, presentAgentPanel } from "./agentPanelCopy.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
 
 const activeInstance = ProviderInstanceId.make("codex-work");
@@ -491,5 +492,184 @@ describe("selectAgentPanel", () => {
     expect(panel?.stats.lastTurn.tokens.find(({ key }) => key === "input")?.measurement.kind).toBe(
       serverConfig === null ? "unknown" : "known",
     );
+  });
+
+  it("presents gateway preset capabilities, tokens and a subscription note", () => {
+    const gatewayInstance = ProviderInstanceId.make("model-gateway-codex-kimi");
+    const gatewaySelection = { instanceId: gatewayInstance, model: "kimi-k3.1-pro" };
+    const gatewayProviderThread: OrchestrationV2ProviderThread = {
+      ...providerThread,
+      providerInstanceId: gatewayInstance,
+    };
+    const gatewayProvider = {
+      ...config.providers[0]!,
+      instanceId: gatewayInstance,
+      displayName: "Codex · Kimi",
+      gatewayStatus: {
+        preset: "kimi" as const,
+        keyConfigured: true,
+        readiness: "ready" as const,
+      },
+      models: [
+        {
+          slug: "kimi-k3.1-pro",
+          name: "Kimi K3.1 Pro",
+          isCustom: false,
+          isDefault: true,
+          capabilities: { optionDescriptors: [] },
+        },
+      ],
+      capabilities: {
+        context: {
+          usageReporting: "live" as const,
+          manualCompaction: false,
+          autoCompaction: { mode: "native" as const },
+        },
+        usage: {
+          tokens: {
+            input: true,
+            output: true,
+            cacheRead: true,
+            cacheWrite: false,
+            reasoning: false,
+          },
+          costSource: "none" as const,
+        },
+      },
+    };
+    const gatewayConfig: AgentPanelConfig = {
+      ...config,
+      providers: [gatewayProvider],
+    };
+    const { cost: _fixtureCost, ...finishedWithoutCost } = finishedTurn;
+    const gatewayTurn: OrchestrationV2ProviderTurn = {
+      ...finishedWithoutCost,
+      model: "kimi-k3.1-pro",
+      turnTokenUsage: {
+        usageStatus: "complete",
+        usageScope: "main_agent",
+        hasSubagents: false,
+        inputTokens: 1200,
+        cachedInputTokens: 400,
+        outputTokens: 300,
+      },
+    };
+    const baseGatewayProjection: OrchestrationV2ThreadProjection = {
+      ...projection,
+      thread: {
+        ...projection.thread,
+        providerInstanceId: gatewayInstance,
+        modelSelection: gatewaySelection,
+      },
+      providerThreads: [gatewayProviderThread],
+      providerTurns: [gatewayTurn],
+      usageTotals: {
+        inputTokens: 1200,
+        cachedInputTokens: 400,
+        outputTokens: 300,
+        hasUnpricedTurns: false,
+      },
+    };
+
+    const unpricedPanel = selectAgentPanel({
+      shell: {
+        title: "Gateway thread",
+        modelSelection: gatewaySelection,
+        activeProviderThreadId: activeThreadId,
+        pendingBackgroundTasks: [],
+        providerInstanceHistory: [gatewayInstance],
+      },
+      projection: baseGatewayProjection,
+      config: gatewayConfig,
+      projectPath: "/repo",
+      environmentLabel: "This machine",
+    })!;
+    expect(unpricedPanel.context.manualCompaction).toBe(false);
+    const unpricedPresented = presentAgentPanel(unpricedPanel, "en", mFallback);
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "cacheWrite")).toMatchObject({
+      total: "Not supported by this provider",
+      last: "Not supported by this provider",
+    });
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "reasoning")).toMatchObject({
+      total: "Not supported by this provider",
+      last: "Not supported by this provider",
+    });
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "input")).toMatchObject({
+      total: "1,200",
+      last: "1,200",
+    });
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "cost")).toBeUndefined();
+    expect(unpricedPresented.statsNotes).toEqual([
+      "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
+      "Coding plans are subscriptions. T3 shows token usage.",
+    ]);
+
+    const linkedPanel = selectAgentPanel({
+      connection: "linked",
+      projection: {
+        ...baseGatewayProjection,
+        providerTurns: [
+          { ...gatewayTurn, cost: { amount: 0.015, currency: "USD", source: "modelPriced" } },
+        ],
+        usageTotals: {
+          ...baseGatewayProjection.usageTotals,
+          costs: [{ amount: 0.015, currency: "USD", source: "modelPriced" }],
+          hasUnpricedTurns: true,
+        },
+      },
+      environmentLabel: "Remote box",
+    })!;
+    const linkedPresented = presentAgentPanel(linkedPanel, "en", mFallback);
+    expect(linkedPresented.statsRows.find(({ id }) => id === "cost")).toBeUndefined();
+    expect(linkedPresented.statsNotes).toEqual(unpricedPresented.statsNotes);
+
+    const mixedPanelProjection: OrchestrationV2ThreadProjection = {
+      ...baseGatewayProjection,
+      providerThreads: [
+        { ...providerThread, id: ProviderThreadId.make("provider-thread:direct") },
+        gatewayProviderThread,
+      ],
+      usageTotals: {
+        costs: [{ amount: 0.25, currency: "USD", source: "providerReported" }],
+        hasUnpricedTurns: false,
+      },
+    };
+    const mixedPanel = select(mixedPanelProjection)!;
+    const mixedPresented = presentAgentPanel(mixedPanel, "en", mFallback);
+    expect(mixedPresented.statsRows.find(({ id }) => id === "cost")).toMatchObject({
+      total: "0.25 USD · Reported by the provider",
+      last: "Not supported by this provider",
+    });
+    expect(mixedPresented.statsNotes).toEqual(unpricedPresented.statsNotes);
+
+    const gatewayShell = { modelSelection: gatewaySelection, providerInstanceHistory: [] };
+    const threadCosts = (projection: OrchestrationV2ThreadProjection) =>
+      formatAgentPanelCosts(
+        selectAgentPanelThreadCosts(gatewayConfig, projection, gatewayShell),
+        "en",
+        mFallback,
+      );
+    expect(threadCosts(mixedPanelProjection)).toEqual({
+      value: "0.25 USD · Reported by the provider",
+      coverageNote: null,
+    });
+    expect(
+      threadCosts({
+        ...mixedPanelProjection,
+        usageTotals: { ...mixedPanelProjection.usageTotals, hasUnpricedTurns: true },
+      }),
+    ).toEqual({
+      value: "At least 0.25 USD · Reported by the provider",
+      coverageNote: "Cost is unknown for some finished turns.",
+    });
+    expect(
+      threadCosts({
+        ...baseGatewayProjection,
+        usageTotals: {
+          costs: [{ amount: 0.015, currency: "USD", source: "modelPriced" }],
+          hasUnpricedTurns: true,
+        },
+      }),
+    ).toEqual({ value: "Not supported by this provider", coverageNote: null });
   });
 });

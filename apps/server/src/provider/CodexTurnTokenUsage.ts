@@ -22,20 +22,26 @@ interface CodexTurnTokenUsageAccumulator {
   hasSubagents: boolean;
 }
 
+export interface CodexGatewayTurnUsagePolicy {
+  readonly omitReasoningForModel?: (model: string | undefined) => boolean;
+}
+
 export interface CodexTurnTokenUsageState {
   baseline: CodexCumulativeTokenUsage | undefined;
   activeTurnId: string | undefined;
   pricing: { readonly speed: UsageSpeed | null } | undefined;
+  readonly gateway?: CodexGatewayTurnUsagePolicy;
   readonly byTurnId: Map<string, CodexTurnTokenUsageAccumulator>;
 }
 
 function codexTokenUsageBreakdown(
   usage: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification__TokenUsageBreakdown,
+  omitCacheCreation = false,
 ): CodexCumulativeTokenUsage {
   return {
     inputTokens: usage.inputTokens,
     cachedInputTokens: usage.cachedInputTokens,
-    ...(usage.cacheWriteInputTokens !== undefined
+    ...(!omitCacheCreation && usage.cacheWriteInputTokens !== undefined
       ? { cacheCreationTokens: usage.cacheWriteInputTokens }
       : {}),
     outputTokens: usage.outputTokens,
@@ -43,11 +49,14 @@ function codexTokenUsageBreakdown(
   };
 }
 
-export function makeCodexTurnTokenUsageState(): CodexTurnTokenUsageState {
+export function makeCodexTurnTokenUsageState(
+  gateway?: CodexGatewayTurnUsagePolicy,
+): CodexTurnTokenUsageState {
   return {
     baseline: undefined,
     activeTurnId: undefined,
     pricing: undefined,
+    ...(gateway === undefined ? {} : { gateway }),
     byTurnId: new Map(),
   };
 }
@@ -66,7 +75,7 @@ export function getCodexTurnAccumulator(
     reasoningTokens: 0,
     observed: false,
     hasSubagents: false,
-    requestTokenUsage: [],
+    requestTokenUsage: state.gateway === undefined ? [] : null,
   };
   state.byTurnId.set(turnId, created);
   return created;
@@ -130,7 +139,9 @@ export function accumulateCodexTurnTokenUsage(
   turnId: string,
   usage: EffectCodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
 ): void {
-  const current = codexTokenUsageBreakdown(usage.total);
+  // Responses drops cache writes, even when Codex includes a synthetic zero.
+  const omitCacheCreation = state.gateway !== undefined;
+  const current = codexTokenUsageBreakdown(usage.total, omitCacheCreation);
   if (state.activeTurnId !== turnId) {
     // Every thread-wide total updates the baseline; late finished-turn updates do not count toward the live turn.
     state.baseline = current;
@@ -139,7 +150,7 @@ export function accumulateCodexTurnTokenUsage(
 
   const accumulator = getCodexTurnAccumulator(state, turnId);
   const previous = state.baseline;
-  const last = codexTokenUsageBreakdown(usage.last);
+  const last = codexTokenUsageBreakdown(usage.last, omitCacheCreation);
   const cumulativeDelta = codexTurnTokenUsageDelta(previous, current);
   const delta = cumulativeDelta ?? last;
   state.baseline = current;
@@ -151,9 +162,11 @@ export function accumulateCodexTurnTokenUsage(
     delta.reasoningTokens > 0
   ) {
     accumulator.observed = true;
-    const speed = state.pricing?.speed ?? null;
-    accumulator.usageSpeed =
-      accumulator.usageSpeed === undefined || accumulator.usageSpeed === speed ? speed : null;
+    if (state.gateway === undefined) {
+      const speed = state.pricing?.speed ?? null;
+      accumulator.usageSpeed =
+        accumulator.usageSpeed === undefined || accumulator.usageSpeed === speed ? speed : null;
+    }
     if (accumulator.requestTokenUsage !== null) {
       // The last response cannot explain a jump spanning multiple requests.
       const request = verifiedCodexRequestUsage(
@@ -181,6 +194,7 @@ export function completeCodexTurnTokenUsage(
   turnId: string,
   completed: boolean,
   model?: string,
+  policyModel?: string,
 ): TurnTokenUsage {
   const usage = state.byTurnId.get(turnId);
   state.byTurnId.delete(turnId);
@@ -195,17 +209,35 @@ export function completeCodexTurnTokenUsage(
     };
   }
 
+  const cachedInputTokens = Math.min(usage.inputTokens, usage.cachedInputTokens);
+  const reasoningTokens = Math.min(usage.outputTokens, usage.reasoningTokens);
+  if (state.gateway !== undefined) {
+    // Codex can omit usage notifications and uses the same zero for missing and measured fields.
+    const includeReasoning =
+      reasoningTokens > 0 && state.gateway.omitReasoningForModel?.(policyModel ?? model) !== true;
+    return {
+      usageStatus: "partial",
+      usageScope: "main_agent",
+      ...(usage.inputTokens > 0 ? { inputTokens: usage.inputTokens } : {}),
+      ...(cachedInputTokens > 0 ? { cachedInputTokens } : {}),
+      ...(usage.outputTokens > 0 ? { outputTokens: usage.outputTokens } : {}),
+      ...(includeReasoning ? { reasoningTokens } : {}),
+      hasSubagents: usage.hasSubagents,
+      ...models,
+    };
+  }
+
   // Codex counts cache reads and writes inside inputTokens.
   return {
     usageStatus: completed ? "complete" : "partial",
     usageScope: "main_agent",
     inputTokens: usage.inputTokens,
-    cachedInputTokens: Math.min(usage.inputTokens, usage.cachedInputTokens),
+    cachedInputTokens,
     ...(usage.cacheCreationTokens !== undefined
       ? { cacheCreationTokens: Math.min(usage.inputTokens, usage.cacheCreationTokens) }
       : {}),
     outputTokens: usage.outputTokens,
-    reasoningTokens: Math.min(usage.outputTokens, usage.reasoningTokens),
+    reasoningTokens,
     hasSubagents: usage.hasSubagents,
     ...models,
   };
