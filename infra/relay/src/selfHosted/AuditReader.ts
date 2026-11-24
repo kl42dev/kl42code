@@ -8,6 +8,7 @@ import {
   WsConnectAuditTimestamp,
 } from "@t3tools/contracts/wsConnectAudit";
 import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -17,6 +18,7 @@ import * as Schema from "effect/Schema";
 
 import * as RelayDb from "../db.ts";
 import { wsConnectAuditEvents as audit } from "../persistence/wsConnectAuditSchema.ts";
+import { wsConnectUsers as accounts } from "../persistence/wsConnectAuthSchema.ts";
 import { requireInstallationAdmin } from "./AdminGuard.ts";
 import { readAuditDetails, readTransferReceipt, teamAuditActions } from "./auditReadPolicy.ts";
 import { auditRetentionCutoff } from "./AuditRecord.ts";
@@ -48,6 +50,7 @@ const Cursor = Schema.StringFromBase64Url.pipe(
 );
 const decodeCursor = Schema.decodeUnknownOption(Cursor, { onExcessProperty: "error" });
 const encodeCursor = Schema.encodeSync(Cursor);
+const targetAccount = alias(accounts, "target_account");
 
 const normalizedTime = (value: string) =>
   `${value.slice(0, 19)}.${value.slice(20, -1).padEnd(6, "0")}Z`;
@@ -139,13 +142,23 @@ const make = Effect.gen(function* () {
           occurredAt: sql<string>`to_char(${audit.occurredAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
           actorId: audit.actorId,
           actorName: audit.actorName,
+          actorDisplayName: accounts.displayName,
           action: audit.action,
           teamId: audit.teamId,
           targetType: audit.targetType,
           targetId: audit.targetId,
+          targetDisplayName: targetAccount.displayName,
           details: audit.details,
         })
         .from(audit)
+        .leftJoin(accounts, eq(audit.actorId, accounts.userId))
+        .leftJoin(
+          targetAccount,
+          and(
+            eq(audit.targetType, "account"),
+            eq(audit.targetId, sql`${targetAccount.userId}::text`),
+          ),
+        )
         .where(
           and(
             sql`${audit.occurredAt} >= ${cutoff}::timestamptz`,
@@ -166,12 +179,30 @@ const make = Effect.gen(function* () {
         )
         .orderBy(desc(audit.occurredAt), desc(audit.id))
         .limit(limit + 1);
-      const events = rows.slice(0, limit).map((row): WsConnectAuditEntry => {
-        const details = readAuditDetails(row.action, row.details);
-        return isDestination(teamId, row.action, row.targetType)
-          ? { ...row, targetType: "team", targetId: teamId, details: readTransferReceipt(details) }
-          : { ...row, details };
-      });
+      const events = rows
+        .slice(0, limit)
+        .map(({ actorDisplayName, targetDisplayName, ...row }): WsConnectAuditEntry => {
+          const details = readAuditDetails(row.action, row.details);
+          const event = {
+            ...row,
+            ...(actorDisplayName === null ? {} : { actorDisplayName }),
+          };
+          if (isDestination(teamId, row.action, row.targetType)) {
+            return {
+              ...event,
+              targetType: "team",
+              targetId: teamId,
+              details: readTransferReceipt(details),
+            };
+          }
+          return {
+            ...event,
+            details,
+            ...(targetDisplayName !== null && (details.after?.username ?? details.before?.username)
+              ? { targetDisplayName }
+              : {}),
+          };
+        });
       const last = events.at(-1);
       return {
         events,

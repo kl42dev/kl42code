@@ -146,6 +146,7 @@ describe("self-hosted teams migration", () => {
     "20261123001621_registry_publishers",
     "20261123012526_team_host_link_approvals",
     "20261123021556_ws_connect_audit_reads",
+    "20261124133716_ws_connect_display_name",
   ])("refuses to migrate if %s is missing", (migration) =>
     Effect.gen(function* () {
       const sql = yield* seedBaseline();
@@ -276,6 +277,7 @@ describe("self-hosted teams migration", () => {
         "20261123001621_registry_publishers",
         "20261123012526_team_host_link_approvals",
         "20261123021556_ws_connect_audit_reads",
+        "20261124133716_ws_connect_display_name",
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);
@@ -374,6 +376,51 @@ describe("self-hosted teams migration", () => {
     }).pipe(Effect.provide(layerTestDatabase)),
   );
 });
+
+it.effect(
+  "adds a nullable account display name and accepts legacy reads and writes after migration",
+  () =>
+    Effect.gen(function* () {
+      const prior = "20261123021556_ws_connect_audit_reads";
+      yield* migrateThrough(prior);
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      yield* sql`
+      INSERT INTO ws_connect_users (user_id, username, role, enabled, password_hash)
+      VALUES (${admin}, 'test-admin', 'admin', true, 'inert-fixture')
+    `;
+      const selectLegacy = sql`SELECT username, role, enabled, state FROM ws_connect_users WHERE user_id = ${admin}`;
+      const before = yield* selectLegacy;
+      const previousJournal = yield* journal(sql);
+
+      yield* Database.migrate;
+      const migratedJournal = yield* journal(sql);
+      expect(migratedJournal).toHaveLength(previousJournal.length + 1);
+      expect(
+        yield* sql`SELECT display_name FROM ws_connect_users WHERE user_id = ${admin}`,
+      ).toEqual([{ display_name: null }]);
+      yield* sql`UPDATE ws_connect_users SET display_name = 'Fixture Name' WHERE user_id = ${admin}`;
+      yield* migrateThrough(prior);
+      yield* sql`
+      INSERT INTO ws_connect_users (user_id, username, role, enabled, password_hash)
+      VALUES (${member}, 'test-member', 'member', true, 'inert-fixture')
+    `;
+      yield* Database.migrate;
+      expect(yield* journal(sql)).toEqual(migratedJournal);
+      expect(yield* selectLegacy).toEqual(before);
+      expect(
+        yield* sql`SELECT username, display_name FROM ws_connect_users ORDER BY username`,
+      ).toEqual([
+        { username: "test-admin", display_name: "Fixture Name" },
+        { username: "test-member", display_name: null },
+      ]);
+    }).pipe(
+      Effect.provide(
+        process.env["TEAM_HOST_TEST_POSTGRES_PORT"] === undefined
+          ? layerTestDatabase
+          : layerNativeTeamDatabase,
+      ),
+    ),
+);
 
 if (process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined) {
   it.effect("upgrades PostgreSQL audit indexes without changing existing records", () =>

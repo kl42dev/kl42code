@@ -1308,7 +1308,12 @@ describe("Library spaces", () => {
         const revision = envelope("demo-pack", demoFiles());
         const revisionPath = `${publishPath}/${revision.revisionId}`;
         const bob = { account: "user-b", headers: teamHeaders };
-        const publisher = { userId: alice.userId, username: `fixture-${alice.userId}` };
+        const publisher = {
+          userId: alice.userId,
+          username: `fixture-${alice.userId}`,
+          displayName: "Publisher Name",
+        };
+        yield* db.$client`UPDATE ws_connect_users SET display_name = ${publisher.displayName} WHERE user_id = ${alice.userId}`;
         expectOk(
           ConnectRegistryPublishResponse,
           yield* call("POST", publishPath, {
@@ -1329,13 +1334,20 @@ describe("Library spaces", () => {
         );
         expect(published.created).toBe(true);
         expect(published.revision).toHaveProperty("publisher", publisher);
-        yield* db.$client`UPDATE ws_connect_users SET username = 'renamed-alice' WHERE user_id = ${alice.userId}`;
+        const currentPublisher = { ...publisher, displayName: "Updated Publisher" };
+        yield* db.$client`
+          UPDATE ws_connect_users SET username = 'renamed-alice', display_name = ${currentPublisher.displayName}
+          WHERE user_id = ${alice.userId}
+        `;
         expect(
           expectOk(
             ConnectRegistryPublishResponse,
             yield* call("POST", publishPath, { ...bob, body: { revision } }),
           ),
-        ).toEqual({ revision: published.revision, created: false });
+        ).toEqual({
+          revision: { ...published.revision, publisher: currentPublisher },
+          created: false,
+        });
         expect(
           (yield* call("GET", `${revisionPath}?space=team`, { account: "user-b" })).status,
         ).toBe(404);
@@ -1350,7 +1362,11 @@ describe("Library spaces", () => {
           expectOk(ConnectRegistryListRevisionsResponse, yield* call("GET", publishPath, bob))
             .revisions,
         ).toMatchObject([
-          { revisionId: revision.revisionId, sourceEnvironmentId: "team-env", publisher },
+          {
+            revisionId: revision.revisionId,
+            sourceEnvironmentId: "team-env",
+            publisher: currentPublisher,
+          },
         ]);
         const client = yield* HttpApiClient.make(RelayApi, {
           baseUrl: "https://relay.example.test",
@@ -1376,7 +1392,7 @@ describe("Library spaces", () => {
         });
         expect(response.headers["cache-control"]).toBe("no-store");
         expect(pulled.summary.sourceEnvironmentId).toBe("team-env");
-        expect(pulled.summary).toHaveProperty("publisher", publisher);
+        expect(pulled.summary).toHaveProperty("publisher", currentPublisher);
         expect(pulled.revision).toMatchObject({
           ...revision,
           files: expect.arrayContaining(revision.files),
@@ -2238,6 +2254,7 @@ describe("Closed Library custody", () => {
           }),
         ).toMatchObject({ status: 409, json: { code: "closed_library_preview_stale" } });
         const { confirmation } = preview;
+        yield* db.$client`UPDATE ws_connect_users SET display_name = 'Closed Account' WHERE user_id = ${alice.userId}`;
         expect(
           (yield* call("DELETE", closedOwnerPath, { account: "user-b", body: { confirmation } }))
             .status,
@@ -2246,7 +2263,13 @@ describe("Closed Library custody", () => {
           yield* call("DELETE", closedOwnerPath, { ...administrator, body: { confirmation } }),
         ).toMatchObject({
           status: 200,
-          json: { library: { userId: alice.userId, disposition: "deleted" } },
+          json: {
+            library: {
+              userId: alice.userId,
+              displayName: "Closed Account",
+              disposition: "deleted",
+            },
+          },
         });
         for (const table of [
           "relay_registry_revision_files",

@@ -15,6 +15,7 @@ export const WsConnectCapabilities = Schema.Struct({
   teamsV1: Schema.optionalKey(Schema.Boolean),
   teamMemberAddOnlyV1: Schema.optionalKey(Schema.Boolean),
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
+  accountDisplayNameV1: Schema.optionalKey(Schema.Boolean),
   teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
   auditV1: Schema.optionalKey(Schema.Boolean),
 });
@@ -35,12 +36,14 @@ export type DesktopWsConnectUrlSettings = typeof DesktopWsConnectUrlSettings.Typ
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",
+  displayName: "/v1/ws-connect/auth/display-name",
   sessions: "/v1/ws-connect/auth/sessions",
   logout: "/v1/ws-connect/auth/logout",
   logoutAll: "/v1/ws-connect/auth/logout-all",
   password: "/v1/ws-connect/auth/password",
   users: usersPath,
   user: `${usersPath}/:userId`,
+  userDisplayName: `${usersPath}/:userId/display-name`,
   userPassword: `${usersPath}/:userId/password`,
   userStatus: `${usersPath}/:userId/status`,
   invitations: invitationsPath,
@@ -62,6 +65,23 @@ export const WsConnectUsername = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9_.-]{2,63}$/u),
 );
 export const WsConnectUserId = Schema.String.check(Schema.isUUID(4));
+export const WS_CONNECT_DISPLAY_NAME_MAX_LENGTH = 128;
+const displayNameInput = Schema.String.check(
+  Schema.makeFilter((name) => !/[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(name), {
+    expected: "a single line without control characters",
+  }),
+  Schema.makeFilter((name) => name.trim().length <= WS_CONNECT_DISPLAY_NAME_MAX_LENGTH, {
+    expected: "a display name of up to 128 characters after trimming",
+  }),
+);
+export const WsConnectDisplayName = displayNameInput.check(
+  Schema.isNonEmpty(),
+  Schema.makeFilter((name) => name === name.trim(), { expected: "a trimmed display name" }),
+);
+
+export const WsConnectSetDisplayNameRequest = Schema.Struct({ displayName: displayNameInput });
+export type WsConnectSetDisplayNameRequest = typeof WsConnectSetDisplayNameRequest.Type;
+
 export const WsConnectRole = Schema.Literals(["admin", "member"]);
 export type WsConnectRole = typeof WsConnectRole.Type;
 
@@ -128,9 +148,18 @@ export const WsConnectSessionStorageUpdate = Schema.Struct({
 });
 export type WsConnectSessionStorageUpdate = typeof WsConnectSessionStorageUpdate.Type;
 
-export const WsConnectAccount = Schema.Struct({
+export const WsConnectAccountIdentity = Schema.Struct({
   userId: WsConnectUserId,
   username: WsConnectUsername,
+  displayName: Schema.optionalKey(WsConnectDisplayName),
+});
+export type WsConnectAccountIdentity = typeof WsConnectAccountIdentity.Type;
+export const WsConnectAccountIdentityResponse = Schema.Struct({
+  account: WsConnectAccountIdentity,
+});
+
+export const WsConnectAccount = Schema.Struct({
+  ...WsConnectAccountIdentity.fields,
   role: WsConnectRole,
 });
 export type WsConnectAccount = typeof WsConnectAccount.Type;
@@ -224,8 +253,7 @@ export const WsConnectUpdateUserRequest = Schema.Struct({
 export type WsConnectUpdateUserRequest = typeof WsConnectUpdateUserRequest.Type;
 
 export const WsConnectClosedAccount = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
+  ...WsConnectAccountIdentity.fields,
   closedAt: utcTimestamp,
   libraryDisposition: WsConnectLibraryDisposition,
 });
@@ -239,13 +267,9 @@ export const WsConnectIssueInvitationRequest = Schema.Union([
 ]);
 export type WsConnectIssueInvitationRequest = typeof WsConnectIssueInvitationRequest.Type;
 
-const WsConnectPendingUser = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
-});
 const WsConnectInvitation = Schema.Struct({
   invitationId: WsConnectInvitationId,
-  ...WsConnectPendingUser.fields,
+  ...WsConnectAccountIdentity.fields,
   purpose: WsConnectInvitationPurpose,
   expiresAt: utcTimestamp,
   redeemedAt: Schema.NullOr(utcTimestamp),
@@ -254,7 +278,7 @@ const WsConnectInvitation = Schema.Struct({
 export type WsConnectInvitation = typeof WsConnectInvitation.Type;
 
 export const WsConnectListInvitationsResponse = Schema.Struct({
-  pendingUsers: Schema.Array(WsConnectPendingUser),
+  pendingUsers: Schema.Array(WsConnectAccountIdentity),
   invitations: Schema.Array(WsConnectInvitation),
 });
 export type WsConnectListInvitationsResponse = typeof WsConnectListInvitationsResponse.Type;
@@ -297,8 +321,7 @@ const WsConnectMyTeam = Schema.Struct({ ...WsConnectTeam.fields, role: WsConnect
 export type WsConnectMyTeam = typeof WsConnectMyTeam.Type;
 
 const WsConnectTeamMember = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
+  ...WsConnectAccountIdentity.fields,
   enabled: Schema.Boolean,
   role: WsConnectTeamRole,
 });

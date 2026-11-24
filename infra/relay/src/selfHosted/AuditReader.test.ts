@@ -323,6 +323,9 @@ describe("WS Connect audit reads", () => {
     () =>
       Effect.gen(function* () {
         const { send, append } = yield* fixture();
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        yield* sql`UPDATE ws_connect_users SET display_name = 'Audit Actor' WHERE user_id = ${installationAdmin}`;
+        yield* sql`UPDATE ws_connect_users SET display_name = 'Audit Target' WHERE user_id = ${closed}`;
         yield* append("team.rename", "team", teamA, {
           teamId: teamA,
           details: {
@@ -345,6 +348,9 @@ describe("WS Connect audit reads", () => {
           system: true,
           details: { sessionsRevoked: 3, ticket: "omit" },
         });
+        yield* append("account.rename", "account", closed, {
+          details: { before: { username: "first-name" }, after: { username: "second-name" } },
+        });
         const filter = new URLSearchParams({
           teamId: teamA,
           action: "team.rename",
@@ -362,6 +368,7 @@ describe("WS Connect audit reads", () => {
               occurredAt: "2026-01-10T00:00:00.123456Z",
               actorId: installationAdmin,
               actorName: "original-actor",
+              actorDisplayName: "Audit Actor",
               action: "team.rename",
               teamId: teamA,
               targetType: "team",
@@ -371,6 +378,15 @@ describe("WS Connect audit reads", () => {
           ],
           nextCursor: null,
         });
+        const renamed = yield* page(
+          yield* send(`${installationPath}?action=account.rename`, installationAdmin),
+        );
+        expect(renamed.events).toMatchObject([
+          {
+            targetDisplayName: "Audit Target",
+            details: { before: { username: "first-name" }, after: { username: "second-name" } },
+          },
+        ]);
         const operator = yield* page(
           yield* send(`${installationPath}?actorId=system`, installationAdmin),
         );

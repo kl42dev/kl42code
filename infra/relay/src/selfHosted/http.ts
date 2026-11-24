@@ -7,6 +7,7 @@ import {
   WS_CONNECT_AUTH_PATHS,
   WS_CONNECT_CAPABILITIES_PATH,
   WS_CONNECT_TEAM_PATHS,
+  WsConnectAccountIdentityResponse,
   type WsConnectAuthResponse,
   type WsConnectCapabilities,
   WsConnectChangePasswordRequest,
@@ -25,6 +26,7 @@ import {
   WsConnectPutTeamMemberRequest,
   type WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
+  WsConnectSetDisplayNameRequest,
   WsConnectSetTeamArchiveRequest,
   WsConnectSetUserStatusRequest,
   WsConnectTeamId,
@@ -83,6 +85,7 @@ const routerApi = HttpApi.make("RelayApi").add(RelayApi.groups.registry);
 
 const loginBody = body(jsonDecoder(WsConnectLoginRequest), SHORT_BODY_DEADLINE);
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
+const setDisplayNameBody = body(jsonDecoder(WsConnectSetDisplayNameRequest), SHORT_BODY_DEADLINE);
 const setUserStatusBody = body(jsonDecoder(WsConnectSetUserStatusRequest));
 const updateUserBody = body(jsonDecoder(WsConnectUpdateUserRequest), SHORT_BODY_DEADLINE);
 const issueInvitationBody = body(jsonDecoder(WsConnectIssueInvitationRequest), SHORT_BODY_DEADLINE);
@@ -274,6 +277,18 @@ const layerIdentityRoutes = HttpRouter.use(
       }).pipe(mapAuthErrors),
     );
     yield* router.add(
+      "PATCH",
+      WS_CONNECT_AUTH_PATHS.displayName,
+      Effect.gen(function* () {
+        const { token } = yield* authenticated;
+        const input = yield* setDisplayNameBody;
+        const account = yield* auth.setDisplayName(token, input);
+        return HttpServerResponse.jsonUnsafe({
+          account,
+        } satisfies typeof WsConnectAccountIdentityResponse.Type);
+      }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
+    );
+    yield* router.add(
       "POST",
       WS_CONNECT_AUTH_PATHS.logout,
       Effect.gen(function* () {
@@ -374,6 +389,19 @@ const layerIdentityRoutes = HttpRouter.use(
         const input = yield* updateUserBody;
         const user = yield* auth.updateUser(token, id, input);
         return HttpServerResponse.jsonUnsafe({ user } satisfies WsConnectUserResponse);
+      }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
+    );
+    yield* router.add(
+      "PATCH",
+      WS_CONNECT_AUTH_PATHS.userDisplayName,
+      Effect.gen(function* () {
+        const { token } = yield* authenticatedAdmin;
+        const id = yield* routeUserId;
+        const input = yield* setDisplayNameBody;
+        const account = yield* auth.setDisplayName(token, input, id);
+        return HttpServerResponse.jsonUnsafe({
+          account,
+        } satisfies typeof WsConnectAccountIdentityResponse.Type);
       }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
     );
     yield* router.add(
@@ -613,6 +641,7 @@ const layerCapabilities = (teamHostLinks: boolean) =>
       teamsV1: true,
       teamMemberAddOnlyV1: true,
       accountAdminV2: true,
+      accountDisplayNameV1: true,
       auditV1: true,
       ...(teamHostLinks && { teamHostLinksV1: true }),
     } satisfies WsConnectCapabilities),

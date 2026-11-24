@@ -80,9 +80,18 @@ export class ClosedLibraries extends Context.Service<
 const decodeClosedLibrary = Schema.decodeUnknownEffect(WsConnectClosedLibrary);
 const decodeTransferPreview = Schema.decodeUnknownEffect(WsConnectClosedLibraryTransferPreview);
 const decodeDeletePreview = Schema.decodeUnknownEffect(WsConnectClosedLibraryDeletePreview);
-type Tombstone = Omit<WsConnectClosedLibrary, "closedAt"> & { readonly closedAt: Date };
+type Tombstone = Omit<WsConnectClosedLibrary, "closedAt" | "displayName"> & {
+  readonly closedAt: Date;
+  readonly displayName: string | null;
+};
 const toLibrary = (row: Tombstone) =>
-  decodeClosedLibrary({ ...row, closedAt: row.closedAt.toISOString() });
+  decodeClosedLibrary({
+    ...LocalAuth.accountIdentityView(row),
+    closedAt: row.closedAt.toISOString(),
+    disposition: row.disposition,
+  });
+const libraryForConfirmation = ({ displayName: _displayName, ...owner }: WsConnectClosedLibrary) =>
+  owner;
 const revisionKey = (row: { readonly packageId: string; readonly revisionId: string }) =>
   `${row.packageId}/${row.revisionId}`;
 const confirmationFor = (state: unknown) =>
@@ -122,7 +131,8 @@ const make = Effect.gen(function* () {
           if (!subject)
             return yield* new WsConnectClosedLibraryError({ code: "closed_library_not_found" });
           const [row] = yield* sql<Tombstone>`
-          SELECT user_id AS "userId", username, closed_at AS "closedAt", library_disposition AS disposition
+          SELECT user_id AS "userId", username, display_name AS "displayName",
+                 closed_at AS "closedAt", library_disposition AS disposition
           FROM ws_connect_users WHERE user_id = ${subject.userId} AND state = 'closed'
         `.pipe(persisted("closedLibrariesOwner"));
           if (!row)
@@ -142,7 +152,8 @@ const make = Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
         yield* requireStorage;
         const rows = yield* sql<Tombstone>`
-          SELECT user_id AS "userId", username, closed_at AS "closedAt", library_disposition AS disposition
+          SELECT user_id AS "userId", username, display_name AS "displayName",
+                 closed_at AS "closedAt", library_disposition AS disposition
           FROM ws_connect_users
           WHERE state = 'closed' AND (${cursor ?? null}::uuid IS NULL OR user_id > ${cursor ?? null}::uuid)
           ORDER BY user_id LIMIT ${limit + 1}
@@ -382,7 +393,7 @@ const make = Effect.gen(function* () {
         confirmation: confirmationFor([
           "transfer",
           actor.userId,
-          library,
+          libraryForConfirmation(library),
           team,
           members,
           source,
@@ -525,7 +536,12 @@ const make = Effect.gen(function* () {
         revisions: source.revisions.length,
         projects: source.projects.length,
         placementsToUnlink: source.placements.length,
-        confirmation: confirmationFor(["delete", actor.userId, library, source]),
+        confirmation: confirmationFor([
+          "delete",
+          actor.userId,
+          libraryForConfirmation(library),
+          source,
+        ]),
       }).pipe(persisted("closedLibrariesDeletePreview")),
     };
   });

@@ -295,10 +295,11 @@ const make = Effect.gen(function* () {
     return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
         yield* requireTeamAdmin(teamId, actor, "share");
-        return yield* db
+        const rows = yield* db
           .select({
             userId: users.userId,
             username: users.username,
+            displayName: users.displayName,
             enabled: users.enabled,
             role: members.role,
           })
@@ -306,6 +307,11 @@ const make = Effect.gen(function* () {
           .innerJoin(users, eq(members.userId, users.userId))
           .where(and(eq(members.teamId, teamId), eq(users.state, "active")))
           .orderBy(asc(users.username));
+        return rows.map((row) => ({
+          ...LocalAuth.accountIdentityView(row),
+          enabled: row.enabled,
+          role: row.role,
+        }));
       }),
     );
   }, persisted("listTeamMembers"));
@@ -359,8 +365,7 @@ const make = Effect.gen(function* () {
             });
           }
           return {
-            userId: subject.userId,
-            username: subject.username,
+            ...LocalAuth.accountIdentityView(subject),
             enabled: subject.enabled,
             role: input.role,
           };

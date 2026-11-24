@@ -235,15 +235,16 @@ export const layerRegistryApi = HttpApiBuilder.group(
               credential,
               { lock: "share" },
               Effect.fnUntraced(function* ({ actor }) {
+                const publisher = LocalAuth.accountIdentityView(actor);
                 if (space === "private")
-                  return yield* run(privateRegistryNamespace(actor.userId), space, actor);
+                  return yield* run(privateRegistryNamespace(actor.userId), space, publisher);
                 const { teamId } = yield* requireTeamMembership(
                   scopePolicy,
                   actor.userId,
                   space,
                   access,
                 );
-                const action = run(teamRegistryNamespace(teamId), space, actor);
+                const action = run(teamRegistryNamespace(teamId), space, publisher);
                 return yield* access === "admin"
                   ? action.pipe(
                       Effect.provideService(ConnectRegistry.RegistryTeamAuditScope, {

@@ -496,6 +496,7 @@ describe("self-hosted HTTP routes", () => {
         teamsV1: true,
         teamMemberAddOnlyV1: true,
         accountAdminV2: true,
+        accountDisplayNameV1: true,
         auditV1: true,
       });
       const auth = yield* LocalAuth.LocalAuth;
@@ -656,6 +657,156 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* send(`${teams}/invalid/members`, { headers: actors.teamAdmin })).status).toBe(
         400,
       );
+    }).pipe(withDatabase),
+  );
+
+  it.live("sets and clears account display names without changing identity or access", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const auth = yield* LocalAuth.LocalAuth;
+      const admin = yield* auth.login({
+        ...credentials,
+        password: Redacted.make(credentials.password),
+      });
+      const username = "named-member";
+      const member = yield* activateTestUser(auth, admin.accessToken, {
+        username,
+        password: Redacted.make("test member passphrase"),
+      });
+      const adminHeaders = { authorization: `Bearer ${Redacted.value(admin.accessToken)}` };
+      const memberHeaders = { authorization: `Bearer ${Redacted.value(member.accessToken)}` };
+      const ownPath = "/v1/ws-connect/auth/display-name";
+      const adminPath = (userId: string) => `${WS_CONNECT_AUTH_PATHS.users}/${userId}/display-name`;
+      const setName = (path: string, displayName: unknown, headers?: Record<string, string>) =>
+        send(path, { ...json({ displayName }, headers), method: "PATCH" });
+      const read = (response: Response) => Effect.promise(() => response.json());
+      const identity = { userId: member.account.userId, username };
+      const name = "Ada Lovelace";
+      const named = { ...identity, displayName: name };
+
+      const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
+      expect.soft(yield* read(discovery)).toMatchObject({ accountDisplayNameV1: true });
+      const own = yield* setName(ownPath, `  ${name} `, memberHeaders);
+      expect.soft([own.status, yield* read(own)]).toEqual([200, { account: named }]);
+      const session = yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: memberHeaders });
+      expect.soft(yield* read(session)).toMatchObject({
+        account: { ...named, role: "member" },
+        expiresAt: member.expiresAt,
+      });
+      expect
+        .soft(yield* read(yield* send(WS_CONNECT_AUTH_PATHS.users, { headers: adminHeaders })))
+        .toMatchObject({
+          users: expect.arrayContaining([{ ...named, role: "member", enabled: true }]),
+        });
+
+      const team = yield* read(
+        yield* send(
+          WS_CONNECT_TEAM_PATHS.adminTeams,
+          json(
+            {
+              name: "Research",
+              initialAdminUserId: admin.account.userId,
+            },
+            adminHeaders,
+          ),
+        ),
+      ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(WsConnectTeamResponse)));
+      const rosterPath = `${WS_CONNECT_TEAM_PATHS.teams}/${team.team.id}/members`;
+      const added = yield* send(`${rosterPath}/${identity.userId}`, {
+        ...json({ role: "member", addOnly: true }, adminHeaders),
+        method: "PUT",
+      });
+      expect
+        .soft(yield* read(added))
+        .toEqual({ member: { ...named, role: "member", enabled: true } });
+      expect.soft(yield* read(yield* send(rosterPath, { headers: adminHeaders }))).toMatchObject({
+        members: expect.arrayContaining([{ ...named, role: "member", enabled: true }]),
+      });
+
+      for (const [path, displayName, headers, status, code] of [
+        [ownPath, name, undefined, 401, "invalid_session"],
+        [adminPath(identity.userId), name, undefined, 401, "invalid_session"],
+        [adminPath(admin.account.userId), name, memberHeaders, 403, "admin_required"],
+        [
+          adminPath("00000000-0000-4000-a000-000000000000"),
+          name,
+          adminHeaders,
+          404,
+          "user_not_found",
+        ],
+        [ownPath, "x".repeat(129), memberHeaders, 400, "invalid_input"],
+        [ownPath, "Ada\u0085Lovelace", memberHeaders, 400, "invalid_input"],
+        [ownPath, "Ada\u202eLovelace", memberHeaders, 400, "invalid_input"],
+        [ownPath, "\tAda", memberHeaders, 400, "invalid_input"],
+        [ownPath, "Ada\ud800", memberHeaders, 400, "invalid_input"],
+        [ownPath, null, memberHeaders, 400, "invalid_input"],
+      ] as const) {
+        const refused = yield* setName(path, displayName, headers);
+        expect.soft([refused.status, yield* read(refused)], code).toEqual([status, { code }]);
+      }
+      const maxLength = "x".repeat(128);
+      const adminSet = yield* setName(adminPath(identity.userId), maxLength, adminHeaders);
+      expect
+        .soft([adminSet.status, yield* read(adminSet)])
+        .toEqual([200, { account: { ...identity, displayName: maxLength } }]);
+      const loggedIn = yield* readAuth(
+        yield* send(
+          WS_CONNECT_AUTH_PATHS.login,
+          json({ username, password: "test member passphrase" }),
+        ),
+      );
+      expect(loggedIn.account).toEqual({ ...member.account, displayName: maxLength });
+      const cleared = yield* setName(ownPath, "   ", memberHeaders);
+      expect.soft([cleared.status, yield* read(cleared)]).toEqual([200, { account: identity }]);
+      expect
+        .soft(yield* read(yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: memberHeaders })))
+        .toEqual({ account: member.account, expiresAt: member.expiresAt });
+
+      const invitationsPath = WS_CONNECT_AUTH_PATHS.invitations;
+      const pending = yield* auth.issueInvitation(admin.accessToken, {
+        username: "pending-name",
+        purpose: "activate",
+      });
+      const namedPending = {
+        userId: pending.invitation.userId,
+        username: pending.invitation.username,
+        displayName: name,
+      };
+      const namedWhilePending = yield* setName(adminPath(namedPending.userId), name, adminHeaders);
+      expect
+        .soft([namedWhilePending.status, yield* read(namedWhilePending)])
+        .toEqual([200, { account: namedPending }]);
+      expect.soft(yield* read(yield* send(invitationsPath, { headers: adminHeaders }))).toEqual({
+        pendingUsers: [namedPending],
+        invitations: [{ ...pending.invitation, displayName: name }],
+      });
+
+      yield* setName(adminPath(identity.userId), name, adminHeaders);
+      const userPath = `${WS_CONNECT_AUTH_PATHS.users}/${identity.userId}`;
+      const closed = yield* send(userPath, { method: "DELETE", headers: adminHeaders });
+      expect
+        .soft(yield* read(closed))
+        .toMatchObject({ account: { ...named, libraryDisposition: "kept" } });
+      expect
+        .soft(
+          yield* read(
+            yield* send("/v1/ws-connect/admin/closed-libraries", { headers: adminHeaders }),
+          ),
+        )
+        .toMatchObject({ libraries: [{ ...named, disposition: "kept" }] });
+      const renamedClosed = yield* setName(adminPath(identity.userId), "", adminHeaders);
+      expect
+        .soft([renamedClosed.status, yield* read(renamedClosed)])
+        .toEqual([200, { account: identity }]);
+      expect(
+        (yield* send(ownPath, { ...json({ displayName: name }, memberHeaders), method: "PATCH" }))
+          .status,
+      ).toBe(401);
+      const stillClosed = yield* send(userPath, {
+        ...json({ username: "other-name" }, adminHeaders),
+        method: "PATCH",
+      });
+      expect(stillClosed.status).toBe(404);
     }).pipe(withDatabase),
   );
 
