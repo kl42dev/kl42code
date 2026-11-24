@@ -42,6 +42,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { AgentElapsed } from "./AgentElapsed";
 import {
+  canShowRecentStopsControl,
   flattenThreadTaskRows,
   nativeChildInspectionTaskId,
   presentThreadTaskActionLabel,
@@ -55,6 +56,7 @@ import {
   presentThreadTasksUnavailable,
   resolveTasksFocusFallback,
   selectedTasksEmptyState,
+  selectThreadTasksUnavailableReason,
   taskRowElapsedAgent,
   type FlatThreadTaskRowItem,
 } from "./agentTasks.logic";
@@ -734,10 +736,13 @@ function AgentTasksSectionBody(props: {
     );
 
   const receiptsList = Array.from(selected.receipts.values());
-  const canShowRecentStops =
-    props.state.mode === "linked"
-      ? selected.status !== "unavailable" || receiptsList.length > 0
-      : props.readAccess.readable && (selected.status !== "unavailable" || receiptsList.length > 0);
+  const unavailableReason = selectThreadTasksUnavailableReason(selected);
+  const canShowRecentStops = canShowRecentStopsControl({
+    mode: props.state.mode,
+    readAccessReadable: props.readAccess.readable,
+    selected,
+    receiptCount: receiptsList.length,
+  });
   const recentStopsOpen = canShowRecentStops && recentStopsOpenScope === scopeKey;
   const emptyState = selectedTasksEmptyState(selected);
   const showStopAll =
@@ -907,9 +912,9 @@ function AgentTasksSectionBody(props: {
         </p>
       ) : null}
 
-      {selected.status === "unavailable" && selected.reason !== null ? (
+      {unavailableReason !== null ? (
         <p className="text-xs text-muted-foreground">
-          {presentThreadTasksUnavailable(selected.reason, props.state.mode, resolve)}
+          {presentThreadTasksUnavailable(unavailableReason, props.state.mode, resolve)}
         </p>
       ) : null}
 
@@ -927,9 +932,11 @@ function AgentTasksSectionBody(props: {
         </ul>
       ) : null}
 
-      {selected.status === "ready" && emptyState === "empty" ? (
+      {unavailableReason === null && selected.status === "ready" && emptyState === "empty" ? (
         <p className="text-xs text-muted-foreground">{gt("No running or waiting work")}</p>
-      ) : selected.status === "ready" && emptyState === "incomplete-empty" ? (
+      ) : unavailableReason === null &&
+        selected.status === "ready" &&
+        emptyState === "incomplete-empty" ? (
         <p className="text-xs text-muted-foreground">
           {gt("Active work could not be fully verified.")}
         </p>
@@ -1066,7 +1073,10 @@ export function LinkedAgentTasksSection({
       threadId={threadId}
       state={state}
       readAccess={{
-        readable: state.sync.kind === "ready" && state.cut !== null,
+        readable:
+          state.sync.kind === "ready" &&
+          state.cut !== null &&
+          state.cut.ownerAvailability === "complete",
         accessKey: state.connectionId,
         actionsSupported: false,
       }}

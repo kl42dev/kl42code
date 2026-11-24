@@ -24,6 +24,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { m } from "~/i18n/messages";
 
 import {
+  canShowRecentStopsControl,
   flattenThreadTaskRows,
   isLegacyLineageSubagentStopEligible,
   isLegacyLineageWorkflowStopEligible,
@@ -39,6 +40,7 @@ import {
   resolveTasksFocusFallback,
   selectLineageTargetedTaskLocators,
   selectThreadTaskReceiptTargetOutcome,
+  selectThreadTasksUnavailableReason,
   selectedTasksEmptyState,
   taskRowElapsedAgent,
   threadTaskPendingKey,
@@ -640,5 +642,82 @@ describe("agentTasks.logic", () => {
     expect(targets).toHaveLength(16);
     expect(targets[0]).toEqual({ kind: "subagent", taskId: visibleIds[0] });
     expect(targets[15]).toEqual({ kind: "subagent", taskId: visibleIds[15] });
+  });
+
+  it("surfaces owner unavailability reasons on ready cuts and gates Recent stops on a readable receipt path (P3-1)", () => {
+    const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+    const owner = {
+      environmentId: EnvironmentId.make("local-owner"),
+      threadId: ThreadId.make("thread"),
+    };
+    const buildZeroRowCut = (
+      mode: "direct" | "linked",
+      ownerAvailability: "expired" | "provenance_mismatch" | "unsupported" | "complete",
+    ) =>
+      applyFixture({
+        owner,
+        mode,
+        frames: [
+          {
+            version: 1,
+            epoch,
+            revision: 1,
+            kind: "reset",
+            ownerAvailability,
+            totalCount: 0,
+          },
+          { version: 1, epoch, revision: 1, kind: "ready", totalCount: 0, finalChunkIndex: null },
+        ],
+      });
+
+    for (const reason of ["expired", "provenance_mismatch", "unsupported"] as const) {
+      const selected = selectThreadTasks(buildZeroRowCut("linked", reason));
+      expect(selectThreadTasksUnavailableReason(selected)).toBe(reason);
+      expect(
+        canShowRecentStopsControl({
+          mode: "linked",
+          readAccessReadable: false,
+          selected,
+          receiptCount: 0,
+        }),
+      ).toBe(false);
+    }
+
+    const loadingSelected = selectThreadTasks({
+      owner,
+      mode: "direct",
+      connectionId: "c1",
+      cut: null,
+      sync: { kind: "loading" },
+    });
+    expect(selectThreadTasksUnavailableReason(loadingSelected)).toBeNull();
+    expect(
+      canShowRecentStopsControl({
+        mode: "direct",
+        readAccessReadable: false,
+        selected: loadingSelected,
+        receiptCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      canShowRecentStopsControl({
+        mode: "direct",
+        readAccessReadable: true,
+        selected: loadingSelected,
+        receiptCount: 0,
+      }),
+    ).toBe(false);
+
+    const completeIdleSelected = selectThreadTasks(buildZeroRowCut("direct", "complete"));
+    expect(selectThreadTasksUnavailableReason(completeIdleSelected)).toBeNull();
+    expect(selectedTasksEmptyState(completeIdleSelected)).toBe("empty");
+    expect(
+      canShowRecentStopsControl({
+        mode: "direct",
+        readAccessReadable: true,
+        selected: completeIdleSelected,
+        receiptCount: 0,
+      }),
+    ).toBe(true);
   });
 });

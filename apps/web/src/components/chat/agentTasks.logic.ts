@@ -1055,3 +1055,48 @@ export function selectedTasksEmptyState(
   if (selected.rowCount > 0) return "non-empty";
   return selected.complete ? "empty" : "incomplete-empty";
 }
+
+/**
+ * Returns the specific unavailability reason from either an outer `unavailable` sync state or
+ * a committed `ready` cut whose `ownerAvailability` is not `"complete"` (e.g. `expired`,
+ * `provenance_mismatch`, `unsupported`).
+ */
+export function selectThreadTasksUnavailableReason(
+  selected: ReturnType<typeof selectThreadTasks>,
+): Exclude<ThreadTasksAvailability, "complete"> | null {
+  if (selected.status === "unavailable" && selected.reason !== null) {
+    return selected.reason;
+  }
+  if (
+    selected.status === "ready" &&
+    selected.ownerAvailability !== null &&
+    selected.ownerAvailability !== "complete"
+  ) {
+    return selected.ownerAvailability;
+  }
+  return null;
+}
+
+/**
+ * Shows the Recent stops disclosure only when the current Tasks view has a readable receipt path
+ * (not while loading with unresolved config/access, and not on an unavailable or expired owner cut).
+ */
+export function canShowRecentStopsControl(input: {
+  readonly mode: "direct" | "linked" | "targeted";
+  readonly readAccessReadable: boolean;
+  readonly selected: ReturnType<typeof selectThreadTasks>;
+  readonly receiptCount: number;
+}): boolean {
+  const { mode, readAccessReadable, selected, receiptCount } = input;
+  if (selectThreadTasksUnavailableReason(selected) !== null) return false;
+  if (mode === "linked") {
+    return (
+      selected.ownerAvailability === "complete" && (selected.status === "ready" || receiptCount > 0)
+    );
+  }
+  if (!readAccessReadable) return false;
+  if ((selected.status === "loading" || selected.status === "receiving") && !selected.stale) {
+    return false;
+  }
+  return selected.ownerAvailability === "complete" || receiptCount > 0;
+}

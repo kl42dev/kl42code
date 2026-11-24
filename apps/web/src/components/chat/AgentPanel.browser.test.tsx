@@ -1197,3 +1197,198 @@ it("gates LinkedAgentPanel Tasks reads on explicit visibility (P2-3)", async () 
   expect(getLinkedState).toHaveBeenCalled();
   await expect.element(screen.getByText("Read-only view of work on Studio.")).toBeVisible();
 });
+
+it("surfaces owner unavailability reasons on completed zero-row cuts and gates Recent stops on a readable receipt path (P3-1)", async () => {
+  setup();
+  const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+  const linkedTarget = {
+    viaEnvironmentId: EnvironmentId.make("local-owner"),
+    environmentId: EnvironmentId.make("linked-owner"),
+    threadId,
+    label: "Studio",
+    title: "Linked thread",
+  };
+  const expiredLinkedState = buildStateFromFixture({
+    owner: { environmentId: linkedTarget.environmentId, threadId },
+    mode: "linked",
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "expired",
+        totalCount: 0,
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 0, finalChunkIndex: null },
+    ],
+  });
+  const provenanceMismatchDirect = buildStateFromFixture({
+    owner: { environmentId, threadId },
+    mode: "direct",
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "provenance_mismatch",
+        totalCount: 0,
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 0, finalChunkIndex: null },
+    ],
+  });
+  const loadingState: ThreadTasksState = {
+    owner: { environmentId, threadId },
+    mode: "direct",
+    connectionId: "loading-1",
+    cut: null,
+    sync: { kind: "loading" },
+  };
+  const completeIdleState = buildStateFromFixture(threadTasksFixtures.idle);
+  const sourcePartialEmptyState = buildStateFromFixture({
+    owner: { environmentId, threadId },
+    mode: "direct",
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: 0,
+      },
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: [
+          {
+            kind: "source",
+            source: {
+              key: (99).toString(16).padStart(64, "0"),
+              kind: "peer",
+              availability: "offline",
+              label: "Studio",
+            },
+          },
+        ],
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 0, finalChunkIndex: 0 },
+    ],
+  });
+
+  // Expired linked cut shows its specific reason (not generic incomplete-empty) and hides Recent stops.
+  await using screen = await render(
+    <ThreadTasksOverrideProvider value={{ getLinkedState: () => expiredLinkedState }}>
+      <LinkedAgentPanel target={linkedTarget} onConnect={() => undefined} visible />
+    </ThreadTasksOverrideProvider>,
+  );
+  await expect
+    .element(screen.getByText("Link expired. Re-link the environment to inspect live Tasks."))
+    .toBeVisible();
+  expect(screen.getByText("Active work could not be fully verified.").query()).toBeNull();
+  expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
+
+  // Direct provenance_mismatch completed owner cut surfaces its specific reason and hides Recent stops.
+  await screen.rerender(
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => provenanceMismatchDirect,
+        getReadAccess: () => ({ readable: true, accessKey: "op-1", actionsSupported: true }),
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  await expect
+    .element(
+      screen.getByText("Linked environment pairing changed; live child status is unverified."),
+    )
+    .toBeVisible();
+  expect(screen.getByText("Active work could not be fully verified.").query()).toBeNull();
+  expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
+
+  // Loading with unresolved access/cut hides Recent stops.
+  await screen.rerender(
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => loadingState,
+        getReadAccess: () => ({ readable: false, accessKey: null, actionsSupported: false }),
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  await expect.element(screen.getByText("Loading tasks…")).toBeVisible();
+  expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
+
+  // Source-partial empty cut keeps the generic verification notice alongside the source notice and allows Recent stops.
+  await screen.rerender(
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => sourcePartialEmptyState,
+        getReadAccess: () => ({ readable: true, accessKey: "op-1", actionsSupported: true }),
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  await expect
+    .element(screen.getByText("Studio is offline; its live work may be stale."))
+    .toBeVisible();
+  await expect.element(screen.getByText("Active work could not be fully verified.")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Recent stops", exact: true }))
+    .toBeVisible();
+
+  // Complete idle cut shows the empty copy and allows Recent stops.
+  await screen.rerender(
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => completeIdleState,
+        getReadAccess: () => ({ readable: true, accessKey: "op-1", actionsSupported: true }),
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  await expect.element(screen.getByText("No running or waiting work")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Recent stops", exact: true }))
+    .toBeVisible();
+});
