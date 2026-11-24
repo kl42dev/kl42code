@@ -28,6 +28,7 @@ import {
   PI_DURABLE_DRIVER,
 } from "@t3tools/provider-pi-durable/server";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -765,6 +766,100 @@ it.effect("starts the linked follow-up on the original conversation after a fres
     assert.deepEqual(delivery?.binding, original.binding);
     assert.isUndefined(delivery?.creation);
   }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect.each([false, true])(
+  "recovers the explicit queue selection with a newer Stop = %s",
+  (newerStop) =>
+    Effect.gen(function* () {
+      const db = yield* SqlClient.SqlClient;
+      const planStarted = yield* Deferred.make<void>();
+      let cut = false;
+      const layerCut = ProviderReplayHarness.layerWithRegistry(
+        { name: "managed-host-queue-selection-cut" },
+        layerRegistry,
+        {
+          databaseLayer: Layer.succeed(SqlClient.SqlClient, db),
+          runEffectWorker: false,
+          wrapProjectionStore: (store) => ({
+            ...store,
+            canStartQueuedRun: (threadId) =>
+              cut
+                ? Deferred.succeed(planStarted, undefined).pipe(Effect.andThen(Effect.never))
+                : store.canStartQueuedRun(threadId),
+          }),
+        },
+      );
+      const head = message(stoppedThread, "selected-queue-head");
+      const selected = message(stoppedThread, "selected-queue-second");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const original = message(stoppedThread, "selected-queue-original");
+          yield* orchestrator.dispatch(create(stoppedThread));
+          yield* orchestrator.dispatch(original);
+          const source = yield* runFor(original);
+          const admitted = yield* useFixtureReceipt(
+            source,
+            yield* claimStart(source.id),
+            null,
+            true,
+          );
+          for (const queued of [head, selected]) {
+            yield* orchestrator.dispatch({
+              ...queued,
+              dispatchMode: { type: "queue_after_active" },
+            });
+          }
+          yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+          assert.equal(yield* admitted.finish, "committed");
+          yield* orchestrator.dispatch({
+            ...message(stoppedThread, "selected-queue-link"),
+            dispatchMode: { type: "steer_active", targetRunId: source.id },
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const selectedRun = yield* runFor(selected);
+          cut = true;
+          const dispatch = yield* Effect.forkScoped(
+            orchestrator.dispatch({
+              type: "queued-run.start",
+              commandId: CommandId.make("select-durable-queue-second"),
+              threadId: stoppedThread,
+              runId: selectedRun.id,
+            }),
+          );
+          yield* Deferred.await(planStarted);
+          yield* Fiber.interrupt(dispatch);
+        }).pipe(Effect.provide(layerCut)),
+      );
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        if (newerStop) {
+          yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+          assert.isTrue(
+            (yield* orchestrator.dispatch({
+              type: "queued-run.start",
+              commandId: CommandId.make("select-durable-queue-second"),
+              threadId: stoppedThread,
+              runId: (yield* runFor(selected)).id,
+            })).replayed,
+          );
+          assert.include(yield* runFor(selected), { status: "queued", queueHeld: true });
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make("resume-after-newer-stop"),
+            threadId: stoppedThread,
+          });
+          assert.include(yield* runFor(head), { status: "starting" });
+          assert.include(yield* runFor(selected), { status: "queued" });
+          return;
+        }
+        yield* orchestrator.resumeQueuedRuns;
+        assert.include(yield* runFor(selected), { status: "starting" });
+        assert.include(yield* runFor(head), { status: "queued" });
+      }).pipe(Effect.provide(layerOrchestration(db)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect("blocks the exact linked start after its stored worktree is deleted", () =>

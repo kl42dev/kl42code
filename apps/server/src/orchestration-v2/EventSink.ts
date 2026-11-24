@@ -184,6 +184,12 @@ export interface EventSinkV2Shape {
   readonly claimPiDurableAutomaticLinkedStart: (
     claim: PiDurableDeliveryStore.PiDurableClaim,
   ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly getPiDurableSelectedStart: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getSelectedStart>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getSelectedStart>>,
+    EventSinkV2Error
+  >;
   readonly getPiDurableAdmittedStart: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getAdmittedStart>
   ) => Effect.Effect<
@@ -240,6 +246,7 @@ export interface EventSinkV2Shape {
     readonly unlessProviderHostQueueHeld?: ProviderInstanceId;
     readonly cancelProviderStart?: boolean;
     readonly piDurableSend?: Parameters<typeof PiDurableDeliveryStore.authorizeSend>[0];
+    readonly piDurableQueueSelection?: PiDurableDeliveryStore.PiDurableQueueSelection;
     /** Also refuse while this run interrupt request is stored without its result. */
     readonly unlessInterruptRequested?: {
       readonly requestId: OrchestrationV2TurnItem["id"];
@@ -319,6 +326,7 @@ export interface EventSinkV2Shape {
     readonly providerHostQueueResume?: ProviderHostQueueResume;
     readonly piDurableQueueRecheckSource?: string;
     readonly resetPiDurableAllowance?: true;
+    readonly selectedPiDurableRunId?: RunId;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -731,6 +739,7 @@ const layerBase: Layer.Layer<
             const current = rows[0];
             if (
               current === undefined ||
+              (input.piDurableSend !== undefined && input.piDurableQueueSelection !== undefined) ||
               current.status !== input.expectedStatus ||
               current.active_attempt_id !== input.activeAttemptId ||
               (input.unlessProviderHostQueueHeld !== undefined &&
@@ -775,6 +784,17 @@ const layerBase: Layer.Layer<
                 cancelledEffectIds: [],
               };
             }
+            const selection = input.piDurableQueueSelection;
+            if (
+              selection !== undefined &&
+              (selection.threadId !== input.threadId ||
+                selection.runId !== input.runId ||
+                selection.attemptId !== input.activeAttemptId ||
+                !(yield* PiDurableDeliveryStore.consumeSelectedStart(selection).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                )))
+            )
+              return { committed: false as const, storedEvents: [] };
             const normalized = yield* normalizeEvents(
               input.guardPendingUserInputCancellations === true
                 ? yield* guardUserInputCancellations(input.events)
@@ -1093,6 +1113,14 @@ const layerBase: Layer.Layer<
               released.attemptId,
             ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           }
+          const selectedStartWake =
+            input.selectedPiDurableRunId === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.recordSelectedStart(
+                  input.threadId,
+                  input.selectedPiDurableRunId,
+                  input.commandId,
+                ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
@@ -1104,12 +1132,13 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          const recheckSource = input.piDurableQueueRecheckSource ?? selectedStartWake;
           const recheck =
-            input.piDurableQueueRecheckSource === undefined
+            recheckSource === undefined
               ? undefined
-              : yield* PiDurableDeliveryStore.recordQueueRecheck(
-                  input.piDurableQueueRecheckSource,
-                ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              : yield* PiDurableDeliveryStore.recordQueueRecheck(recheckSource).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                );
           const localHandoffs = yield* Effect.forEach(
             input.effects.flatMap((effect) =>
               effect.piDurableLocalHandoff === undefined ? [] : [effect.piDurableLocalHandoff],
@@ -1652,6 +1681,11 @@ const layerBase: Layer.Layer<
             ),
           )
           .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      getPiDurableSelectedStart: (...args) =>
+        PiDurableDeliveryStore.getSelectedStart(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
       getPiDurableAdmittedStart: (...args) =>
         PiDurableDeliveryStore.getAdmittedStart(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

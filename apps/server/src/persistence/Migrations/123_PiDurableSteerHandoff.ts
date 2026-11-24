@@ -47,4 +47,19 @@ export default Effect.gen(function* () {
       PRIMARY KEY (thread_id, storage_id, conversation_id)
     ) WITHOUT ROWID
   `;
+  yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_queue_selections (
+      command_id TEXT PRIMARY KEY NOT NULL,
+      thread_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      attempt_id TEXT NOT NULL,
+      instance_id TEXT NOT NULL,
+      stop_sequence INTEGER NOT NULL CHECK (stop_sequence >= 0),
+      pending INTEGER NOT NULL DEFAULT 1 CHECK (pending IN (0, 1))
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE UNIQUE INDEX orchestration_v2_pi_durable_pending_selection
+    ON orchestration_v2_pi_durable_queue_selections(thread_id) WHERE pending = 1
+  `;
 });

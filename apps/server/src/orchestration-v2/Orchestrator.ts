@@ -186,6 +186,7 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
+import type { PiDurableQueueSelection } from "./PiDurableDeliveryStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -2106,10 +2107,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.fnUntraced(function* (
       events: ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">>,
       effects: ReadonlyArray<PendingOrchestrationEffectV2> = [],
-      options: { readonly updateDelegatedCompletionOnly?: boolean } = {},
+      options: {
+        readonly updateDelegatedCompletionOnly?: boolean;
+        readonly piDurableQueueSelection?: PiDurableQueueSelection;
+      } = {},
     ) {
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
-      yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
+      const { piDurableQueueSelection, ...writeOptions } = options;
+      if (piDurableQueueSelection !== undefined) {
+        yield* eventSink.writeIfRunCurrent({
+          threadId: piDurableQueueSelection.threadId,
+          runId: piDurableQueueSelection.runId,
+          activeAttemptId: piDurableQueueSelection.attemptId,
+          expectedStatus: "queued",
+          events: withIds,
+          effects,
+          piDurableQueueSelection,
+        });
+      } else {
+        yield* eventSink.writeWithEffects({ events: withIds, effects, ...writeOptions });
+      }
     });
 
   const completionDeliveryRun = (
@@ -2698,14 +2715,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly failedRunId?: RunId;
         readonly endedRunId?: RunId;
         readonly queuedRunId?: RunId;
+        readonly selectionCommandId?: CommandId;
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
       },
     ) {
       yield* reconcileRuntimeModeChange(threadId);
+      const recordedSelection = yield* eventSink.getPiDurableSelectedStart(
+        threadId,
+        options?.selectionCommandId,
+      );
+      const selectedStart = recordedSelection?.ready === true ? recordedSelection : undefined;
+      if (
+        recordedSelection !== undefined &&
+        selectedStart === undefined &&
+        options?.selectionCommandId !== undefined
+      )
+        return;
+      const selectedRunId = selectedStart?.runId ?? options?.queuedRunId;
       const automaticStarts =
-        options?.userStarted === true
+        options?.userStarted === true || selectedStart !== undefined
           ? []
           : yield* eventSink.findPiDurableAutomaticLinkedStarts(threadId);
       if (!(yield* projectionStore.canStartQueuedRun(threadId)) && automaticStarts.length === 0)
@@ -2743,11 +2773,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (run) => run.queueHeld !== true || automaticByRunId.has(run.id),
             );
       let storedQueuedRun =
-        options?.queuedRunId === undefined
+        selectedRunId === undefined
           ? nextEligibleRun()
-          : projection.runs.find(
-              (run) => run.id === options.queuedRunId && run.status === "queued",
-            );
+          : projection.runs.find((run) => run.id === selectedRunId && run.status === "queued");
       while (storedQueuedRun !== undefined) {
         const run = storedQueuedRun;
         const continuation = run.providerContinuation;
@@ -2824,7 +2852,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
           : undefined;
       const modelSelection =
-        linkedSteer === undefined
+        linkedSteer === undefined && selectedStart === undefined
           ? queuedRunModelSelection(projection, storedQueuedRun)
           : storedQueuedRun.modelSelection;
       const queuedRun = {
@@ -2832,7 +2860,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
-      const userStarted = options?.userStarted === true;
+      const userStarted = options?.userStarted === true || selectedStart !== undefined;
       const automaticStart = automaticByRunId.get(queuedRun.id);
       const holdProjection =
         automaticByRunId.size === 0
@@ -3686,6 +3714,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }),
           },
         ],
+        selectedStart === undefined ? {} : { piDurableQueueSelection: selectedStart },
       );
     },
     (effect, threadId, options?) =>
@@ -17258,7 +17287,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
           userStarted: true,
-          ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
+          ...(command.type === "queued-run.start"
+            ? { queuedRunId: command.runId, selectionCommandId: command.commandId }
+            : {}),
         }),
       );
     }
@@ -17495,6 +17526,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.dispatchMode.type !== "restart_active")
           ? { resetPiDurableAllowance: true as const }
           : {}),
+        ...(command.type === "queued-run.start" ? { selectedPiDurableRunId: command.runId } : {}),
       })
       .pipe(
         Effect.mapError(
@@ -17535,7 +17567,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           userStarted:
             command.type !== "thread.runtime-mode.set" &&
             command.type !== "thread.runtime-mode.complete",
-          ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
+          ...(command.type === "queued-run.start"
+            ? { queuedRunId: command.runId, selectionCommandId: command.commandId }
+            : {}),
         }),
       );
     }

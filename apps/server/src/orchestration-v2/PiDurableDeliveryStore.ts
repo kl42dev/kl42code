@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- durable identities and compact proofs use synchronous digests.
 import * as NodeCrypto from "node:crypto";
 import {
+  CommandId,
   MessageId,
   ProviderInstanceId,
   RunAttemptId,
@@ -47,6 +48,13 @@ export type PiDurableLinkedReadinessReason =
   | "provider-disabled"
   | "policy-unavailable"
   | "binding-unverified";
+
+export interface PiDurableQueueSelection {
+  readonly commandId: CommandId;
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly attemptId: RunAttemptId;
+}
 
 interface DeliveryRow {
   readonly effect_id: string;
@@ -759,6 +767,107 @@ const queueStopSequence = Effect.fn("PiDurableDeliveryStore.queueStopSequence")(
     `.pipe(NodeSqliteClient.readOnly);
   return row!.sequence;
 });
+
+export const recordSelectedStart = Effect.fn("PiDurableDeliveryStore.recordSelectedStart")(
+  function* (threadId: ThreadId, runId: RunId, commandId: CommandId) {
+    const sql = yield* SqlClient.SqlClient;
+    const [selected] = yield* sql<{
+      readonly instance_id: string;
+      readonly attempt_id: string;
+      readonly wake_source: string;
+      readonly ready: number;
+    }>`
+      SELECT run.provider_instance_id AS instance_id,
+        json_extract(run.payload_json, '$.activeAttemptId') AS attempt_id,
+        link.steer_effect_id AS wake_source,
+        json_extract(run.payload_json, '$.queueHeld') IS NOT 1 AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = run.provider_instance_id
+        ) AS ready
+      FROM orchestration_v2_projection_runs AS run
+      JOIN orchestration_v2_pi_durable_steer_handoffs AS link ON link.run_id = (
+        SELECT follow.run_id FROM orchestration_v2_projection_runs AS follow
+        JOIN orchestration_v2_pi_durable_steer_handoffs AS handoff ON handoff.run_id = follow.run_id
+        WHERE follow.thread_id = run.thread_id AND follow.status = 'queued'
+        ORDER BY follow.ordinal LIMIT 1
+      )
+      WHERE run.thread_id = ${threadId} AND run.run_id = ${runId} AND run.status = 'queued'
+        AND json_extract(run.payload_json, '$.activeAttemptId') IS NOT NULL
+    `;
+    if (selected === undefined) return;
+    const sequence = yield* queueStopSequence(threadId, selected.instance_id);
+    yield* sql`
+      UPDATE orchestration_v2_pi_durable_queue_selections
+      SET pending = 0 WHERE thread_id = ${threadId} AND pending = 1
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_queue_selections
+        (command_id, thread_id, run_id, attempt_id, instance_id, stop_sequence, pending)
+      VALUES (${commandId}, ${threadId}, ${runId}, ${selected.attempt_id}, ${selected.instance_id},
+        ${sequence}, ${selected.ready})
+    `;
+    return selected.ready === 1 ? selected.wake_source : undefined;
+  },
+);
+
+export const getSelectedStart = Effect.fn("PiDurableDeliveryStore.getSelectedStart")(function* (
+  threadId: ThreadId,
+  commandId?: CommandId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{
+    readonly command_id: string;
+    readonly run_id: string;
+    readonly attempt_id: string;
+    readonly instance_id: string;
+    readonly stop_sequence: number;
+    readonly ready: number;
+  }>`
+      SELECT selected.command_id, selected.run_id, selected.attempt_id, selected.instance_id,
+        selected.stop_sequence,
+        selected.pending = 1 AND run.status = 'queued'
+          AND json_extract(run.payload_json, '$.activeAttemptId') = selected.attempt_id
+          AND run.provider_instance_id = selected.instance_id
+          AND json_extract(run.payload_json, '$.queueHeld') IS NOT 1
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+            WHERE provider_instance_id = selected.instance_id
+          ) AS ready
+      FROM orchestration_v2_pi_durable_queue_selections AS selected
+      LEFT JOIN orchestration_v2_projection_runs AS run
+        ON run.run_id = selected.run_id AND run.thread_id = selected.thread_id
+      WHERE selected.thread_id = ${threadId}
+        ${commandId === undefined ? sql`AND selected.pending = 1` : sql`AND selected.command_id = ${commandId}`}
+    `.pipe(NodeSqliteClient.readOnly);
+  if (row === undefined) return undefined;
+  return {
+    commandId: CommandId.make(row.command_id),
+    threadId,
+    runId: RunId.make(row.run_id),
+    attemptId: RunAttemptId.make(row.attempt_id),
+    ready:
+      row.ready === 1 &&
+      row.stop_sequence === (yield* queueStopSequence(threadId, row.instance_id)),
+  };
+});
+
+export const consumeSelectedStart = Effect.fn("PiDurableDeliveryStore.consumeSelectedStart")(
+  function* (selected: PiDurableQueueSelection) {
+    const sql = yield* SqlClient.SqlClient;
+    const current = yield* getSelectedStart(selected.threadId, selected.commandId);
+    if (
+      current?.ready !== true ||
+      current.runId !== selected.runId ||
+      current.attemptId !== selected.attemptId
+    )
+      return false;
+    yield* sql`
+      UPDATE orchestration_v2_pi_durable_queue_selections
+      SET pending = 0 WHERE command_id = ${selected.commandId}
+    `;
+    return true;
+  },
+);
 
 export const findAutomaticLinkedStarts = Effect.fn(
   "PiDurableDeliveryStore.findAutomaticLinkedStarts",
