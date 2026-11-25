@@ -20682,6 +20682,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 runId: fence.runId,
                 attemptId: fence.attemptId,
                 reason: `Run ${fence.runId} was cancelled before provider start.`,
+                piDurable: isPiDurableDriver(validated.providerThread.driver),
               });
               yield* emitPreStartInterruptEvents({
                 command: syntheticCommand,
@@ -21060,6 +21061,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       runId: childRun.id,
                       attemptId: execution.attemptId,
                       reason: `Delegated run ${childRun.id} was cancelled before provider start.`,
+                      piDurable: isPiDurableDriver(validated.providerThread.driver),
                     },
                   ],
                   ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),

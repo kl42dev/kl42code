@@ -506,16 +506,24 @@ export const cancelUnsentStart = Effect.fn("PiDurableDeliveryStore.cancelUnsentS
     readonly runId: RunId;
     readonly attemptId: RunAttemptId;
     readonly reason: string;
+    readonly unclaimedEffectId?: string;
   }) {
     const sql = yield* SqlClient.SqlClient;
+    const { unclaimedEffectId } = input;
     const rows = yield* sql<{ readonly effect_id: string }>`
     UPDATE orchestration_v2_pi_durable_deliveries AS delivery
     SET phase = 'declined', fence = NULL
     WHERE thread_id = ${input.threadId} AND run_id = ${input.runId} AND attempt_id = ${input.attemptId}
       AND operation = 'start' AND phase = 'reserved' AND envelope_json IS NULL
+      ${unclaimedEffectId === undefined ? sql`` : sql`AND effect_id = ${unclaimedEffectId} AND fence IS NULL`}
       AND EXISTS (
         SELECT 1 FROM orchestration_v2_effect_outbox AS original
-        WHERE original.effect_id = delivery.effect_id AND original.status IN ('running', 'pending')
+        WHERE original.effect_id = delivery.effect_id
+          ${
+            unclaimedEffectId === undefined
+              ? sql`AND original.status IN ('running', 'pending')`
+              : sql`AND original.status = 'pending' AND original.attempt_count = 0`
+          }
       )
     RETURNING effect_id
   `;

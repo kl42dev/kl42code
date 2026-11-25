@@ -4,6 +4,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -18,6 +19,8 @@ import {
   type RunId,
   ScheduledTaskId,
   ThreadId,
+  type ThreadTaskKey,
+  type ThreadTaskRequestId,
   TurnItemId,
 } from "@t3tools/contracts";
 import type {
@@ -50,6 +53,10 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import {
+  type InsertThreadTaskStopTargetInput,
+  ThreadTaskStopStore,
+} from "./ThreadTaskStopStore.ts";
 
 const instanceId = ProviderInstanceId.make("durable-work");
 const codexInstanceId = ProviderInstanceId.make("codex");
@@ -373,6 +380,130 @@ it.effect.each(["thread.stop", "queued-run.cancel"] as const)(
       yield* assertRetiredStart(original.id);
     }).pipe(Effect.provide(layerQueue)),
 );
+
+it.effect.each(["unfenced", "recovery-fenced"] as const)(
+  "Tasks cancelStart preserves Pi Durable bookkeeping for a reservation that is %s",
+  (reservation) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const initial = message(stoppedThread, "tasks-cancel-start");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch(initial);
+      const run = yield* runFor(initial);
+      const start = yield* startEffectFor(initial.commandId);
+      assert.isNotNull(run.activeAttemptId);
+      const fenced = reservation === "recovery-fenced";
+      if (fenced) yield* outbox.reconcileAfterProcessLoss;
+      const delivery = yield* sink.getPiDurableDelivery(start.id);
+      assert.isDefined(delivery);
+      assert.include(delivery, { phase: "reserved", fence: fenced ? "recovery" : null });
+
+      const result = yield* stopTaskRuns(stoppedThread, "row", [
+        {
+          ordinal: 0,
+          rowKey: "a".repeat(64) as ThreadTaskKey,
+          targetAction: "cancelStart",
+          disposition: "apply",
+          fence: {
+            kind: "initialStart",
+            runId: run.id,
+            attemptId: run.activeAttemptId,
+            effectId: start.id,
+          },
+          coalesceKey: null,
+          payloadJson: null,
+        },
+      ]);
+
+      assert.equal(result.status, fenced ? "stale_refused" : "committed");
+      if (result.status === "thread_deleted") return assert.fail("Expected a Tasks receipt");
+      assert.deepEqual(
+        result.receipt.targets[0]?.outcome,
+        fenced
+          ? { state: "refused", reason: "stale_generation" }
+          : { state: "confirmed", disposition: "cancelled" },
+      );
+      if (!fenced) {
+        assert.equal((yield* runFor(initial)).status, "interrupted");
+        yield* assertRetiredStart(start.id);
+        return;
+      }
+
+      assert.equal((yield* runFor(initial)).status, "starting");
+      assert.include(Option.getOrThrow(yield* outbox.get(start.id)), {
+        status: "pending",
+        attemptCount: 0,
+      });
+      assert.include(yield* sink.getPiDurableDelivery(start.id), {
+        phase: "reserved",
+        fence: "recovery",
+      });
+      assert.isFalse(
+        yield* outbox.cancelPendingById({
+          effectId: start.id,
+          threadId: stoppedThread,
+          runId: run.id,
+          reason: "Generic cancellation cannot take a Pi Durable reservation",
+        }),
+      );
+      assert.isTrue(
+        yield* sink.releasePiDurableDelivery({
+          effectId: start.id,
+          binding: delivery.binding,
+          owner: { epoch: "00000000-0000-4000-8000-000000000099", controllerGeneration: 1 },
+          proof: { kind: "never-authorized" },
+        }),
+      );
+    }).pipe(Effect.provide(layerQueue)),
+);
+
+const stopTaskRuns = Effect.fn("test.stopTaskRuns")(function* (
+  threadId: ThreadId,
+  selectionKind: "row" | "all",
+  targets: ReadonlyArray<Orchestrator.ThreadTaskStopPlanTargetInput>,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const store = yield* ThreadTaskStopStore;
+  const requestId = "00000000-0000-4000-8000-000000000001" as ThreadTaskRequestId;
+  const write = (
+    receiptTargets: ReadonlyArray<InsertThreadTaskStopTargetInput>,
+    reason?: "stale_action_set" | "stale_generation",
+  ) =>
+    store.insertOperationInTransaction({
+      operationId: requestId,
+      threadId,
+      operationKind: "tasks",
+      selectionKind,
+      requestMethod: "applyThreadTaskAction",
+      destinationEnvironmentId: EnvironmentId.make("fixture-environment"),
+      principal: "fixture-operator",
+      audience: "ordinary",
+      canonicalRequestDigest: "a".repeat(64),
+      operationRefusalReason: reason ?? null,
+      targets: receiptTargets,
+    });
+  return yield* orchestrator.commitThreadTaskStopPlan({
+    threadId,
+    requestId,
+    getRunQueueGeneration: store.getRunQueueGeneration,
+    getRunStartEffectIds: store.getRunStartEffectIds,
+    beforePlan: Effect.succeed({ kind: "execute", selectionKind, targets }),
+    writeReceipt: ({ outcomes }) => write(outcomes),
+    writeStaleRefusal: ({ reason }) =>
+      write(
+        targets.map(({ ordinal, rowKey, targetAction }) => ({
+          ordinal,
+          rowKey,
+          action: targetAction,
+          targetKind: "sync",
+          outcome: { state: "refused", reason },
+        })),
+        reason,
+      ),
+  });
+});
 
 const runFor = Effect.fn("test.runFor")(function* (
   delivery: Pick<ReturnType<typeof message>, "threadId" | "messageId">,

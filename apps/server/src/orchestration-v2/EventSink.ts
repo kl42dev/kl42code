@@ -309,6 +309,7 @@ export interface ThreadTaskPendingStartCancellation {
   readonly runId: RunId;
   readonly attemptId: RunAttemptId;
   readonly reason: string;
+  readonly piDurable?: boolean;
 }
 
 export type CommitThreadTaskStopResult<Receipt> =
@@ -2084,12 +2085,21 @@ const layerBase: Layer.Layer<
 
           const cancelledEffectIds: Array<string> = [];
           for (const start of input.cancelPendingStarts) {
-            const cancelled = yield* effectOutbox.cancelPendingById({
-              effectId: start.effectId,
-              threadId: input.threadId,
-              runId: start.runId,
-              reason: start.reason,
-            });
+            const cancelled =
+              start.piDurable === true
+                ? (yield* PiDurableDeliveryStore.cancelUnsentStart({
+                    threadId: input.threadId,
+                    runId: start.runId,
+                    attemptId: start.attemptId,
+                    reason: start.reason,
+                    unclaimedEffectId: start.effectId,
+                  }).pipe(Effect.provideService(SqlClient.SqlClient, sql))).length > 0
+                : yield* effectOutbox.cancelPendingById({
+                    effectId: start.effectId,
+                    threadId: input.threadId,
+                    runId: start.runId,
+                    reason: start.reason,
+                  });
             if (!cancelled) {
               return yield* new TaskStopRollback({
                 result: {
