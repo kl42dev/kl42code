@@ -38,7 +38,12 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
-import { OpenCodeDriver, isLocalOpenCodeServerUrl, openCodeUpdateFor } from "./driver.ts";
+import {
+  OpenCodeDriver,
+  isLocalOpenCodeServerUrl,
+  makeOpenCodeDriver,
+  openCodeUpdateFor,
+} from "./driver.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import {
   OPENCODE_2_RESPONSES,
@@ -138,115 +143,86 @@ it("declares one shared thread context policy and qualifies only stable probed 1
         : {}),
     }) as const;
 
-  assert.deepStrictEqual(
+  // Production table ships empty: every OpenCode 1.x version stays display-only until qualified.
+  assert.isUndefined(
     assess!({
+      snapshot: makeSnapshot("ready", "1.3.15", { generation: "v1" }),
+      declaration: expected,
+    }),
+  );
+  assert.isUndefined(
+    assess!({
+      snapshot: makeSnapshot("ready", "1.18.32", { generation: "v1" }),
+      declaration: expected,
+    }),
+  );
+
+  // An injected qualification table unlocks only listed versions that also meet every stable
+  // 1.x >= 1.3.15 precondition.
+  const qualifiedAssess = makeOpenCodeDriver({
+    qualifiedThreadPolicyVersions: new Set([
+      "1.3.15",
+      "1.18.32",
+      "1.3.14",
+      "1.3.15-rc.1",
+      "1.18.32-beta.1",
+      "2.0.18",
+      "0.9.0",
+      "unparseable",
+    ]),
+  }).assessNativeThreadContextPolicy;
+  assert.isDefined(qualifiedAssess);
+  assert.deepStrictEqual(
+    qualifiedAssess!({
       snapshot: makeSnapshot("ready", "1.3.15", { generation: "v1" }),
       declaration: expected,
     }),
     expected,
   );
   assert.deepStrictEqual(
-    assess!({
+    qualifiedAssess!({
       snapshot: makeSnapshot("ready", "1.18.32", { generation: "v1" }),
       declaration: expected,
     }),
     expected,
   );
-  // OpenCode 1.x prereleases are excluded from automatic policy support.
+  // Unlisted stable 1.x and build-metadata variants stay closed even with a populated table.
   assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "1.3.15-rc.1", { generation: "v1" }),
+    qualifiedAssess!({
+      snapshot: makeSnapshot("ready", "1.18.33", { generation: "v1" }),
       declaration: expected,
     }),
   );
   assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "1.18.32-beta.1", { generation: "v1" }),
+    qualifiedAssess!({
+      snapshot: makeSnapshot("ready", "1.18.32+fork", { generation: "v1" }),
       declaration: expected,
     }),
   );
-  // OpenCode 2.x step readings are display-only; automatic policy stays closed for all 2.x releases.
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "2.0.18", { generation: "v2" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "2.2.6", { generation: "v2" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "3.0.0", { generation: "v2" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "1.3.14", { generation: "v1" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "2.0.17", { generation: "v2" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "2.2.6", { generation: "v1" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "1.18.32", { generation: "v2" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("warning", "1.18.32", { generation: "v1" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "1.18.32", { generation: "v1", authStatus: "unknown" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "1.18.32", { generation: "v1", broken: true }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("error", "1.18.32", { generation: "v1" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "0.9.0", { generation: "v1" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({
-      snapshot: makeSnapshot("ready", "unparseable", { generation: "v1" }),
-      declaration: expected,
-    }),
-  );
-  assert.isUndefined(
-    assess!({ snapshot: makeSnapshot("ready", null, { generation: "v1" }), declaration: expected }),
-  );
+  // Preconditions still gate every row even if an ineligible version is injected into the table.
+  for (const snapshot of [
+    makeSnapshot("ready", "1.3.15-rc.1", { generation: "v1" }),
+    makeSnapshot("ready", "1.18.32-beta.1", { generation: "v1" }),
+    makeSnapshot("ready", "2.0.18", { generation: "v2" }),
+    makeSnapshot("ready", "2.2.6", { generation: "v2" }),
+    makeSnapshot("ready", "3.0.0", { generation: "v2" }),
+    makeSnapshot("ready", "1.3.14", { generation: "v1" }),
+    makeSnapshot("ready", "2.0.17", { generation: "v2" }),
+    makeSnapshot("ready", "2.2.6", { generation: "v1" }),
+    makeSnapshot("ready", "1.18.32", { generation: "v2" }),
+    makeSnapshot("warning", "1.18.32", { generation: "v1" }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", authStatus: "unknown" }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", broken: true }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", enabled: false }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", installed: false }),
+    makeSnapshot("error", "1.18.32", { generation: "v1" }),
+    makeSnapshot("ready", "0.9.0", { generation: "v1" }),
+    makeSnapshot("ready", "unparseable", { generation: "v1" }),
+    makeSnapshot("ready", null, { generation: "v1" }),
+  ]) {
+    assert.isUndefined(assess!({ snapshot, declaration: expected }));
+    assert.isUndefined(qualifiedAssess!({ snapshot, declaration: expected }));
+  }
 });
 
 const serverStarts: Array<string> = [];
@@ -426,11 +402,35 @@ it.live("discovers models through a home-relative OpenCode wrapper", () =>
     assert.strictEqual(snapshot.status, "ready");
     assert.strictEqual(snapshot.version, "1.18.32");
     assert.isTrue(snapshot.models.some((model) => model.slug === "opencode/big-pickle"));
-    assert.deepStrictEqual(
-      yield* instance.orchestrationAdapter.threadContextPolicy!,
-      OpenCodeDriver.getStaticCapabilities!(OpenCodeDriver.defaultConfig()).context?.autoCompaction
-        ?.threadPolicy,
-    );
+    assert.isUndefined(yield* instance.orchestrationAdapter.threadContextPolicy!);
+
+    const qualifiedDriver = makeOpenCodeDriver({
+      qualifiedThreadPolicyVersions: new Set(["1.18.32"]),
+    });
+    const qualifiedInstance = yield* qualifiedDriver
+      .create({
+        instanceId: ProviderInstanceId.make("opencode-home-qualified"),
+        displayName: undefined,
+        environment: [],
+        enabled: true,
+        config: {
+          ...qualifiedDriver.defaultConfig(),
+          binaryPath: windows ? "~/opencode.cmd" : "~/opencode",
+        },
+      })
+      .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    assert.isUndefined(yield* qualifiedInstance.orchestrationAdapter.threadContextPolicy!);
+    const qualifiedSnapshot = yield* qualifiedInstance.snapshot.refresh;
+    assert.strictEqual(qualifiedSnapshot.status, "ready");
+    assert.strictEqual(qualifiedSnapshot.version, "1.18.32");
+    assert.deepStrictEqual(yield* qualifiedInstance.orchestrationAdapter.threadContextPolicy!, {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+      nativeMayCompactEarlier: true,
+    });
   }).pipe(
     Effect.scoped,
     Effect.provide(
