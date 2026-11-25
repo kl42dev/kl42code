@@ -28,7 +28,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -45,7 +44,10 @@ import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.test
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { threadTasksSha256 } from "../orchestration-v2/ThreadTasksFraming.ts";
+import {
+  framePeerChildStatuses,
+  threadTasksSha256,
+} from "../orchestration-v2/ThreadTasksFraming.ts";
 import * as ThreadTasksService from "../orchestration-v2/ThreadTasksService.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1325,6 +1327,27 @@ it.effect(
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );
 
+const inProcessChildObserver = (
+  linksLayer: Layer.Layer<PeerLinks.PeerLinks>,
+  http: HttpClient.HttpClient,
+) =>
+  Layer.build(
+    PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+      Layer.provide(
+        Layer.merge(
+          linksLayer,
+          PeerThreadRelay.layer.pipe(
+            Layer.provide(Layer.merge(linksLayer, Layer.succeed(HttpClient.HttpClient, http))),
+          ),
+        ),
+      ),
+    ),
+  ).pipe(
+    Effect.map((context) =>
+      Context.get(context, ThreadTasksService.ThreadTasksRemoteChildObserver),
+    ),
+  );
+
 it.effect(
   "reopens immediately when an old grant refuses the already replaced child-status attempt",
   () =>
@@ -1409,18 +1432,7 @@ it.effect(
           );
         }),
       );
-      const observerLayer = PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
-        Layer.provide(
-          Layer.merge(
-            linksLayer,
-            PeerThreadRelay.layer.pipe(
-              Layer.provide(Layer.merge(linksLayer, Layer.succeed(HttpClient.HttpClient, http))),
-            ),
-          ),
-        ),
-      );
-      const context = yield* Layer.build(observerLayer);
-      const observer = Context.get(context, ThreadTasksService.ThreadTasksRemoteChildObserver);
+      const observer = yield* inProcessChildObserver(linksLayer, http);
       const observations =
         yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
       yield* observer
@@ -1559,4 +1571,102 @@ it.effect(
         yield* Fiber.interrupt(fiber);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect(
+  "times out a heartbeat-only initial child cut and keeps the recovered complete cut open",
+  () =>
+    Effect.gen(function* () {
+      const peerEnvironmentId = EnvironmentId.make("environment-heartbeat-only-peer");
+      const childId = ThreadId.make("thread:heartbeat-only-child");
+      const linkedAt = yield* DateTime.now;
+      const link = {
+        environmentId: peerEnvironmentId,
+        label: "Heartbeat peer",
+        urls: ["http://127.0.0.1:1"],
+        access: "read-only",
+        linkedAt,
+        expiresAt: DateTime.add(linkedAt, { days: 1 }),
+        lastReachedAt: null,
+        lastError: null,
+      } as const;
+      const linksLayer = Layer.mock(PeerLinks.PeerLinks)({
+        enabled: Effect.succeed(true),
+        get: () => Effect.succeedSome(link),
+        grantGeneration: () => Effect.succeed("heartbeat-fixture"),
+        resolve: () =>
+          Effect.succeed({
+            link,
+            url: link.urls[0],
+            token: "heartbeat-fixture",
+            capabilities: { repositoryIdentity: true, linkThreadTasksReadV1: true },
+          }),
+        watchGrantChanges: () => Stream.never,
+        recordOutcome: () => Effect.void,
+      });
+      const writeHeartbeat = yield* Queue.unbounded<void>();
+      const readHeartbeat = yield* Queue.unbounded<void>();
+      const heartbeat = ": ping\n\n";
+      const heartbeats = Stream.fromQueue(writeHeartbeat).pipe(
+        Stream.tap(() => Queue.offer(readHeartbeat, undefined)),
+        Stream.as(heartbeat),
+      );
+      const frames = framePeerChildStatuses({
+        epoch: "00000000-0000-4000-8000-000000000401" as ThreadTaskRequestId,
+        revision: 1,
+        statuses: [{ threadId: childId, status: "idle" }],
+      }).map((frame) => `data: ${JSON.stringify(frame)}\n\n`);
+      let attempts = 0;
+      const http = HttpClient.make((request) =>
+        Effect.gen(function* () {
+          attempts += 1;
+          const body = yield* Stream.toReadableStreamEffect(
+            (attempts === 1
+              ? heartbeats
+              : Stream.fromIterable(frames).pipe(Stream.concat(heartbeats))
+            ).pipe(Stream.encodeText),
+          );
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(body, { headers: { "content-type": "text/event-stream" } }),
+          );
+        }),
+      );
+      const observer = yield* inProcessChildObserver(linksLayer, http);
+      const observations =
+        yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+      yield* observer
+        .observeBatch({
+          peerEnvironmentId,
+          parentEnvironmentId: laptop.environmentId,
+          parentThreadId: ThreadId.make("thread:heartbeat-only-parent"),
+          childThreadIds: [childId],
+        })
+        .pipe(
+          Stream.runForEach((obs) => Queue.offer(observations, obs)),
+          Effect.forkScoped,
+        );
+      const sendHeartbeat = Queue.offer(writeHeartbeat, undefined).pipe(
+        Effect.andThen(Queue.take(readHeartbeat)),
+      );
+      yield* sendHeartbeat;
+      yield* TestClock.adjust("5 seconds");
+      yield* sendHeartbeat;
+      yield* TestClock.adjust("5 seconds");
+      yield* sendHeartbeat;
+      yield* TestClock.adjust("5 seconds");
+      yield* TestClock.adjust("1 second");
+      expect(attempts).toBe(2);
+      expect((yield* Queue.take(observations)).availability).toBe("incomplete");
+      expect(yield* Queue.take(observations)).toMatchObject({
+        availability: "complete",
+        statuses: new Map([[childId, { threadId: childId, status: "idle" }]]),
+      });
+
+      yield* TestClock.adjust("10 seconds");
+      yield* sendHeartbeat;
+      yield* TestClock.adjust("10 seconds");
+      expect(attempts).toBe(2);
+      expect(yield* Queue.clear(observations)).toEqual([]);
+    }),
 );

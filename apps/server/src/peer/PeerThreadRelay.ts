@@ -74,6 +74,7 @@ export class PeerThreadRelay extends Context.Service<
       readonly environmentId: EnvironmentId;
       readonly request: PeerThreadChildStatusInputV1;
       readonly onGrantRead?: (generation: string) => void;
+      readonly onOpen?: Effect.Effect<void>;
     }) => Stream.Stream<PeerThreadChildStatusFrameV1, PeerLinkThreadReadError>;
     /** The turns before a snapshot's window, as the owner's client pages them. */
     readonly historyPage: (
@@ -491,6 +492,7 @@ const make = Effect.gen(function* () {
           input.request,
           input.onGrantRead,
         );
+        yield* input.onOpen ?? Effect.void;
         const sse = opened.response.stream.pipe(
           Stream.timeoutOrElse({
             duration: SILENT_STREAM_TIMEOUT,
@@ -553,7 +555,7 @@ function mapPeerErrorToAvailability(
 
 const REMOTE_CHILD_RETRY_BASE_MS = 1_000;
 const REMOTE_CHILD_RETRY_MAX_MS = 30_000;
-/** Maximum wait between decoded SSE frames of an in-flight child-status cut (heartbeats do not reset it). */
+/** Maximum wait for progress from open through the first complete cut or during a new cut. */
 const CHILD_CUT_PROGRESS_TIMEOUT = Duration.seconds(15);
 
 const remoteChildRetryDelay = (retries: number): Duration.Duration =>
@@ -672,6 +674,7 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                       onGrantRead: (generation) => {
                         attemptedGeneration = generation;
                       },
+                      onOpen: armCutWatchdog,
                       request: {
                         version: 1,
                         parentEnvironmentId,
