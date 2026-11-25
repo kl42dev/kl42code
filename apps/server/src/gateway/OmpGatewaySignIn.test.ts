@@ -358,6 +358,30 @@ function handleFrame(frame) {
       });
       process.exit(7);
     }
+    if (mode === "drain-ack-then-account") {
+      const ack = JSON.stringify({
+        type: "drain.ack",
+        childGeneration,
+        requestId: frame.requestId,
+        refreshPersisted: true,
+        storeClosed: true,
+        leaseReleased: true,
+      });
+      const postAck = JSON.stringify({
+        type: "account.updated",
+        childGeneration,
+        account: accountSnapshot({
+          credentialGeneration: credentialGeneration + 1,
+          state: "invalidated",
+          invalidatedReason: "denied",
+          refresherActive: false,
+        }),
+      });
+      process.stdout.write(ack + "\n" + postAck + "\n");
+      process.stdout.end();
+      process.stdin.once("end", () => process.exit(0));
+      return;
+    }
     if (mode === "drain-lost-ack") {
       process.exit(0);
     }
@@ -1507,8 +1531,9 @@ it.live(
           }).pipe(Effect.provide(harness));
         }
 
-        // 2. Nonzero exit (exit 7) and lost drain.ack each refuse activation and leave install uncalled.
-        for (const mode of ["drain-exit-7", "drain-lost-ack"] as const) {
+        // 2. Nonzero exit (exit 7), lost drain.ack, and any frame after drain.ack refuse activation
+        // and leave install uncalled.
+        for (const mode of ["drain-exit-7", "drain-lost-ack", "drain-ack-then-account"] as const) {
           const { baseDir, scriptPath } = yield* writeScriptedChild();
           yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
           const harness = makeHarness({

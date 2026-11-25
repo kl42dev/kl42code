@@ -577,6 +577,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
 
   let childExited = false;
   let draining = false;
+  let drainAckReceived = false;
   let cleanDrainAckReceived = false;
   let readyReceived = false;
   let stdoutViolated = false;
@@ -766,6 +767,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
 
   const failProtocol = (cause?: unknown) => {
     stdoutViolated = true;
+    cleanDrainAckReceived = false;
     return breakChannel(
       new OmpGatewayProcessError({
         reason: "protocol-violation",
@@ -797,6 +799,9 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     frameBytes: number,
   ) {
     if (frame.childGeneration !== options.childGeneration) {
+      return yield* failProtocol();
+    }
+    if (drainAckReceived) {
       return yield* failProtocol();
     }
 
@@ -894,6 +899,11 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
           ) {
             return yield* failProtocol();
           }
+        }
+        if (frame.type === "drain.ack") {
+          drainAckReceived = true;
+          cleanDrainAckReceived =
+            frame.refreshPersisted && frame.storeClosed && frame.leaseReleased;
         }
         pendingControls.delete(frame.requestId);
         yield* Deferred.succeed(pending.deferred, frame);
@@ -1219,6 +1229,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
               return;
             }
             yield* handleChildFrame(decoded.success, item.bytes.byteLength);
+            if (stdoutViolated) {
+              violated = true;
+              return;
+            }
           }
         }),
       ),
@@ -1874,7 +1888,6 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       ) {
         return yield* new OmpGatewayProcessError({ reason: "drain-failed" });
       }
-      cleanDrainAckReceived = true;
       // End stdin cleanly so the child exits normally after flushing drain.ack.
       yield* Queue.end(outgoing);
       const [exitCode] = yield* Effect.all(

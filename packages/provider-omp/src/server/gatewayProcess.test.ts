@@ -2316,6 +2316,63 @@ process.stdin.on("data", (chunk) => {
         process.stdout.write("trailing-non-newline");
         process.exit(0);
       }
+      if (mode === "ack-then-account-same-chunk") {
+        const ack = JSON.stringify({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        const postAck = JSON.stringify({
+          type: "account.updated",
+          childGeneration,
+          account: {
+            credentialGeneration: 3,
+            state: "invalidated",
+            accountLabel: "fixture@example.invalid",
+            lineageTag: "lineage-a",
+            authorizedAt: "2026-11-01T00:00:00.000Z",
+            estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+            invalidatedReason: "denied",
+            refresherActive: false,
+          },
+        });
+        process.stdout.write(ack + "\n" + postAck + "\n");
+        process.stdout.end();
+        process.stdin.once("end", () => process.exit(0));
+        return;
+      }
+      if (mode === "ack-then-account-separate") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.stdin.once("end", () => {
+          writeFrame({
+            type: "account.updated",
+            childGeneration,
+            account: {
+              credentialGeneration: 3,
+              state: "invalidated",
+              accountLabel: "fixture@example.invalid",
+              lineageTag: "lineage-a",
+              authorizedAt: "2026-11-01T00:00:00.000Z",
+              estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+              invalidatedReason: "denied",
+              refresherActive: false,
+            },
+          });
+          process.stdout.end();
+          process.exit(0);
+        });
+        return;
+      }
       if (mode === "ack-then-hold-exit") {
         writeFrame({
           type: "drain.ack",
@@ -2383,7 +2440,7 @@ it.live("requires all three drain claims and exit code 0 within one combined dea
       );
       expect(cleanDeadlineCalls).toBe(1);
 
-      // Every unclean outcome MUST fail with drain-failed.
+      // Every unclean outcome MUST fail with drain-failed (including any frame after drain.ack).
       for (const [mode, gen] of [
         ["refresh-false", 2],
         ["store-false", 3],
@@ -2391,6 +2448,8 @@ it.live("requires all three drain claims and exit code 0 within one combined dea
         ["exit-7", 5],
         ["trailing-bytes", 6],
         ["lost-ack", 7],
+        ["ack-then-account-same-chunk", 9],
+        ["ack-then-account-separate", 10],
       ] as const) {
         yield* Effect.scoped(
           Effect.gen(function* () {
@@ -2407,6 +2466,10 @@ it.live("requires all three drain claims and exit code 0 within one combined dea
             expect(err.reason).toBe("drain-failed");
             if (mode === "exit-7") {
               expect(err.exitCode).toBe(7);
+            }
+            if (mode === "ack-then-account-same-chunk" || mode === "ack-then-account-separate") {
+              expect((yield* child.currentAccount).state).toBe("signed-in");
+              expect((yield* child.currentAccount).credentialGeneration).toBe(2);
             }
           }),
         );
