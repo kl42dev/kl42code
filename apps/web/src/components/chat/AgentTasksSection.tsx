@@ -815,6 +815,8 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       environmentId,
       threadId,
       selection: actionSelection,
+      expectedAccessKey: authorityKey,
+      ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
       ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
       ...(options?.freshRequestId ? { freshRequestId: true } : {}),
     });
@@ -1316,13 +1318,14 @@ function AgentTasksSectionBody(props: {
     selected.stopAll !== null ? presentThreadTasksStopAll(selected.stopAll, resolve) : null;
 
   const handleStopAll = async () => {
-    if (stopAllSelection === null || !cutReady) return;
+    if (stopAllSelection === null || !cutReady || authorityKey === null) return;
     const capturedScopeKey = scopeKey;
     setLastStopAll({ scopeKey: capturedScopeKey, selection: stopAllSelection });
     const outcome = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllSelection,
+      expectedAccessKey: authorityKey,
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.scopeKey === capturedScopeKey ? null : current));
@@ -1330,13 +1333,21 @@ function AgentTasksSectionBody(props: {
   };
 
   const handleRetryStopAll = async () => {
-    if (stopAllRetry === null || !cutReady || !canRetryStopAll || stopAllPending) return;
+    if (
+      stopAllRetry === null ||
+      !cutReady ||
+      authorityKey === null ||
+      !canRetryStopAll ||
+      stopAllPending
+    )
+      return;
     const capturedScopeKey = scopeKey;
     setLastStopAll({ scopeKey: capturedScopeKey, selection: stopAllRetry.selection });
     const outcome = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllRetry.selection,
+      expectedAccessKey: authorityKey,
       ...(stopAllRetry.mode === "replay"
         ? { requestId: stopAllRetry.requestId }
         : { freshRequestId: true }),

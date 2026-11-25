@@ -684,6 +684,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       environmentId,
       threadId: activeThread.id,
       selection: capturedSelection,
+      ...(exactForce?.row.sourceKey === undefined ? {} : { sourceKey: exactForce.row.sourceKey }),
     });
     if (result.kind === "skipped" || result.kind === "discarded") return;
     if (result.kind === "ambiguous" || result.kind === "error") {

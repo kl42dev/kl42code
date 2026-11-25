@@ -9,6 +9,7 @@ import {
   type ExecuteThreadTaskActionOutcome,
   type ResolvedThreadTaskTargetOutcome,
   type ThreadTaskActionFeedback,
+  type ThreadTasksReadAccess,
   type ThreadTasksState,
   type ThreadTasksView,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -20,6 +21,7 @@ import {
   ThreadTaskRequestId,
   type EnvironmentId,
   type ThreadId,
+  type ThreadTaskKey,
   type ThreadTaskLocator,
   type ThreadTaskSelectionV1,
   type ThreadTaskStopSummaryV1,
@@ -40,6 +42,24 @@ const IDLE_TASKS_STATE_ATOM = Atom.make<ThreadTasksState>(initialThreadTasksStat
 const NO_TASK_ACTION_PERMISSION_ATOM = Atom.make(false).pipe(
   Atom.withLabel("mobile-thread-tasks:permission:none"),
 );
+const EMPTY_READ_ACCESS: ThreadTasksReadAccess = {
+  readable: false,
+  accessKey: null,
+  actionsSupported: false,
+};
+const EMPTY_READ_ACCESS_ATOM = Atom.make<ThreadTasksReadAccess>(EMPTY_READ_ACCESS).pipe(
+  Atom.withLabel("mobile-thread-tasks:read-access:empty"),
+);
+
+export function useThreadTasksReadAccess(
+  environmentId: EnvironmentId | null,
+): ThreadTasksReadAccess {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_READ_ACCESS_ATOM
+      : threadTasksEnvironment.readAccessAtom(environmentId),
+  );
+}
 
 export interface ThreadTasksHookResult {
   readonly state: ThreadTasksState;
@@ -120,6 +140,8 @@ export function useApplyThreadTaskAction() {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly selection: ThreadTaskSelectionV1;
+    readonly sourceKey?: ThreadTaskKey;
+    readonly expectedAccessKey?: string | null;
     readonly requestId?: ThreadTaskRequestId;
     readonly freshRequestId?: boolean;
   }): Promise<ApplyThreadTaskActionOutcome> =>
@@ -128,14 +150,18 @@ export function useApplyThreadTaskAction() {
       environmentId: input.environmentId,
       threadId: input.threadId,
       selection: input.selection,
+      ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
+      ...(input.expectedAccessKey === undefined
+        ? {}
+        : { expectedAccessKey: input.expectedAccessKey }),
       accessSnapshotAtom: threadTasksEnvironment.accessSnapshotAtom(input.environmentId),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
       createRequestId: () => ThreadTaskRequestId.make(uuidv4()),
-      run: async (payload) => {
+      run: async (payload, session) => {
         const result = await applyAction({
           environmentId: input.environmentId,
-          input: payload,
+          input: session === null ? payload : { ...payload, session },
         });
         if (result._tag === "Success") {
           return { _tag: "Success", value: result.value };

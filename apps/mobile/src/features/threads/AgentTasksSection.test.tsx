@@ -325,6 +325,11 @@ vi.mock("../../state/threadTasks", () => ({
     return { state: effective, view: selectThreadTasks(effective) };
   },
   useThreadTaskActionPermission: () => mocks.canAct,
+  useThreadTasksReadAccess: () => ({
+    readable: true,
+    accessKey: "test-session-access",
+    actionsSupported: true,
+  }),
   useThreadTaskActionPending: () => mocks.pending,
   useThreadTaskActionFeedback: (key: string | null) => {
     const byKey = useAtomValue(feedbackByKeyAtom);
@@ -446,6 +451,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(mocks.applyTaskAction).toHaveBeenCalledWith({
       environmentId: threadTasksFixtures.local.owner.environmentId,
       threadId: threadTasksFixtures.local.owner.threadId,
+      expectedAccessKey: "test-session-access",
       selection: expect.objectContaining({ kind: "all" }),
     });
 
@@ -758,6 +764,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(mocks.applyTaskAction).toHaveBeenCalledWith({
       environmentId: owner.environmentId,
       threadId: owner.threadId,
+      expectedAccessKey: "test-session-access",
       selection: selectionA,
       requestId: requestIdA,
     });
@@ -784,6 +791,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(mocks.applyTaskAction).toHaveBeenCalledWith({
       environmentId: owner.environmentId,
       threadId: owner.threadId,
+      expectedAccessKey: "test-session-access",
       selection: selectionA,
     });
 
@@ -809,6 +817,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(mocks.applyTaskAction).toHaveBeenCalledWith({
       environmentId: owner.environmentId,
       threadId: owner.threadId,
+      expectedAccessKey: "test-session-access",
       selection: selectionB,
     });
   });

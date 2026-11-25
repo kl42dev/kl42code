@@ -680,6 +680,9 @@ function ThreadDetailBody(
         environmentId: props.environmentId,
         threadId: props.selectedThread.id,
         selection: forceSelection,
+        ...(forceTaskAction?.row.sourceKey === undefined
+          ? {}
+          : { sourceKey: forceTaskAction.row.sourceKey }),
       });
       if (outcome.kind === "ambiguous") {
         Dialog.alert(

@@ -54,6 +54,7 @@ import {
   useThreadTaskActionFeedback,
   useThreadTaskActionPending,
   useThreadTaskActionPermission,
+  useThreadTasksReadAccess,
 } from "../../state/threadTasks";
 import { useSavedRemoteConnection } from "../../state/use-remote-environment-registry";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
@@ -204,12 +205,24 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     props.mode === "linked" ? props.viaEnvironmentId : props.environmentId;
   const linkedPeers = useLinkedEnvironments(hasForeignThreadNav ? linkedSourceEnvironmentId : null);
 
+  const readAccess = useThreadTasksReadAccess(props.mode === "direct" ? props.environmentId : null);
   const readAuthorityKey = threadTasksReadAuthorityKey(state);
-  const hasReadAccess = readAuthorityKey !== null;
-  const canPageHistory = canPageThreadTaskReceipts(state);
+  const sessionAccessKey =
+    props.mode === "direct" && readAccess.readable && readAuthorityKey !== null
+      ? readAccess.accessKey
+      : null;
+  const hasReadAccess =
+    props.mode === "direct" ? sessionAccessKey !== null : readAuthorityKey !== null;
+  const scopeAuthorityKey =
+    props.mode === "direct"
+      ? sessionAccessKey !== null && readAuthorityKey !== null
+        ? `${sessionAccessKey}|${readAuthorityKey}`
+        : null
+      : readAuthorityKey;
+  const canPageHistory = canPageThreadTaskReceipts(state) && sessionAccessKey !== null;
 
   const [recentStopsOpenAuthority, setRecentStopsOpenAuthority] = useState<string | null>(null);
-  const recentStopsOpen = hasReadAccess && recentStopsOpenAuthority === readAuthorityKey;
+  const recentStopsOpen = hasReadAccess && recentStopsOpenAuthority === scopeAuthorityKey;
   const [inspectSubagentId, setInspectSubagentId] = useState<NodeId | null>(null);
 
   const stopAllAction = props.mode === "direct" ? view.stopAllAction : null;
@@ -227,12 +240,14 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly selection: ThreadTaskSelectionV1;
   } | null>(null);
   const lastStopAllMatchesAuthority =
-    readAuthorityKey !== null && lastStopAll?.authorityKey === readAuthorityKey;
+    scopeAuthorityKey !== null && lastStopAll?.authorityKey === scopeAuthorityKey;
   const currentStopAllFeedback = useThreadTaskActionFeedback(
-    readAuthorityKey === null ? null : stopAllPendingKey,
+    sessionAccessKey === null ? null : stopAllPendingKey,
+    sessionAccessKey,
   );
   const lastStopAllFeedback = useThreadTaskActionFeedback(
     lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null,
+    sessionAccessKey,
   );
   const rawStopAllFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
   const stopAllFeedback =
@@ -259,6 +274,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         : (stopAllAction?.selection ?? null);
   const stopAllPending = useThreadTaskActionPending(
     stopAllPendingKey ?? (lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null),
+    sessionAccessKey,
   );
   const applyTaskAction = useApplyThreadTaskAction();
 
@@ -266,7 +282,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     if (
       props.mode !== "direct" ||
       !cutReady ||
-      readAuthorityKey === null ||
+      scopeAuthorityKey === null ||
+      sessionAccessKey === null ||
       stopAllAction === null ||
       !canStopAll ||
       stopAllPending
@@ -279,7 +296,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       selection,
     );
     setLastStopAll({
-      authorityKey: readAuthorityKey,
+      authorityKey: scopeAuthorityKey,
       pendingKey: submittedKey,
       selection,
     });
@@ -287,6 +304,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
+      expectedAccessKey: sessionAccessKey,
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
@@ -317,7 +335,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const inspectSubagent =
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
   const activeLastRowAction =
-    readAuthorityKey !== null && lastRowAction?.authorityKey === readAuthorityKey
+    scopeAuthorityKey !== null && lastRowAction?.authorityKey === scopeAuthorityKey
       ? {
           ...lastRowAction,
           receipt:
@@ -328,6 +346,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       : null;
   const lastRowFeedback = useThreadTaskActionFeedback(
     activeLastRowAction === null ? null : activeLastRowAction.pendingKey,
+    sessionAccessKey,
   );
   const matchingSubmittedItem =
     activeLastRowAction === null
@@ -344,11 +363,11 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const stopAllTargetsPage = useEnvironmentQuery(
     props.mode === "direct" &&
       canPageHistory &&
-      readAuthorityKey !== null &&
+      sessionAccessKey !== null &&
       stopAllReceiptForTargets !== null
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
-          authorityKey: readAuthorityKey,
+          authorityKey: sessionAccessKey,
           revision: stopAllReceiptForTargets.revision,
           input: {
             threadId: props.threadId,
@@ -368,11 +387,11 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const vanishedRowTargetsPage = useEnvironmentQuery(
     props.mode === "direct" &&
       canPageHistory &&
-      readAuthorityKey !== null &&
+      sessionAccessKey !== null &&
       vanishedRowReceiptForTargets !== null
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
-          authorityKey: readAuthorityKey,
+          authorityKey: sessionAccessKey,
           revision: vanishedRowReceiptForTargets.revision,
           input: {
             threadId: props.threadId,
@@ -405,7 +424,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     if (
       props.mode !== "direct" ||
       !cutReady ||
-      readAuthorityKey === null ||
+      scopeAuthorityKey === null ||
+      sessionAccessKey === null ||
       stopAllRetry === null ||
       !canRetryStopAll ||
       stopAllPending
@@ -417,7 +437,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       stopAllRetry.selection,
     );
     setLastStopAll({
-      authorityKey: readAuthorityKey,
+      authorityKey: scopeAuthorityKey,
       pendingKey: submittedKey,
       selection: stopAllRetry.selection,
     });
@@ -425,6 +445,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllRetry.selection,
+      expectedAccessKey: sessionAccessKey,
       ...(stopAllRetry.mode === "replay" ? { requestId: stopAllRetry.requestId } : {}),
     });
     if (outcome.kind === "discarded") {
@@ -556,7 +577,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               accessibilityLabel={gt("Recent stops")}
               onPress={() =>
                 setRecentStopsOpenAuthority((current) =>
-                  current === readAuthorityKey ? null : readAuthorityKey,
+                  current === scopeAuthorityKey ? null : scopeAuthorityKey,
                 )
               }
               className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
@@ -727,7 +748,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   environmentId={props.environmentId}
                   threadId={props.threadId}
                   environmentLabel={environmentLabel}
-                  authorityKey={readAuthorityKey}
+                  authorityKey={scopeAuthorityKey}
+                  accessKey={sessionAccessKey}
                   canEditSchedules={canEditSchedules}
                   ownConnectedEnvironments={presentationById}
                   linkedPeers={linkedPeers}
@@ -740,9 +762,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                       : null
                   }
                   onRowActionSubmitted={(submitted) => {
-                    if (readAuthorityKey !== null) {
+                    if (scopeAuthorityKey !== null) {
                       setLastRowAction({
-                        authorityKey: readAuthorityKey,
+                        authorityKey: scopeAuthorityKey,
                         rowKey: item.row.key,
                         title: submitted.title,
                         pendingKey: submitted.pendingKey,
@@ -752,9 +774,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                     }
                   }}
                   onRowReceipt={(submitted) => {
-                    if (readAuthorityKey !== null) {
+                    if (scopeAuthorityKey !== null) {
                       setLastRowAction({
-                        authorityKey: readAuthorityKey,
+                        authorityKey: scopeAuthorityKey,
                         rowKey: item.row.key,
                         title: submitted.title,
                         pendingKey: submitted.pendingKey,
@@ -781,13 +803,13 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         </Text>
       ) : null}
 
-      {recentStopsOpen && readAuthorityKey !== null ? (
+      {recentStopsOpen && scopeAuthorityKey !== null ? (
         <RecentStopsPanel
-          key={readAuthorityKey}
+          key={scopeAuthorityKey}
           mode={props.mode}
           environmentId={props.environmentId}
           threadId={props.threadId}
-          authorityKey={readAuthorityKey}
+          authorityKey={sessionAccessKey ?? scopeAuthorityKey}
           receipts={receiptList}
           canPageHistory={canPageHistory}
         />
@@ -885,6 +907,7 @@ function TaskRow(props: {
   readonly threadId: ThreadId;
   readonly environmentLabel: string;
   readonly authorityKey: string | null;
+  readonly accessKey: string | null;
   readonly canEditSchedules: boolean;
   readonly ownConnectedEnvironments: ReadonlyMap<
     EnvironmentId,
@@ -935,10 +958,12 @@ function TaskRow(props: {
   const lastSubmittedMatchesAuthority =
     props.authorityKey !== null && lastSubmitted?.authorityKey === props.authorityKey;
   const currentFeedback = useThreadTaskActionFeedback(
-    props.authorityKey === null ? null : pendingKey,
+    props.accessKey === null ? null : pendingKey,
+    props.accessKey,
   );
   const lastFeedback = useThreadTaskActionFeedback(
     lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null,
+    props.accessKey,
   );
   const rawLocalFeedback = currentFeedback ?? lastFeedback;
   const localFeedback =
@@ -950,6 +975,7 @@ function TaskRow(props: {
       : rawLocalFeedback;
   const pending = useThreadTaskActionPending(
     pendingKey ?? (lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null),
+    props.accessKey,
   );
   const applyTaskAction = useApplyThreadTaskAction();
 
@@ -1026,6 +1052,7 @@ function TaskRow(props: {
     if (
       props.mode !== "direct" ||
       props.authorityKey === null ||
+      props.accessKey === null ||
       selection === null ||
       !canAct ||
       pending
@@ -1046,6 +1073,8 @@ function TaskRow(props: {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
+      expectedAccessKey: props.accessKey,
+      ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
     });
     if (result.kind === "discarded") {
       setLastSubmitted((current) => (current?.pendingKey === submittedKey ? null : current));
@@ -1065,6 +1094,7 @@ function TaskRow(props: {
     if (
       props.mode !== "direct" ||
       props.authorityKey === null ||
+      props.accessKey === null ||
       retryAction === null ||
       retryAction.selection.kind !== "row" ||
       !canRetryPermission ||
@@ -1090,6 +1120,8 @@ function TaskRow(props: {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: retryAction.selection,
+      expectedAccessKey: props.accessKey,
+      ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
       ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
     });
     if (result.kind === "receipt") {
