@@ -62,7 +62,7 @@ const opened = (): MockReply => ({
   },
 });
 
-const statusReply = (owner: string, generation: number): MockReply => ({
+const statusReply = (owner: string, generation: number): { result: Record<string, unknown> } => ({
   result: {
     windowId: WINDOW,
     tabId: TAB,
