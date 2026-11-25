@@ -64,6 +64,7 @@ import {
   threadTasksSha256,
 } from "./ThreadTasksFraming.ts";
 import type { ThreadTaskCandidate, ThreadTaskStopReader } from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 
 export interface ThreadTaskOwner {
   readonly environmentId: EnvironmentId;
@@ -125,12 +126,15 @@ export class ThreadTasksRemoteChildObserver extends Context.Reference<{
   }),
 }) {}
 
-/** @public Optional receipt reader wired by WP2a; defaults to empty in WP1b. */
+/** @public Receipt read port for Tasks snapshots. */
 export class ThreadTasksReceiptReader extends Context.Reference<
-  Pick<ThreadTaskStopReader, "recent">
+  Pick<ThreadTaskStopReader, "recent"> & {
+    readonly subscribeChanges: Effect.Effect<Stream.Stream<ThreadId>, never, Scope.Scope>;
+  }
 >("t3/orchestration-v2/ThreadTasksReceiptReader", {
   defaultValue: () => ({
     recent: () => Effect.succeed([]),
+    subscribeChanges: Effect.succeed(Stream.empty),
   }),
 }) {}
 
@@ -1830,6 +1834,14 @@ const make = Effect.gen(function* () {
           threadIds: [input.owner.threadId],
         });
         const { markDirty, markDirtyAfterCommit } = tasksReader;
+        const receiptChanges = yield* receiptReader.subscribeChanges;
+        yield* Effect.forkScoped(
+          receiptChanges.pipe(
+            Stream.filter((threadId) => threadId === input.owner.threadId),
+            Stream.runForEach(() => markDirtyAfterCommit),
+          ),
+          { startImmediately: true },
+        );
         yield* Effect.forkScoped(
           effectOutbox.pendingStartChanges.pipe(
             Stream.filter((threadId) => threadId === input.owner.threadId),
@@ -2109,3 +2121,25 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(ThreadTasksService, make);
+
+export const layerReceiptReader = Layer.effect(
+  ThreadTasksReceiptReader,
+  Effect.gen(function* () {
+    const store = yield* ThreadTaskStopStore;
+    const recent: ThreadTaskStopReader["recent"] = Effect.fn("ThreadTasksReceiptReader.recent")(
+      ({ owner, authority }) =>
+        store.readRecentSummaries({
+          threadId: owner.threadId,
+          audience: authority.audience,
+          operationKind: "tasks",
+          requireLiveThread: true,
+        }),
+    );
+    return {
+      recent,
+      subscribeChanges: store.subscribeChanges.pipe(
+        Effect.map(Stream.map((change) => change.threadId)),
+      ),
+    };
+  }),
+);
