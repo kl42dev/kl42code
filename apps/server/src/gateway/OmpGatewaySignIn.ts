@@ -1809,7 +1809,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     // Sign-out could not be confirmed: reconcile and publish the truth (account remains signed in),
     // never reporting "cancelled" over a live or unconfirmed grant.
     const statusExit = yield* child.process.getStatus().pipe(Effect.exit);
-    yield* withStateLock(
+    const currentStatus = yield* withStateLock(
       Effect.gen(function* () {
         const latest = Exit.isSuccess(statusExit)
           ? statusExit.value
@@ -1817,19 +1817,29 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         if (runningChild === child) {
           yield* applyChildAccountSnapshot(child, latest, "status.result");
         } else if (latest.state === "signed-in") {
-          yield* publishAccountStatus({
-            profileId: child.profileId,
-            childGeneration: null,
-            account: {
-              ...latest,
-              refresherActive: false,
-            },
-          });
+          const fence = yield* readProfileFence(child.profileId).pipe(
+            Effect.orElseSucceed(() => "sign-out-pending-cleanup" as const),
+          );
+          const blockedByFence =
+            fence === "removing" ||
+            fence === "remove-pending-cleanup" ||
+            fence === "signing-out" ||
+            fence === "sign-out-pending-cleanup";
+          if (!blockedByFence && latest.credentialGeneration >= lastKnownCredentialGeneration) {
+            yield* publishAccountStatus({
+              profileId: child.profileId,
+              childGeneration: null,
+              account: {
+                ...latest,
+                refresherActive: false,
+              },
+            });
+          }
         }
+        return yield* SubscriptionRef.get(accountStatusRef);
       }),
     );
 
-    const currentStatus = yield* SubscriptionRef.get(accountStatusRef);
     if (currentStatus.account.state === "signed-in") {
       yield* Deferred.succeed(flow.completion, {
         status: "completed",

@@ -262,7 +262,8 @@ function handleFrame(frame) {
     if (
       mode === "cancel-after-commit-signout-ok" ||
       mode === "cancel-after-commit-signout-timeout" ||
-      mode === "cancel-after-commit-signout-lies"
+      mode === "cancel-after-commit-signout-lies" ||
+      mode === "cancel-after-commit-hold-signout"
     ) {
       credentialGeneration += 1;
       accountState = "signed-in";
@@ -318,7 +319,11 @@ function handleFrame(frame) {
     if (signOutLogPath) {
       fs.appendFileSync(signOutLogPath, frame.requestId + "\n");
     }
-    if (mode === "hold-sign-out" || mode === "cancel-after-commit-signout-timeout") {
+    if (
+      mode === "hold-sign-out" ||
+      mode === "cancel-after-commit-signout-timeout" ||
+      mode === "cancel-after-commit-hold-signout"
+    ) {
       connectRendezvous("sign-out-held", () => {
         credentialGeneration += 1;
         accountState = "signed-out";
@@ -1145,6 +1150,152 @@ it.live(
             const status = yield* owner.getAccountStatus;
             expect(status.account.state).toBe("signed-out");
           }).pipe(Effect.provide(dHarness));
+        }
+
+        // (e) Concurrent removeProfile during held commit-before-cancel sign-out ends signed-out
+        // at generation 2 with flow outcome failed (stale signed-in gen 1 fallback MUST NOT publish).
+        {
+          const { baseDir: rBaseDir, scriptPath: rScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: rBaseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const rHarness = makeHarness({
+            baseDir: rBaseDir,
+            scriptPath: rScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-hold-signout",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+            deadlineFactory: (kind) => (kind === "control" ? Effect.never : undefined),
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-race-remove",
+              mode: "manual-only",
+              flowId: "flow-race-remove",
+            });
+            const cancelFiber = yield* owner
+              .cancelSignIn({ flowId: started.flowId, ownerSessionId: "s-race-remove" })
+              .pipe(Effect.flip, Effect.forkScoped);
+            expect(yield* rdv.arrived).toBe("sign-out-held");
+            yield* owner.removeProfile("preset-1");
+            const afterRemove = yield* owner.getAccountStatus;
+            expect(afterRemove.profileId).toBeNull();
+            expect(afterRemove.account.state).toBe("signed-out");
+            expect(afterRemove.account.credentialGeneration).toBe(2);
+            const cancelErr = yield* Fiber.join(cancelFiber);
+            expect(cancelErr.reason).toBe("cleanup-failed");
+            expect(yield* started.outcome).toEqual({ status: "failed", code: "profile-error" });
+            const final = yield* owner.getAccountStatus;
+            expect(final.profileId).toBeNull();
+            expect(final.account.state).toBe("signed-out");
+            expect(final.account.credentialGeneration).toBe(2);
+          }).pipe(Effect.provide(rHarness));
+        }
+
+        // (f) Concurrent signOutProfile fallback during held commit-before-cancel sign-out ends
+        // signed-out at generation 2 with flow outcome failed (stale signed-in gen 1 MUST NOT publish).
+        {
+          const { baseDir: sBaseDir, scriptPath: sScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: sBaseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const signOutProfileTimeout = yield* Deferred.make<void>();
+          const fourthControlArmed = yield* Deferred.make<void>();
+          let controlCalls = 0;
+          const sHarness = makeHarness({
+            baseDir: sBaseDir,
+            scriptPath: sScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-hold-signout",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+            deadlineFactory: (kind) => {
+              if (kind === "control") {
+                controlCalls += 1;
+                // 1 = auth.start, 2 = auth.cancel, 3 = cancelSignIn auth.sign_out,
+                // 4 = signOutProfile auth.sign_out (timed out to exercise fallback local cleanup).
+                if (controlCalls === 4) {
+                  Deferred.doneUnsafe(fourthControlArmed, Exit.void);
+                  return Deferred.await(signOutProfileTimeout);
+                }
+                return Effect.never;
+              }
+              return undefined;
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-race-signout",
+              mode: "manual-only",
+              flowId: "flow-race-signout",
+            });
+            const cancelFiber = yield* owner
+              .cancelSignIn({ flowId: started.flowId, ownerSessionId: "s-race-signout" })
+              .pipe(Effect.flip, Effect.forkScoped);
+            expect(yield* rdv.arrived).toBe("sign-out-held");
+            const signOutFiber = yield* owner.signOutProfile("preset-1").pipe(Effect.forkScoped);
+            yield* Deferred.await(fourthControlArmed);
+            yield* Deferred.succeed(signOutProfileTimeout, undefined);
+            const signedOut = yield* Fiber.join(signOutFiber);
+            expect(signedOut.state).toBe("signed-out");
+            expect(signedOut.credentialGeneration).toBe(2);
+            const cancelErr = yield* Fiber.join(cancelFiber);
+            expect(cancelErr.reason).toBe("cleanup-failed");
+            expect(yield* started.outcome).toEqual({ status: "failed", code: "profile-error" });
+            const final = yield* owner.getAccountStatus;
+            expect(final.account.state).toBe("signed-out");
+            expect(final.account.credentialGeneration).toBe(2);
+          }).pipe(Effect.provide(sHarness));
+        }
+
+        // (g) Concurrent disableProfile during held commit-before-cancel sign-out preserves the
+        // grant, so the truthful signed-in status (gen 1, refresherActive false) and completed flow stand.
+        {
+          const { baseDir: disBaseDir, scriptPath: disScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: disBaseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const disHarness = makeHarness({
+            baseDir: disBaseDir,
+            scriptPath: disScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-hold-signout",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+            deadlineFactory: (kind) => (kind === "control" ? Effect.never : undefined),
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-race-disable",
+              mode: "manual-only",
+              flowId: "flow-race-disable",
+            });
+            const cancelFiber = yield* owner
+              .cancelSignIn({ flowId: started.flowId, ownerSessionId: "s-race-disable" })
+              .pipe(Effect.flip, Effect.forkScoped);
+            expect(yield* rdv.arrived).toBe("sign-out-held");
+            yield* owner.disableProfile("preset-1");
+            const cancelErr = yield* Fiber.join(cancelFiber);
+            expect(cancelErr.reason).toBe("cleanup-failed");
+            const outcome = yield* started.outcome;
+            expect(outcome.status).toBe("completed");
+            if (outcome.status === "completed") {
+              expect(outcome.account.state).toBe("signed-in");
+              expect(outcome.account.credentialGeneration).toBe(1);
+            }
+            const final = yield* owner.getAccountStatus;
+            expect(final.profileId).toBe("preset-1");
+            expect(final.account.state).toBe("signed-in");
+            expect(final.account.credentialGeneration).toBe(1);
+            expect(final.account.refresherActive).toBe(false);
+          }).pipe(Effect.provide(disHarness));
         }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
