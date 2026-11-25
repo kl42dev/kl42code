@@ -1186,6 +1186,14 @@ describe("ThreadTasksWire", () => {
             .write({ events: [itemEvent("e:aba:b", "state B")] })
             .pipe(Effect.forkScoped);
           yield* Deferred.await(publishEntered);
+          const receiptThreadId = ThreadId.make("thread:receipt-only");
+          const receiptSignals = yield* eventSink.openTasksInvalidationReader({
+            threadIds: [receiptThreadId],
+          });
+          const receiptWake = yield* eventSink
+            .notifyTasksInvalidated([receiptThreadId])
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          const receiptSignalledBeforePublication = yield* receiptSignals.clearDirty;
 
           // Writer 2 stages A inside a batch while Writer 1 is still publishing B.
           const second = yield* eventSink
@@ -1202,6 +1210,13 @@ describe("ThreadTasksWire", () => {
           // Release Writer 1 -> stream receives B.
           yield* Deferred.succeed(allowFirstPublish, undefined);
           yield* Fiber.join(first);
+          yield* Fiber.join(receiptWake);
+          assert.isFalse(
+            receiptSignalledBeforePublication,
+            "a receipt wake must join the publication lane",
+          );
+          assert.isTrue(yield* receiptSignals.clearDirty);
+
           yield* TestClock.adjust("300 millis");
           assert.strictEqual(titleOfCut(yield* nextCut), "state B");
 
@@ -1762,5 +1777,77 @@ describe("ThreadTasksWire", () => {
         ),
       );
     }),
+  );
+  it.effect(
+    "assigns one Tasks position to a committed batch and skips the router with no readers",
+    () =>
+      Effect.gen(function* () {
+        const publications: Array<string> = [];
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:one-publication");
+          const thread = makeThread(threadId, now);
+          const position = yield* sink.openTasksInvalidationReader({ threadIds: [] });
+          const beforeSeed = position.position();
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("e:batch:seed"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: thread,
+              },
+            ],
+          });
+          const zeroReaderAdvance = position.position() - beforeSeed;
+          const watched = yield* sink.openTasksInvalidationReader({ threadIds: [threadId] });
+          const unrelated = yield* sink.openTasksInvalidationReader({
+            threadIds: [ThreadId.make("thread:unused")],
+          });
+          const beforeBatch = watched.position();
+          const ids = ["e:batch:1", "e:batch:2", "e:batch:3", "e:batch:4", "e:batch:5"];
+          yield* sink.withProviderBatch(
+            Effect.gen(function* () {
+              yield* sink.notifyTasksInvalidated([threadId, threadId]);
+              for (const id of ids) {
+                yield* sink.write({
+                  events: [
+                    {
+                      id: EventId.make(id),
+                      type: "thread.metadata-updated",
+                      threadId,
+                      occurredAt: now,
+                      payload: { ...thread, title: id },
+                    },
+                  ],
+                });
+              }
+              assert.isFalse(yield* watched.clearDirty, "the staged batch must remain private");
+            }),
+          );
+          assert.deepEqual(publications, ["e:batch:seed", ...ids]);
+          assert.isTrue(yield* watched.clearDirty);
+          assert.isFalse(yield* unrelated.clearDirty);
+          assert.deepEqual(
+            { zeroReaderAdvance, batchAdvance: watched.position() - beforeBatch },
+            { zeroReaderAdvance: 0, batchAdvance: 1 },
+          );
+        }).pipe(
+          Effect.provide(
+            makeWireLayer({
+              gatePublication: (events) =>
+                Effect.sync(() => {
+                  for (const stored of events) {
+                    publications.push(
+                      (stored as { readonly event: { readonly id: string } }).event.id,
+                    );
+                  }
+                }),
+            }),
+          ),
+        );
+      }),
   );
 });

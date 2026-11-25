@@ -75,7 +75,7 @@ export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStre
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
 interface ProviderBatchPublication {
-  readonly publish: Array<Effect.Effect<void>>;
+  readonly publish: Array<CommitPublication>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   /** The projection high-water mark, recorded once before the batch commits. */
   projectedSequence: number | undefined;
@@ -102,15 +102,14 @@ export interface TasksInvalidationReaderRegistration {
   readonly clearDirty: Effect.Effect<boolean>;
 }
 
-interface TasksInvalidationTargets {
-  readonly threadIds: ReadonlyArray<ThreadId>;
-  readonly providerThreadIds: ReadonlyArray<ProviderThreadId>;
+interface CommitPublication {
+  readonly orchestration: Effect.Effect<void>;
+  readonly events?: ReadonlyArray<OrchestrationV2StoredEvent>;
+  readonly threadIds?: ReadonlyArray<ThreadId>;
+  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
 }
 
-const EMPTY_TASKS_INVALIDATION_TARGETS: TasksInvalidationTargets = {
-  threadIds: [],
-  providerThreadIds: [],
-};
+const EMPTY_PUBLICATION: CommitPublication = { orchestration: Effect.void };
 
 /** Static, content-free classification of turn-item types that can affect a Tasks cut. */
 function isTasksRelevantTurnItemType(type: OrchestrationV2TurnItem["type"]): boolean {
@@ -153,120 +152,116 @@ function isTasksRelevantTurnItemType(type: OrchestrationV2TurnItem["type"]): boo
  * Static, content-free classification of domain events for Tasks routing.
  * Uses event IDs and the projection write's ownership metadata; readers compare cuts.
  */
-function collectTasksInvalidationTargets(
-  events: ReadonlyArray<OrchestrationV2StoredEvent>,
-  ownershipThreadIds: ReadonlyArray<ThreadId>,
-): TasksInvalidationTargets {
-  if (events.length === 0) return EMPTY_TASKS_INVALIDATION_TARGETS;
-  const threadIds = new Set(ownershipThreadIds);
+function collectTasksInvalidationTargets(publications: ReadonlyArray<CommitPublication>) {
+  const threadIds = new Set<ThreadId>();
   const providerThreadIds = new Set<ProviderThreadId>();
-  for (const stored of events) {
-    const event = stored.event;
-    switch (event.type) {
-      case "thread.created":
-      case "thread.archived":
-      case "thread.unarchived":
-      case "thread.deleted":
-      case "thread.metadata-updated":
-      case "thread.pull-request-synced":
-      case "thread.pull-request-link-updated":
-      case "thread.provider-switched":
-      case "run.background-work-cancelled":
-      case "provider-session.attached":
-      case "provider-session.updated":
-      case "provider-session.detached":
-      case "runtime-request.updated":
-        threadIds.add(event.threadId);
-        break;
-      case "run.created":
-      case "run.updated":
-        threadIds.add(event.threadId);
-        if (event.payload.providerThreadId !== null) {
-          providerThreadIds.add(event.payload.providerThreadId);
-        }
-        break;
-      case "run-attempt.created":
-      case "run-attempt.updated":
-        threadIds.add(event.threadId);
-        providerThreadIds.add(event.payload.providerThreadId);
-        break;
-      case "subagent.updated":
-        threadIds.add(event.threadId);
-        if (event.payload.childThreadId !== null) {
-          threadIds.add(event.payload.childThreadId);
-        }
-        if (event.payload.providerThreadId !== null) {
-          providerThreadIds.add(event.payload.providerThreadId);
-        }
-        break;
-      case "provider-thread.updated":
-        threadIds.add(event.threadId);
-        if (event.payload.appThreadId !== null) {
-          threadIds.add(event.payload.appThreadId);
-        }
-        providerThreadIds.add(event.payload.id);
-        break;
-      case "node.updated":
-        // Only inserts and moves contribute ownership metadata.
-        break;
-      case "provider-turn.updated":
-        threadIds.add(event.threadId);
-        providerThreadIds.add(event.payload.providerThreadId);
-        break;
-      case "message.updated":
-        if (event.payload.role === "user") {
+  for (const publication of publications) {
+    const { events, threadIds: owners, providerThreadIds: providers } = publication;
+    if (owners !== undefined) for (const id of owners) threadIds.add(id);
+    if (providers !== undefined) for (const id of providers) providerThreadIds.add(id);
+    if (events === undefined) continue;
+    for (const stored of events) {
+      const event = stored.event;
+      switch (event.type) {
+        case "thread.created":
+        case "thread.archived":
+        case "thread.unarchived":
+        case "thread.deleted":
+        case "thread.metadata-updated":
+        case "thread.pull-request-synced":
+        case "thread.pull-request-link-updated":
+        case "thread.provider-switched":
+        case "run.background-work-cancelled":
+        case "provider-session.attached":
+        case "provider-session.updated":
+        case "provider-session.detached":
+        case "runtime-request.updated":
           threadIds.add(event.threadId);
-        }
-        break;
-      case "turn-item.updated":
-        if (isTasksRelevantTurnItemType(event.payload.type)) {
+          break;
+        case "run.created":
+        case "run.updated":
           threadIds.add(event.threadId);
-          if (event.payload.providerThreadId != null) {
+          if (event.payload.providerThreadId !== null) {
             providerThreadIds.add(event.payload.providerThreadId);
           }
+          break;
+        case "run-attempt.created":
+        case "run-attempt.updated":
+          threadIds.add(event.threadId);
+          providerThreadIds.add(event.payload.providerThreadId);
+          break;
+        case "subagent.updated":
+          threadIds.add(event.threadId);
+          if (event.payload.childThreadId !== null) {
+            threadIds.add(event.payload.childThreadId);
+          }
+          if (event.payload.providerThreadId !== null) {
+            providerThreadIds.add(event.payload.providerThreadId);
+          }
+          break;
+        case "provider-thread.updated":
+          threadIds.add(event.threadId);
+          if (event.payload.appThreadId !== null) {
+            threadIds.add(event.payload.appThreadId);
+          }
+          providerThreadIds.add(event.payload.id);
+          break;
+        case "node.updated":
+          // Only inserts and moves contribute ownership metadata.
+          break;
+        case "provider-turn.updated":
+          threadIds.add(event.threadId);
+          providerThreadIds.add(event.payload.providerThreadId);
+          break;
+        case "message.updated":
+          if (event.payload.role === "user") {
+            threadIds.add(event.threadId);
+          }
+          break;
+        case "turn-item.updated":
+          if (isTasksRelevantTurnItemType(event.payload.type)) {
+            threadIds.add(event.threadId);
+            if (event.payload.providerThreadId != null) {
+              providerThreadIds.add(event.payload.providerThreadId);
+            }
+          }
+          break;
+        case "thread.settled":
+        case "thread.unsettled":
+        case "thread.snoozed":
+        case "thread.unsnoozed":
+        case "thread.pinned":
+        case "thread.unpinned":
+        case "thread.pin-reordered":
+        case "thread.active-reordered":
+        case "thread.auto-settle-set":
+        case "thread.tags-updated":
+        case "thread.active-prompts-updated":
+        case "thread.visited":
+        case "thread.visit-recorded":
+        case "thread.marked-unread":
+        case "thread.issue-synced":
+        case "thread.runtime-mode-updated":
+        case "thread.interaction-mode-updated":
+        case "thread.model-selection-updated":
+        case "thread.guest-share-updated":
+        case "run.output-submitted":
+        case "plan.updated":
+        case "checkpoint-scope.created":
+        case "checkpoint.captured":
+        case "checkpoint.rollback-requested":
+        case "context-handoff.updated":
+        case "context-transfer.created":
+        case "context-transfer.updated":
+          break;
+        default: {
+          const _exhaustive: never = event;
+          return _exhaustive;
         }
-        break;
-      case "thread.settled":
-      case "thread.unsettled":
-      case "thread.snoozed":
-      case "thread.unsnoozed":
-      case "thread.pinned":
-      case "thread.unpinned":
-      case "thread.pin-reordered":
-      case "thread.active-reordered":
-      case "thread.auto-settle-set":
-      case "thread.tags-updated":
-      case "thread.active-prompts-updated":
-      case "thread.visited":
-      case "thread.visit-recorded":
-      case "thread.marked-unread":
-      case "thread.issue-synced":
-      case "thread.runtime-mode-updated":
-      case "thread.interaction-mode-updated":
-      case "thread.model-selection-updated":
-      case "thread.guest-share-updated":
-      case "run.output-submitted":
-      case "plan.updated":
-      case "checkpoint-scope.created":
-      case "checkpoint.captured":
-      case "checkpoint.rollback-requested":
-      case "context-handoff.updated":
-      case "context-transfer.created":
-      case "context-transfer.updated":
-        break;
-      default: {
-        const _exhaustive: never = event;
-        return _exhaustive;
       }
     }
   }
-  if (threadIds.size === 0 && providerThreadIds.size === 0) {
-    return EMPTY_TASKS_INVALIDATION_TARGETS;
-  }
-  return {
-    threadIds: Array.from(threadIds),
-    providerThreadIds: Array.from(providerThreadIds),
-  };
+  return { threadIds, providerThreadIds };
 }
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
@@ -600,16 +595,17 @@ const layerBase: Layer.Layer<
         } satisfies TasksInvalidationReaderRegistration;
       });
 
-    // Runs strictly post-commit inside `publishLane` (or `notifyTasksInvalidated`) in commit order.
-    const routeTasksInvalidations = (targets: TasksInvalidationTargets): Effect.Effect<void> =>
+    // Check for readers at publication, including registrations made while the transaction was open.
+    const routeTasksInvalidations = (publications: ReadonlyArray<CommitPublication>) =>
       Effect.suspend(() => {
-        if (targets.threadIds.length === 0 && targets.providerThreadIds.length === 0) {
-          return Effect.void;
-        }
-        tasksRouterPosition += 1;
         if (readersByThreadId.size === 0 && readersByProviderThreadId.size === 0) {
           return Effect.void;
         }
+        const targets = collectTasksInvalidationTargets(publications);
+        if (targets.threadIds.size === 0 && targets.providerThreadIds.size === 0) {
+          return Effect.void;
+        }
+        tasksRouterPosition += 1;
         const signalled = new Set<TasksReaderEntry>();
         for (const threadId of targets.threadIds) {
           const readers = readersByThreadId.get(threadId);
@@ -631,20 +627,23 @@ const layerBase: Layer.Layer<
         });
       });
 
-    const notifyTasksInvalidated = Effect.fnUntraced(function* (
+    const publishCommit = (publications: ReadonlyArray<CommitPublication>) =>
+      Effect.forEach(publications, (publication) => publication.orchestration, {
+        discard: true,
+      }).pipe(Effect.andThen(routeTasksInvalidations(publications)));
+
+    const notifyTasksInvalidated = Effect.fn("EventSink.notifyTasksInvalidated")(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
       if (threadIds.length === 0) return;
-      const targets: TasksInvalidationTargets = {
-        threadIds: Array.from(new Set(threadIds)),
-        providerThreadIds: [],
-      };
+      yield* requireOwnedTransaction;
+      const publication = { orchestration: Effect.void, threadIds };
       const batch = yield* CurrentProviderBatch;
       if (batch !== undefined) {
-        batch.publish.push(routeTasksInvalidations(targets));
+        batch.publish.push(publication);
         return;
       }
-      yield* routeTasksInvalidations(targets);
+      yield* publishLane.withPermit(publishCommit([publication])).pipe(Effect.uninterruptible);
     });
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
@@ -669,18 +668,29 @@ const layerBase: Layer.Layer<
     );
     // Recorded before publication, so an interrupted publish cannot lose a committed outcome.
     // Must stay pure in-memory (no SQL queries) because callers hold `publishLane`.
-    const publishStoredEvents = (
+    const storedEventPublication = (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
-      tasksTargets: TasksInvalidationTargets,
-    ) =>
-      runOutcomes
-        .record(outcomes)
-        .pipe(
-          Effect.andThen(eventStore.publishCommitted(events)),
-          Effect.andThen(publishLiveEvents(events)),
-          Effect.andThen(routeTasksInvalidations(tasksTargets)),
-        );
+      threadIds: ReadonlyArray<ThreadId>,
+      before: Effect.Effect<void> = Effect.void,
+    ): CommitPublication => ({
+      events,
+      threadIds,
+      orchestration: before.pipe(
+        Effect.andThen(runOutcomes.record(outcomes)),
+        Effect.andThen(eventStore.publishCommitted(events)),
+        Effect.andThen(publishLiveEvents(events)),
+      ),
+    });
+
+    const livenessPublication = (
+      threadId: ThreadId,
+      providerThreadId: ProviderThreadId | null | undefined,
+    ): CommitPublication => ({
+      orchestration: Effect.void,
+      threadIds: [threadId],
+      ...(providerThreadId == null ? {} : { providerThreadIds: [providerThreadId] }),
+    });
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
@@ -865,11 +875,10 @@ const layerBase: Layer.Layer<
         else yield* recordProjectedSequence(sequence);
       }
       // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
-      // Tasks routing collects only static event IDs and dispatches post-commit in `publishLane`.
       return {
         storedEvents,
         outcomes: yield* runOutcomes.prepare(storedEvents),
-        tasksTargets: collectTasksInvalidationTargets(storedEvents, ownershipThreadIds),
+        ownershipThreadIds,
       };
     });
 
@@ -925,7 +934,7 @@ const layerBase: Layer.Layer<
               return {
                 committed: [],
                 outcomes: [],
-                tasksTargets: EMPTY_TASKS_INVALIDATION_TARGETS,
+                ownershipThreadIds: [],
               };
             }
           }
@@ -942,24 +951,28 @@ const layerBase: Layer.Layer<
           const {
             storedEvents: committed,
             outcomes,
-            tasksTargets,
+            ownershipThreadIds,
           } = yield* appendProjectedEvents(normalized, input.commandId);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes, tasksTargets };
+          return { committed, outcomes, ownershipThreadIds };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes, tasksTargets }) =>
-          Effect.gen(function* () {
-            if (input.effects.length > 0) {
-              yield* effectOutbox.notifyAvailable(input.effects.length);
-              const startThreads = input.effects
-                .filter((effect) => effect.request.type === "provider-turn.start")
-                .map((effect) => effect.threadId);
-              if (startThreads.length > 0) {
-                yield* effectOutbox.notifyPendingStartChanged(startThreads);
+        ({ committed, outcomes, ownershipThreadIds }) =>
+          storedEventPublication(
+            committed,
+            outcomes,
+            ownershipThreadIds,
+            Effect.gen(function* () {
+              if (input.effects.length > 0) {
+                yield* effectOutbox.notifyAvailable(input.effects.length);
+                const startThreads = input.effects
+                  .filter((effect) => effect.request.type === "provider-turn.start")
+                  .map((effect) => effect.threadId);
+                if (startThreads.length > 0) {
+                  yield* effectOutbox.notifyPendingStartChanged(startThreads);
+                }
               }
-            }
-            yield* publishStoredEvents(committed, outcomes, tasksTargets);
-          }),
+            }),
+          ),
       );
       return committed;
     });
@@ -1023,27 +1036,32 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(
+            const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
               normalized,
               input.commandId,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
-            return { committed: true as const, storedEvents, outcomes, tasksTargets };
+            return { committed: true as const, storedEvents, outcomes, ownershipThreadIds };
           }),
           (result) =>
-            Effect.gen(function* () {
-              if (!result.committed) return;
-              if (input.effects !== undefined && input.effects.length > 0) {
-                yield* effectOutbox.notifyAvailable(input.effects.length);
-                const startThreads = input.effects
-                  .filter((effect) => effect.request.type === "provider-turn.start")
-                  .map((effect) => effect.threadId);
-                if (startThreads.length > 0) {
-                  yield* effectOutbox.notifyPendingStartChanged(startThreads);
-                }
-              }
-              yield* publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets);
-            }),
+            result.committed
+              ? storedEventPublication(
+                  result.storedEvents,
+                  result.outcomes,
+                  result.ownershipThreadIds,
+                  Effect.gen(function* () {
+                    if (input.effects !== undefined && input.effects.length > 0) {
+                      yield* effectOutbox.notifyAvailable(input.effects.length);
+                      const startThreads = input.effects
+                        .filter((effect) => effect.request.type === "provider-turn.start")
+                        .map((effect) => effect.threadId);
+                      if (startThreads.length > 0) {
+                        yield* effectOutbox.notifyPendingStartChanged(startThreads);
+                      }
+                    }
+                  }),
+                )
+              : EMPTY_PUBLICATION,
         );
       },
     );
@@ -1094,16 +1112,20 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
-          return { committed: true as const, storedEvents, outcomes, tasksTargets };
+          return { committed: true as const, storedEvents, outcomes, ownershipThreadIds };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets)
-            : Effect.void,
+            ? storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+              )
+            : EMPTY_PUBLICATION,
       );
     });
 
@@ -1125,13 +1147,18 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(normalized);
-          return { committed: true as const, storedEvents, outcomes, tasksTargets };
+          const { storedEvents, outcomes, ownershipThreadIds } =
+            yield* appendProjectedEvents(normalized);
+          return { committed: true as const, storedEvents, outcomes, ownershipThreadIds };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets)
-            : Effect.void,
+            ? storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+              )
+            : EMPTY_PUBLICATION,
       );
 
     const writeIfProviderThreadUnchangedEffect = Effect.fn(
@@ -1268,7 +1295,7 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
-          const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
@@ -1305,13 +1332,13 @@ const layerBase: Layer.Layer<
             receipt,
             storedEvents,
             outcomes,
-            tasksTargets,
+            ownershipThreadIds,
             committed: true as const,
             cancelledEffectIds,
           };
         }),
-        (result) =>
-          Effect.gen(function* () {
+        (result) => {
+          const notifyOutbox = Effect.gen(function* () {
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
             const pendingStartThreads: ThreadId[] = [];
             if (result.committed) {
@@ -1333,10 +1360,16 @@ const layerBase: Layer.Layer<
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            if (result.committed) {
-              yield* publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets);
-            }
-          }),
+          });
+          return result.committed
+            ? storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+                notifyOutbox,
+              )
+            : { orchestration: notifyOutbox };
+        },
       );
       return {
         receipt: result.receipt,
@@ -1406,7 +1439,11 @@ const layerBase: Layer.Layer<
             return { receipt, event };
           }),
           (result) =>
-            result.event === undefined ? Effect.void : eventStore.publishCommitted([result.event]),
+            result.event === undefined
+              ? EMPTY_PUBLICATION
+              : {
+                  orchestration: eventStore.publishCommitted([result.event]),
+                },
         );
         return { receipt: result.receipt, committed: result.event !== undefined };
       },
@@ -1518,11 +1555,14 @@ const layerBase: Layer.Layer<
     const commitThenPublish = <A, E, R>(
       threadIds: ReadonlyArray<ThreadId>,
       transaction: Effect.Effect<A, E, R>,
-      publish: (committed: A) => Effect.Effect<void>,
+      publish: (committed: A) => CommitPublication,
     ) =>
       Effect.flatMap(Effect.andThen(requireOwnedTransaction, CurrentProviderBatch), (batch) =>
         batch === undefined
-          ? coordinator.barrier(commitThenPublishNow(transaction, publish), threadIds)
+          ? coordinator.barrier(
+              commitThenPublishNow(transaction, (committed) => publishCommit([publish(committed)])),
+              threadIds,
+            )
           : transaction.pipe(
               Effect.tap((committed) =>
                 Effect.sync(() => {
@@ -1564,7 +1604,7 @@ const layerBase: Layer.Layer<
             ),
           ),
         ),
-        () => Effect.forEach(batch.publish, (publish) => publish, { discard: true }),
+        () => publishCommit(batch.publish),
       ).pipe(
         // Normalization mutates run-local state, so only retry before its transaction body starts.
         Effect.retry({
@@ -1769,12 +1809,8 @@ const layerBase: Layer.Layer<
           projectionStore.setProviderLiveness(input),
           (written) =>
             written
-              ? routeTasksInvalidations({
-                  threadIds: [input.threadId],
-                  providerThreadIds:
-                    input.providerThreadId === null ? [] : [input.providerThreadId],
-                })
-              : Effect.void,
+              ? livenessPublication(input.threadId, input.providerThreadId)
+              : EMPTY_PUBLICATION,
         ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       clearProviderLiveness: (input) =>
         commitThenPublish(
@@ -1782,12 +1818,8 @@ const layerBase: Layer.Layer<
           projectionStore.clearProviderLiveness(input),
           (written) =>
             written
-              ? routeTasksInvalidations({
-                  threadIds: [input.threadId],
-                  providerThreadIds:
-                    input.providerThreadId === undefined ? [] : [input.providerThreadId],
-                })
-              : Effect.void,
+              ? livenessPublication(input.threadId, input.providerThreadId)
+              : EMPTY_PUBLICATION,
         ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
     } satisfies EventSinkV2Shape);
   }),
