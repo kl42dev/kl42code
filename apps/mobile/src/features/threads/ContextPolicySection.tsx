@@ -1,7 +1,6 @@
 import {
   contextPolicyBoundsForScale,
   convertContextPointUnit,
-  CUSTOM_THRESHOLD_SWITCH_HELP,
   describeContextPointParseError,
   describeContextPolicyValidationError,
   formatContextPointForInput,
@@ -25,7 +24,6 @@ import { AccessibilityInfo, Pressable, TextInput, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
-import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import { uuidv4 } from "../../lib/uuid";
 import type { SaveMobileContextPolicyResult } from "./agentPanel.logic";
 
@@ -199,7 +197,6 @@ function MobileContextPolicyEditor(props: {
   const parsedAt = parseContextPointInput(unit, atInput);
   const parsedBackground = backgroundEnabled ? parseContextPointInput(unit, backgroundInput) : null;
   const activeError = validationError ?? props.serverError;
-  const showModeField = !policy.editable.showCustomThresholdSwitch;
   const showAtField = mode === "threshold";
   const showBackgroundField =
     mode === "threshold" && policy.editable.supportsBackground && backgroundEnabled;
@@ -210,9 +207,7 @@ function MobileContextPolicyEditor(props: {
         ? "form"
         : activeError.field === "at" && !showAtField
           ? "form"
-          : activeError.field === "mode" && !showModeField
-            ? "form"
-            : activeError.field;
+          : activeError.field;
 
   const clearErrors = () => {
     setValidationError(null);
@@ -357,48 +352,26 @@ function MobileContextPolicyEditor(props: {
 
   return (
     <View className="gap-3 rounded-xl border border-border bg-card p-3">
-      {policy.editable.showCustomThresholdSwitch ? (
-        <View className="gap-1.5">
-          <View className="flex-row items-center justify-between gap-3">
-            <Text className="min-w-0 flex-1 font-t3-medium text-sm text-foreground">
-              {gt("Custom threshold")}
-            </Text>
-            <ThemedSwitch
-              accessibilityLabel={gt("Custom threshold")}
-              disabled={props.saving}
-              value={mode === "threshold"}
-              onValueChange={(checked) => {
-                clearErrors();
-                setMode(checked ? "threshold" : "defaults");
-              }}
-            />
-          </View>
-          <Text className="text-xs text-foreground-muted">
-            {resolve(CUSTOM_THRESHOLD_SWITCH_HELP)}
+      <View className="gap-1.5">
+        <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Policy mode")}</Text>
+        <SegmentedControl
+          variant="card"
+          size="touch"
+          disabled={props.saving}
+          options={modeOptions}
+          selected={mode}
+          onSelect={(next) => {
+            if (props.saving) return;
+            clearErrors();
+            setMode(next);
+          }}
+        />
+        {errorField === "mode" && activeError !== null ? (
+          <Text accessibilityLiveRegion="polite" className="text-xs text-danger-foreground">
+            {activeError.message}
           </Text>
-        </View>
-      ) : (
-        <View className="gap-1.5">
-          <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Policy mode")}</Text>
-          <SegmentedControl
-            variant="card"
-            size="touch"
-            disabled={props.saving}
-            options={modeOptions}
-            selected={mode}
-            onSelect={(next) => {
-              if (props.saving) return;
-              clearErrors();
-              setMode(next);
-            }}
-          />
-          {errorField === "mode" && activeError !== null ? (
-            <Text accessibilityLiveRegion="polite" className="text-xs text-danger-foreground">
-              {activeError.message}
-            </Text>
-          ) : null}
-        </View>
-      )}
+        ) : null}
+      </View>
 
       {mode === "threshold" ? (
         <View className="gap-3">

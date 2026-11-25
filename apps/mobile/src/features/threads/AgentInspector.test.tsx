@@ -415,28 +415,6 @@ vi.mock("../../components/ui/SegmentedControl", () => ({
     </div>
   ),
 }));
-vi.mock("../../components/ui/ThemedSwitch", () => ({
-  ThemedSwitch: ({
-    value,
-    onValueChange,
-    disabled,
-    accessibilityLabel,
-  }: {
-    value?: boolean;
-    onValueChange?: (next: boolean) => void;
-    disabled?: boolean;
-    accessibilityLabel?: string;
-  }) => (
-    <button
-      type="button"
-      role="switch"
-      aria-label={accessibilityLabel}
-      aria-checked={Boolean(value)}
-      disabled={disabled}
-      onClick={() => onValueChange?.(!value)}
-    />
-  ),
-}));
 vi.mock("../../components/ui/AppBar", () => ({
   AppBar: ({ title }: { title: string }) => <h1>{title}</h1>,
 }));
@@ -2092,20 +2070,26 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
     />,
   );
 
-  // Collapsed by default: zero switch controls until Edit policy is opened.
+  // Collapsed by default: zero policy mode radiogroups or switches until Edit policy is opened.
   expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+  expect(screen.container.querySelector('[role="radiogroup"]')).toBeNull();
   const editButton = Array.from(screen.container.querySelectorAll("button")).find(
     (btn) => btn.textContent === "Edit policy",
   );
   expect(editButton).toBeDefined();
   act(() => editButton!.click());
 
-  // Custom threshold switch + exact required help text appears.
-  expect(screen.container.textContent).toContain(
-    "Turning this off returns to the provider's own automatic compaction. Compaction can still happen.",
-  );
-  const customSwitch = screen.container.querySelector('[role="switch"]') as HTMLButtonElement;
-  act(() => customSwitch.click());
+  // Single-threshold / no-Off mode uses the touch-sized segmented control (never the small switch)
+  // with both Provider defaults and Custom threshold reachable.
+  expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+  const modeGroup = screen.container.querySelector('[role="radiogroup"]');
+  expect(modeGroup?.getAttribute("data-size")).toBe("touch");
+  const modeButtons = Array.from(modeGroup!.querySelectorAll("button"));
+  expect(modeButtons.map((btn) => btn.textContent)).toEqual([
+    "Provider defaults",
+    "Custom threshold",
+  ]);
+  act(() => modeButtons[1]!.click());
 
   // Step up once from 80% -> 81% via native mobile stepper button.
   const increaseButton = screen.container.querySelector(
@@ -2350,8 +2334,13 @@ it("saves explicit providerDefaults bypass on mobile when toggling Custom thresh
   };
 
   clickByText("Edit policy");
-  const customSwitch = screen.container.querySelector('[role="switch"]') as HTMLButtonElement;
-  act(() => customSwitch.click());
+  expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+  const bypassModeGroup = screen.container.querySelector('[role="radiogroup"]');
+  expect(bypassModeGroup?.getAttribute("data-size")).toBe("touch");
+  const providerDefaultsOption = Array.from(bypassModeGroup!.querySelectorAll("button")).find(
+    (btn) => btn.textContent === "Provider defaults",
+  )!;
+  act(() => providerDefaultsOption.click());
   await act(async () => {
     const apply = Array.from(screen.container.querySelectorAll("button")).find(
       (btn) => btn.textContent === "Apply",
