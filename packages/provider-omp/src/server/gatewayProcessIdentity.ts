@@ -68,32 +68,37 @@ export interface ManagedGatewayProcessInspector {
   readonly signalProcess: (pid: number, signal: NodeJS.Signals) => boolean;
 }
 
+export const ManagedGatewayChildRecoveryReason = Schema.Literals([
+  "corrupt-record",
+  "foreign-host",
+  "owner-alive",
+  "still-alive",
+  "identity-unavailable",
+  "unsupported-platform",
+]);
+export type ManagedGatewayChildRecoveryReason = typeof ManagedGatewayChildRecoveryReason.Type;
+
 export class ManagedGatewayChildRecoveryError extends Schema.TaggedError<
   ManagedGatewayChildRecoveryError,
   { readonly brand: unique symbol }
 >()("ManagedGatewayChildRecoveryError", {
-  reason: Schema.Literals([
-    "corrupt-record",
-    "foreign-host",
-    "owner-alive",
-    "still-alive",
-    "identity-unavailable",
-    "unsupported-platform",
-  ]),
+  reason: ManagedGatewayChildRecoveryReason,
+  recordPath: Schema.optionalKey(Schema.String),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
+    const location = this.recordPath ?? OMP_GATEWAY_PROTOCOL.childPidRecordFileName;
     switch (this.reason) {
       case "corrupt-record":
-        return "Managed gateway child identity record is corrupt; refusing replacement or cleanup.";
+        return `Managed gateway child identity record at ${location} is invalid, symlinked, or has unsafe permissions; refusing replacement or cleanup. Verify no previous gateway child is running, remove ${location}, and retry.`;
       case "foreign-host":
-        return "Managed gateway child identity record belongs to a different host.";
+        return `Managed gateway child identity record at ${location} belongs to a different host.`;
       case "owner-alive":
-        return "Another live T3 server owns the managed gateway child process.";
+        return `Another live T3 server owns the managed gateway child process recorded at ${location}.`;
       case "still-alive":
-        return "Could not confirm the previous managed gateway child process exited.";
+        return `Could not confirm the previous managed gateway child process recorded at ${location} exited.`;
       case "identity-unavailable":
-        return "Could not verify whether the previous managed gateway child process has exited (process inspection failed or timed out). Check managed-child.pid.json, stop the recorded process if it is still running, and retry.";
+        return `Could not verify whether the previous managed gateway child process has exited (process inspection failed or timed out). Check ${location}, stop the recorded process if it is still running, and retry.`;
       case "unsupported-platform":
         return "Managed gateway child identity verification is unsupported on this platform.";
     }
@@ -378,8 +383,12 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
+    const recordPath = path.join(input.profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
     if (input.inspector === undefined && platform !== "linux" && platform !== "darwin") {
-      return yield* new ManagedGatewayChildRecoveryError({ reason: "unsupported-platform" });
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "unsupported-platform",
+        recordPath,
+      });
     }
     const inspector = input.inspector ?? (yield* makePosixProcessInspector());
     const ownerRes = yield* inspector.observe(inspector.currentOwnerPid);
@@ -391,7 +400,10 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
       childRes.observation.zombie ||
       childRes.observation.pgid <= 1
     ) {
-      return yield* new ManagedGatewayChildRecoveryError({ reason: "identity-unavailable" });
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "identity-unavailable",
+        recordPath,
+      });
     }
     const owner = ownerRes.observation;
     const child = childRes.observation;
@@ -406,11 +418,11 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
       ownerStartIdentity: owner.startIdentity,
       hostname: inspector.hostname,
     };
-    const recordPath = path.join(input.profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
     const existingCheck = yield* Effect.sync(() => readIdentityRecordFile(recordPath));
     if (existingCheck.kind === "corrupt") {
       return yield* new ManagedGatewayChildRecoveryError({
         reason: "corrupt-record",
+        recordPath,
         ...(existingCheck.cause === undefined ? {} : { cause: existingCheck.cause }),
       });
     }
@@ -421,7 +433,12 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
       Effect.mapError(
-        (cause) => new ManagedGatewayChildRecoveryError({ reason: "identity-unavailable", cause }),
+        (cause) =>
+          new ManagedGatewayChildRecoveryError({
+            reason: "identity-unavailable",
+            recordPath,
+            cause,
+          }),
       ),
     );
     yield* fs.chmod(recordPath, 0o600).pipe(Effect.ignore);
@@ -469,29 +486,40 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
       return { status: "none" };
     }
     if (input.inspector === undefined && platform !== "linux" && platform !== "darwin") {
-      return yield* new ManagedGatewayChildRecoveryError({ reason: "unsupported-platform" });
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "unsupported-platform",
+        recordPath,
+      });
     }
     if (read.kind === "corrupt") {
       return yield* new ManagedGatewayChildRecoveryError({
         reason: "corrupt-record",
+        recordPath,
         ...(read.cause === undefined ? {} : { cause: read.cause }),
       });
     }
     const decoded = decodeChildRecord(read.text);
     if (Result.isFailure(decoded)) {
-      return yield* new ManagedGatewayChildRecoveryError({ reason: "corrupt-record" });
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "corrupt-record",
+        recordPath,
+      });
     }
     const record = decoded.success;
     const inspector = input.inspector ?? (yield* makePosixProcessInspector());
 
     if (record.hostname !== inspector.hostname) {
-      return yield* new ManagedGatewayChildRecoveryError({ reason: "foreign-host" });
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "foreign-host",
+        recordPath,
+      });
     }
     const observeChild = Effect.fnUntraced(function* (pid: number) {
       const res = yield* inspector.observe(pid);
       if (res.status === "unknown") {
         return yield* new ManagedGatewayChildRecoveryError({
           reason: "identity-unavailable",
+          recordPath,
           ...(res.cause === undefined ? {} : { cause: res.cause }),
         });
       }
@@ -505,7 +533,10 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
         !ownerObserved.zombie &&
         ownerObserved.startIdentity === record.ownerStartIdentity
       ) {
-        return yield* new ManagedGatewayChildRecoveryError({ reason: "owner-alive" });
+        return yield* new ManagedGatewayChildRecoveryError({
+          reason: "owner-alive",
+          recordPath,
+        });
       }
     }
 
@@ -552,7 +583,10 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
     }
 
     if (matchesRecordedChild(yield* observeChild(record.pid), record)) {
-      return yield* new ManagedGatewayChildRecoveryError({ reason: "still-alive" });
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "still-alive",
+        recordPath,
+      });
     }
     yield* fs.remove(recordPath, { force: true }).pipe(Effect.ignore);
     return { status: "terminated", record };

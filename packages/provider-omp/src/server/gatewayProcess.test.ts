@@ -1774,15 +1774,19 @@ it.live(
           },
         }).pipe(Effect.flip);
         expect(liveOwnerErr.reason).toBe("owner-alive");
+        expect(liveOwnerErr.recordPath).toBe(recycledRecordPath);
+        expect(liveOwnerErr.message).toContain(recycledRecordPath);
         expect(signaled).toEqual([]);
 
-        // Corrupt PID record fails closed without signaling.
+        // Corrupt PID record fails closed without signaling, carrying full recordPath.
         yield* fs.writeFileString(recycledRecordPath, "{corrupt");
         yield* fs.chmod(recycledRecordPath, 0o600);
         const corruptErr = yield* ensureManagedGatewayChildGone({
           profileDir: profileRecycled,
         }).pipe(Effect.flip);
         expect(corruptErr.reason).toBe("corrupt-record");
+        expect(corruptErr.recordPath).toBe(recycledRecordPath);
+        expect(corruptErr.message).toContain(recycledRecordPath);
 
         // Identity record file hardening (P3-2): symlink, dangling symlink, non-0600 mode, and
         // non-regular files at managed-child.pid.json MUST fail closed with corrupt-record.
@@ -1827,6 +1831,8 @@ it.live(
           },
         }).pipe(Effect.flip);
         expect(symlinkErr.reason).toBe("corrupt-record");
+        expect(symlinkErr.recordPath).toBe(symlinkRecordPath);
+        expect(symlinkErr.message).toContain(symlinkRecordPath);
         expect(signaled).toEqual([]);
 
         const profileDangling = path.join(dir, "profile-dangling-symlink");
@@ -1840,6 +1846,8 @@ it.live(
           profileDir: profileDangling,
         }).pipe(Effect.flip);
         expect(danglingErr.reason).toBe("corrupt-record");
+        expect(danglingErr.recordPath).toBe(danglingRecordPath);
+        expect(danglingErr.message).toContain(danglingRecordPath);
 
         const profileLooseMode = path.join(dir, "profile-loose-mode");
         yield* fs.makeDirectory(profileLooseMode, { recursive: true, mode: 0o700 });
@@ -1873,17 +1881,22 @@ it.live(
           },
         }).pipe(Effect.flip);
         expect(looseErr.reason).toBe("corrupt-record");
+        expect(looseErr.recordPath).toBe(looseRecordPath);
+        expect(looseErr.message).toContain(looseRecordPath);
         expect(yield* fs.exists(looseRecordPath)).toBe(true);
 
         const profileDirRecord = path.join(dir, "profile-dir-record");
-        yield* fs.makeDirectory(
-          path.join(profileDirRecord, OMP_GATEWAY_PROTOCOL.childPidRecordFileName),
-          { recursive: true, mode: 0o700 },
+        const dirRecordPath = path.join(
+          profileDirRecord,
+          OMP_GATEWAY_PROTOCOL.childPidRecordFileName,
         );
+        yield* fs.makeDirectory(dirRecordPath, { recursive: true, mode: 0o700 });
         const dirRecordErr = yield* ensureManagedGatewayChildGone({
           profileDir: profileDirRecord,
         }).pipe(Effect.flip);
         expect(dirRecordErr.reason).toBe("corrupt-record");
+        expect(dirRecordErr.recordPath).toBe(dirRecordPath);
+        expect(dirRecordErr.message).toContain(dirRecordPath);
       }),
     ).pipe(Effect.provide(testLayer)),
 );
@@ -3708,8 +3721,8 @@ it.live(
             version: 1,
             profileId: "unknown-obs",
             childGeneration: 1,
-            pid: process.pid,
-            pgid: process.pid,
+            pid: 99999,
+            pgid: 99999,
             startIdentity: "darwin:SIMULATED-ALIVE",
             ownerPid: process.pid,
             ownerStartIdentity: "darwin:OWNER",
@@ -3724,7 +3737,8 @@ it.live(
           Effect.flip,
         );
         expect(err.reason).toBe("identity-unavailable");
-        expect(err.message).toContain("managed-child.pid.json");
+        expect(err.recordPath).toBe(recordPath);
+        expect(err.message).toContain(recordPath);
         expect(yield* fs.exists(recordPath)).toBe(true);
 
         // macOS ps classification: exit 1 with empty stdout/stderr => not-found; exit 1 with stderr
@@ -3895,8 +3909,8 @@ it.live(
                 return Effect.succeed({
                   status: "alive" as const,
                   observation: {
-                    pid: process.pid,
-                    pgid: process.pid,
+                    pid: 99999,
+                    pgid: 99999,
                     startIdentity: "darwin:SIMULATED-ALIVE",
                     zombie: false,
                   },
@@ -3915,6 +3929,8 @@ it.live(
           },
         }).pipe(Effect.flip);
         expect(postSignalErr.reason).toBe("identity-unavailable");
+        expect(postSignalErr.recordPath).toBe(recordPath);
+        expect(postSignalErr.message).toContain(recordPath);
         expect(postSignalSignaled).toEqual(["SIGTERM"]);
         expect(yield* fs.exists(recordPath)).toBe(true);
       }),

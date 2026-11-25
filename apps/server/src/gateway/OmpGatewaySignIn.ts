@@ -6,6 +6,8 @@ import {
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import {
+  ManagedGatewayChildRecoveryError,
+  ManagedGatewayChildRecoveryReason,
   OMP_GATEWAY_PROTOCOL,
   acquireManagedGatewayProfileLease,
   deriveWsOmpRuntimeStatus,
@@ -68,6 +70,7 @@ const PRIVATE_AUTH_FILES = [
 const DEFAULT_DRAIN_TIMEOUT_MS = 15_000;
 const MANAGED_OAUTH_METHOD_ID = "claude-subscription-oauth";
 const isOmpGatewayProcessError = Schema.is(OmpGatewayProcessError);
+const isManagedGatewayChildRecoveryError = Schema.is(ManagedGatewayChildRecoveryError);
 
 const SIGNED_OUT_ACCOUNT: OmpGatewayAccountSnapshot = {
   credentialGeneration: 0,
@@ -106,6 +109,8 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
     "cleanup-store-unavailable",
     "cleanup-failed",
   ]),
+  recoveryReason: Schema.optionalKey(ManagedGatewayChildRecoveryReason),
+  recordPath: Schema.optionalKey(Schema.String),
   detail: Schema.optionalKey(Schema.String),
   cause: Schema.optional(Schema.Defect()),
 }) {
@@ -161,6 +166,19 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
 const isOmpGatewaySignInError = Schema.is(OmpGatewaySignInError);
 const isPlatformError = (value: unknown): value is PlatformError.PlatformError =>
   Predicate.isTagged(value, "PlatformError");
+
+function mapRecoveryError(
+  reason: OmpGatewaySignInError["reason"],
+  cause: ManagedGatewayChildRecoveryError,
+): OmpGatewaySignInError {
+  return new OmpGatewaySignInError({
+    reason,
+    recoveryReason: cause.reason,
+    ...(cause.recordPath === undefined ? {} : { recordPath: cause.recordPath }),
+    detail: cause.message,
+    cause,
+  });
+}
 
 export type OmpGatewayProfileAdmissionState =
   | "disabled"
@@ -1055,13 +1073,11 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.mapError(
-            (cause) =>
-              new OmpGatewaySignInError({
-                reason: cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
-                detail: cause.message,
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            mapRecoveryError(
+              cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
+              cause,
+            ),
           ),
         );
 
@@ -1115,6 +1131,12 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
                 cause.reason === "incompatible-provenance"
               ) {
                 return new OmpGatewaySignInError({ reason: "incompatible-runtime", cause });
+              }
+              if (isManagedGatewayChildRecoveryError(cause.cause)) {
+                return mapRecoveryError(
+                  cause.cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
+                  cause.cause,
+                );
               }
               return new OmpGatewaySignInError({
                 reason: "child-failed",
@@ -2114,14 +2136,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.mapError(
-            (cause) =>
-              new OmpGatewaySignInError({
-                reason: "cleanup-failed",
-                detail: cause.message,
-                cause,
-              }),
-          ),
+          Effect.mapError((cause) => mapRecoveryError("cleanup-failed", cause)),
         );
         const dirExists = yield* fs.exists(profileDir).pipe(Effect.orElseSucceed(() => false));
         if (dirExists) {
@@ -2192,14 +2207,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.mapError(
-            (cause) =>
-              new OmpGatewaySignInError({
-                reason: "cleanup-failed",
-                detail: cause.message,
-                cause,
-              }),
-          ),
+          Effect.mapError((cause) => mapRecoveryError("cleanup-failed", cause)),
         );
         const dirExists = yield* fs.exists(profileDir).pipe(Effect.orElseSucceed(() => false));
         if (dirExists) {
@@ -2315,13 +2323,11 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-        Effect.mapError(
-          (cause) =>
-            new OmpGatewaySignInError({
-              reason: "child-failed",
-              detail: cause.message,
-              cause,
-            }),
+        Effect.mapError((cause) =>
+          mapRecoveryError(
+            cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
+            cause,
+          ),
         ),
         Effect.andThen(input.run),
       );

@@ -1667,8 +1667,12 @@ setInterval(() => {}, 60_000);
                 body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
               }),
             ).pipe(Effect.flip);
-            expect(replaceErr).toMatchObject({ reason: "child-failed" });
-            expect(replaceErr.message).toContain("managed-child.pid.json");
+            expect(replaceErr).toMatchObject({
+              reason: "child-failed",
+              recoveryReason: "identity-unavailable",
+              recordPath,
+            });
+            expect(replaceErr.message).toContain(recordPath);
             expect(yield* fs.exists(uSpawnLog)).toBe(false);
             expect(yield* fs.exists(recordPath)).toBe(true);
 
@@ -1681,26 +1685,119 @@ setInterval(() => {}, 60_000);
                 }),
               })
               .pipe(Effect.flip);
-            expect(maintErr.reason).toBe("child-failed");
-            expect(maintErr.message).toContain("managed-child.pid.json");
+            expect(maintErr).toMatchObject({
+              reason: "child-failed",
+              recoveryReason: "identity-unavailable",
+              recordPath,
+            });
+            expect(maintErr.message).toContain(recordPath);
             expect(maintRan).toBe(false);
             expect(yield* fs.exists(recordPath)).toBe(true);
 
             const signOutErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
-            expect(signOutErr.reason).toBe("cleanup-failed");
-            expect(signOutErr.message).toContain("managed-child.pid.json");
+            expect(signOutErr).toMatchObject({
+              reason: "cleanup-failed",
+              recoveryReason: "identity-unavailable",
+              recordPath,
+            });
+            expect(signOutErr.message).toContain(recordPath);
             expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
             expect(yield* fs.exists(authPath)).toBe(true);
             expect(yield* fs.exists(recordPath)).toBe(true);
 
             const removeErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
-            expect(removeErr.reason).toBe("cleanup-failed");
-            expect(removeErr.message).toContain("managed-child.pid.json");
+            expect(removeErr).toMatchObject({
+              reason: "cleanup-failed",
+              recoveryReason: "identity-unavailable",
+              recordPath,
+            });
+            expect(removeErr.message).toContain(recordPath);
             expect(states.get("preset-1")).toBe("remove-pending-cleanup");
             expect(yield* fs.exists(authPath)).toBe(true);
             expect(yield* fs.exists(recordPath)).toBe(true);
             expect(signaled).toEqual([]);
           }).pipe(Effect.provide(unknownHarness));
+        }
+
+        // Corrupt / loose-mode record MUST also carry typed recoveryReason="corrupt-record" and
+        // the full recordPath through OmpGatewaySignInError across replacement, maintenance,
+        // sign-out, and removal so C3 can guide recovery.
+        {
+          const { baseDir: cBaseDir, scriptPath: cScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: cBaseDir, version: "19.1.0-ws.900012.1" });
+          const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+          const cSpawnLog = path.join(cBaseDir, "corrupt-rec-spawns.log");
+          const corruptHarness = makeHarness({
+            baseDir: cBaseDir,
+            scriptPath: cScriptPath,
+            extraEnv: { SPAWN_LOG_PATH: cSpawnLog },
+            profileStateStore: {
+              getState: (id) => Effect.sync(() => states.get(id) ?? null),
+              setState: (id, s) =>
+                Effect.sync(() => {
+                  if (s === null) states.delete(id);
+                  else states.set(id, s);
+                }),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const profileDir = yield* owner.profileDirFor("preset-1");
+            yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+            const recordPath = path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+            const authPath = path.join(profileDir, "auth.sqlite");
+            yield* fs.writeFileString(authPath, "must-not-delete-corrupt");
+            yield* fs.writeFileString(recordPath, "{corrupt-record");
+            yield* fs.chmod(recordPath, 0o644);
+
+            const replaceErr = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-corrupt-rec",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(replaceErr).toMatchObject({
+              reason: "child-failed",
+              recoveryReason: "corrupt-record",
+              recordPath,
+            });
+            expect(replaceErr.message).toContain(recordPath);
+            expect(yield* fs.exists(cSpawnLog)).toBe(false);
+
+            const maintErr = yield* owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Effect.succeed("should-not-run"),
+              })
+              .pipe(Effect.flip);
+            expect(maintErr).toMatchObject({
+              reason: "child-failed",
+              recoveryReason: "corrupt-record",
+              recordPath,
+            });
+            expect(maintErr.message).toContain(recordPath);
+
+            const signOutErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+            expect(signOutErr).toMatchObject({
+              reason: "cleanup-failed",
+              recoveryReason: "corrupt-record",
+              recordPath,
+            });
+            expect(signOutErr.message).toContain(recordPath);
+
+            const removeErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+            expect(removeErr).toMatchObject({
+              reason: "cleanup-failed",
+              recoveryReason: "corrupt-record",
+              recordPath,
+            });
+            expect(removeErr.message).toContain(recordPath);
+            expect(yield* fs.exists(authPath)).toBe(true);
+            expect(yield* fs.exists(recordPath)).toBe(true);
+          }).pipe(Effect.provide(corruptHarness));
         }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
