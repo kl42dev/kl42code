@@ -1576,7 +1576,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         code: "draining" satisfies OmpGatewayExchangeErrorCode,
       });
     }
-    if (activeExchanges.size >= OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges) {
+    if (
+      activeExchanges.size + cancelledExchangeIds.size >=
+      OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges
+    ) {
       return yield* new OmpGatewayProcessError({ reason: "exchange-limit-reached" });
     }
     if (usedExchangeIds.has(input.exchangeId)) {
@@ -1935,7 +1938,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       ),
     ),
     callbackClosedEvents: Stream.fromPubSub(callbackClosedPubSub),
-    activeExchangeCount: Effect.sync(() => activeExchanges.size),
+    activeExchangeCount: Effect.sync(() => activeExchanges.size + cancelledExchangeIds.size),
     hasActiveAuthFlow: Effect.sync(() => activeAuthFlows.size > 0),
     getStatus,
     startAuth,

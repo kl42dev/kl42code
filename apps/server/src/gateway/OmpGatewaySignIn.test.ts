@@ -804,6 +804,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-ACCT-4] [R-AUTH-5]
         const { baseDir, scriptPath } = yield* writeScriptedChild();
         yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
         const harness = makeHarness({
@@ -1254,6 +1255,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-LIFE-3] [R-LIFE-4]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const { baseDir, scriptPath } = yield* writeScriptedChild();
@@ -1497,6 +1499,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-DRAIN-1] [R-DRAIN-2]
         // 1. refreshPersisted=false while child lingers: activation uncalled, admission fenced until child exits.
         {
           const { baseDir, scriptPath } = yield* writeScriptedChild();
@@ -1599,6 +1602,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-LAUNCH-1] [R-AUTH-1]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
 
@@ -1948,6 +1952,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-LAUNCH-3] [R-AUTH-8]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
 
@@ -2535,6 +2540,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-AUTH-2] [R-AUTH-7]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
 
@@ -2776,6 +2782,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-DRAIN-2]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const isPidAlive = (pid: number): boolean => {
@@ -2935,6 +2942,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-ACCT-2]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const { baseDir, scriptPath } = yield* writeScriptedChild();
@@ -3120,6 +3128,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-AUTH-8]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const isPidAlive = (pid: number): boolean => {

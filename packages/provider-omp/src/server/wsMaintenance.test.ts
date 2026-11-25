@@ -66,6 +66,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-STATUS-1]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-omp-inspect-" });
@@ -231,6 +232,7 @@ it.live(
 );
 
 it("derives safe runtime statuses matching shared fixtures, computes restart-safe receipt identity, and detects interrupted deactivation", () => {
+  // Enforces: [R-STATUS-1]
   const receiptV1: WsOmpActivationReceipt = {
     version: "19.1.0-ws.900012.1",
     releaseTag: "0.1.12-nightly.20261124.ws-900012.1",

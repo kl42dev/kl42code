@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -435,6 +436,13 @@ function handleFrame(frame) {
     if (ex) {
       ex.done = true;
       sseExchanges.delete(frame.exchangeId);
+      writeFrame({
+        type: "exchange.error",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        phase: "streaming",
+        code: "cancelled",
+      });
     }
     if (rendezvousPort && frame.exchangeId === "ex-cancel-me") {
       const socket = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
@@ -538,6 +546,7 @@ const startRendezvous = Effect.fn("GatewayProcessTest.startRendezvous")(function
 });
 
 it("builds a strict allowlisted child environment and strips proxy, TLS, and credential overrides", () => {
+  // Enforces: [R-LAUNCH-2]
   const env = buildManagedOmpGatewayEnv({
     platform: "darwin",
     profileDir: "/private/state/model-gateway-private/claude-omp/preset-1",
@@ -601,6 +610,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-FRAME-1] [R-FRAME-8] [R-LAUNCH-4] [R-EXCH-3] [R-EXCH-4] [R-EXCH-7]
         const { scriptPath, profileDir } = yield* writeScriptedChild();
         const rendezvous = yield* startRendezvous();
         const child = yield* spawnManagedOmpGatewayProcess({
@@ -774,6 +784,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-DEADLINE-3] [R-DRAIN-1]
         const { scriptPath, profileDir } = yield* writeScriptedChild();
         const rendezvous = yield* startRendezvous();
         const child = yield* spawnManagedOmpGatewayProcess({
@@ -837,6 +848,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-FRAME-5] [R-FRAME-9] [R-LAUNCH-4] [R-AUTH-3] [R-EXCH-4]
         const { scriptPath, profileDir } = yield* writeScriptedChild();
 
         const leaseHeld = yield* spawnManagedOmpGatewayProcess({
@@ -1104,6 +1116,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-FRAME-2] [R-FRAME-4] [R-FRAME-6] [R-FRAME-9] [R-EXCH-3] [R-EXCH-6] [R-EXCH-7]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-transcript-" });
@@ -1352,6 +1365,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-DEADLINE-10] [R-LIFE-1] [R-LIFE-2] [R-LIFE-3] [R-LIFE-4]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-life-" });
@@ -1922,6 +1936,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-LAUNCH-4] [R-LAUNCH-5] [R-LAUNCH-6] [R-ACCT-2] [R-ACCT-3] [R-ACCT-4]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-acct-" });
@@ -2403,6 +2418,7 @@ process.stdin.on("data", (chunk) => {
 it.live("requires all three drain claims and exit code 0 within one combined deadline", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      // Enforces: [R-DEADLINE-3] [R-FRAME-4] [R-DRAIN-1] [R-DRAIN-2]
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-drain-strict-" });
@@ -2652,6 +2668,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-AUTH-2] [R-AUTH-4] [R-AUTH-6] [R-AUTH-7]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-auth-mode-" });
@@ -2974,6 +2991,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-FRAME-10]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-bound-" });
@@ -3052,11 +3070,61 @@ it.live(
           }),
         );
 
+        // Helper: wrap ChildProcessSpawner so the first stdin write (hello) reaches the child
+        // normally, while the second stdin write deterministically stalls on a Deferred barrier.
+        const makeStallableStdinSpawner = (input: {
+          readonly realSpawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+          readonly stdinStalled: Deferred.Deferred<void>;
+          readonly releaseStdin: Deferred.Deferred<void>;
+        }) =>
+          ChildProcessSpawner.ChildProcessSpawner.of({
+            ...input.realSpawner,
+            spawn: (command) =>
+              Effect.gen(function* () {
+                const handle = yield* input.realSpawner.spawn(command);
+                const passThrough = yield* Queue.unbounded<Uint8Array>();
+                yield* Stream.fromQueue(passThrough).pipe(
+                  Stream.run(handle.stdin),
+                  Effect.ignore,
+                  Effect.forkScoped,
+                );
+                let writes = 0;
+                const gatedStdin: Sink.Sink<void, Uint8Array, never, PlatformError.PlatformError> =
+                  Sink.forEach((chunk: Uint8Array) =>
+                    Effect.gen(function* () {
+                      writes += 1;
+                      if (writes === 1) {
+                        yield* Queue.offer(passThrough, chunk);
+                        return;
+                      }
+                      yield* Deferred.succeed(input.stdinStalled, undefined);
+                      yield* Deferred.await(input.releaseStdin);
+                    }),
+                  );
+                return ChildProcessSpawner.makeHandle({
+                  pid: handle.pid,
+                  exitCode: handle.exitCode,
+                  isRunning: handle.isRunning,
+                  kill: handle.kill,
+                  stdin: gatedStdin,
+                  stdout: handle.stdout,
+                  stderr: handle.stderr,
+                  all: handle.all,
+                  getInputFd: handle.getInputFd,
+                  getOutputFd: handle.getOutputFd,
+                  unref: handle.unref,
+                });
+              }),
+          });
+
+        const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
         // 4. Stalled stdin pipe bounds enqueue inside request/header deadlines and keeps cancel teardown non-blocking.
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const rdv = yield* startRendezvous();
-            const controlDeadline = yield* Deferred.make<void>();
+            const stdinStalled = yield* Deferred.make<void>();
+            const releaseStdin = yield* Deferred.make<void>();
+            const holdHeader = yield* Deferred.make<void>();
             const child = yield* spawnManagedOmpGatewayProcess({
               command: process.execPath,
               args: [scriptPath],
@@ -3064,42 +3132,48 @@ it.live(
               profileDir: path.join(dir, "stalled-stdin"),
               childGeneration: 4,
               hostEnv: process.env,
-              extraEnv: {
-                BOUNDED_MODE: "pause-stdin",
-                RENDEZVOUS_PORT: String(rdv.port),
-              },
+              extraEnv: { BOUNDED_MODE: "normal" },
               deadlineFactory: (kind) => {
-                if (kind === "header") return Effect.void;
-                if (kind === "control") return Deferred.await(controlDeadline);
+                if (kind === "header") return Deferred.await(holdHeader);
+                if (kind === "control") return Effect.void;
                 return undefined;
               },
-            });
-            expect(yield* rdv.arrived).toBe("stdin-paused");
-            // Large frames fill the OS pipe buffer; subsequent cycles fill outgoing (64 frames).
-            const pad = "x".repeat(256 * 1024);
-            let sawClosed = false;
-            for (let i = 0; i < 80; i += 1) {
-              const err = yield* Effect.scoped(
-                child.openExchange({
-                  exchangeId: `ex-stall-${i}`,
-                  credentialGeneration: 2,
-                  lineageTag: "lineage-b",
+            }).pipe(
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                makeStallableStdinSpawner({ realSpawner, stdinStalled, releaseStdin }),
+              ),
+            );
+            const exchangeScope = yield* Scope.make();
+            const exchangeFiber = yield* Scope.provide(
+              child.openExchange({
+                exchangeId: "ex-stall-0",
+                credentialGeneration: 2,
+                lineageTag: "lineage-b",
+                stream: false,
+                body: {
+                  model: OMP_GATEWAY_PROTOCOL.targetModel,
+                  store: false,
                   stream: false,
-                  body: {
-                    model: OMP_GATEWAY_PROTOCOL.targetModel,
-                    store: false,
-                    stream: false,
-                    pad,
-                  },
-                }),
-              ).pipe(Effect.flip);
-              if (err._tag === "OmpGatewayProcessError" && err.reason === "channel-closed") {
-                sawClosed = true;
-                break;
-              }
+                },
+              }),
+              exchangeScope,
+            ).pipe(Effect.flip, Effect.forkScoped);
+            yield* Deferred.await(stdinStalled);
+            // Fill the bounded outgoing queue (64 frames) while stdin is deterministically blocked.
+            for (let i = 0; i < OMP_GATEWAY_PROTOCOL.maxQueuedOutboundFrames; i += 1) {
+              const ctlErr = yield* child.getStatus().pipe(Effect.flip);
+              expect(ctlErr.reason).toBe("request-timeout");
             }
-            // Non-blocking cancel teardown MUST break the channel instead of hanging on a full outgoing queue!
-            expect(sawClosed).toBe(true);
+            // Non-blocking cancel teardown MUST hit the full outgoing queue and break the channel
+            // with channel-closed instead of hanging.
+            yield* Scope.close(exchangeScope, Exit.void);
+            const exErr = yield* Fiber.join(exchangeFiber);
+            expect(exErr._tag).toBe("OmpGatewayProcessError");
+            if (exErr._tag === "OmpGatewayProcessError") {
+              expect(exErr.reason).toBe("channel-closed");
+            }
+            yield* Deferred.succeed(releaseStdin, undefined);
             yield* child.exited.pipe(Effect.ignore);
           }),
         );
@@ -3107,8 +3181,11 @@ it.live(
         // 5. Enqueueing control request onto a full outgoing queue respects the injected control deadline.
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const rdv = yield* startRendezvous();
-            const controlDeadline = yield* Deferred.make<void>();
+            const stdinStalled = yield* Deferred.make<void>();
+            const releaseStdin = yield* Deferred.make<void>();
+            const holdHeader = yield* Deferred.make<void>();
+            const targetControlDeadline = yield* Deferred.make<void>();
+            let controlCalls = 0;
             const child = yield* spawnManagedOmpGatewayProcess({
               command: process.execPath,
               args: [scriptPath],
@@ -3116,40 +3193,48 @@ it.live(
               profileDir: path.join(dir, "stalled-ctl"),
               childGeneration: 5,
               hostEnv: process.env,
-              extraEnv: {
-                BOUNDED_MODE: "pause-stdin",
-                RENDEZVOUS_PORT: String(rdv.port),
-              },
+              extraEnv: { BOUNDED_MODE: "normal" },
               deadlineFactory: (kind) => {
-                if (kind === "header") return Effect.void;
-                if (kind === "control") return Deferred.await(controlDeadline);
+                if (kind === "header") return Deferred.await(holdHeader);
+                if (kind === "control") {
+                  controlCalls += 1;
+                  return controlCalls > OMP_GATEWAY_PROTOCOL.maxQueuedOutboundFrames
+                    ? Deferred.await(targetControlDeadline)
+                    : Effect.void;
+                }
                 return undefined;
               },
-            });
-            expect(yield* rdv.arrived).toBe("stdin-paused");
-            const pad = "x".repeat(256 * 1024);
-            // Fill kernel pipe buffer + 64 frames in outgoing without overflowing cancel.
-            // 1 large frame (in writer) + 32 exchanges * 2 frames = 64 frames in outgoing queue.
-            for (let i = 0; i < 32; i += 1) {
-              yield* Effect.scoped(
-                child.openExchange({
-                  exchangeId: `ex-fill-${i}`,
-                  credentialGeneration: 2,
-                  lineageTag: "lineage-b",
+            }).pipe(
+              Effect.provideService(
+                ChildProcessSpawner.ChildProcessSpawner,
+                makeStallableStdinSpawner({ realSpawner, stdinStalled, releaseStdin }),
+              ),
+            );
+            yield* child
+              .openExchange({
+                exchangeId: "ex-fill-0",
+                credentialGeneration: 2,
+                lineageTag: "lineage-b",
+                stream: false,
+                body: {
+                  model: OMP_GATEWAY_PROTOCOL.targetModel,
+                  store: false,
                   stream: false,
-                  body: {
-                    model: OMP_GATEWAY_PROTOCOL.targetModel,
-                    store: false,
-                    stream: false,
-                    pad: i === 0 ? pad : "s",
-                  },
-                }),
-              ).pipe(Effect.ignore);
+                },
+              })
+              .pipe(Effect.ignore, Effect.forkScoped);
+            yield* Deferred.await(stdinStalled);
+            for (let i = 0; i < OMP_GATEWAY_PROTOCOL.maxQueuedOutboundFrames; i += 1) {
+              const fillErr = yield* child.getStatus().pipe(Effect.flip);
+              expect(fillErr.reason).toBe("request-timeout");
             }
+            // Outgoing queue is now 64/64 full; the next control call blocks on Queue.offer(outgoing)
+            // and MUST time out promptly when targetControlDeadline fires.
             const statusFiber = yield* child.getStatus().pipe(Effect.flip, Effect.forkScoped);
-            yield* Deferred.succeed(controlDeadline, undefined);
+            yield* Deferred.succeed(targetControlDeadline, undefined);
             const statusErr = yield* Fiber.join(statusFiber);
-            expect(["request-timeout", "channel-closed"]).toContain(statusErr.reason);
+            expect(statusErr.reason).toBe("request-timeout");
+            yield* Deferred.succeed(releaseStdin, undefined);
             yield* child.terminate;
           }),
         );
@@ -3162,6 +3247,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-DEADLINE-5] [R-EXCH-4]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-idle-" });
@@ -3278,6 +3364,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
+        // Enforces: [R-LIFE-4]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -3524,6 +3611,562 @@ it.live(
         expect(postSignalErr.reason).toBe("identity-unavailable");
         expect(postSignalSignaled).toEqual(["SIGTERM"]);
         expect(yield* fs.exists(recordPath)).toBe(true);
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+const LIMITS_AND_DEADLINES_CHILD_SOURCE = String.raw`
+import * as fs from "node:fs";
+import * as net from "node:net";
+
+const mode = process.env.LIMIT_MODE ?? "normal";
+const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+const secondaryPort = process.env.SECONDARY_PORT ? Number(process.env.SECONDARY_PORT) : 0;
+const pidFile = process.env.PID_FILE ?? "";
+if (pidFile) fs.writeFileSync(pidFile, String(process.pid));
+
+let childGeneration = 1;
+let profileId = "limits-profile";
+let heldStatusRequestId = null;
+
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+
+function acct() {
+  return {
+    credentialGeneration: 2,
+    state: "signed-in",
+    accountLabel: "limits@example.invalid",
+    lineageTag: "lineage-limits",
+    authorizedAt: "2026-11-01T00:00:00.000Z",
+    estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+    invalidatedReason: null,
+    refresherActive: true,
+  };
+}
+
+function connectPort(port, tag, onGo) {
+  if (!port) {
+    if (onGo) onGo();
+    return;
+  }
+  const s = net.createConnection({ host: "127.0.0.1", port }, () => {
+    s.write(tag + "\n");
+  });
+  s.on("error", () => {});
+  if (onGo) {
+    let b = "";
+    s.on("data", (chunk) => {
+      b += chunk.toString("utf8");
+      if (b.includes("go\n")) {
+        s.end();
+        onGo();
+      }
+    });
+  }
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      childGeneration = frame.childGeneration;
+      profileId = frame.profileId;
+      if (mode === "hold-hello-forever") {
+        connectPort(rendezvousPort, "hello-held");
+        continue;
+      }
+      if (mode === "startup-failed") {
+        writeFrame({ type: "startup_error", childGeneration, code: "startup-failed" });
+        process.stdout.end();
+        process.exit(1);
+      }
+      writeFrame({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: acct(),
+      });
+      continue;
+    }
+    if (frame.type === "status.get") {
+      if (mode === "hold-first-status" && heldStatusRequestId === null) {
+        heldStatusRequestId = frame.requestId;
+        connectPort(rendezvousPort, "first-status-held", () => {
+          writeFrame({
+            type: "status.result",
+            childGeneration,
+            requestId: heldStatusRequestId,
+            account: acct(),
+          });
+        });
+        continue;
+      }
+      writeFrame({
+        type: "status.result",
+        childGeneration,
+        requestId: frame.requestId,
+        account: acct(),
+      });
+      continue;
+    }
+    if (frame.type === "exchange.start") {
+      if (mode === "hold-headers") {
+        connectPort(rendezvousPort, "headers-held:" + frame.exchangeId);
+        continue;
+      }
+      if (mode === "sse-over-4mib") {
+        writeFrame({
+          type: "exchange.headers",
+          childGeneration,
+          exchangeId: frame.exchangeId,
+          status: 200,
+          contentType: "text/event-stream",
+          attestedModel: "anthropic/claude-opus-5-5",
+          credentialGeneration: frame.credentialGeneration,
+        });
+        // Each SSE frame is ~200 KiB (< 256 KiB maxSseEventBytes); 22 frames exceed 4 MiB cumulative budget.
+        const chunk = "a".repeat(200 * 1024);
+        for (let seq = 0; seq < 22; seq += 1) {
+          writeFrame({
+            type: "exchange.sse",
+            childGeneration,
+            exchangeId: frame.exchangeId,
+            seq,
+            event: "response.output_text.delta",
+            data: { delta: chunk },
+          });
+        }
+        continue;
+      }
+      if (mode === "unicode-line-seps") {
+        writeFrame({
+          type: "exchange.headers",
+          childGeneration,
+          exchangeId: frame.exchangeId,
+          status: 200,
+          contentType: "application/json",
+          attestedModel: "anthropic/claude-opus-5-5",
+          credentialGeneration: frame.credentialGeneration,
+        });
+        // Emit literal UTF-8 U+2028 and U+2029 inside the JSON string (not escaped).
+        const jsonLine =
+          '{"type":"exchange.json","childGeneration":' +
+          childGeneration +
+          ',"exchangeId":' +
+          JSON.stringify(frame.exchangeId) +
+          ',"attestedModel":"anthropic/claude-opus-5-5","body":{"text":"a\u2028b\u2029c"},"terminal":{"status":"completed","stopReason":"end-turn"}}\n';
+        process.stdout.write(jsonLine);
+        continue;
+      }
+      if (mode === "hold-sse-slots") {
+        writeFrame({
+          type: "exchange.headers",
+          childGeneration,
+          exchangeId: frame.exchangeId,
+          status: 200,
+          contentType: "text/event-stream",
+          attestedModel: "anthropic/claude-opus-5-5",
+          credentialGeneration: frame.credentialGeneration,
+        });
+        if (frame.body && frame.body.finishImmediately) {
+          writeFrame({
+            type: "exchange.end",
+            childGeneration,
+            exchangeId: frame.exchangeId,
+            attestedModel: "anthropic/claude-opus-5-5",
+            terminal: { status: "completed", stopReason: "end-turn" },
+          });
+        }
+        continue;
+      }
+    }
+    if (frame.type === "exchange.cancel") {
+      if (mode === "hold-headers") {
+        connectPort(secondaryPort, "cancel-received:" + frame.exchangeId + ":" + frame.reason);
+        continue;
+      }
+      if (mode === "hold-sse-slots") {
+        connectPort(rendezvousPort, "cancel-held:" + frame.exchangeId, () => {
+          writeFrame({
+            type: "exchange.error",
+            childGeneration,
+            exchangeId: frame.exchangeId,
+            phase: "streaming",
+            code: "cancelled",
+          });
+          connectPort(secondaryPort, "cancel-terminal-sent:" + frame.exchangeId);
+        });
+        continue;
+      }
+    }
+    if (frame.type === "drain") {
+      writeFrame({
+        type: "drain.ack",
+        childGeneration,
+        requestId: frame.requestId,
+        refreshPersisted: true,
+        storeClosed: true,
+        leaseReleased: true,
+      });
+      process.stdout.end();
+      process.stdin.once("end", () => process.exit(0));
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+it.live(
+  "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-contract-limits-" });
+        const scriptPath = path.join(dir, "limits-child.mjs");
+        yield* fs.writeFileString(scriptPath, LIMITS_AND_DEADLINES_CHILD_SOURCE);
+        const isPidAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        // 1. [R-DEADLINE-1] startupTimeoutMs expiry fails with handshake-timeout, kills child, removes PID record.
+        {
+          const rdv = yield* startRendezvous();
+          const startupDeadline = yield* Deferred.make<void>();
+          const pidFile = path.join(dir, "startup-timeout.pid");
+          const profileDir = path.join(dir, "p-startup-timeout");
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const spawnFiber = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: "startup-timeout",
+                profileDir,
+                childGeneration: 1,
+                hostEnv: process.env,
+                extraEnv: {
+                  LIMIT_MODE: "hold-hello-forever",
+                  RENDEZVOUS_PORT: String(rdv.port),
+                  PID_FILE: pidFile,
+                },
+                deadlineFactory: (kind) =>
+                  kind === "startup" ? Deferred.await(startupDeadline) : undefined,
+              }).pipe(Effect.flip, Effect.forkScoped);
+
+              expect(yield* rdv.arrived).toBe("hello-held");
+              const childPid = Number((yield* fs.readFileString(pidFile)).trim());
+              expect(isPidAlive(childPid)).toBe(true);
+              yield* Deferred.succeed(startupDeadline, undefined);
+              const err = yield* Fiber.join(spawnFiber);
+              expect(err.reason).toBe("handshake-timeout");
+            }),
+          );
+          const childPid = Number((yield* fs.readFileString(pidFile)).trim());
+          expect(isPidAlive(childPid)).toBe(false);
+          expect(
+            yield* fs.exists(path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName)),
+          ).toBe(false);
+        }
+
+        // 2. [R-LAUNCH-6] startup_error { code: "startup-failed" } maps to spawn-failed.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const err = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "startup-failed",
+              profileDir: path.join(dir, "p-startup-failed"),
+              childGeneration: 2,
+              hostEnv: process.env,
+              extraEnv: { LIMIT_MODE: "startup-failed" },
+            }).pipe(Effect.flip);
+            expect(err.reason).toBe("spawn-failed");
+          }),
+        );
+
+        // 3. [R-DEADLINE-2] controlTimeoutMs fails with request-timeout without breaking the channel;
+        // a late reply for the expired requestId then breaks the channel with protocol-violation.
+        {
+          const rdv = yield* startRendezvous();
+          const firstControlDeadline = yield* Deferred.make<void>();
+          let controlCalls = 0;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: "control-timeout",
+                profileDir: path.join(dir, "p-control-timeout"),
+                childGeneration: 3,
+                hostEnv: process.env,
+                extraEnv: {
+                  LIMIT_MODE: "hold-first-status",
+                  RENDEZVOUS_PORT: String(rdv.port),
+                },
+                deadlineFactory: (kind) => {
+                  if (kind === "control") {
+                    controlCalls += 1;
+                    return controlCalls === 1 ? Deferred.await(firstControlDeadline) : Effect.never;
+                  }
+                  return undefined;
+                },
+              });
+              const firstStatus = yield* child.getStatus().pipe(Effect.flip, Effect.forkScoped);
+              expect(yield* rdv.arrived).toBe("first-status-held");
+              yield* Deferred.succeed(firstControlDeadline, undefined);
+              expect((yield* Fiber.join(firstStatus)).reason).toBe("request-timeout");
+
+              // Channel remains operational after control timeout.
+              const secondStatus = yield* child.getStatus();
+              expect(secondStatus.state).toBe("signed-in");
+
+              // Late reply for the expired requestId is rejected as protocol-violation and terminates child.
+              yield* rdv.release;
+              yield* child.exited.pipe(Effect.ignore);
+              const afterErr = yield* child.getStatus().pipe(Effect.flip);
+              expect(afterErr.reason).toBe("protocol-violation");
+            }),
+          );
+        }
+
+        // 4. [R-DEADLINE-4] headerDeadlineMs expiry fails with header-timeout and sends exchange.cancel(timeout).
+        {
+          const heldRdv = yield* startRendezvous();
+          const cancelRdv = yield* startRendezvous();
+          const headerDeadline = yield* Deferred.make<void>();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: "header-timeout",
+                profileDir: path.join(dir, "p-header-timeout"),
+                childGeneration: 4,
+                hostEnv: process.env,
+                extraEnv: {
+                  LIMIT_MODE: "hold-headers",
+                  RENDEZVOUS_PORT: String(heldRdv.port),
+                  SECONDARY_PORT: String(cancelRdv.port),
+                },
+                deadlineFactory: (kind) =>
+                  kind === "header" ? Deferred.await(headerDeadline) : undefined,
+              });
+              const exFiber = yield* Effect.scoped(
+                child.openExchange({
+                  exchangeId: "ex-header-timeout",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: false,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+                }),
+              ).pipe(Effect.flip, Effect.forkScoped);
+              expect(yield* heldRdv.arrived).toBe("headers-held:ex-header-timeout");
+              yield* Deferred.succeed(headerDeadline, undefined);
+              const err = yield* Fiber.join(exFiber);
+              expect(err).toBeInstanceOf(OmpGatewayExchangeError);
+              expect(err).toMatchObject({ phase: "pre-headers", code: "header-timeout" });
+              expect(yield* cancelRdv.arrived).toBe("cancel-received:ex-header-timeout:timeout");
+            }),
+          );
+        }
+
+        // 5. [R-EXCH-4] Cumulative SSE line bytes exceeding 4 MiB (maxExchangeResponseBytes) breaks channel.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "sse-4mib-budget",
+              profileDir: path.join(dir, "p-sse-4mib"),
+              childGeneration: 5,
+              hostEnv: process.env,
+              extraEnv: { LIMIT_MODE: "sse-over-4mib" },
+            });
+            const err = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const reply = yield* child.openExchange({
+                  exchangeId: "ex-sse-over-4mib",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  initialCredits: 32,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                });
+                expect(reply.kind).toBe("sse");
+                if (reply.kind !== "sse") return;
+                yield* Stream.runCollect(reply.stream);
+              }),
+            ).pipe(Effect.flip);
+            expect(err).toBeInstanceOf(OmpGatewayProcessError);
+            expect(err).toMatchObject({ reason: "protocol-violation" });
+          }),
+        );
+
+        // 6. [R-FRAME-2] Literal U+2028 and U+2029 over the real byte-line framer do NOT split frames.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "unicode-seps",
+              profileDir: path.join(dir, "p-unicode-seps"),
+              childGeneration: 6,
+              hostEnv: process.env,
+              extraEnv: { LIMIT_MODE: "unicode-line-seps" },
+            });
+            const reply = yield* child.openExchange({
+              exchangeId: "ex-unicode-seps",
+              credentialGeneration: 2,
+              lineageTag: "lineage-limits",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            });
+            expect(reply.kind).toBe("json");
+            if (reply.kind === "json") {
+              expect(reply.body).toEqual({ text: "a\u2028b\u2029c" });
+            }
+          }),
+        );
+
+        // 7. [R-FRAME-10] [R-EXCH-7] [R-EXCH-1] maxConcurrentExchanges=4 counts parent-cancelled
+        // exchanges until the child emits a terminal frame, and exchangeIds cannot be reused.
+        {
+          const cancelRdv = yield* startRendezvous();
+          const terminalRdv = yield* startRendezvous();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: "exchange-slots",
+                profileDir: path.join(dir, "p-exchange-slots"),
+                childGeneration: 7,
+                hostEnv: process.env,
+                extraEnv: {
+                  LIMIT_MODE: "hold-sse-slots",
+                  RENDEZVOUS_PORT: String(cancelRdv.port),
+                  SECONDARY_PORT: String(terminalRdv.port),
+                },
+              });
+
+              const slotScopes: Array<Scope.Closeable> = [];
+              for (let i = 1; i <= OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges; i += 1) {
+                const slotScope = yield* Scope.make();
+                slotScopes.push(slotScope);
+                const reply = yield* child
+                  .openExchange({
+                    exchangeId: `ex-slot-${i}`,
+                    credentialGeneration: 2,
+                    lineageTag: "lineage-limits",
+                    stream: true,
+                    initialCredits: 4,
+                    body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                  })
+                  .pipe(Scope.provide(slotScope));
+                expect(reply.kind).toBe("sse");
+              }
+
+              // 5th concurrent exchange MUST fail immediately with exchange-limit-reached.
+              const fifthErr = yield* Effect.scoped(
+                child.openExchange({
+                  exchangeId: "ex-slot-5",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                }),
+              ).pipe(Effect.flip);
+              expect(fifthErr).toMatchObject({ reason: "exchange-limit-reached" });
+
+              // Cancel slot 1; child has received exchange.cancel but has NOT emitted its terminal yet.
+              // Cancelled exchange MUST still count toward maxConcurrentExchanges until child terminal!
+              yield* Scope.close(slotScopes[0]!, Exit.void);
+              expect(yield* cancelRdv.arrived).toBe("cancel-held:ex-slot-1");
+              expect(yield* child.activeExchangeCount).toBe(
+                OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges,
+              );
+              const stillFullErr = yield* Effect.scoped(
+                child.openExchange({
+                  exchangeId: "ex-slot-6-while-cancelling",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                }),
+              ).pipe(Effect.flip);
+              expect(stillFullErr).toMatchObject({ reason: "exchange-limit-reached" });
+
+              // Release child to emit terminal exchange.error(cancelled) -> slot frees on ordered barrier!
+              yield* cancelRdv.release;
+              expect(yield* terminalRdv.arrived).toBe("cancel-terminal-sent:ex-slot-1");
+              yield* child.getStatus();
+              expect(yield* child.activeExchangeCount).toBe(
+                OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges - 1,
+              );
+
+              // Now a 5th exchange succeeds cleanly.
+              const reopened = yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const r = yield* child.openExchange({
+                    exchangeId: "ex-slot-7-after-terminal",
+                    credentialGeneration: 2,
+                    lineageTag: "lineage-limits",
+                    stream: true,
+                    body: {
+                      model: OMP_GATEWAY_PROTOCOL.targetModel,
+                      store: false,
+                      stream: true,
+                      finishImmediately: true,
+                    },
+                  });
+                  if (r.kind === "sse") {
+                    yield* Stream.runCollect(r.stream);
+                  }
+                  return r;
+                }),
+              );
+              expect(reopened.kind).toBe("sse");
+
+              // [R-EXCH-1] Reusing an already-used exchangeId on the same child generation is forbidden.
+              const reuseErr = yield* Effect.scoped(
+                child.openExchange({
+                  exchangeId: "ex-slot-7-after-terminal",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                }),
+              ).pipe(Effect.flip);
+              expect(reuseErr).toMatchObject({ reason: "protocol-violation" });
+
+              for (let i = 1; i < slotScopes.length; i += 1) {
+                yield* Scope.close(slotScopes[i]!, Exit.void);
+              }
+            }),
+          );
+        }
       }),
     ).pipe(Effect.provide(testLayer)),
 );

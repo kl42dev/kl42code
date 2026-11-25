@@ -1777,6 +1777,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
+          // Enforces: [R-STATUS-1] [R-STATUS-2]
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
           const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-maint-on-" });
@@ -1989,6 +1990,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
+          // Enforces: [R-STATUS-1]
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
           const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-maint-receipt-" });

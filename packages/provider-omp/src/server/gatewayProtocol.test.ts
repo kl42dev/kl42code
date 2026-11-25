@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Contract matrix guard reads repository test files to prevent rule-to-test drift.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import { expect, it } from "@effect/vitest";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -20,6 +24,7 @@ import {
 const encoder = new TextEncoder();
 
 it("round-trips every shared parent, child, and safe owner runtime status fixture", () => {
+  // Enforces: [R-FRAME-8] [R-LAUNCH-1] [R-DEADLINE-11] [R-ACCT-1] [R-EXCH-2] [R-EXCH-5]
   for (const frame of Object.values(fixture.parentFrames)) {
     const encoded = encodeGatewayParentFrame(frame as OmpGatewayParentFrame);
     expect(Result.isSuccess(encoded)).toBe(true);
@@ -53,6 +58,7 @@ it("round-trips every shared parent, child, and safe owner runtime status fixtur
 });
 
 it("rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations", () => {
+  // Enforces: [R-FRAME-2] [R-FRAME-3] [R-FRAME-5] [R-FRAME-6] [R-FRAME-7] [R-DEADLINE-7] [R-ACCT-1] [R-AUTH-2] [R-AUTH-5] [R-EXCH-2] [R-EXCH-3] [R-EXCH-5]
   expect(decodeGatewayChildFrame(new Uint8Array([0xff, 0xfe]))).toEqual(
     Result.fail({ reason: "invalid-utf8" }),
   );
@@ -98,11 +104,49 @@ it("rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep
     ),
   ).toEqual(Result.fail({ reason: "invalid-frame" }));
 
-  // Deep JSON (> maxJsonDepth) rejected before parse.
+  // Deep JSON (> maxJsonDepth) and excessive JSON tokens (> maxJsonTokens) rejected before parse.
   const deepJson = `${'{"a":'.repeat(70)}1${"}".repeat(70)}`;
   expect(decodeGatewayChildFrame(encoder.encode(deepJson))).toEqual(
     Result.fail({ reason: "invalid-frame" }),
   );
+  const manyTokensJson = `{"type":"exchange.json","data":[${"1,".repeat(50_005)}1]}`;
+  expect(decodeGatewayChildFrame(encoder.encode(manyTokensJson))).toEqual(
+    Result.fail({ reason: "invalid-frame" }),
+  );
+
+  // [R-FRAME-2] Literal U+2028 and U+2029 inside JSON strings are NOT frame delimiters.
+  const unicodeSepFrame = {
+    ...fixture.childFrames.exchangeJson,
+    body: {
+      ...fixture.childFrames.exchangeJson.body,
+      note: "line\u2028sep\u2029kept",
+    },
+  };
+  expect(decodeGatewayChildFrame(encoder.encode(JSON.stringify(unicodeSepFrame)))).toEqual(
+    Result.succeed(unicodeSepFrame),
+  );
+
+  // [R-DEADLINE-7] auth.start timeoutMs must stay within 1_000..300_000 ms.
+  expect(
+    encodeGatewayParentFrame({
+      type: "auth.start",
+      childGeneration: 1,
+      requestId: "req-timeout-low",
+      flowId: "flow-timeout-low",
+      mode: "manual-only",
+      timeoutMs: 999,
+    }),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    encodeGatewayParentFrame({
+      type: "auth.start",
+      childGeneration: 1,
+      requestId: "req-timeout-high",
+      flowId: "flow-timeout-high",
+      mode: "manual-only",
+      timeoutMs: 300_001,
+    }),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
 
   // allowedModels must be exact singleton ["anthropic/claude-opus-5-5"].
   const duplicateAllowedModels = encoder.encode(
@@ -318,6 +362,7 @@ it("rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep
 });
 
 it("validates managed OAuth authorize URLs and enforces P3-1 manual callback parsing", () => {
+  // Enforces: [R-AUTH-3] [R-AUTH-5]
   expect(validateManagedOAuthAuthorizeUrl(fixture.oauth.sampleAuthorizeUrl)).toEqual({
     ok: true,
     url: fixture.oauth.sampleAuthorizeUrl,
@@ -406,6 +451,7 @@ it("validates managed OAuth authorize URLs and enforces P3-1 manual callback par
 });
 
 it("enforces monotonic credentialGeneration and legal account state transitions", () => {
+  // Enforces: [R-ACCT-1] [R-ACCT-3]
   const signedOut0: OmpGatewayAccountSnapshot = {
     credentialGeneration: 0,
     state: "signed-out",
@@ -532,6 +578,9 @@ it("enforces monotonic credentialGeneration and legal account state transitions"
       "account.updated",
     ),
   ).toBe(false);
+  // [R-ACCT-3] Equal-generation allowed list is exhaustive: expired <-> invalidated is forbidden.
+  expect(validateAccountTransition(expired3, invalidated3, "account.updated")).toBe(false);
+  expect(validateAccountTransition(invalidated3, expired3, "account.updated")).toBe(false);
   // 5. Source-specific rules: auth.completed must produce signed-in with strictly greater gen.
   expect(validateAccountTransition(signedIn2, signedIn2, "auth.completed")).toBe(false);
   expect(validateAccountTransition(signedIn2, invalidated3, "auth.completed")).toBe(false);
@@ -544,4 +593,90 @@ it("enforces monotonic credentialGeneration and legal account state transitions"
       "auth.sign_out_result",
     ),
   ).toBe(false);
+});
+
+it("verifies every contract rule maps to an existing enforcing test or child-only obligation", () => {
+  const repoRoot = NodePath.resolve(import.meta.dirname, "../../../..");
+  const contractRules = (
+    fixture as unknown as {
+      readonly contractRules?: {
+        readonly allRules: ReadonlyArray<string>;
+        readonly t3Enforced: Record<
+          string,
+          ReadonlyArray<{ readonly file: string; readonly test: string }>
+        >;
+        readonly childOnly: Record<string, string>;
+      };
+    }
+  ).contractRules;
+
+  expect(contractRules).toBeDefined();
+  if (contractRules === undefined) return;
+
+  const allRuleSet = new Set(contractRules.allRules);
+  expect(allRuleSet.size).toBe(contractRules.allRules.length);
+  expect(allRuleSet.size).toBeGreaterThan(0);
+
+  for (const ruleId of Object.keys(contractRules.t3Enforced)) {
+    expect(allRuleSet.has(ruleId)).toBe(true);
+  }
+  for (const ruleId of Object.keys(contractRules.childOnly)) {
+    expect(allRuleSet.has(ruleId)).toBe(true);
+    expect(contractRules.childOnly[ruleId]!.trim().length).toBeGreaterThan(0);
+  }
+
+  // Extract individual test blocks so each rule ID must exist inside the exact named test.
+  const testBlocksByFile = new Map<string, Map<string, string>>();
+  const loadTestBlocks = (relFile: string): Map<string, string> => {
+    const cached = testBlocksByFile.get(relFile);
+    if (cached !== undefined) return cached;
+    const absPath = NodePath.join(repoRoot, relFile);
+    const source = NodeFS.readFileSync(absPath, "utf8");
+    const blocks = new Map<string, string>();
+    if (relFile.endsWith(".py")) {
+      const re = /^(\s*)def (test_[A-Za-z0-9_]+)\(/gm;
+      const matches = [...source.matchAll(re)];
+      for (let i = 0; i < matches.length; i += 1) {
+        const m = matches[i]!;
+        const start = m.index!;
+        const end = i + 1 < matches.length ? matches[i + 1]!.index! : source.length;
+        blocks.set(m[2]!, source.slice(start, end));
+      }
+    } else {
+      const re = /\bit(?:\.(?:live|effect))?\(\s*(["'`])([\s\S]*?)\1/g;
+      const matches = [...source.matchAll(re)];
+      for (let i = 0; i < matches.length; i += 1) {
+        const m = matches[i]!;
+        const start = m.index!;
+        const end = i + 1 < matches.length ? matches[i + 1]!.index! : source.length;
+        blocks.set(m[2]!, source.slice(start, end));
+      }
+    }
+    testBlocksByFile.set(relFile, blocks);
+    return blocks;
+  };
+
+  for (const ruleId of contractRules.allRules) {
+    const t3Entries = contractRules.t3Enforced[ruleId];
+    const childNote = contractRules.childOnly[ruleId];
+    expect(
+      (t3Entries !== undefined && t3Entries.length > 0) || childNote !== undefined,
+      `Rule ${ruleId} has neither an enforcing T3 test nor a child-only obligation entry`,
+    ).toBe(true);
+    if (t3Entries !== undefined) {
+      expect(t3Entries.length).toBeGreaterThan(0);
+      for (const entry of t3Entries) {
+        const blocks = loadTestBlocks(entry.file);
+        const body = blocks.get(entry.test);
+        expect(
+          body,
+          `Rule ${ruleId} references missing test "${entry.test}" in ${entry.file}`,
+        ).toBeDefined();
+        expect(
+          body,
+          `Test "${entry.test}" in ${entry.file} does not reference rule id ${ruleId}`,
+        ).toContain(ruleId);
+      }
+    }
+  }
 });

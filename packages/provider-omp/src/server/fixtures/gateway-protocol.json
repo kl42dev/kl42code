@@ -612,5 +612,586 @@
         ]
       }
     }
+  },
+  "contractRules": {
+    "allRules": [
+      "R-DEADLINE-1",
+      "R-DEADLINE-2",
+      "R-DEADLINE-3",
+      "R-DEADLINE-4",
+      "R-DEADLINE-5",
+      "R-DEADLINE-6",
+      "R-DEADLINE-7",
+      "R-DEADLINE-8",
+      "R-DEADLINE-9",
+      "R-DEADLINE-10",
+      "R-DEADLINE-11",
+      "R-FRAME-1",
+      "R-FRAME-2",
+      "R-FRAME-3",
+      "R-FRAME-4",
+      "R-FRAME-5",
+      "R-FRAME-6",
+      "R-FRAME-7",
+      "R-FRAME-8",
+      "R-FRAME-9",
+      "R-FRAME-10",
+      "R-LAUNCH-1",
+      "R-LAUNCH-2",
+      "R-LAUNCH-3",
+      "R-LAUNCH-4",
+      "R-LAUNCH-5",
+      "R-LAUNCH-6",
+      "R-LIFE-1",
+      "R-LIFE-2",
+      "R-LIFE-3",
+      "R-LIFE-4",
+      "R-ACCT-1",
+      "R-ACCT-2",
+      "R-ACCT-3",
+      "R-ACCT-4",
+      "R-AUTH-1",
+      "R-AUTH-2",
+      "R-AUTH-3",
+      "R-AUTH-4",
+      "R-AUTH-5",
+      "R-AUTH-6",
+      "R-AUTH-7",
+      "R-AUTH-8",
+      "R-EXCH-1",
+      "R-EXCH-2",
+      "R-EXCH-3",
+      "R-EXCH-4",
+      "R-EXCH-5",
+      "R-EXCH-6",
+      "R-EXCH-7",
+      "R-DRAIN-1",
+      "R-DRAIN-2",
+      "R-STATUS-1",
+      "R-STATUS-2"
+    ],
+    "t3Enforced": {
+      "R-DEADLINE-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-DEADLINE-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-DEADLINE-3": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "waits for an in-flight refresh save before drain acknowledgement and child exit, and reports drain timeout"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "requires all three drain claims and exit code 0 within one combined deadline"
+        }
+      ],
+      "R-DEADLINE-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-DEADLINE-5": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "pauses SSE idle deadline during intentional zero-credit backpressure and trips idle timeout when silent with open credits"
+        }
+      ],
+      "R-DEADLINE-7": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        }
+      ],
+      "R-DEADLINE-10": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "fails closed on one-sided pipe EOF or broken stdin, distinguishes pipe failure from OS exit, and recovers crashed-owner children by exact start identity"
+        }
+      ],
+      "R-DEADLINE-11": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        }
+      ],
+      "R-FRAME-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
+        }
+      ],
+      "R-FRAME-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-FRAME-3": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        }
+      ],
+      "R-FRAME-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "requires all three drain claims and exit code 0 within one combined deadline"
+        }
+      ],
+      "R-FRAME-5": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "rejects startup lease conflicts, provenance drift, oversized frames, credit overflow, and wrong child generations"
+        }
+      ],
+      "R-FRAME-6": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        }
+      ],
+      "R-FRAME-7": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        }
+      ],
+      "R-FRAME-8": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
+        }
+      ],
+      "R-FRAME-9": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "rejects startup lease conflicts, provenance drift, oversized frames, credit overflow, and wrong child generations"
+        }
+      ],
+      "R-FRAME-10": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "bounds stalled stdin writes, slow account subscribers, auth queue limits, and exchange idle watchdogs"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-LAUNCH-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "serializes concurrent child startup and sign-in claims under owner lock and launches the verified binary directly"
+        }
+      ],
+      "R-LAUNCH-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "builds a strict allowlisted child environment and strips proxy, TLS, and credential overrides"
+        }
+      ],
+      "R-LAUNCH-3": [
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "fences sign-out and removal, enforces OS profile lease and cleanup error reporting, and requires the C3 state store seam"
+        }
+      ],
+      "R-LAUNCH-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "rejects startup lease conflicts, provenance drift, oversized frames, credit overflow, and wrong child generations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        }
+      ],
+      "R-LAUNCH-5": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        }
+      ],
+      "R-LAUNCH-6": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-LIFE-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "fails closed on one-sided pipe EOF or broken stdin, distinguishes pipe failure from OS exit, and recovers crashed-owner children by exact start identity"
+        }
+      ],
+      "R-LIFE-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "fails closed on one-sided pipe EOF or broken stdin, distinguishes pipe failure from OS exit, and recovers crashed-owner children by exact start identity"
+        }
+      ],
+      "R-LIFE-3": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "fails closed on one-sided pipe EOF or broken stdin, distinguishes pipe failure from OS exit, and recovers crashed-owner children by exact start identity"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "recovers an orphaned child across owner restart by exact recorded start identity before replacement or local cleanup"
+        }
+      ],
+      "R-LIFE-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "fails closed on one-sided pipe EOF or broken stdin, distinguishes pipe failure from OS exit, and recovers crashed-owner children by exact start identity"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "treats failed or timed-out process observation as unknown and keeps the child identity record intact"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "recovers an orphaned child across owner restart by exact recorded start identity before replacement or local cleanup"
+        }
+      ],
+      "R-ACCT-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "enforces monotonic credentialGeneration and legal account state transitions"
+        }
+      ],
+      "R-ACCT-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "reconciles owner account state and emits revocation when invalidation arrives between ready and subscription"
+        }
+      ],
+      "R-ACCT-3": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "enforces monotonic credentialGeneration and legal account state transitions"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        }
+      ],
+      "R-ACCT-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "runs manual-only OAuth with zero port reservation, enforces P3-1 input validation, keeps flow open on invalid input, and ignores late completions after cancel"
+        }
+      ],
+      "R-AUTH-1": [
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "serializes concurrent child startup and sign-in claims under owner lock and launches the verified binary directly"
+        }
+      ],
+      "R-AUTH-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces listener mode invariants in both directions and delivers post-settlement auth.callback_closed events"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "tracks port 54545 reservation across closure orderings, real bind conflicts, timeouts, manual-only quiescence, and listener mode checks"
+        }
+      ],
+      "R-AUTH-3": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "validates managed OAuth authorize URLs and enforces P3-1 manual callback parsing"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "rejects startup lease conflicts, provenance drift, oversized frames, credit overflow, and wrong child generations"
+        }
+      ],
+      "R-AUTH-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces listener mode invariants in both directions and delivers post-settlement auth.callback_closed events"
+        }
+      ],
+      "R-AUTH-5": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "validates managed OAuth authorize URLs and enforces P3-1 manual callback parsing"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "runs manual-only OAuth with zero port reservation, enforces P3-1 input validation, keeps flow open on invalid input, and ignores late completions after cancel"
+        }
+      ],
+      "R-AUTH-6": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces listener mode invariants in both directions and delivers post-settlement auth.callback_closed events"
+        }
+      ],
+      "R-AUTH-7": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces listener mode invariants in both directions and delivers post-settlement auth.callback_closed events"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "tracks port 54545 reservation across closure orderings, real bind conflicts, timeouts, manual-only quiescence, and listener mode checks"
+        }
+      ],
+      "R-AUTH-8": [
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "fences sign-out and removal, enforces OS profile lease and cleanup error reporting, and requires the C3 state store seam"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "fences in-flight child and sign-in starts across disable, sign-out, and removal at claim, hello, and auth.start barriers"
+        }
+      ],
+      "R-EXCH-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-EXCH-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        }
+      ],
+      "R-EXCH-3": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        }
+      ],
+      "R-EXCH-4": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "rejects startup lease conflicts, provenance drift, oversized frames, credit overflow, and wrong child generations"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "pauses SSE idle deadline during intentional zero-credit backpressure and trips idle timeout when silent with open credits"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-EXCH-5": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        }
+      ],
+      "R-EXCH-6": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        }
+      ],
+      "R-EXCH-7": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces positive and negative ordered protocol transcripts against the real launcher"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        }
+      ],
+      "R-DRAIN-1": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "waits for an in-flight refresh save before drain acknowledgement and child exit, and reports drain timeout"
+        },
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "requires all three drain claims and exit code 0 within one combined deadline"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "refuses activation and keeps fence closed on failed drain persistence, nonzero exit, or lost ack"
+        }
+      ],
+      "R-DRAIN-2": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "requires all three drain claims and exit code 0 within one combined deadline"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "refuses activation and keeps fence closed on failed drain persistence, nonzero exit, or lost ack"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "cleans up interrupted child startup and restores maintenance fence on interrupted maintenance"
+        }
+      ],
+      "R-STATUS-1": [
+        {
+          "file": "packages/provider-omp/src/server/wsMaintenance.test.ts",
+          "test": "inspects missing, incompatible, ready, rollback-eligible, and tampered WS OMP activation receipts"
+        },
+        {
+          "file": "packages/provider-omp/src/server/wsMaintenance.test.ts",
+          "test": "derives safe runtime statuses matching shared fixtures, computes restart-safe receipt identity, and detects interrupted deactivation"
+        },
+        {
+          "file": "apps/server/src/provider/providerMaintenanceRunner.test.ts",
+          "test": "runs install, update, rollback, and deactivate with zero OMP instances, enforces revision/busy/deactivate guards, and shares the guard with ordinary OMP updates"
+        },
+        {
+          "file": "apps/server/src/provider/providerMaintenanceRunner.test.ts",
+          "test": "binds maintenance preconditions to receipt identity across restarts and allows retrying interrupted deactivation"
+        },
+        {
+          "file": "scripts/test_ws_omp_runtime.py",
+          "test": "test_deactivate_reverses_first_activation_and_refuses_when_previous_or_busy"
+        },
+        {
+          "file": "scripts/test_ws_omp_runtime.py",
+          "test": "test_expected_receipt_precondition_and_interrupted_deactivate_retry"
+        }
+      ],
+      "R-STATUS-2": [
+        {
+          "file": "apps/server/src/provider/providerMaintenanceRunner.test.ts",
+          "test": "runs install, update, rollback, and deactivate with zero OMP instances, enforces revision/busy/deactivate guards, and shares the guard with ordinary OMP updates"
+        },
+        {
+          "file": "scripts/test_ws_omp_runtime.py",
+          "test": "test_deactivate_reverses_first_activation_and_refuses_when_previous_or_busy"
+        }
+      ]
+    },
+    "childOnly": {
+      "R-DEADLINE-4": "Child enforces headerDeadlineMs (<= 30_000 ms) on upstream HTTP response headers, including at most one same-sign-in HTTP 401 refresh recovery and resend.",
+      "R-DEADLINE-5": "Child enforces idleDeadlineMs (<= 120_000 ms) between upstream payload/SSE progress frames while remainingCredits > 0 and pauses the timer while remainingCredits === 0.",
+      "R-DEADLINE-6": "Child enforces authNetworkDeadlineMs (30_000 ms) on each OAuth token exchange and identity bootstrap HTTP call (T3 cannot test without real vendor HTTP).",
+      "R-DEADLINE-7": "Child enforces auth.start.timeoutMs (interactiveAuthDeadlineMs <= 300_000 ms), closes any bound callback listener on expiry, and emits auth.failed { code: \"timed-out\", listenerClosed }.",
+      "R-DEADLINE-8": "Child autonomously stops work, closes callback listeners, releases profile.lock, and exits within parentLossExitDeadlineMs (5_000 ms) after stdin EOF, broken stdout, or flushing startup_error.",
+      "R-DEADLINE-9": "Child declares parent-pipe loss and executes parent-loss shutdown if a blocked stdout write stalls for stdoutWriteDeadlineMs (15_000 ms).",
+      "R-FRAME-1": "Child writes protocol frames exclusively to stdout, keeps stderr free of protocol frames/secrets/tokens/raw upstream payloads, and opens no inference or broker listening sockets.",
+      "R-FRAME-8": "Child serializes outbound stdout writes so frames never interleave bytes.",
+      "R-FRAME-9": "Child fails closed on any invalid parent frame, stops admitting work, aborts active exchanges, closes callback listeners, releases profile.lock, closes stdout without partial trailing bytes, and exits non-zero.",
+      "R-LAUNCH-1": "Child implements the compiled executable verb `auth-gateway managed --protocol-version 1 --profile-dir <dir>`.",
+      "R-LAUNCH-2": "Child pins vendor egress strictly to https://api.anthropic.com with redirect: \"error\" and maxRetries: 0, ignoring proxy, TLS, base URL, custom header, and vendor credential env overrides.",
+      "R-LAUNCH-3": "Child acquires exclusive non-blocking flock(2) on <profileDir>/profile.lock (O_CREAT | O_RDWR | O_NOFOLLOW, regular file, EUID, mode 0600) before opening auth.sqlite, emitting startup_error { code: \"profile-lease-held\" } and exiting non-zero if contended.",
+      "R-LAUNCH-5": "Child writes zero bytes to stdout and exits non-zero (recommended code 64) when --protocol-version is rejected at CLI parse time or hello.childGeneration cannot be parsed as a positive integer; emits startup_error when childGeneration is known.",
+      "R-LIFE-1": "Child exits autonomously within parentLossExitDeadlineMs (5_000 ms) upon observing parent stdin EOF or broken/stalled stdout.",
+      "R-ACCT-3": "Child durably persists credentialGeneration and lineageTag in <profileDir>/auth.sqlite across restarts, keeping them unchanged across transparent same-account access-token refresh and strictly incrementing on sign-in, sign-out, expiry, or invalidation.",
+      "R-AUTH-1": "Child enforces at most one active sign-in flow at a time and rejects concurrent auth.start with auth.failed { code: \"already-in-progress\", listenerClosed: true }.",
+      "R-AUTH-2": "Child binds port 54545 strictly on loopback interfaces (127.0.0.1 / [::1]) without wildcard or random-port fallback in local-callback mode, replies auth.failed { code: \"port-in-use\", listenerClosed: true } on bind conflict, and binds zero sockets in manual-only mode.",
+      "R-AUTH-3": "Child generates high-entropy PKCE S256 code_verifier and state and never emits code_verifier or secrets in authorizationUrl or stderr.",
+      "R-AUTH-5": "Child sends auth.manual_input_result immediately after local flow/state validation BEFORE performing network token exchange/bootstrap, and races loopback /callback against auth.manual_input through one atomic first-winner latch.",
+      "R-AUTH-6": "Child enforces an atomic cancel-vs-commit latch: if auth.cancel arrives before grant commit, abort without persisting and reply cancelled: true; if after grant commit, do NOT roll back the committed grant and reply auth.cancel_result { cancelled: false, listenerClosed }.",
+      "R-EXCH-2": "Child validates exact model anthropic/claude-opus-5-5, store: false, and matching stream flag on exchange.start, rejecting mismatches with model-mismatch or invalid-request.",
+      "R-EXCH-4": "Child pauses SSE writes and idleDeadlineMs while remainingCredits === 0 until exchange.pull replenishes credits or exchange.cancel arrives.",
+      "R-EXCH-5": "Child suppresses thinking/reasoning blocks, omits usage when upstream reports none (never fabricating zeroes), forbids reasoningTokens/cacheCreationTokens, and runs credential reflection filtering returning reflection-blocked.",
+      "R-EXCH-7": "Child emits exactly one terminal frame (exchange.error { code: \"cancelled\" } or already-settled exchange.json/exchange.end) on exchange.cancel, holds the concurrency slot until that terminal frame is written, rejects a 5th concurrent exchange with exchange.error { phase: \"pre-headers\", code: \"rate-limited\" } without disturbing active exchanges, ignores late exchange.pull/exchange.cancel for terminated exchanges, and selects the normative OmpGatewayExchangeErrorCode for each failure condition.",
+      "R-DRAIN-1": "Child stops admitting new work on drain, terminates every active exchange with a terminal frame before drain.ack, awaits in-flight refresh persistence, closes auth.sqlite, releases profile.lock, writes truthful drain.ack, emits zero further frames or trailing bytes, closes stdout cleanly, and exits with OS code 0."
+    }
   }
 }

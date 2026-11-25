@@ -377,6 +377,7 @@ class BridgeRuntimeTests(unittest.TestCase):
                         self.assertIs(scope['untracked_runtime_running'](f.root, 18), running)
 
     def test_deactivate_reverses_first_activation_and_refuses_when_previous_or_busy(self):
+        # Enforces: [R-STATUS-1] [R-STATUS-2]
         f = self.fixture
         v1 = f.publish(19, version='19.1.0-ws.900010.1', release_revision=30)
         # Idempotent when nothing is installed yet.
@@ -434,6 +435,7 @@ class BridgeRuntimeTests(unittest.TestCase):
         self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v1)
 
     def test_expected_receipt_precondition_and_interrupted_deactivate_retry(self):
+        # Enforces: [R-STATUS-1]
         f = self.fixture
         v1 = f.publish(19, version='19.1.0-ws.900010.1', release_revision=40)
         id_empty = scope['receipt_identity'](f.root, 19)
