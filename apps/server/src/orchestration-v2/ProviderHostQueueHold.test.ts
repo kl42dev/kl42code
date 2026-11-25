@@ -469,7 +469,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   providerSessionId: ProviderSessionId | null = null,
   currentRunOnly = false,
   terminalStatus: "completed" | "failed" = "completed",
-  failureCode: "no_model" | "turn_limit" = "no_model",
+  failureCode: "no_model" | "turn_limit" | "model_error" = "no_model",
   checkpointPending = false,
   alreadyAuthorized = false,
 ) {
@@ -1728,6 +1728,89 @@ it.effect.each([true, false])(
       assert.include(yield* runFor(older), { status: "queued", queueHeld: true });
       assert.equal((yield* runFor(steer)).status, causal ? "starting" : "queued");
     }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect(
+  "holds an ordinary queued run ahead of a linked follow-up on a non-turn-limit failure",
+  () =>
+    Effect.gen(function* () {
+      const db = yield* SqlClient.SqlClient;
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const sql = yield* SqlClient.SqlClient;
+        yield* orchestrator.dispatch(create(stoppedThread));
+        const original = message(stoppedThread, "model-error-source");
+        yield* orchestrator.dispatch(original);
+        const parent = yield* runFor(original);
+        const { finish } = yield* useFixtureReceipt(
+          parent,
+          yield* claimStart(parent.id),
+          null,
+          true,
+          "failed",
+          "model_error",
+        );
+        const older = {
+          ...message(stoppedThread, "model-error-older-ordinary"),
+          dispatchMode: { type: "queue_after_active" },
+        } as const;
+        yield* orchestrator.dispatch(older);
+        const steer = {
+          ...message(stoppedThread, "model-error-linked-follow-up"),
+          dispatchMode: { type: "steer_active", targetRunId: parent.id },
+        } as const;
+        yield* orchestrator.dispatch(steer);
+        const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+        const reserved = (yield* sink.getPiDurableProtectedSteer(claim.id))!;
+        const owner = reserved.source.owner!;
+        assert.isTrue(
+          yield* sink.authorizePiDurableProtectedSteer(
+            { effectId: claim.id, attemptCount: claim.attemptCount, workerId },
+            owner,
+          ),
+        );
+        const delivery = (yield* sink.getPiDurableDelivery(claim.id))!;
+        assert.isTrue(
+          yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
+            version: 1,
+            kind: "steer-seal",
+            reason: "idle",
+            revision: 1,
+            binding: delivery.binding,
+            identity: reserved.request.identity,
+            fingerprint: delivery.envelope!.fingerprint,
+            linkedStartKey: piDurableLinkedStartKey(claim.id),
+          }),
+        );
+
+        assert.equal(yield* finish, "committed");
+        yield* orchestrator.resumeQueuedRuns;
+
+        const olderRun = yield* runFor(older);
+        const linkedRun = yield* runFor(steer);
+        assert.include(linkedRun, { status: "queued", queueHeld: true });
+        assert.include(olderRun, { status: "queued", queueHeld: true });
+        const holds = yield* sql<{
+          readonly run_id: string;
+          readonly predecessor_run_id: string;
+          readonly predecessor_attempt_id: string;
+        }>`
+          SELECT run_id, predecessor_run_id, predecessor_attempt_id
+          FROM orchestration_v2_pi_durable_failure_queue_holds
+          WHERE thread_id = ${stoppedThread}
+        `;
+        assert.deepEqual(holds, [
+          {
+            run_id: olderRun.id,
+            predecessor_run_id: parent.id,
+            predecessor_attempt_id: parent.activeAttemptId!,
+          },
+        ]);
+        assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+      }).pipe(Effect.provide(layerOrchestration(db)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect.each([false, true])(

@@ -3134,8 +3134,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       const userStarted = options?.userStarted === true || selectedStart !== undefined;
       const automaticStart = automaticByRunId.get(queuedRun.id);
+      const failedRun = latestExecutedRun(projection.runs);
+      const failedRunId =
+        (options?.latestRunEnded === true ||
+          (!userStarted && automaticStart === undefined && automaticByRunId.size > 0)) &&
+        failedRun?.status === "failed"
+          ? failedRun.id
+          : options?.failedRunId;
       const applyCausalFailureHold =
-        !userStarted && automaticStart === undefined && automaticByRunId.size > 0;
+        !userStarted && automaticStart === undefined && failedRunId !== undefined;
       const causalHolds = new Set(
         automaticStart === undefined
           ? []
@@ -3180,13 +3187,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       // Failed worktree creation would run queued work in the project checkout; wait for the user.
-      const failedRun = latestExecutedRun(projection.runs);
       const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
-      const failedRunId =
-        (options?.latestRunEnded === true || applyCausalFailureHold) &&
-        failedRun?.status === "failed"
-          ? failedRun.id
-          : options?.failedRunId;
       const failureClass =
         failedRun && failedRunId !== undefined && failedRun.id === failedRunId
           ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
