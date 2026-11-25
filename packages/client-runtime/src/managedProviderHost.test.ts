@@ -17,6 +17,7 @@ import {
   isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
+  managedHostSettingsDescription,
   managedRecoveryPresentation,
   settleManagedHostStop,
   showsPiDurableInstance,
@@ -174,4 +175,30 @@ it.each([
     status: "Recovery required",
     reason: expectedReason,
   });
+});
+
+it("explains how to release a held queue in Settings even after the host epoch is gone", () => {
+  expect(
+    managedHostSettingsDescription({
+      phase: "stopped",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    }),
+  ).toBe("Use Resume, Send now, or send a new message to release the queue.");
+  expect(
+    managedHostSettingsDescription({
+      phase: "running",
+      activeCount: 1,
+      parkedCount: 0,
+      epoch,
+    }),
+  ).toBe("Stopping interrupts work on this instance and holds its queue until you resume it.");
+  expect(
+    managedHostSettingsDescription({
+      phase: "stopped",
+      activeCount: 0,
+      parkedCount: 0,
+    }),
+  ).toBeNull();
 });

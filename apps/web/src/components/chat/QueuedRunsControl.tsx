@@ -5,7 +5,10 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
-import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  deriveThreadQueueWorkflowState,
+  presentHeldThreadQueue,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
@@ -128,6 +131,7 @@ export function QueuedRunsControl({
     workflow?.queueActionBlockedRecovery,
     messages,
   );
+  const heldQueue = presentHeldThreadQueue(workflow, messages);
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean) =>
     queueBlockedReason === null &&
@@ -276,7 +280,12 @@ export function QueuedRunsControl({
           count: items.length,
         })}
       </span>
-      {queueBlockedReason !== null ? (
+      {heldQueue !== null ? (
+        <div role="status" className="self-end text-end text-xs text-muted-foreground">
+          <p className="font-medium text-foreground/80">{heldQueue.reason}</p>
+          <p>{heldQueue.release}</p>
+        </div>
+      ) : queueBlockedReason !== null ? (
         <p role="status" className="self-end text-end text-xs text-muted-foreground">
           {queueBlockedReason}
         </p>
@@ -448,7 +457,8 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
-              {recovery && (recovery.reason ?? recovery.status) !== queueBlockedReason ? (
+              {recovery &&
+              (recovery.reason ?? recovery.status) !== (heldQueue?.reason ?? queueBlockedReason) ? (
                 <p className="max-w-full text-end text-xs text-muted-foreground">
                   {recovery.reason ?? recovery.status}
                 </p>

@@ -12,6 +12,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
+import { presentHeldThreadQueue } from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -162,6 +163,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     workflow?.queueActionBlockedRecovery,
     m,
   );
+  const heldQueue = presentHeldThreadQueue(workflow, m);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -242,22 +244,18 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
-      {workflow?.isHeld && queuedRuns.length > 0 ? (
+      {heldQueue !== null && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
-          <Text className="text-sm text-foreground-muted">
-            <T>Queue paused</T>
-          </Text>
-          {queueBlockedReason !== null ? (
-            <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-              {queueBlockedReason}
-            </Text>
-          ) : null}
+          <View className="gap-0.5" accessibilityLiveRegion="polite">
+            <Text className="font-t3-medium text-sm text-foreground">{heldQueue.reason}</Text>
+            <Text className="text-sm text-foreground-muted">{heldQueue.release}</Text>
+          </View>
           <Button
             label={gt("Resume queue")}
             accessibilityHint={queueBlockedReason ?? undefined}
-            disabled={resuming || busyRunId !== null || !workflow.canResumeQueue}
+            disabled={resuming || busyRunId !== null || workflow?.canResumeQueue !== true}
             onPress={async () => {
-              if (busyRef.current || !workflow?.canResumeQueue) return;
+              if (busyRef.current || workflow?.canResumeQueue !== true) return;
               busyRef.current = true;
               setResuming(true);
               const result = await resumeHeldQueue({
@@ -392,7 +390,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                         {title}
                       </Text>
                       {recoveryLabel === undefined ||
-                      recoveryLabel === queueBlockedReason ? null : (
+                      recoveryLabel === (heldQueue?.reason ?? queueBlockedReason) ? null : (
                         <Text className="text-xs text-foreground-muted">{recoveryLabel}</Text>
                       )}
                     </View>

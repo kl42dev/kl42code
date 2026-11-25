@@ -3,7 +3,7 @@ import {
   isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
-  managedHostStopDescription,
+  managedHostSettingsDescription,
   managedHostStopError,
   settleManagedHostStop,
   type ManagedHostStopState,
@@ -72,7 +72,7 @@ export function ManagedProviderHostSettings({
     <SettingsRow
       title={gt("Host on {environment}", { environment: environmentLabel })}
       status={<span role="status">{display.status}</span>}
-      description={host.epoch !== undefined ? m(managedHostStopDescription) : undefined}
+      description={managedHostSettingsDescription(host, stopping, m) ?? undefined}
       control={
         <div className="flex flex-wrap justify-end gap-2">
           {retryTarget === undefined ? null : (

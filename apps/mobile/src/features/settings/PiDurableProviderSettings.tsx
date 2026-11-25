@@ -6,7 +6,7 @@ import {
   isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
-  managedHostStopDescription,
+  managedHostSettingsDescription,
   managedHostStopError,
   parsePiDurableModelConfig,
   piDurableInstanceConfig,
@@ -129,6 +129,7 @@ function PiDurableProviderRow({
       enabled,
       m,
     );
+  const hostDescription = host ? managedHostSettingsDescription(host, stopping, m) : null;
   async function write(mutation: ProviderInstanceMutation) {
     if (saving || !canConfigure || locked) return false;
     setFormError(undefined);
@@ -188,10 +189,8 @@ function PiDurableProviderRow({
                   </Text>
                 ) : null,
               )}
-              {host && (host.epoch !== undefined || stopping) ? (
-                <Text className="text-sm text-foreground-muted">
-                  {m(managedHostStopDescription)}
-                </Text>
+              {hostDescription !== null ? (
+                <Text className="text-sm text-foreground-muted">{hostDescription}</Text>
               ) : null}
             </View>
           ) : null}

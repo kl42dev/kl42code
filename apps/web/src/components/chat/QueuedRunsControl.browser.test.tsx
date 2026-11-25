@@ -477,3 +477,30 @@ it("shows Send now as disabled with the recovery reason and blocks steerNext dur
     .toBeVisible();
   expect(ref.current?.steerNext(false)).toBe(false);
 });
+
+it("explains why a Stop-held queue is held and how to release it", async () => {
+  setup();
+  state.workflow = {
+    activeRun: null,
+    isHeld: true,
+    heldCause: "stop",
+    canResumeQueue: true,
+    canSendNow: true,
+    canPromoteToSteer: false,
+    promoteSkipsCompaction: false,
+    queueActionBlockedRecovery: null,
+    queuedRuns: [
+      {
+        run: { id: "run:queued", userMessageId: "message:queued", queueHeld: true },
+        text: "Run after stop",
+        attachments: [],
+      },
+    ],
+  };
+  await using _screen = await renderQueue();
+
+  await expect.element(page.getByText("Queue held after Stop")).toBeVisible();
+  await expect
+    .element(page.getByText("Use Resume, Send now, or send a new message to release the queue."))
+    .toBeVisible();
+});

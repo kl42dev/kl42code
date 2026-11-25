@@ -300,9 +300,23 @@ export function managedHostStopError(cause: unknown, resolve: MFunctionType = mF
   );
 }
 
-export const managedHostStopDescription = msg(
+const managedHostStopDescription = msg(
   "Stopping interrupts work on this instance and holds its queue until you resume it.",
 );
+
+export const managedHostQueueReleaseDescription = msg(
+  "Use Resume, Send now, or send a new message to release the queue.",
+);
+
+export function managedHostSettingsDescription(
+  host: ManagedProviderHost,
+  stopping = false,
+  resolve: MFunctionType = mFallback,
+): string | null {
+  if (host.epoch !== undefined || stopping) return resolve(managedHostStopDescription);
+  if (host.queueHeld === true) return resolve(managedHostQueueReleaseDescription);
+  return null;
+}
 
 export const getPiDurableConfig = (value: unknown): Record<string, unknown> => ({
   model: { vendor: "openai" },

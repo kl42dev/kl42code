@@ -5,6 +5,7 @@ import {
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
   getUserQueuedThreadRuns,
+  presentHeldThreadQueue,
   resolveLatestMergeBackRun,
   threadSupportsProviderHandoff,
 } from "./threadWorkflows.ts";
@@ -502,5 +503,121 @@ describe("thread workflows", () => {
     expect(reconciledFailureHold.canSendNow).toBe(true);
     expect(reconciledFailureHold.canResumeQueue).toBe(true);
     expect(reconciledFailureHold.queueActionBlockedRecovery).toBeNull();
+  });
+
+  it("explains why a held queue is held and what releases it", () => {
+    const stoppedHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "original", status: "interrupted", ordinal: 1 },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(stoppedHold)).toEqual({
+      reason: "Queue held after Stop",
+      release: "Use Resume, Send now, or send a new message to release the queue.",
+    });
+
+    const failedHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "original", status: "failed", ordinal: 1 },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(failedHold)).toEqual({
+      reason: "Queue held after a failed turn",
+      release: "Use Resume, Send now, or send a new message to release the queue.",
+    });
+
+    const repeatedFailureHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "original", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(repeatedFailureHold)).toEqual({
+      reason: "Queue held after repeated failure",
+      release: "Use Resume, Send now, or send a new message to release the queue.",
+    });
+
+    const blockedHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "original",
+          status: "interrupted",
+          ordinal: 1,
+          managedHostRecovery: {
+            state: "blocked",
+            blocker: "credential-unavailable",
+            retryable: true,
+          },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(blockedHold)).toEqual({
+      reason: "The saved secret reference did not return a usable API key.",
+      release: "Queued messages stay held until recovery is resolved.",
+    });
+
+    const reconnectingHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "original",
+          status: "running",
+          ordinal: 1,
+          managedHostRecovery: { state: "reconnecting" },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(reconnectingHold)).toEqual({
+      reason: "Reconnecting to the agent",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+
+    expect(
+      presentHeldThreadQueue(
+        deriveThreadQueueWorkflowState({
+          thread: { id: "thread", activeProviderThreadId: null },
+          runs: [{ id: "queued", status: "queued", userMessageId: "message", ordinal: 1 }],
+          messages: [{ id: "message", text: "Later" }],
+          providerThreads: [],
+          providerTurns: [],
+          providerSessions: [],
+        } as never),
+      ),
+    ).toBeNull();
   });
 });
