@@ -630,15 +630,76 @@ const NO_FEEDBACK_ATOM = Atom.make<ThreadTaskActionFeedback | null>(null).pipe(
   Atom.withLabel("thread-tasks:feedback:none"),
 );
 
+const MAX_SETTLED_FEEDBACK_ENTRIES = 32;
+
 interface StoredThreadTaskFeedback {
   readonly authorityKey: string | null;
   readonly feedback: ThreadTaskActionFeedback;
+}
+
+function isSettledThreadTaskFeedback(feedback: ThreadTaskActionFeedback): boolean {
+  return feedback.kind === "error" || (feedback.kind === "receipt" && feedback.receipt.settled);
+}
+
+function ambiguousThreadScopeKey(
+  authorityKey: string,
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): string {
+  return JSON.stringify([authorityKey, environmentId, threadId]);
+}
+
+function ambiguousScopeForEntry(entry: StoredThreadTaskFeedback): string | null {
+  if (
+    entry.authorityKey === null ||
+    entry.feedback.kind !== "ambiguous" ||
+    entry.feedback.request.authorityKey !== entry.authorityKey
+  ) {
+    return null;
+  }
+  return ambiguousThreadScopeKey(
+    entry.authorityKey,
+    entry.feedback.request.environmentId,
+    entry.feedback.request.threadId,
+  );
+}
+
+function environmentFromPendingKey(key: string): EnvironmentId | null {
+  if (!key.startsWith('["row",') && !key.startsWith('["all",')) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (Array.isArray(parsed) && typeof parsed[1] === "string") {
+      return parsed[1] as EnvironmentId;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function environmentMatchesPendingKey(key: string, environmentId: EnvironmentId): boolean {
   const rowPrefix = `["row",${JSON.stringify(environmentId)},`;
   const allPrefix = `["all",${JSON.stringify(environmentId)},`;
   return key.startsWith(rowPrefix) || key.startsWith(allPrefix);
+}
+
+function rebuildAmbiguousIndex(
+  feedback: ReadonlyMap<string, StoredThreadTaskFeedback>,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const [key, entry] of feedback.entries()) {
+    const scope = ambiguousScopeForEntry(entry);
+    if (scope === null) continue;
+    let bucket = index.get(scope);
+    if (bucket === undefined) {
+      bucket = new Set<string>();
+      index.set(scope, bucket);
+    }
+    bucket.add(key);
+  }
+  return index;
 }
 
 /** @public */
@@ -650,9 +711,80 @@ export function createThreadTaskPendingStore() {
   const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, StoredThreadTaskFeedback>>(
     new Map<string, StoredThreadTaskFeedback>(),
   ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:feedback-by-key"));
+  const ambiguousByThreadAtom = Atom.make<ReadonlyMap<string, ReadonlySet<string>>>(
+    new Map<string, ReadonlySet<string>>(),
+  ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:ambiguous-by-thread"));
   const lastAuthorityByEnvAtom = Atom.make<ReadonlyMap<EnvironmentId, string>>(
     new Map<EnvironmentId, string>(),
   ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:last-authority-by-env"));
+  const dirtyAuthorityEnvsAtom = Atom.make<ReadonlySet<EnvironmentId>>(
+    new Set<EnvironmentId>(),
+  ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:dirty-authority-envs"));
+
+  const updateAmbiguousIndex = (
+    registry: AtomRegistry.AtomRegistry,
+    key: string,
+    previous: StoredThreadTaskFeedback | undefined,
+    next: StoredThreadTaskFeedback | undefined,
+  ) => {
+    const prevScope = previous === undefined ? null : ambiguousScopeForEntry(previous);
+    const nextScope = next === undefined ? null : ambiguousScopeForEntry(next);
+    if (prevScope === nextScope) return;
+    const currentIndex = registry.get(ambiguousByThreadAtom);
+    const nextIndex = new Map(currentIndex);
+    if (prevScope !== null) {
+      const prevBucket = nextIndex.get(prevScope);
+      if (prevBucket !== undefined && prevBucket.has(key)) {
+        const updated = new Set(prevBucket);
+        updated.delete(key);
+        if (updated.size === 0) {
+          nextIndex.delete(prevScope);
+        } else {
+          nextIndex.set(prevScope, updated);
+        }
+      }
+    }
+    if (nextScope !== null) {
+      const existingBucket = nextIndex.get(nextScope);
+      const updated = new Set(existingBucket);
+      updated.add(key);
+      nextIndex.set(nextScope, updated);
+    }
+    registry.set(ambiguousByThreadAtom, nextIndex);
+  };
+
+  const writeFeedbackEntry = (
+    registry: AtomRegistry.AtomRegistry,
+    key: string,
+    entry: StoredThreadTaskFeedback,
+  ) => {
+    const currentFeedback = registry.get(feedbackByKeyAtom);
+    const previous = currentFeedback.get(key);
+    const nextFeedback = new Map(currentFeedback);
+    // Re-insert to maintain recency order for settled-entry eviction.
+    nextFeedback.delete(key);
+    nextFeedback.set(key, entry);
+    if (isSettledThreadTaskFeedback(entry.feedback)) {
+      let settledCount = 0;
+      for (const candidate of nextFeedback.values()) {
+        if (isSettledThreadTaskFeedback(candidate.feedback)) {
+          settledCount += 1;
+        }
+      }
+      if (settledCount > MAX_SETTLED_FEEDBACK_ENTRIES) {
+        let excess = settledCount - MAX_SETTLED_FEEDBACK_ENTRIES;
+        for (const [candidateKey, candidate] of nextFeedback.entries()) {
+          if (excess <= 0) break;
+          if (isSettledThreadTaskFeedback(candidate.feedback)) {
+            nextFeedback.delete(candidateKey);
+            excess -= 1;
+          }
+        }
+      }
+    }
+    registry.set(feedbackByKeyAtom, nextFeedback);
+    updateAmbiguousIndex(registry, key, previous, entry);
+  };
 
   const pendingForKey = Atom.family((key: string) =>
     Atom.make((get) => get(pendingByKeyAtom).has(key)).pipe(
@@ -709,14 +841,28 @@ export function createThreadTaskPendingStore() {
         key,
         authorityKey: options?.authorityKey ?? null,
       };
+      const envId = environmentFromPendingKey(key);
+      if (envId !== null) {
+        const lastAuth = registry.get(lastAuthorityByEnvAtom).get(envId);
+        if (lastAuth !== ticket.authorityKey) {
+          const dirty = registry.get(dirtyAuthorityEnvsAtom);
+          if (!dirty.has(envId)) {
+            const nextDirty = new Set(dirty);
+            nextDirty.add(envId);
+            registry.set(dirtyAuthorityEnvsAtom, nextDirty);
+          }
+        }
+      }
       const nextPending = new Map(current);
       nextPending.set(key, ticket);
       registry.set(pendingByKeyAtom, nextPending);
       const feedback = registry.get(feedbackByKeyAtom);
-      if (feedback.has(key)) {
+      const previousFeedback = feedback.get(key);
+      if (previousFeedback !== undefined) {
         const nextFeedback = new Map(feedback);
         nextFeedback.delete(key);
         registry.set(feedbackByKeyAtom, nextFeedback);
+        updateAmbiguousIndex(registry, key, previousFeedback, undefined);
       }
       return ticket;
     },
@@ -734,15 +880,13 @@ export function createThreadTaskPendingStore() {
       nextPending.delete(ticket.key);
       registry.set(pendingByKeyAtom, nextPending);
       if (feedback !== undefined) {
-        const nextFeedback = new Map(registry.get(feedbackByKeyAtom));
-        nextFeedback.set(ticket.key, {
+        writeFeedbackEntry(registry, ticket.key, {
           authorityKey: ticket.authorityKey,
           feedback:
             feedback.authorityKey === undefined
               ? { ...feedback, authorityKey: ticket.authorityKey }
               : feedback,
         });
-        registry.set(feedbackByKeyAtom, nextFeedback);
       }
       return true;
     },
@@ -775,12 +919,10 @@ export function createThreadTaskPendingStore() {
       ) {
         return false;
       }
-      const next = new Map(current);
-      next.set(key, {
+      writeFeedbackEntry(registry, key, {
         authorityKey,
         feedback: feedback.authorityKey === undefined ? { ...feedback, authorityKey } : feedback,
       });
-      registry.set(feedbackByKeyAtom, next);
       return true;
     },
     clear: (registry: AtomRegistry.AtomRegistry, key: string) => {
@@ -791,10 +933,12 @@ export function createThreadTaskPendingStore() {
         registry.set(pendingByKeyAtom, next);
       }
       const feedback = registry.get(feedbackByKeyAtom);
-      if (feedback.has(key)) {
+      const previous = feedback.get(key);
+      if (previous !== undefined) {
         const next = new Map(feedback);
         next.delete(key);
         registry.set(feedbackByKeyAtom, next);
+        updateAmbiguousIndex(registry, key, previous, undefined);
       }
     },
     syncAuthority: (
@@ -802,6 +946,11 @@ export function createThreadTaskPendingStore() {
       environmentId: EnvironmentId,
       authorityKey: string,
     ) => {
+      const currentAuthority = registry.get(lastAuthorityByEnvAtom);
+      const dirtyEnvs = registry.get(dirtyAuthorityEnvsAtom);
+      if (currentAuthority.get(environmentId) === authorityKey && !dirtyEnvs.has(environmentId)) {
+        return;
+      }
       const currentPending = registry.get(pendingByKeyAtom);
       let nextPending: Map<string, ThreadTaskOperationTicket> | null = null;
       for (const [key, ticket] of currentPending.entries()) {
@@ -829,12 +978,17 @@ export function createThreadTaskPendingStore() {
       }
       if (nextFeedback !== null) {
         registry.set(feedbackByKeyAtom, nextFeedback);
+        registry.set(ambiguousByThreadAtom, rebuildAmbiguousIndex(nextFeedback));
       }
-      const currentAuthority = registry.get(lastAuthorityByEnvAtom);
       if (currentAuthority.get(environmentId) !== authorityKey) {
         const nextAuthority = new Map(currentAuthority);
         nextAuthority.set(environmentId, authorityKey);
         registry.set(lastAuthorityByEnvAtom, nextAuthority);
+      }
+      if (dirtyEnvs.has(environmentId)) {
+        const nextDirty = new Set(dirtyEnvs);
+        nextDirty.delete(environmentId);
+        registry.set(dirtyAuthorityEnvsAtom, nextDirty);
       }
     },
     clearEnvironment: (
@@ -871,6 +1025,7 @@ export function createThreadTaskPendingStore() {
       }
       if (nextFeedback !== null) {
         registry.set(feedbackByKeyAtom, nextFeedback);
+        registry.set(ambiguousByThreadAtom, rebuildAmbiguousIndex(nextFeedback));
       }
       if (preserveAuth === null) {
         const currentAuthority = registry.get(lastAuthorityByEnvAtom);
@@ -878,6 +1033,12 @@ export function createThreadTaskPendingStore() {
           const nextAuthority = new Map(currentAuthority);
           nextAuthority.delete(environmentId);
           registry.set(lastAuthorityByEnvAtom, nextAuthority);
+        }
+        const dirtyEnvs = registry.get(dirtyAuthorityEnvsAtom);
+        if (dirtyEnvs.has(environmentId)) {
+          const nextDirty = new Set(dirtyEnvs);
+          nextDirty.delete(environmentId);
+          registry.set(dirtyAuthorityEnvsAtom, nextDirty);
         }
       }
     },
@@ -887,14 +1048,23 @@ export function createThreadTaskPendingStore() {
       threadId: ThreadId,
       authorityKey: string,
     ): ReadonlyArray<{ readonly key: string; readonly request: ThreadTaskCapturedRequest }> => {
+      const indexedKeys = registry
+        .get(ambiguousByThreadAtom)
+        .get(ambiguousThreadScopeKey(authorityKey, environmentId, threadId));
+      if (indexedKeys === undefined || indexedKeys.size === 0) {
+        return [];
+      }
       const pending = registry.get(pendingByKeyAtom);
+      const feedback = registry.get(feedbackByKeyAtom);
       const result: Array<{ readonly key: string; readonly request: ThreadTaskCapturedRequest }> =
         [];
-      for (const [key, entry] of registry.get(feedbackByKeyAtom).entries()) {
+      for (const key of indexedKeys) {
+        if (pending.has(key)) continue;
+        const entry = feedback.get(key);
         if (
+          entry !== undefined &&
           entry.authorityKey === authorityKey &&
           entry.feedback.kind === "ambiguous" &&
-          !pending.has(key) &&
           entry.feedback.request.environmentId === environmentId &&
           entry.feedback.request.threadId === threadId &&
           entry.feedback.request.authorityKey === authorityKey
@@ -934,7 +1104,9 @@ export function createThreadTaskPendingStore() {
     reset: (registry: AtomRegistry.AtomRegistry) => {
       registry.set(pendingByKeyAtom, new Map());
       registry.set(feedbackByKeyAtom, new Map());
+      registry.set(ambiguousByThreadAtom, new Map());
       registry.set(lastAuthorityByEnvAtom, new Map());
+      registry.set(dirtyAuthorityEnvsAtom, new Set());
     },
   };
 }

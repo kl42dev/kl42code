@@ -3548,4 +3548,232 @@ describe("Thread Tasks environment atoms", () => {
     });
     expect(discardedResult).toEqual({ kind: "discarded" });
   });
+
+  it.effect(
+    "bounds retained settled feedback after readers close and indexes ambiguous recovery by authority and thread (P2-5)",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const threadA = local.owner.threadId;
+        const threadB = ThreadId.make("thread-b-unrelated");
+        const envA = local.owner.environmentId;
+        const replayed: Array<ThreadTaskRequestId> = [];
+        const replayDone = yield* Deferred.make<void>();
+        const ambiguousIdA = ThreadTaskRequestId.make("aaaaaaaa-1111-4111-8111-111111111111");
+        const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+
+        const { registry, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            pendingStore,
+            directStream: (input) => {
+              const targetThread =
+                typeof input === "object" && input !== null && "threadId" in input
+                  ? input.threadId
+                  : threadA;
+              const frames = targetThread === threadB ? fixtures.idle.frames : local.frames;
+              return Stream.fromIterable(frames).pipe(Stream.concat(Stream.never));
+            },
+            replayAction: (_reg, target) => {
+              replayed.push(target.input.requestId);
+              return Deferred.succeed(replayDone, undefined).pipe(
+                Effect.as({
+                  version: 1 as const,
+                  receipt: {
+                    ...baseReceipt,
+                    operationId: target.input.requestId,
+                    selectionKind: "row" as const,
+                    settled: true,
+                  },
+                }),
+              );
+            },
+          },
+        );
+
+        const directA = atoms.directTasksAtom({ environmentId: envA, threadId: threadA });
+        const unmountA = registry.mount(directA);
+        yield* awaitAtom(registry, directA, (state) => state.sync.kind === "ready");
+        const accessA = registry.get(atoms.readAccessAtom(envA));
+        expect(accessA.accessKey).not.toBeNull();
+        const authKey = accessA.accessKey!;
+
+        // Record an active ambiguous operation and an unsettled (in-progress) receipt on Thread A.
+        const ambiguousSelection = {
+          kind: "row" as const,
+          action: "removeQueued" as const,
+          locator: { kind: "run" as const, runId: RunId.make("run-ambiguous") },
+          expectedGeneration: "f".repeat(64),
+        };
+        const ambiguousKey = threadTaskSelectionPendingKey(envA, threadA, ambiguousSelection);
+        const ambTicket = pendingStore.begin(registry, ambiguousKey, { authorityKey: authKey })!;
+        pendingStore.finish(registry, ambTicket, {
+          kind: "ambiguous",
+          request: {
+            environmentId: envA,
+            threadId: threadA,
+            selection: ambiguousSelection,
+            requestId: ambiguousIdA,
+            authorityKey: authKey,
+            replayable: false,
+          },
+          reason: "unavailable",
+        });
+
+        const unsettledSelection = {
+          kind: "all" as const,
+          actionSetStamp: "e".repeat(64),
+        };
+        const unsettledKey = threadTaskSelectionPendingKey(envA, threadA, unsettledSelection);
+        const unsettledTicket = pendingStore.begin(registry, unsettledKey, {
+          authorityKey: authKey,
+        })!;
+        pendingStore.finish(registry, unsettledTicket, {
+          kind: "receipt",
+          receipt: {
+            ...baseReceipt,
+            operationId: ThreadTaskRequestId.make("eeeeeeee-1111-4111-8111-111111111111"),
+            settled: false,
+          },
+          selection: unsettledSelection,
+        });
+
+        // Stop 100 distinct generations and Stop all stamps in the same stable session.
+        const settledKeys: string[] = [];
+        for (let i = 0; i < 100; i += 1) {
+          const gen = i.toString(16).padStart(64, "0");
+          const selection =
+            i % 2 === 0
+              ? {
+                  kind: "row" as const,
+                  action: "removeQueued" as const,
+                  locator: { kind: "run" as const, runId: RunId.make(`run-${i}`) },
+                  expectedGeneration: gen,
+                }
+              : {
+                  kind: "all" as const,
+                  actionSetStamp: gen,
+                };
+          const key = threadTaskSelectionPendingKey(envA, threadA, selection);
+          settledKeys.push(key);
+          const ticket = pendingStore.begin(registry, key, { authorityKey: authKey })!;
+          if (i % 5 === 0) {
+            pendingStore.finish(registry, ticket, {
+              kind: "error",
+              reason: "unavailable",
+              retryable: true,
+              selection,
+            });
+          } else {
+            pendingStore.finish(registry, ticket, {
+              kind: "receipt",
+              receipt: {
+                ...baseReceipt,
+                operationId: ThreadTaskRequestId.make(
+                  `${i.toString(16).padStart(8, "0")}-2222-4222-8222-222222222222`,
+                ),
+                settled: true,
+              },
+              selection,
+            });
+          }
+        }
+
+        // Close all readers; retained settled feedback must be strictly bounded while active/outstanding remain.
+        unmountA();
+        const retainedSettledCount = settledKeys.filter(
+          (key) => registry.get(pendingStore.feedbackAtom(key, authKey)) !== null,
+        ).length;
+        expect(retainedSettledCount).toBeLessThanOrEqual(32);
+        expect(retainedSettledCount).toBeGreaterThan(0);
+        // Oldest settled entries were evicted; most recent settled entries stay retained.
+        expect(registry.get(pendingStore.feedbackAtom(settledKeys[0]!, authKey))).toBeNull();
+        expect(registry.get(pendingStore.feedbackAtom(settledKeys[99]!, authKey))).not.toBeNull();
+        // Active ambiguous and unsettled (outstanding) feedback MUST NOT be evicted by the settled bound.
+        expect(registry.get(pendingStore.feedbackAtom(ambiguousKey, authKey))?.kind).toBe(
+          "ambiguous",
+        );
+        expect(registry.get(pendingStore.feedbackAtom(unsettledKey, authKey))?.kind).toBe(
+          "receipt",
+        );
+
+        // Steady-state authority sync + ambiguous recovery lookup for unrelated Thread B MUST NOT scan feedbackByKeyAtom.
+        pendingStore.syncAuthority(registry, envA, authKey);
+        let feedbackMapReads = 0;
+        const wrappedRegistry = {
+          ...registry,
+          get: <A>(atom: Atom.Atom<A>): A => {
+            if (atom.label?.[0] === "thread-tasks:feedback-by-key") {
+              feedbackMapReads += 1;
+            }
+            return registry.get(atom);
+          },
+          set: registry.set.bind(registry),
+        } as unknown as AtomRegistry.AtomRegistry;
+
+        pendingStore.syncAuthority(wrappedRegistry, envA, authKey);
+        expect(pendingStore.ambiguousForThread(wrappedRegistry, envA, threadB, authKey)).toEqual(
+          [],
+        );
+        expect(feedbackMapReads).toBe(0);
+
+        // Indexed lookup for Thread A returns Thread A's ambiguous operation cleanly (and verifies counter sees feedbackByKeyAtom reads).
+        const threadAAmbiguous = pendingStore.ambiguousForThread(
+          wrappedRegistry,
+          envA,
+          threadA,
+          authKey,
+        );
+        expect(threadAAmbiguous.map((entry) => entry.request.requestId)).toEqual([ambiguousIdA]);
+        expect(feedbackMapReads).toBe(1);
+        // Wrong authority or wrong environment returns empty without scanning.
+        feedbackMapReads = 0;
+        expect(
+          pendingStore.ambiguousForThread(wrappedRegistry, envA, threadA, "other-authority"),
+        ).toEqual([]);
+        expect(
+          pendingStore.ambiguousForThread(
+            wrappedRegistry,
+            EnvironmentId.make("other-env"),
+            threadA,
+            authKey,
+          ),
+        ).toEqual([]);
+        expect(feedbackMapReads).toBe(0);
+
+        // Mounting unrelated Thread B reaches ready without disturbing Thread A's ambiguous feedback.
+        const directB = atoms.directTasksAtom({ environmentId: envA, threadId: threadB });
+        const unmountB = registry.mount(directB);
+        yield* awaitAtom(registry, directB, (state) => state.sync.kind === "ready");
+        expect(replayed).toEqual([]);
+        expect(registry.get(pendingStore.feedbackAtom(ambiguousKey, authKey))?.kind).toBe(
+          "ambiguous",
+        );
+        unmountB();
+
+        // Reconciling Thread A's ambiguous entry removes it from the index so subsequent lookups do not scan feedback.
+        expect(
+          pendingStore.reconcileAmbiguousReceipt(registry, ambiguousKey, authKey, ambiguousIdA, {
+            kind: "receipt",
+            receipt: { ...baseReceipt, operationId: ambiguousIdA, settled: true },
+            selection: ambiguousSelection,
+          }),
+        ).toBe(true);
+        feedbackMapReads = 0;
+        expect(pendingStore.ambiguousForThread(wrappedRegistry, envA, threadA, authKey)).toEqual(
+          [],
+        );
+        expect(feedbackMapReads).toBe(0);
+
+        // Inserting a stale-authority entry marks the environment dirty so syncAuthority sweeps it.
+        const staleKey = threadTaskSelectionPendingKey(envA, threadA, {
+          kind: "all",
+          actionSetStamp: "d".repeat(64),
+        });
+        const staleTicket = pendingStore.begin(registry, staleKey, { authorityKey: "stale-auth" })!;
+        pendingStore.finish(registry, staleTicket, { kind: "error", reason: "unavailable" });
+        pendingStore.syncAuthority(registry, envA, authKey);
+        expect(registry.get(pendingStore.feedbackAtom(staleKey))).toBeNull();
+      }),
+  );
 });
