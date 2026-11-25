@@ -10,6 +10,7 @@ import {
   isolatesClaudeHomeAccount,
   readClaudeContextPolicyRoute,
   readClaudeLaunchArgSettings,
+  readClaudeManagedContextSettings,
   resolveClaudeEndpointFlags,
 } from "../../provider/providerEndpointStatus.ts";
 export { ClaudeSettingsLaunchArgError, readClaudeLaunchArgSettings };
@@ -6497,17 +6498,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
   const readManagedContextSettings = Effect.fn("ClaudeAdapterV2.readManagedContextSettings")(
     function* (cwd: string | null) {
-      const remote = yield* readBypassSettings(path.join(homePath, "remote-settings.json"));
-      const resolved = yield* Effect.tryPromise({
-        try: () =>
-          resolveSettings({
-            ...(cwd === null ? {} : { cwd }),
-            settingSources: [],
-            serverManagedSettings: claudeSdkBypassSettings(remote),
-          }),
-        catch: (cause) => queryRunnerError(cause, "resolveSettings"),
-      });
-      return resolved.effective;
+      return yield* readClaudeManagedContextSettings({
+        config: adapterOptions.settings,
+        environment,
+        cwd,
+        resolveSettings,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+        Effect.mapError((cause) => queryRunnerError(cause, "resolveSettings")),
+      );
     },
   );
 

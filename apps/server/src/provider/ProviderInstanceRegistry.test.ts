@@ -57,7 +57,12 @@ import {
   type ClaudeDriverEnv,
 } from "./Drivers/ClaudeDriver.ts";
 import { checkClaudeProviderStatus, type ClaudeCapabilitiesProbe } from "./ClaudeProvider.ts";
-import { readClaudeEndpointStatus } from "./providerEndpointStatus.ts";
+import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
+  isClaudeContextPolicyRouteQualified,
+  readClaudeContextPolicyRoute,
+  readClaudeEndpointStatus,
+} from "./providerEndpointStatus.ts";
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
@@ -1885,6 +1890,144 @@ it.effect(
           usesCloudBackendEnv: false,
           cwd: leafCwd,
         });
+      }
+
+      // Conflicting remote and local managed settings: snapshot and turn must use the same
+      // effective managed-source resolver (SDK ordering: remote > MDM > local, plus
+      // managedSourcesBehavior first-wins vs merge).
+      const managedBase = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-managed-route-",
+      });
+      const managedConfigDir = path.join(managedBase, "home");
+      const programFiles = path.join(managedBase, "ProgramFiles");
+      const managedCwd = path.join(managedBase, "workspace");
+      yield* fileSystem.makeDirectory(managedConfigDir, { recursive: true });
+      yield* fileSystem.makeDirectory(path.join(programFiles, "ClaudeCode"), { recursive: true });
+      yield* fileSystem.makeDirectory(managedCwd, { recursive: true });
+      const remoteManaged = { env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } };
+      const localManaged = { env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } };
+      yield* fileSystem.writeFileString(
+        path.join(managedConfigDir, "remote-settings.json"),
+        JSON.stringify(remoteManaged),
+      );
+      yield* fileSystem.writeFileString(
+        path.join(programFiles, "ClaudeCode", "managed-settings.json"),
+        JSON.stringify(localManaged),
+      );
+
+      const managedConfig = decodeClaudeSettings({ homePath: managedConfigDir });
+      const managedEnv = { ProgramFiles: programFiles };
+      const winServices = Layer.mergeAll(
+        Layer.succeed(HostProcess.Platform, "win32"),
+        Layer.succeed(HostProcess.HomeDirectory, managedConfigDir),
+        Layer.succeed(HostProcess.Environment, managedEnv),
+      );
+      const managedFirstPartyCapabilities: ClaudeCapabilitiesProbe = {
+        email: undefined,
+        subscriptionType: "max",
+        tokenSource: "oauth",
+        apiKeySource: undefined,
+        apiProvider: "firstParty",
+        slashCommands: [],
+      };
+      const snapshotManagedDraft = yield* checkClaudeProviderStatus(
+        managedConfig,
+        () => Effect.succeed(managedFirstPartyCapabilities),
+        managedEnv,
+        managedCwd,
+      ).pipe(Effect.provide(Layer.mergeAll(versionSpawner, winServices)));
+      const snapshotManagedRoute = snapshotManagedDraft.contextPolicyRoute;
+      const sdkEffective = yield* Effect.promise(() =>
+        ClaudeSdk.resolveSettings({
+          cwd: managedCwd,
+          settingSources: [],
+          serverManagedSettings: remoteManaged,
+        }),
+      );
+      const turnManagedRoute = yield* readClaudeContextPolicyRoute({
+        config: managedConfig,
+        environment: managedEnv,
+        cwd: managedCwd,
+        launchSettings: undefined,
+        providerFlagSettings: undefined,
+        managedEnv: sdkEffective.effective.env,
+      }).pipe(Effect.provide(winServices));
+
+      expect(snapshotManagedRoute?.normalizedEndpoint).toBe("https://api.anthropic.com:8443");
+      expect(turnManagedRoute.normalizedEndpoint).toBe("https://api.anthropic.com:8443");
+      expect(
+        qualifyClaudeContextPolicy(stampIdentity(snapshotManagedDraft), verified),
+      ).toBeUndefined();
+      expect(
+        isClaudeContextPolicyRouteQualified({
+          route: turnManagedRoute,
+          expectedEndpoint: CLAUDE_FIRST_PARTY_ENDPOINT,
+        }),
+      ).toBe(false);
+
+      // Verify managedSourcesBehavior ("first-wins" vs "merge") travels intact to the SDK
+      // resolver and governs snapshot and turn identically when remote and local conflict.
+      const observedServerManaged: Array<ClaudeSdk.Settings | undefined> = [];
+      const localConflictEnv = {
+        ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443",
+        CLAUDE_CODE_USE_BEDROCK: "1",
+      };
+      const resolveSpy = vi
+        .spyOn(ClaudeSdk, "resolveSettings")
+        .mockImplementation(async (options) => {
+          observedServerManaged.push(options?.serverManagedSettings);
+          const remote = options?.serverManagedSettings;
+          const behavior = remote?.managedSourcesBehavior ?? "first-wins";
+          const effectiveEnv =
+            behavior === "merge"
+              ? { ...localConflictEnv, ...remote?.env }
+              : remote && Object.keys(remote).length > 0
+                ? remote.env
+                : localConflictEnv;
+          return {
+            effective: effectiveEnv === undefined ? {} : { env: effectiveEnv },
+            provenance: {},
+            sources: [],
+          };
+        });
+      try {
+        yield* fileSystem.writeFileString(
+          path.join(managedConfigDir, "remote-settings.json"),
+          JSON.stringify({
+            managedSourcesBehavior: "first-wins",
+            env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+          }),
+        );
+        const firstWinsRoute = yield* readClaudeContextPolicyRoute({
+          config: managedConfig,
+          environment: managedEnv,
+          cwd: managedCwd,
+          apiProvider: "firstParty",
+        }).pipe(Effect.provide(winServices));
+        expect(firstWinsRoute.normalizedEndpoint).toBe("https://api.anthropic.com");
+        expect(firstWinsRoute.usesCloudBackendEnv).toBe(false);
+
+        yield* fileSystem.writeFileString(
+          path.join(managedConfigDir, "remote-settings.json"),
+          JSON.stringify({
+            managedSourcesBehavior: "merge",
+            env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+          }),
+        );
+        const mergeRoute = yield* readClaudeContextPolicyRoute({
+          config: managedConfig,
+          environment: managedEnv,
+          cwd: managedCwd,
+          apiProvider: "firstParty",
+        }).pipe(Effect.provide(winServices));
+        expect(mergeRoute.normalizedEndpoint).toBe("https://api.anthropic.com");
+        expect(mergeRoute.usesCloudBackendEnv).toBe(true);
+        expect(observedServerManaged.map((entry) => entry?.managedSourcesBehavior)).toEqual([
+          "first-wins",
+          "merge",
+        ]);
+      } finally {
+        resolveSpy.mockRestore();
       }
     }).pipe(Effect.provide(NodeServices.layer)),
 );

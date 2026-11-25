@@ -6654,6 +6654,162 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
+      "matches snapshot and turn managed settings precedence for conflicting remote and local sources",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-managed-turn-route-",
+          });
+          const configDir = path.join(baseDir, "home");
+          const programFiles = path.join(baseDir, "ProgramFiles");
+          const turnCwd = path.join(baseDir, "workspace");
+          yield* fileSystem.makeDirectory(configDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(programFiles, "ClaudeCode"), {
+            recursive: true,
+          });
+          yield* fileSystem.makeDirectory(turnCwd, { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "remote-settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(programFiles, "ClaudeCode", "managed-settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+
+          const sdk = yield* Effect.promise(() =>
+            vi.importActual<typeof ClaudeSdk>("@anthropic-ai/claude-agent-sdk"),
+          );
+          vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(sdk.resolveSettings);
+          const winEnv = { ProgramFiles: programFiles };
+          const winPlatformLayer = Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, configDir),
+            Layer.succeed(HostProcess.Environment, winEnv),
+          );
+          const turnPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: turnCwd,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: configDir },
+            environment: winEnv,
+            resolveSettings: sdk.resolveSettings,
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          }).pipe(Effect.provide(winPlatformLayer));
+          yield* harness.runtime
+            .startTurn(turn(harness, now, 1, desired, turnPolicy))
+            .pipe(Effect.provide(winPlatformLayer));
+          yield* result(harness, 1);
+          assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+          assert.deepEqual(binding(harness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // Under managedSourcesBehavior "first-wins" vs "merge", the turn path uses the same
+          // SDK managed-source resolver as the snapshot path (and does not re-read OS files
+          // when the resolver returns an empty managed env).
+          const localConflictEnv = {
+            ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443",
+            CLAUDE_CODE_USE_BEDROCK: "1",
+          };
+          const managedModeResolver: typeof ClaudeSdk.resolveSettings = async (options) => {
+            const remote = options?.serverManagedSettings;
+            const behavior = remote?.managedSourcesBehavior ?? "first-wins";
+            const effectiveEnv =
+              behavior === "merge"
+                ? { ...localConflictEnv, ...remote?.env }
+                : remote && Object.keys(remote).length > 0
+                  ? remote.env
+                  : localConflictEnv;
+            return {
+              effective: effectiveEnv === undefined ? {} : { env: effectiveEnv },
+              provenance: {},
+              sources: [],
+            };
+          };
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "remote-settings.json"),
+            JSON.stringify({ managedSourcesBehavior: "first-wins", autoCompactEnabled: true }),
+          );
+          const firstWinsHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: configDir },
+            environment: winEnv,
+            resolveSettings: managedModeResolver,
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          }).pipe(Effect.provide(winPlatformLayer));
+          yield* firstWinsHarness.runtime
+            .startTurn(turn(firstWinsHarness, now, 1, desired, turnPolicy))
+            .pipe(Effect.provide(winPlatformLayer));
+          yield* result(firstWinsHarness, 1);
+          assert.equal(launchWindow(firstWinsHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(firstWinsHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "remote-settings.json"),
+            JSON.stringify({
+              managedSourcesBehavior: "merge",
+              env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+            }),
+          );
+          const mergeHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: configDir },
+            environment: winEnv,
+            resolveSettings: managedModeResolver,
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          }).pipe(Effect.provide(winPlatformLayer));
+          yield* mergeHarness.runtime
+            .startTurn(turn(mergeHarness, now, 1, desired, turnPolicy))
+            .pipe(Effect.provide(winPlatformLayer));
+          yield* result(mergeHarness, 1);
+          assert.isUndefined(launchWindow(mergeHarness.getOpenedOptions()));
+          assert.deepEqual(binding(mergeHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
       "keeps the pre-reload ordinary reuse decision fixed without context policy while still cancelling unneeded policy-only reopens",
       () =>
         Effect.gen(function* () {

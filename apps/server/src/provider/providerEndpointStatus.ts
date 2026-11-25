@@ -1,6 +1,9 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- SHA-256 digest keeps raw --settings payloads off route evidence.
 import * as NodeCrypto from "node:crypto";
-import type { Settings as ClaudeSdkSettings } from "@anthropic-ai/claude-agent-sdk";
+import {
+  resolveSettings as resolveClaudeSettings,
+  type Settings as ClaudeSdkSettings,
+} from "@anthropic-ai/claude-agent-sdk";
 import {
   parseProviderEndpointUrl,
   type ClaudeSettings,
@@ -278,6 +281,57 @@ export type ClaudeRouteFlagSettings = {
   readonly secretEnv?: Readonly<Record<string, string>>;
 };
 
+class ClaudeManagedSettingsResolveError extends Schema.TaggedError<
+  ClaudeManagedSettingsResolveError,
+  { readonly brand: unique symbol }
+>()("ClaudeManagedSettingsResolveError", {
+  cause: Schema.Defect(),
+}) {}
+
+export type ClaudeResolveSettings = typeof resolveClaudeSettings;
+
+/**
+ * Effective managed-settings tier via the Claude Agent SDK resolver, feeding the instance's
+ * cached `remote-settings.json` as `serverManagedSettings` so snapshot and turn checks apply
+ * the same policy source ordering (`remote > MDM > managed-settings.json`) and
+ * `managedSourcesBehavior` (`first-wins` vs `merge`).
+ */
+export const readClaudeManagedContextSettings = Effect.fn("readClaudeManagedContextSettings")(
+  function* (input: {
+    readonly config: Pick<ClaudeSettings, "homePath">;
+    readonly environment: NodeJS.ProcessEnv;
+    readonly cwd: string | null | undefined;
+    readonly resolveSettings?: ClaudeResolveSettings | undefined;
+  }) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const configDirPath = yield* resolveClaudeConfigDirPath(
+      input.config,
+      input.environment,
+      input.cwd ?? undefined,
+    );
+    const remote = yield* fileSystem
+      .readFileString(path.join(configDirPath, "remote-settings.json"))
+      .pipe(
+        Effect.flatMap(decodeClaudeBypassSettings),
+        Effect.catchReason("PlatformError", "NotFound", () =>
+          Effect.succeed({} as typeof ClaudeBypassSettings.Type),
+        ),
+      );
+    const resolve = input.resolveSettings ?? resolveClaudeSettings;
+    const resolved = yield* Effect.tryPromise({
+      try: () =>
+        resolve({
+          ...(input.cwd == null ? {} : { cwd: input.cwd }),
+          settingSources: [],
+          serverManagedSettings: claudeSdkBypassSettings(remote) as ClaudeSdkSettings,
+        }),
+      catch: (cause) => new ClaudeManagedSettingsResolveError({ cause }),
+    });
+    return resolved.effective;
+  },
+);
+
 export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRoute")(
   function* (input: {
     readonly config: ClaudeSettings;
@@ -287,6 +341,7 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
     readonly launchSettings?: ClaudeSdkSettings | undefined;
     readonly providerFlagSettings?: ClaudeRouteFlagSettings | undefined;
     readonly managedEnv?: Readonly<Record<string, unknown>> | undefined;
+    readonly resolveSettings?: ClaudeResolveSettings | undefined;
   }) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -325,19 +380,27 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
       input.environment,
       input.cwd,
     );
-    const managedEnv: Readonly<Record<string, unknown>> =
-      input.managedEnv !== undefined
-        ? input.managedEnv
-        : yield* Effect.gen(function* () {
-            const remoteEnv = yield* readEnvFile(path.join(configDirPath, "remote-settings.json"));
-            const osManagedEnv = yield* readClaudeSettingsEnv(
-              input.config,
-              input.cwd,
-              input.environment,
-              "managed",
-            );
-            return { ...remoteEnv, ...osManagedEnv };
-          });
+    let managedEnv: Readonly<Record<string, unknown>>;
+    if ("managedEnv" in input) {
+      managedEnv = input.managedEnv ?? {};
+    } else {
+      const managedResult = yield* readClaudeManagedContextSettings({
+        config: input.config,
+        environment: input.environment,
+        cwd: input.cwd,
+        resolveSettings: input.resolveSettings,
+      }).pipe(Effect.result);
+      if (managedResult._tag === "Failure") {
+        return {
+          normalizedEndpoint: null,
+          ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
+          usesCloudBackendEnv: false,
+          ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+          ...(launchSettingsDigest === undefined ? {} : { launchSettingsDigest }),
+        } satisfies ProviderContextPolicyRoute;
+      }
+      managedEnv = managedResult.success.env ?? {};
+    }
 
     const providerFlags: ClaudeRouteFlagSettings | undefined =
       "providerFlagSettings" in input
