@@ -1517,6 +1517,8 @@ const make = Effect.gen(function* () {
                 reason: FORCE_STOP_REASON,
               });
       }
+      // The run-end reaction may still be waiting for the lock when settlement returns.
+      yield* orchestrator.settleForceStopQueue(input.threadId);
       const ownProviderThreadIds = records.providerThreads.flatMap((providerThread) =>
         providerThread.appThreadId === input.threadId ? [providerThread.id] : [],
       );
@@ -1569,6 +1571,7 @@ const make = Effect.gen(function* () {
         });
         for (const threadId of others) sharedWith.add(threadId);
         if (others.length > 0) {
+          if (yield* laterRunActive(providerSessionId)) continue;
           shared = true;
           yield* detach(providerSessionId);
           continue;

@@ -627,6 +627,7 @@ export interface OrchestratorV2Shape {
     input: CommitLocalDelegateNativeOutcomeInput<E>,
   ) => Effect.Effect<CommitLocalDelegateNativeOutcomeResult, E | OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  readonly settleForceStopQueue: (threadId: ThreadId) => Effect.Effect<void>;
   readonly withProviderQueuesHeld: <A, E, R>(
     instanceId: ProviderInstanceId,
     stop: Effect.Effect<A, E, R>,
@@ -18925,6 +18926,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
   });
+  const settleEndedRunDelivery = (threadId: ThreadId, runId: RunId) =>
+    finalizeDelegatedCompletionDelivery(threadId, runId).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to settle a delegated completion delivery", {
+          threadId,
+          runId,
+          cause,
+        }),
+      ),
+    );
+
+  const promoteAfterRun = (threadId: ThreadId, run: OrchestrationV2Run) =>
+    requeueUnreadSteers(threadId, [run.id]).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to read unread steers", { threadId, cause }),
+      ),
+      Effect.andThen(
+        startNextQueuedRun(threadId, {
+          endedRunId: run.id,
+          ...(run.status === "failed" ? { failedRunId: run.id } : {}),
+        }),
+      ),
+    );
+
+  const settleForceStopQueue = Effect.fn("Orchestrator.settleForceStopQueue")(
+    function* (threadId: ThreadId) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+        runStatuses: [],
+        includeLatestExecutedRun: true,
+      });
+      const run = latestExecutedRun(runs);
+      if (run === null) {
+        yield* startNextQueuedRun(threadId);
+      } else if (delegatedTaskTerminalStatus(run.status) !== null) {
+        yield* settleEndedRunDelivery(threadId, run.id);
+        yield* promoteAfterRun(threadId, run);
+      }
+    },
+    (effect, threadId) => threadDispatch.withLock(threadId, effect),
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            "Failed to promote queued work before Force Stop releases its session",
+            {
+              threadId,
+              cause,
+            },
+          ),
+        ),
+      ),
+  );
+
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent) {
       if (stored.event.type !== "run.updated") return;
@@ -18946,38 +19000,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
         }
-        yield* threadDispatch
-          .withLock(threadId, finalizeDelegatedCompletionDelivery(threadId, run.id))
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to settle a delegated completion delivery", {
-                threadId,
-                runId: run.id,
-                cause,
-              }),
-            ),
-          );
+        yield* threadDispatch.withLock(threadId, settleEndedRunDelivery(threadId, run.id));
         yield* threadDispatch
           .withLock(
             threadId,
             (run.status === "completed"
               ? releaseUnattendedHolds(threadId, run.id)
               : Effect.void
-            ).pipe(
-              Effect.andThen(
-                requeueUnreadSteers(threadId, [run.id]).pipe(
-                  Effect.catchCause((cause) =>
-                    Effect.logWarning("Failed to read unread steers", { threadId, cause }),
-                  ),
-                ),
-              ),
-              Effect.andThen(
-                startNextQueuedRun(threadId, {
-                  endedRunId: run.id,
-                  ...(run.status === "failed" ? { failedRunId: run.id } : {}),
-                }),
-              ),
-            ),
+            ).pipe(Effect.andThen(promoteAfterRun(threadId, run))),
           )
           .pipe(
             Effect.catchCause((cause) =>
@@ -21415,6 +21445,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     executeLocalDelegateStop,
     commitLocalDelegateNativeOutcome,
     resumeQueuedRuns,
+    settleForceStopQueue,
     withProviderQueuesHeld,
     recoverDelegatedTasks,
     recoverDelegatedTask,
