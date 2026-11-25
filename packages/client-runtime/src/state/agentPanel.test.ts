@@ -1262,6 +1262,94 @@ describe("selectAgentPanel", () => {
       expect(
         presentContextPolicy(divergent.context.policy!, "en", mFallback).divergenceNote,
       ).toContain("current session is Work Codex");
+
+      // Active native applied binding (100k) + replaced estimate (130k), selected target has no policy declaration:
+      // observed estimate must be omitted from BOTH the rows and the meter.
+      const handoffToUndeclaredTarget = select(
+        policyProjection({
+          maxTokens: 200_000,
+          observedThreshold: 130_000,
+          thread: {
+            providerInstanceId: previousInstance,
+            modelSelection: { instanceId: previousInstance, model: "other-model" },
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          },
+          providerThread: {
+            nativeMetadata: { modelSelection: targetSelection },
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
+            },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff),
+      )!;
+      const presentedUndeclared = presentAgentPanel(handoffToUndeclaredTarget, "en", mFallback);
+      expect(handoffToUndeclaredTarget.context.meterMarkers).toEqual([
+        { kind: "applied", percent: 50, tokens: 100_000 },
+      ]);
+      expect(presentedUndeclared.contextRows.find((row) => row.id === "threshold")).toBeUndefined();
+
+      // Active t3 binding (160k, nativeMayCompactEarlier) + estimate (130k), selected target is native (replaces estimate):
+      // active attachment's declaration drives BOTH the rows and the meter, keeping the estimate visible.
+      const t3ToNativeConfig: AgentPanelConfig = {
+        ...policyConfig(acpNegotiatedCap),
+        providers: [
+          policyConfig(acpNegotiatedCap).providers[0]!,
+          {
+            ...config.providers[1]!,
+            capabilities: {
+              context: {
+                usageReporting: "live",
+                manualCompaction: true,
+                autoCompaction: { mode: "native", threadPolicy: nativeTwoThresholdsWithOff },
+              },
+            },
+          },
+        ],
+      };
+      const handoffFromT3ToNative = select(
+        policyProjection({
+          maxTokens: 200_000,
+          observedThreshold: 130_000,
+          thread: {
+            providerInstanceId: previousInstance,
+            modelSelection: { instanceId: previousInstance, model: "other-model" },
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 160_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 160_000 } },
+          },
+          providerThread: {
+            nativeMetadata: { modelSelection: targetSelection },
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: { status: "applied", target: { mode: "threshold", atTokens: 160_000 } },
+            },
+          },
+        }),
+        t3ToNativeConfig,
+      )!;
+      const presentedFromT3 = presentAgentPanel(handoffFromT3ToNative, "en", mFallback);
+      expect(handoffFromT3ToNative.context.meterMarkers).toEqual([
+        { kind: "observed", percent: 65, tokens: 130_000 },
+        { kind: "applied", percent: 80, tokens: 160_000 },
+      ]);
+      expect(presentedFromT3.contextRows.find((row) => row.id === "threshold")).toMatchObject({
+        id: "threshold",
+        value: "About 130,000 tokens",
+      });
     });
 
     it("handles linked previews honestly without local provider substitution and blocks subagents", () => {
@@ -1292,6 +1380,7 @@ describe("selectAgentPanel", () => {
         environmentLabel: "Remote Box",
         projection: policyProjection({
           maxTokens: 200_000,
+          observedThreshold: 130_000,
           thread: {
             contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 150_000 } },
             contextPolicyRevision: cmdId,
@@ -1319,18 +1408,15 @@ describe("selectAgentPanel", () => {
       });
       expect(linkedApplied.context.policy?.activeApplied).toBeNull();
       expect(linkedApplied.context.policy?.editable.canWriteAnyAction).toBe(false);
-      expect(
-        linkedApplied.context.meterMarkers.some(
-          (marker) => marker.kind === "applied" || marker.kind === "appliedBackground",
-        ),
-      ).toBe(false);
+      expect(linkedApplied.context.meterMarkers).toEqual([]);
       const linkedAppliedCopy = presentAgentPanel(linkedApplied, "en", mFallback);
       expect(linkedAppliedCopy.contextPolicy?.badgeLabel).toBe("Saved · Status unknown");
       expect(linkedAppliedCopy.contextPolicy?.savedSummary).toBe("Compact at 150,000 tokens");
       expect(linkedAppliedCopy.contextPolicy?.statusDetail).toBe(
         "Connect to this environment to see whether the saved policy applies.",
       );
-      expect(linkedAppliedCopy.contextMeter.ticks).not.toContain(75);
+      expect(linkedAppliedCopy.contextMeter.ticks).toEqual([]);
+      expect(linkedAppliedCopy.contextRows.find((row) => row.id === "threshold")).toBeUndefined();
 
       const linkedBaseline = selectAgentPanel({
         connection: "linked",
@@ -1406,12 +1492,9 @@ describe("selectAgentPanel", () => {
       expect(staleCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain("applied");
       expect(staleCopy.contextPolicy?.timingNote).toBeNull();
       expect(staleCopy.contextPolicy?.activeAppliedNote).toBeNull();
-      expect(
-        stale.context.meterMarkers.some(
-          (marker) => marker.kind === "applied" || marker.kind === "appliedBackground",
-        ),
-      ).toBe(false);
-      expect(staleCopy.contextMeter.ticks).not.toContain(50);
+      expect(stale.context.meterMarkers).toEqual([]);
+      expect(staleCopy.contextMeter.ticks).toEqual([]);
+      expect(staleCopy.contextRows.find((row) => row.id === "threshold")).toBeUndefined();
 
       const fresh = selectAgentPanel({
         projection: appliedThresholdProjection,
@@ -1494,8 +1577,9 @@ describe("selectAgentPanel", () => {
       expect(staleOffCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain(
         "off for this session",
       );
-      expect(staleOffCopy.contextRows.some((row) => row.id === "threshold")).toBe(true);
-      expect(staleOffCopy.contextMeter.ticks).toContain(65);
+      expect(staleOffCopy.contextRows.find((row) => row.id === "threshold")).toBeUndefined();
+      expect(staleOff.context.meterMarkers).toEqual([]);
+      expect(staleOffCopy.contextMeter.ticks).toEqual([]);
     });
 
     it("parses, converts, bounds, validates, and previews context points accurately", () => {

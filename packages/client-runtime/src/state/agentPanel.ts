@@ -479,6 +479,40 @@ const CONTEXT_METER_MARKER_KIND_ORDER: Record<ContextMeterMarker["kind"], number
   observed: 2,
 };
 
+function liveAppliedContextPolicyTarget(
+  policy: AgentPanelContextPolicy | null,
+): ContextPolicyTarget | null {
+  if (policy === null || policy.status.kind === "unknown") return null;
+  if (policy.status.kind === "applied" && !policy.target.divergentFromLive) {
+    return policy.status.target;
+  }
+  return policy.activeApplied !== null ? policy.activeApplied.target : null;
+}
+
+/**
+ * Single visibility decision for an observed provider auto-compaction estimate, shared by both
+ * the context rows and the meter marker. Derived from the active attachment's binding and active
+ * provider declaration (never the selected target's declaration); held off while policy status
+ * is unknown.
+ */
+function shouldShowObservedAutoCompactEstimate(input: {
+  readonly observedThreshold: number | null;
+  readonly policy: AgentPanelContextPolicy | null;
+  readonly activeCapability: ContextPolicyCapability | undefined;
+}): boolean {
+  const { observedThreshold, policy, activeCapability } = input;
+  if (observedThreshold === null) return false;
+  if (policy === null) return true;
+  if (policy.status.kind === "unknown") return false;
+  const liveAppliedTarget = liveAppliedContextPolicyTarget(policy);
+  if (liveAppliedTarget === null || liveAppliedTarget.mode === "defaults") return true;
+  if (liveAppliedTarget.mode === "off") return false;
+  return (
+    activeCapability?.mode === "t3" ||
+    (activeCapability?.mode === "native" && activeCapability.nativeMayCompactEarlier === true)
+  );
+}
+
 /**
  * Computes confirmed markers on the active conversation's context meter.
  * Never places an unapplied/pending/parked/failed saved policy on the meter, and keeps exact
@@ -488,6 +522,8 @@ export function selectContextMeterMarkers(input: {
   readonly windowMaxTokens: number | null;
   readonly observedThreshold: number | null;
   readonly policy: AgentPanelContextPolicy | null;
+  readonly activeCapability?: ContextPolicyCapability | undefined;
+  readonly showObservedEstimate?: boolean;
 }): ReadonlyArray<ContextMeterMarker> {
   const { windowMaxTokens, observedThreshold, policy } = input;
   if (windowMaxTokens === null || windowMaxTokens <= 0) return [];
@@ -496,31 +532,22 @@ export function selectContextMeterMarkers(input: {
     if (!Number.isFinite(tokens) || tokens <= 0 || tokens >= windowMaxTokens) return;
     markers.push({ kind, percent: (tokens / windowMaxTokens) * 100, tokens });
   };
-  const liveAppliedTarget =
-    policy === null
-      ? null
-      : policy.status.kind === "applied" && !policy.target.divergentFromLive
-        ? policy.status.target
-        : policy.activeApplied !== null
-          ? policy.activeApplied.target
-          : null;
+  const liveAppliedTarget = liveAppliedContextPolicyTarget(policy);
 
   if (liveAppliedTarget?.mode === "threshold") {
     if (liveAppliedTarget.backgroundAtTokens !== undefined) {
       push(liveAppliedTarget.backgroundAtTokens, "appliedBackground");
     }
     push(liveAppliedTarget.atTokens, "applied");
-    if (
-      observedThreshold !== null &&
-      (policy?.capability?.mode === "t3" ||
-        (policy?.capability?.mode === "native" &&
-          policy.capability.nativeMayCompactEarlier === true))
-    ) {
-      push(observedThreshold, "observed");
-    }
-  } else if (liveAppliedTarget?.mode === "off") {
-    // Confirmed Off suppresses any stale observed threshold tick on this session.
-  } else if (observedThreshold !== null) {
+  }
+  const showObserved =
+    input.showObservedEstimate ??
+    shouldShowObservedAutoCompactEstimate({
+      observedThreshold,
+      policy,
+      activeCapability: input.activeCapability,
+    });
+  if (showObserved && observedThreshold !== null) {
     push(observedThreshold, "observed");
   }
 
@@ -1155,14 +1182,25 @@ export function selectAgentPanel(
     evidenceCurrent,
     displayWindowTokens,
   });
+  const activeCapability =
+    !isLinked && active !== undefined
+      ? provider?.capabilities?.context?.autoCompaction?.threadPolicy
+      : undefined;
+  const showObservedAutoCompactEstimate = shouldShowObservedAutoCompactEstimate({
+    observedThreshold: autoCompactThreshold,
+    policy,
+    activeCapability,
+  });
   const meterMarkers = selectContextMeterMarkers({
     windowMaxTokens: window?.maxTokens ?? null,
     observedThreshold: autoCompactThreshold,
     policy,
+    showObservedEstimate: showObservedAutoCompactEstimate,
   });
   const context = {
     window: reading(window, contextCapabilities?.usageReporting !== "none"),
     autoCompactThreshold,
+    showObservedAutoCompactEstimate,
     lastCompaction: reading(
       latestCompaction && {
         at: DateTime.formatIso(latestCompaction.completedAt ?? latestCompaction.updatedAt),

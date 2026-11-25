@@ -584,21 +584,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
         ]),
   ];
 
-  const threshold = context.autoCompactThreshold;
-  const confirmedOffOnLive =
-    context.policy !== null &&
-    ((context.policy.status.kind === "applied" &&
-      !context.policy.target.divergentFromLive &&
-      context.policy.status.target.mode === "off") ||
-      context.policy.activeApplied?.target.mode === "off");
-  const nativeAppliedReplacesEstimate =
-    context.policy !== null &&
-    ((context.policy.status.kind === "applied" &&
-      !context.policy.target.divergentFromLive &&
-      context.policy.status.target.mode === "threshold") ||
-      context.policy.activeApplied?.target.mode === "threshold") &&
-    context.policy.capability?.mode === "native" &&
-    context.policy.capability.nativeMayCompactEarlier !== true;
+  const threshold = context.showObservedAutoCompactEstimate ? context.autoCompactThreshold : null;
   const contextRows = [
     {
       id: "window",
@@ -614,7 +600,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
         resolve,
       ),
     },
-    ...(threshold === null || confirmedOffOnLive || nativeAppliedReplacesEstimate
+    ...(threshold === null
       ? []
       : [
           {
