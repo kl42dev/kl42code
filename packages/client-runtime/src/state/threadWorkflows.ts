@@ -14,6 +14,8 @@ import type { MFunctionType } from "gt-i18n/types";
 
 import {
   managedHostPresentation,
+  managedHostQueueHeldUntilRecoveryFinishesDescription,
+  managedHostQueueHeldUntilRecoveryResolvedDescription,
   managedHostQueueReleaseDescription,
   managedRecoveryPresentation,
 } from "../managedProviderHost.ts";
@@ -108,8 +110,8 @@ export function presentHeldThreadQueue(
       reason: detail.reason ?? detail.status,
       release: resolve(
         recovery.state === "blocked"
-          ? msg("Queued messages stay held until recovery is resolved.")
-          : msg("Queued messages stay held until recovery finishes."),
+          ? managedHostQueueHeldUntilRecoveryResolvedDescription
+          : managedHostQueueHeldUntilRecoveryFinishesDescription,
       ),
     };
   }
@@ -130,8 +132,8 @@ export function presentHeldThreadQueue(
         reason: detail.reason ?? detail.status,
         release: resolve(
           heldManagedHost.recovery.state === "blocked"
-            ? msg("Queued messages stay held until recovery is resolved.")
-            : msg("Queued messages stay held until recovery finishes."),
+            ? managedHostQueueHeldUntilRecoveryResolvedDescription
+            : managedHostQueueHeldUntilRecoveryFinishesDescription,
         ),
       };
     }
@@ -141,8 +143,8 @@ export function presentHeldThreadQueue(
         reason: detail.reason ?? detail.status,
         release: resolve(
           heldManagedHost.phase === "recovery-required"
-            ? msg("Queued messages stay held until recovery is resolved.")
-            : msg("Queued messages stay held until recovery finishes."),
+            ? managedHostQueueHeldUntilRecoveryResolvedDescription
+            : managedHostQueueHeldUntilRecoveryFinishesDescription,
         ),
       };
     }

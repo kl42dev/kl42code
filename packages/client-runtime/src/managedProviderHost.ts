@@ -316,13 +316,32 @@ export const managedHostQueueReleaseDescription = msg(
   "Use Resume, Send now, or send a new message to release the queue.",
 );
 
+export const managedHostQueueHeldUntilRecoveryResolvedDescription = msg(
+  "Queued messages stay held until recovery is resolved.",
+);
+
+export const managedHostQueueHeldUntilRecoveryFinishesDescription = msg(
+  "Queued messages stay held until recovery finishes.",
+);
+
 export function managedHostSettingsDescription(
   host: ManagedProviderHost,
   stopping = false,
   resolve: MFunctionType = mFallback,
 ): string | null {
   if (host.epoch !== undefined || stopping) return resolve(managedHostStopDescription);
-  if (host.queueHeld === true) return resolve(managedHostQueueReleaseDescription);
+  if (host.queueHeld === true) {
+    if (
+      host.recovery?.state === "blocked" ||
+      (host.recovery === undefined && host.phase === "recovery-required")
+    ) {
+      return resolve(managedHostQueueHeldUntilRecoveryResolvedDescription);
+    }
+    if (host.recovery !== undefined || host.phase === "stopping") {
+      return resolve(managedHostQueueHeldUntilRecoveryFinishesDescription);
+    }
+    return resolve(managedHostQueueReleaseDescription);
+  }
   return null;
 }
 

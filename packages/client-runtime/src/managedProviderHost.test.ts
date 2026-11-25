@@ -185,7 +185,35 @@ it.each([
   });
 });
 
-it("explains how to release a held queue in Settings even after the host epoch is gone", () => {
+it("explains recovery dependency on unresolved holds and release actions only when reconciled", () => {
+  expect(
+    managedHostSettingsDescription({
+      phase: "recovery-required",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+      countsKnown: false,
+      recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
+    }),
+  ).toBe("Queued messages stay held until recovery finishes.");
+  expect(
+    managedHostSettingsDescription({
+      phase: "recovery-required",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+      countsKnown: false,
+      recovery: { state: "blocked", blocker: "receipt-unverified" },
+    }),
+  ).toBe("Queued messages stay held until recovery is resolved.");
+  expect(
+    managedHostSettingsDescription({
+      phase: "recovery-required",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    }),
+  ).toBe("Queued messages stay held until recovery is resolved.");
   expect(
     managedHostSettingsDescription({
       phase: "stopped",
