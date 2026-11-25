@@ -35,9 +35,11 @@ import {
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
   extractTeamHostLease,
   INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+  reconcileWatchedAncestorRow,
   resolveThreadToolsTarget,
   sameTeamHostLease,
   sameThreadToolsTarget,
+  type AncestorTombstone,
   type TeamHostLeaseIdentity,
   type TeamHostThreadToolsReader,
   type ThreadToolsTargetResolution,
@@ -219,6 +221,7 @@ export function createTeamHostSettings<R, E>(
         readonly projection: OrchestrationV2ThreadProjection;
         readonly threadRowSequence: number;
       }
+      const ancestorTombstones = new Map<ThreadId, AncestorTombstone>();
       const detailInputs = new Map<
         ThreadId,
         {
@@ -238,6 +241,20 @@ export function createTeamHostSettings<R, E>(
         return entry;
       };
       const setDetailState = (id: ThreadId, next: TeamHostDetailState | null) => {
+        if (next !== null) {
+          if (next.projection.thread.deletedAt !== null) {
+            const existing = ancestorTombstones.get(id);
+            const deletedSequence =
+              next.threadRowSequence > 0
+                ? existing?.deletedSequence !== undefined
+                  ? Math.max(existing.deletedSequence, next.threadRowSequence)
+                  : next.threadRowSequence
+                : existing?.deletedSequence;
+            ancestorTombstones.set(id, { deletedSequence });
+          } else {
+            ancestorTombstones.delete(id);
+          }
+        }
         const entry = getDetailEntry(id);
         const prev = entry.state;
         const summaryUnchanged =
@@ -302,14 +319,38 @@ export function createTeamHostSettings<R, E>(
         let previous: ThreadToolsTargetResolution | null = null;
         return Atom.make((get): ThreadToolsTargetResolution => {
           const shellResult = get(shellStateAtom);
-          const shellSnapshot = shellResult._tag === "Success" ? shellResult.value.snapshot : null;
+          const shellState = shellResult._tag === "Success" ? shellResult.value : null;
+          const shellSnapshot = shellState?.snapshot ?? null;
           const lookupRow = (candidateId: ThreadId) => {
             const detailProjection = get(detailProjectionFamily(candidateId));
             const shellRow =
               shellSnapshot?.threads.find((candidate) => candidate.id === candidateId) ??
               shellSnapshot?.archivedThreads.find((candidate) => candidate.id === candidateId) ??
               null;
-            return detailProjection?.thread ?? shellRow ?? null;
+            if (candidateId === id) {
+              return detailProjection?.thread ?? shellRow ?? null;
+            }
+            const detailSequence =
+              detailProjection === null
+                ? undefined
+                : get.once(detailStateFamily(candidateId))?.threadRowSequence;
+            const shellSequence =
+              shellRow === null ? undefined : shellState?.threadSequences.get(candidateId);
+            return reconcileWatchedAncestorRow({
+              getTombstone: () => ancestorTombstones.get(candidateId),
+              setTombstone: (next) => {
+                if (next === undefined) {
+                  ancestorTombstones.delete(candidateId);
+                } else {
+                  ancestorTombstones.set(candidateId, next);
+                }
+              },
+              detailRow: detailProjection?.thread ?? null,
+              detailDeleted: false,
+              detailSequence,
+              shellRow,
+              shellSequence,
+            });
           };
           const next = resolveThreadToolsTarget(id, lookupRow);
           if (previous !== null && sameThreadToolsTarget(previous, next)) {

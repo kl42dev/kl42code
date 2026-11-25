@@ -126,6 +126,79 @@ function isDeletedLineageRow(row: ThreadToolsLineageLookupRow): boolean {
   return row.deletedAt !== null && row.deletedAt !== undefined;
 }
 
+export interface AncestorTombstone {
+  readonly deletedSequence: number | undefined;
+}
+
+/**
+ * Reconciles a watched ancestor's passive detail and shell observations against any
+ * observed deletion tombstone so closing a deleted owner's detail before shell catch-up
+ * never falls back to its stale shell row while cold owners keep shell attribution.
+ */
+export function reconcileWatchedAncestorRow(input: {
+  readonly getTombstone: () => AncestorTombstone | undefined;
+  readonly setTombstone: (next: AncestorTombstone | undefined) => void;
+  readonly detailRow: ThreadToolsLineageLookupRow | null;
+  readonly detailDeleted: boolean;
+  readonly detailSequence: number | undefined;
+  readonly shellRow: ThreadToolsLineageLookupRow | null;
+  readonly shellSequence: number | undefined;
+}): ThreadToolsLineageLookupRow | null {
+  const {
+    getTombstone,
+    setTombstone,
+    detailRow,
+    detailDeleted,
+    detailSequence,
+    shellRow,
+    shellSequence,
+  } = input;
+  const detailObservedDeleted =
+    detailDeleted || (detailRow !== null && isDeletedLineageRow(detailRow));
+
+  if (detailObservedDeleted) {
+    const existing = getTombstone();
+    const deletedSequence =
+      detailSequence !== undefined && detailSequence > 0
+        ? existing?.deletedSequence !== undefined
+          ? Math.max(existing.deletedSequence, detailSequence)
+          : detailSequence
+        : existing?.deletedSequence;
+    setTombstone({ deletedSequence });
+    return null;
+  }
+
+  // A live non-deleted detail observation supersedes any prior tombstone.
+  if (detailRow !== null) {
+    if (getTombstone() !== undefined) {
+      setTombstone(undefined);
+    }
+    return detailRow;
+  }
+
+  // Passive detail is absent (cold or closed). Suppress stale shell fallback after an
+  // observed tombstone until shell catches up or a newer authoritative observation arrives.
+  const tombstone = getTombstone();
+  if (tombstone !== undefined) {
+    if (shellRow === null || isDeletedLineageRow(shellRow)) {
+      setTombstone(undefined);
+      return null;
+    }
+    if (
+      tombstone.deletedSequence !== undefined &&
+      shellSequence !== undefined &&
+      shellSequence > tombstone.deletedSequence
+    ) {
+      setTombstone(undefined);
+      return shellRow;
+    }
+    return null;
+  }
+
+  // A cold ancestor never observed deleted keeps its shell attribution.
+  return shellRow;
+}
+
 function isNativeSubagentRow(row: ThreadToolsLineageLookupRow | null | undefined): boolean {
   if (row === null || row === undefined) return false;
   if (row.lineage === undefined || row.creationSource === undefined) return false;
@@ -1599,6 +1672,15 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary:${key}`));
   });
 
+  const ancestorTombstoneFamily = Atom.family((ancestorKey: string) =>
+    Atom.make((): { tombstone: AncestorTombstone | undefined } => ({
+      tombstone: undefined,
+    })).pipe(
+      Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
+      Atom.withLabel(`thread-tools:ancestor-tombstone:${ancestorKey}`),
+    ),
+  );
+
   const targetAtomFamily = Atom.family((key: string) => {
     const separator = key.indexOf("\u0000");
     const environmentId = key.slice(0, separator) as EnvironmentId;
@@ -1607,20 +1689,48 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     return Atom.make((get): ThreadToolsTargetResolution => {
       const lookupRow = (id: ThreadId) => {
         const ref: ScopedThreadRef = { environmentId, threadId: id };
-        if (
-          id !== threadId &&
-          options.warmThreadDeletedAtom !== undefined &&
-          get(options.warmThreadDeletedAtom(ref))
-        ) {
-          return null;
+        if (id === threadId) {
+          const structure = readStructure(get, ref, true);
+          const shell = get(options.threadShellAtom(ref));
+          const archived =
+            shell === null && options.archivedThreadRowAtom !== undefined
+              ? get(options.archivedThreadRowAtom(ref))
+              : null;
+          return structure?.thread ?? shell?.source ?? archived ?? null;
         }
-        const structure = readStructure(get, ref, id === threadId);
+        const tombstoneCell = get(ancestorTombstoneFamily(`${environmentId}\u0000${id}`));
+        const warmDeleted =
+          options.warmThreadDeletedAtom !== undefined && get(options.warmThreadDeletedAtom(ref));
+        const structure = warmDeleted ? null : readStructure(get, ref, false);
         const shell = get(options.threadShellAtom(ref));
         const archived =
           shell === null && options.archivedThreadRowAtom !== undefined
             ? get(options.archivedThreadRowAtom(ref))
             : null;
-        return structure?.thread ?? shell?.source ?? archived ?? null;
+        const shellRow = shell?.source ?? archived ?? null;
+        const detailSequence =
+          warmDeleted || structure !== null
+            ? options.warmThreadSequenceAtom !== undefined
+              ? get.once(options.warmThreadSequenceAtom(ref))
+              : undefined
+            : undefined;
+        const shellSequence =
+          shellRow === null
+            ? undefined
+            : options.threadShellSequenceAtom !== undefined
+              ? get.once(options.threadShellSequenceAtom(ref))
+              : undefined;
+        return reconcileWatchedAncestorRow({
+          getTombstone: () => tombstoneCell.tombstone,
+          setTombstone: (next) => {
+            tombstoneCell.tombstone = next;
+          },
+          detailRow: structure?.thread ?? null,
+          detailDeleted: warmDeleted,
+          detailSequence,
+          shellRow,
+          shellSequence,
+        });
       };
       const next = resolveThreadToolsTarget(threadId, lookupRow);
       if (previous !== null && sameThreadToolsTarget(previous, next)) {

@@ -1796,6 +1796,14 @@ it("reactively clears and restores warm-only native-child attribution on owner u
     expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
     expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
   } finally {
-    releaseOwner2();
+    await act(async () => {
+      releaseOwner2();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
   }
+  // Closing the deleted warm owner's detail before shell catch-up must NOT fall back to the stale shell row.
+  expect(screen.registry.getNodes().has(warmOwnerAtom)).toBe(false);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
 });

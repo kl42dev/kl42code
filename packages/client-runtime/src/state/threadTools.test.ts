@@ -3719,6 +3719,27 @@ describe("threadTools state", () => {
         expect(registry.get(summaryAtom).present).toBe(false);
         unmountOwner2();
         yield* Deferred.await(ownerStreamClosed);
+        // Closing the deleted owner's detail before shell catch-up must NOT fall back to the
+        // stale shell row or issue another Tools read.
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(registry.get(summaryAtom).present).toBe(false);
+        expect(registry.get(directAtom)).toEqual({ status: "unattributable" });
+        expect(reads).toBe(4);
+
+        // Once the shell catches up by removing the deleted owner, state stays clean with 0 reads.
+        yield* Queue.offer(shellItems, {
+          kind: "thread.removed",
+          location: "active",
+          sequence: 41,
+          threadId: ownerId,
+        });
+        yield* AtomRegistry.toStream(registry, envShell.stateValueAtom(ENV_A)).pipe(
+          Stream.filter((state) => Option.getOrNull(state.snapshot)?.snapshotSequence === 41),
+          Stream.runHead,
+        );
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(registry.get(summaryAtom).present).toBe(false);
+        expect(reads).toBe(4);
       }),
   );
 

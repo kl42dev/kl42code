@@ -2867,4 +2867,180 @@ describe("team host settings", () => {
         expect(registry.get(summaryAtom).present).toBe(false);
       }),
   );
+
+  it.effect(
+    "retains a deleted Team Host owning thread tombstone after its detail closes before shell catch-up",
+    () =>
+      Effect.gen(function* () {
+        const ownerId = v2ThreadId;
+        const childId = ThreadId.make("team-tombstone-child");
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const childShell = {
+          ...v2ThreadShell,
+          id: childId,
+          title: "Tombstone child",
+          creationSource: "provider" as const,
+          lineage: {
+            rootThreadId: ownerId,
+            parentThreadId: ownerId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const childItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const ownerItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const ownerStreamClosed = yield* Deferred.make<void>();
+        const tombstoneRefreshStarted = yield* Deferred.make<void>();
+        const tombstoneRefreshInterrupted = yield* Deferred.make<void>();
+        let reads = 0;
+
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          rpcReadThreadTools: ({ threadId }) => {
+            reads += 1;
+            if (reads === 2) {
+              return Deferred.succeed(tombstoneRefreshStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(tombstoneRefreshInterrupted, undefined)),
+              );
+            }
+            return Effect.succeed<ThreadToolsSnapshot>({
+              ...threadToolsReadFixtures.teamViewer.state.snapshot,
+              threadId,
+              sampledAt: 1_700_000_960_000 + reads * 1_000,
+              policy: {
+                revision: rev2Summary.revision,
+                off: rev2Summary.off,
+                unknownOffCount: rev2Summary.unknownOffCount,
+                restrictedWork: rev2Summary.restrictedWork,
+                edit: "read_only",
+              },
+            });
+          },
+        });
+        yield* queueLease({
+          permissions: viewerAccess.permissions,
+          shellItems,
+          subscribeThread: ({ threadId }) => {
+            if (threadId === childId) return Stream.fromQueue(childItems);
+            return Stream.fromQueue(ownerItems).pipe(
+              Stream.ensuring(Deferred.succeed(ownerStreamClosed, undefined)),
+            );
+          },
+        });
+
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+        const workspace = settings.workspace(registry, row)!;
+
+        yield* Queue.offer(shellItems, {
+          kind: "snapshot",
+          snapshot: {
+            ...v2ShellSnapshot,
+            snapshotSequence: 15,
+            threads: [
+              { ...v2ThreadShell, toolkitPolicySummary: rev2Summary } as typeof v2ThreadShell,
+              childShell,
+            ],
+          },
+        });
+        yield* Queue.offer(childItems, {
+          kind: "snapshot",
+          snapshotSequence: 15,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              id: childId,
+              title: childShell.title,
+              creationSource: "provider",
+              lineage: childShell.lineage,
+            },
+          },
+        });
+        yield* Queue.offer(ownerItems, {
+          kind: "snapshot",
+          snapshotSequence: 15,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              toolkitPolicySummary: rev2Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+
+        yield* AtomRegistry.mount(registry, workspace.shell);
+        yield* AtomRegistry.mount(registry, workspace.thread(childId));
+        const unmountOwner = registry.mount(workspace.thread(ownerId));
+        yield* AtomRegistry.toStream(registry, workspace.thread(ownerId)).pipe(
+          Stream.filter((item) => item._tag === "Success" && item.value !== null),
+          Stream.runHead,
+        );
+
+        const summaryAtom = workspace.toolsSummary(childId);
+        const targetAtom = workspace.toolsTarget(childId);
+        const toolsAtom = workspace.tools(childId, true);
+        yield* AtomRegistry.mount(registry, summaryAtom);
+        yield* AtomRegistry.mount(registry, targetAtom);
+        yield* AtomRegistry.mount(registry, toolsAtom);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(reads).toBe(1);
+
+        // Publish detail-only owner deletion during Refresh while stale shell row at seq 15 stays.
+        registry.refresh(toolsAtom);
+        yield* Deferred.await(tombstoneRefreshStarted);
+        yield* Queue.offer(ownerItems, {
+          kind: "event",
+          sequence: 20,
+          event: {
+            id: EventId.make("evt-team-tombstone-20"),
+            type: "thread.deleted",
+            threadId: ownerId,
+            occurredAt: v2Now,
+            payload: {
+              ...v2Projection.thread,
+              deletedAt: v2Now,
+            },
+          },
+        });
+        yield* Deferred.await(tombstoneRefreshInterrupted);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "unattributable"),
+          Stream.runHead,
+        );
+
+        // Close owner detail before shell catch-up: stream closes cleanly and attribution stays cleared.
+        unmountOwner();
+        yield* Deferred.await(ownerStreamClosed);
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(registry.get(summaryAtom).present).toBe(false);
+        expect(registry.get(toolsAtom)).toEqual({ status: "unattributable" });
+        expect(reads).toBe(2);
+
+        // Shell catch-up removal clears the minimal tombstone cleanly with 0 extra reads.
+        yield* Queue.offer(shellItems, {
+          kind: "thread.removed",
+          location: "active",
+          sequence: 21,
+          threadId: ownerId,
+        });
+        yield* AtomRegistry.toStream(registry, workspace.shell).pipe(
+          Stream.filter((item) => item._tag === "Success" && item.value?.snapshotSequence === 21),
+          Stream.runHead,
+        );
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(reads).toBe(2);
+      }),
+  );
 });

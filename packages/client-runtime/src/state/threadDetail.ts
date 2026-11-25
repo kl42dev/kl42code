@@ -676,7 +676,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
         : options.warmStateAtom(ref.environmentId, ref.threadId);
     return Atom.make((get): number | undefined => {
       const state = get(warmAtom);
-      if (state === null || state.status === "deleted") return undefined;
+      if (state === null) return undefined;
       return state.threadRowSequence ?? state.sequence;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-warm-thread-row-sequence:${key}`));
   });
