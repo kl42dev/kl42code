@@ -58,7 +58,7 @@ it("round-trips every shared parent, child, and safe owner runtime status fixtur
 });
 
 it("rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations", () => {
-  // Enforces: [R-FRAME-2] [R-FRAME-3] [R-FRAME-5] [R-FRAME-6] [R-FRAME-7] [R-DEADLINE-7] [R-ACCT-1] [R-AUTH-2] [R-AUTH-5] [R-EXCH-2] [R-EXCH-3] [R-EXCH-5]
+  // Enforces: [R-FRAME-2] [R-FRAME-3] [R-FRAME-5] [R-FRAME-6] [R-FRAME-7] [R-DEADLINE-7] [R-ACCT-1] [R-AUTH-2] [R-AUTH-5] [R-EXCH-2] [R-EXCH-3] [R-EXCH-5] [R-EXCH-8]
   expect(decodeGatewayChildFrame(new Uint8Array([0xff, 0xfe]))).toEqual(
     Result.fail({ reason: "invalid-utf8" }),
   );
@@ -291,6 +291,57 @@ it("rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep
       >),
       body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
     }),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+
+  // [R-EXCH-8] Responses payload objects and single-event SSE framing; the C1b pipe enforces
+  // object/byte/model/store/stream invariants and does NOT clamp or reject max_output_tokens > 16_384
+  // (Package C2 owns the 16_384 output ceiling; neither pipe side enforces a 200_000-token context cap).
+  const unclampedStart = encodeGatewayParentFrame({
+    ...(fixture.parentFrames.exchangeStartJson as Extract<
+      OmpGatewayParentFrame,
+      { type: "exchange.start" }
+    >),
+    body: {
+      ...fixture.parentFrames.exchangeStartJson.body,
+      max_output_tokens: 32_768,
+    },
+  });
+  expect(Result.isSuccess(unclampedStart)).toBe(true);
+  if (Result.isSuccess(unclampedStart)) {
+    const decodedLine = JSON.parse(new TextDecoder().decode(unclampedStart.success)) as {
+      body: { max_output_tokens: number };
+    };
+    expect(decodedLine.body.max_output_tokens).toBe(32_768);
+  }
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeSseDelta,
+          event: "Response.Invalid Event",
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeSseDelta,
+          data: "event: response.output_text.delta\ndata: {}\n\n",
+        }),
+      ),
+    ),
+  ).toEqual(Result.fail({ reason: "invalid-frame" }));
+  expect(
+    decodeGatewayChildFrame(
+      encoder.encode(
+        JSON.stringify({
+          ...fixture.childFrames.exchangeJson,
+          body: ["not-a-responses-object"],
+        }),
+      ),
+    ),
   ).toEqual(Result.fail({ reason: "invalid-frame" }));
 
   const oversizedControl = encoder.encode(

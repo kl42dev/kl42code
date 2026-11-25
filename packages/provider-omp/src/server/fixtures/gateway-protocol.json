@@ -666,6 +666,7 @@
       "R-EXCH-5",
       "R-EXCH-6",
       "R-EXCH-7",
+      "R-EXCH-8",
       "R-DRAIN-1",
       "R-DRAIN-2",
       "R-STATUS-1",
@@ -1108,6 +1109,12 @@
           "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
         }
       ],
+      "R-EXCH-8": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
+          "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
+        }
+      ],
       "R-DRAIN-1": [
         {
           "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
@@ -1203,6 +1210,7 @@
       "R-EXCH-4": "Child pauses SSE writes and idleDeadlineMs while remainingCredits === 0 until exchange.pull replenishes credits or exchange.cancel arrives.",
       "R-EXCH-5": "Child suppresses thinking/reasoning blocks, omits usage when upstream reports none (never fabricating zeroes), forbids reasoningTokens/cacheCreationTokens, and runs credential reflection filtering returning reflection-blocked.",
       "R-EXCH-7": "Child emits exactly one terminal frame (exchange.error { code: \"cancelled\" } or already-settled exchange.json/exchange.end) within cancelTerminalDeadlineMs (15_000 ms) of exchange.cancel, holds the concurrency slot until that terminal frame is written, rejects a 5th concurrent exchange with exchange.error { phase: \"pre-headers\", code: \"rate-limited\" } without disturbing active exchanges, ignores late exchange.pull/exchange.cancel for terminated exchanges, and selects the normative OmpGatewayExchangeErrorCode for each failure condition.",
+      "R-EXCH-8": "Child routes exchange.start.body as an OpenAI Responses API (POST /v1/responses) request through OMP's managed /v1/responses handler (rejecting unsupported modalities/features with unsupported-input and malformed fields with invalid-request), returns the handler's Responses JSON object in exchange.json.body or exactly one Responses SSE event per exchange.sse frame (event + data object), does not clamp a valid positive integer max_output_tokens to 16_384 (C2 owns that ceiling upstream of the pipe), and does not tokenize or enforce a 200_000-token context cap locally (bounded by maxExchangeRequestBytes = 4 MiB; upstream context errors surface as upstream-rejected or incomplete/context-length).",
       "R-DRAIN-1": "Child stops admitting new work on drain, terminates every active exchange with a terminal frame before drain.ack, awaits in-flight refresh persistence, closes auth.sqlite, releases profile.lock, writes truthful drain.ack, emits zero further frames or trailing bytes, closes stdout cleanly, and exits with OS code 0."
     }
   }
