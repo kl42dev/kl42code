@@ -2376,6 +2376,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         ...(notification === null ? {} : { notification }),
         dispatchIfCurrent: (dispatch) =>
           wake.dropped ? Effect.succeedNone : Effect.asSome(dispatch),
+        clearIfCurrent: () => clearWake(state, wake),
+        onRunEndedWithoutStarting: () => clearWake(state, wake),
       });
     });
 
@@ -4641,6 +4643,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           ),
         { discard: true },
       );
+
+    const clearWake = Effect.fn("OpenCode2Adapter.clearWake")(
+      function* (state: ThreadState, wake: Wake) {
+        const index = state.wakes.indexOf(wake);
+        if (index < 0) return;
+        discardWakes(state, state.wakes.splice(index, 1));
+        if (wake.running) markUnsettled(state);
+        yield* syncRosterAncestors(state);
+        yield* Effect.forkIn(stopStrays(rootOf(state)), sessionScope);
+      },
+      (effect, state) => exclusive(state.providerThread)(lock.withPermit(effect)),
+    );
 
     // User prompts join running autonomous executions, taking ownership and replacing their continuation.
     const takeRunningWake = Effect.fnUntraced(function* (state: ThreadState) {
