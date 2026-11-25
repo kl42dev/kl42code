@@ -1,6 +1,7 @@
 import {
   CommandId,
   ContextRescueError,
+  EventId,
   type MessageId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
@@ -42,6 +43,7 @@ import * as ContextRescueStore from "./ContextRescueStore.ts";
 import {
   contextRescueCancellationId,
   contextRescueMarker,
+  contextRescueToken,
   rescuePromptMatches,
   type ContextRescueRecord,
   type ContextRescueVersionedRecord,
@@ -81,6 +83,7 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
+const isContextRescueError = Schema.is(ContextRescueError);
 
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
@@ -100,6 +103,11 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
       ? [event.threadId, event.payload.appThreadId]
       : [event.threadId],
   );
+
+type PendingRescueBindingWrite = {
+  readonly providerThreadId: ProviderThreadId;
+  readonly kind: "bind" | "finalize";
+};
 
 export interface EventSinkV2Shape {
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
@@ -157,6 +165,7 @@ export interface EventSinkV2Shape {
       readonly requestId: OrchestrationV2TurnItem["id"];
       readonly resultId: OrchestrationV2TurnItem["id"];
     };
+    readonly pendingRescueBinding?: PendingRescueBindingWrite;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<
@@ -220,7 +229,8 @@ export interface EventSinkV2Shape {
     readonly expected?: ContextRescueVersionedRecord;
     readonly guard?: Effect.Effect<boolean, E>;
     readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
-  }) => Effect.Effect<boolean, EventSinkV2Error>;
+    readonly buildEvents?: Effect.Effect<ReadonlyArray<OrchestrationV2DomainEvent> | undefined, E>;
+  }) => Effect.Effect<boolean, EventSinkV2Error | ContextRescueError>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -478,11 +488,90 @@ const layerBase: Layer.Layer<
       `;
     });
 
+    // Provider snapshots can reach this writer through both the run and the session pump.
+    const fencePendingRescueEvent = Effect.fnUntraced(function* (
+      event: OrchestrationV2DomainEvent,
+      binding?: PendingRescueBindingWrite,
+    ) {
+      if (event.type === "provider-thread.updated") {
+        const mode = binding?.providerThreadId === event.payload.id ? binding.kind : undefined;
+        if (mode === "bind") return event;
+        if (mode === "finalize" || rescueStore.isPendingBinding(event.payload.id)) {
+          const { providerThreads } = yield* projectionStore
+            .getThreadRecords(event.threadId, ["providerThreads"], {
+              providerThreadIds: [event.payload.id],
+            })
+            .pipe(
+              Effect.catchTags({
+                ProjectionStoreThreadNotFoundError: () => Effect.succeed({ providerThreads: [] }),
+              }),
+            );
+          const current = providerThreads[0];
+          if (current === undefined || current.contextRescueRetired === true) return undefined;
+          if (mode === "finalize") {
+            return {
+              ...event,
+              payload: {
+                ...current,
+                status: event.payload.status,
+                updatedAt: event.payload.updatedAt,
+              },
+            };
+          }
+          if (current.nativeThreadRef === null) {
+            return event.payload.nativeThreadRef === null ? event : undefined;
+          }
+          if (
+            current.nativeThreadRef.nativeId !== event.payload.nativeThreadRef?.nativeId ||
+            current.nativeThreadRef.driver !== event.payload.nativeThreadRef.driver ||
+            current.providerInstanceId !== event.payload.providerInstanceId ||
+            current.providerSessionId !== event.payload.providerSessionId
+          )
+            return undefined;
+        }
+      }
+      if (
+        event.type === "run-attempt.updated" &&
+        binding?.kind === "finalize" &&
+        event.payload.providerThreadId === binding.providerThreadId
+      ) {
+        const { attempts } = yield* projectionStore.getThreadRecords(event.threadId, ["attempts"], {
+          runIds: [event.payload.runId],
+        });
+        const current = attempts.find(({ id }) => id === event.payload.id);
+        const { nativeThreadId: _cached, ...payload } = event.payload;
+        return {
+          ...event,
+          payload: {
+            ...payload,
+            ...(current?.nativeThreadId === undefined
+              ? {}
+              : { nativeThreadId: current.nativeThreadId }),
+          },
+        };
+      }
+      return event;
+    });
+
     // The enclosing write span covers the projection and append in its transaction.
     const appendProjectedEvents = Effect.fnUntraced(function* (
-      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      offeredEvents: ReadonlyArray<OrchestrationV2DomainEvent>,
       commandId?: CommandId,
+      binding?: PendingRescueBindingWrite,
     ) {
+      const hasPendingEvents =
+        binding?.kind === "finalize" ||
+        (rescueStore.hasPendingBindings() &&
+          offeredEvents.some(
+            (event) =>
+              event.type === "provider-thread.updated" &&
+              rescueStore.isPendingBinding(event.payload.id),
+          ));
+      const events = hasPendingEvents
+        ? (yield* Effect.forEach(offeredEvents, (event) =>
+            fencePendingRescueEvent(event, binding),
+          )).filter((event) => event !== undefined)
+        : offeredEvents;
       const append = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
         eventStore.append({ ...(commandId === undefined ? {} : { commandId }), events });
       const terminal = (event: OrchestrationV2DomainEvent) =>
@@ -552,6 +641,7 @@ const layerBase: Layer.Layer<
         if (event.type !== "run.created" && event.type !== "run.updated") continue;
         const run = event.payload;
         if (run.status !== "starting" || run.steerWhenReadyRunId !== undefined) continue;
+        if (!rescueStore.hasStampedPrompts(run.threadId)) continue;
         const messages = yield* projectionStore.getMessagesById(run.threadId, [run.userMessageId]);
         yield* rescueStore.admitPrompt(run, messages.get(run.userMessageId));
       }
@@ -573,7 +663,7 @@ const layerBase: Layer.Layer<
         )?.event;
         if (admission?.type !== "run.created" && admission?.type !== "run.updated") continue;
         const run = admission.payload;
-        const control = yield* rescueStore.readThread(threadId);
+        const control = yield* rescueStore.readTrackedThread(threadId);
         if (control.queueHeld || control.phase === "claimed" || control.phase === "delivering") {
           return yield* new ContextRescueError({ threadId, reason: "busy" });
         }
@@ -730,6 +820,7 @@ const layerBase: Layer.Layer<
             const { storedEvents, outcomes } = yield* appendProjectedEvents(
               normalized,
               input.commandId,
+              input.pendingRescueBinding,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes };
@@ -908,24 +999,83 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    // Reuses the enclosing commit span to keep rescue queue holds atomic with the receipt.
+    const projectRescueQueueHolds = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      occurredAt: DateTime.Utc,
+      alreadyProjected: ReadonlyArray<OrchestrationV2DomainEvent> = [],
+    ) {
+      const alreadyHeldRunIds = new Set(
+        alreadyProjected.flatMap((event) =>
+          event.type === "run.updated" && event.payload.queueHeld === true
+            ? [event.payload.id]
+            : [],
+        ),
+      );
+      const { runs } = yield* projectionStore
+        .getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["queued"],
+        })
+        .pipe(
+          Effect.catchTags({
+            ProjectionStoreThreadNotFoundError: () => Effect.succeed({ runs: [] }),
+          }),
+        );
+      return runs.flatMap((run): ReadonlyArray<OrchestrationV2DomainEvent> =>
+        run.queueHeld === true || alreadyHeldRunIds.has(run.id)
+          ? []
+          : [
+              {
+                id: EventId.make(contextRescueToken()),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt,
+                payload: { ...run, queueHeld: true },
+              },
+            ],
+      );
+    });
+
     const commitContextRescue = Effect.fn("EventSink.commitContextRescue")(function* <E>(input: {
       readonly record: ContextRescueRecord;
       readonly expected?: ContextRescueVersionedRecord;
       readonly guard?: Effect.Effect<boolean, E>;
       readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly buildEvents?: Effect.Effect<
+        ReadonlyArray<OrchestrationV2DomainEvent> | undefined,
+        E
+      >;
     }) {
       const receipt = input.record.receipt;
       const result = yield* commitThenPublish(
         [receipt.threadId],
         Effect.gen(function* () {
           if (input.guard !== undefined && !(yield* input.guard)) return undefined;
+          const events =
+            input.buildEvents === undefined ? (input.events ?? []) : yield* input.buildEvents;
+          if (events === undefined) return undefined;
           const written =
             input.expected === undefined
               ? yield* rescueStore.reserve(input.record)
               : yield* rescueStore.update(input.expected, input.record);
           if (!written) return undefined;
-          const marker = contextRescueMarker(input.record, yield* DateTime.now);
-          const committed = yield* appendProjectedEvents([...(input.events ?? []), marker]);
+          const now = yield* DateTime.now;
+          const heldQueueEvents = receipt.queueHeld
+            ? yield* projectRescueQueueHolds(receipt.threadId, now, events)
+            : [];
+          const marker = contextRescueMarker(input.record, now);
+          const target = input.record.target;
+          const binding =
+            target?.binding.kind === "pending"
+              ? { providerThreadId: target.providerThreadId, kind: "bind" as const }
+              : undefined;
+          const committed = yield* appendProjectedEvents(
+            [...events, ...heldQueueEvents, marker],
+            undefined,
+            binding,
+          );
           const sequence = committed.storedEvents.at(-1)?.sequence;
           if (input.expected === undefined && receipt.actor === "agent" && sequence !== undefined) {
             yield* rescueStore.spend(receipt.threadId, sequence);
@@ -1009,7 +1159,13 @@ const layerBase: Layer.Layer<
           );
           const composerMessageId =
             input.rescueComposerMessageId !== undefined &&
-            (yield* rescueStore.isNewMessage(input.rescueComposerMessageId))
+            (yield* Effect.gen(function* () {
+              const control = yield* rescueStore.readTrackedThread(input.threadId);
+              return (
+                control.spentSequence > control.promptSequence &&
+                (yield* rescueStore.isNewMessage(input.rescueComposerMessageId!))
+              );
+            }))
               ? input.rescueComposerMessageId
               : undefined;
           if (input.expectedRescueStop !== undefined) {
@@ -1025,18 +1181,58 @@ const layerBase: Layer.Layer<
               });
             }
           }
-          const rescue =
-            input.commandType === "thread.stop" || input.expectedRescueStop !== undefined
-              ? yield* rescueStore.stop(input.threadId)
-              : input.commandType === "queue.resume"
-                ? yield* rescueStore.resume(input.threadId)
-                : undefined;
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(
-            rescue === undefined
-              ? normalized
-              : [...normalized, contextRescueMarker(rescue, input.acceptedAt)],
+          const stopLikeCommand =
+            input.commandType === "run.interrupt" ||
+            input.commandType === "thread.runtime-mode.set" ||
+            input.commandType === "thread.background-work.settle";
+          const stopsActiveRescue =
+            stopLikeCommand &&
+            (yield* Effect.gen(function* () {
+              const current = yield* rescueStore.getCurrent(input.threadId);
+              const phase = current?.record.receipt.phase;
+              const rescueRunId = current?.record.receipt.runId;
+              if (
+                (phase !== "claimed" && phase !== "delivering") ||
+                rescueRunId === null ||
+                rescueRunId === undefined
+              ) {
+                return false;
+              }
+              return normalized.some(
+                (event) =>
+                  (event.type === "run.updated" &&
+                    event.payload.id === rescueRunId &&
+                    (event.payload.status === "interrupted" ||
+                      event.payload.status === "cancelled")) ||
+                  (event.type === "turn-item.updated" &&
+                    event.payload.type === "run_interrupt_request" &&
+                    event.payload.runId === rescueRunId),
+              );
+            }));
+          const stopsRescue =
+            input.commandType === "thread.stop" ||
+            input.expectedRescueStop !== undefined ||
+            stopsActiveRescue;
+          const rescue = stopsRescue
+            ? yield* rescueStore.stop(input.threadId)
+            : input.commandType === "queue.resume"
+              ? yield* rescueStore.resume(input.threadId)
+              : undefined;
+          let { storedEvents, outcomes } = yield* appendProjectedEvents(
+            normalized,
             input.commandId,
           );
+          if (rescue !== undefined) {
+            const rescueEvents = [
+              contextRescueMarker(rescue, input.acceptedAt),
+              ...(stopsRescue
+                ? yield* projectRescueQueueHolds(input.threadId, input.acceptedAt)
+                : []),
+            ];
+            const projected = yield* appendProjectedEvents(rescueEvents, input.commandId);
+            storedEvents = [...storedEvents, ...projected.storedEvents];
+            outcomes = [...outcomes, ...projected.outcomes];
+          }
           if (composerMessageId !== undefined) {
             const committedMessage = storedEvents.find(
               ({ event }) =>
@@ -1069,7 +1265,7 @@ const layerBase: Layer.Layer<
                 input.commandType === "thread.merge_back" &&
                 transfer.type === "merge_back"
               ) {
-                const source = yield* rescueStore.readThread(transfer.sourceThreadId);
+                const source = yield* rescueStore.readTrackedThread(transfer.sourceThreadId);
                 if (source.spentSequence > source.promptSequence) {
                   yield* rescueStore.spend(transfer.targetThreadId, sequence);
                 }
@@ -1082,6 +1278,13 @@ const layerBase: Layer.Layer<
                 input.commandType === "queued-message.promote-to-steer")
             ) {
               yield* rescueStore.invalidatePrompt(event.threadId, event.payload.id);
+            } else if (
+              input.commandType === "queued-message.promote-to-steer" &&
+              event.type === "run.updated" &&
+              (event.payload.steerWhenReadyRunId !== undefined ||
+                event.payload.status === "cancelled")
+            ) {
+              yield* rescueStore.invalidatePrompt(event.threadId, event.payload.userMessageId);
             }
           }
           const withRescueClaims = yield* claimRescueSeeds(
@@ -1128,8 +1331,7 @@ const layerBase: Layer.Layer<
             outcomes,
             committed: true as const,
             cancelledEffectIds:
-              (input.commandType === "thread.stop" || input.expectedRescueStop !== undefined) &&
-              rescue !== undefined
+              stopsRescue && rescue !== undefined
                 ? [...cancelledEffectIds, contextRescueCancellationId(rescue.receipt.id)]
                 : cancelledEffectIds,
           };
@@ -1503,12 +1705,10 @@ const layerBase: Layer.Layer<
         ),
       commitContextRescue: (input) =>
         commitContextRescue(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events?.length ?? 0,
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            isContextRescueError(cause)
+              ? cause
+              : new EventSinkWriteError({ eventCount: input.events?.length ?? 0, cause }),
           ),
         ),
       commitCommand: (input) =>

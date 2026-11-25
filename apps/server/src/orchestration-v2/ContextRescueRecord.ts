@@ -14,7 +14,9 @@ import {
   ModelSelection,
   ProviderThreadId,
   ProviderSessionId,
+  RunAttemptId,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Schema from "effect/Schema";
 import type * as DateTime from "effect/DateTime";
 
@@ -39,6 +41,17 @@ export const ContextRescueSeed = Schema.Struct({
 });
 export type ContextRescueSeed = typeof ContextRescueSeed.Type;
 
+const ContextRescueTargetBinding = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("confirmed"),
+    nativeThreadId: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("pending"),
+    reservationKey: Schema.String,
+  }),
+]);
+
 export const ContextRescueRecord = Schema.Struct({
   receipt: ContextRescueReceipt,
   principal: ContextRescuePrincipal,
@@ -60,7 +73,14 @@ export const ContextRescueRecord = Schema.Struct({
   target: Schema.optionalKey(
     Schema.Struct({
       providerThreadId: ProviderThreadId,
-      nativeThreadId: Schema.String,
+      binding: ContextRescueTargetBinding,
+      confirmedNativeThreadId: Schema.optionalKey(Schema.String),
+      pendingDelivery: Schema.optionalKey(
+        Schema.Struct({
+          attemptId: RunAttemptId,
+          nativeThreadId: Schema.optionalKey(Schema.String),
+        }),
+      ),
       selection: ModelSelection,
     }),
   ),
@@ -98,7 +118,17 @@ export function stopContextRescue(record: ContextRescueRecord): ContextRescueRec
     case "issuing":
       return {
         ...record,
-        receipt: { ...receipt, phase: "stopped", reason: "interrupted", queueHeld: true },
+        receipt: {
+          ...receipt,
+          phase: "stopped",
+          reason: "interrupted",
+          queueHeld: true,
+          candidates: receipt.candidates.map((candidate) =>
+            candidate.disposition === "preparing" || candidate.disposition === "issuing"
+              ? { ...candidate, disposition: "failed", reason: "interrupted" }
+              : candidate,
+          ),
+        },
       };
     case "prepared":
     case "claimed": {
@@ -133,7 +163,7 @@ export function rescuePromptMatches(
     record.target !== undefined &&
     record.seed !== undefined &&
     run.providerThreadId === record.target.providerThreadId &&
-    JSON.stringify(run.modelSelection) === JSON.stringify(record.target.selection) &&
+    modelSelectionsEqual(run.modelSelection, record.target.selection) &&
     run.freshContext !== true &&
     run.automaticCompaction === undefined &&
     run.providerContinuation === undefined &&

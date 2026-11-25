@@ -4,6 +4,7 @@ import type {
   MessageId,
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
+  ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -35,8 +36,73 @@ const readAttempt = Effect.fn("ContextRescueStore.decodeAttempt")(function* (
 const messageRevision = (message: OrchestrationV2ConversationMessage) =>
   contextRescueJsonDigest([message.text, message.attachments, message.context]);
 
+const isUnprovedPendingBinding = (record: ContextRescueRecord) =>
+  record.target?.binding.kind === "pending" &&
+  record.target.confirmedNativeThreadId === undefined &&
+  (record.receipt.phase === "prepared" ||
+    record.receipt.phase === "claimed" ||
+    record.receipt.phase === "delivering" ||
+    record.receipt.phase === "delivery-unconfirmed");
+
+const EMPTY_THREAD_STATE = {
+  spentSequence: 0,
+  promptSequence: 0,
+  stopGeneration: 0,
+  queueHeld: false,
+  receiptId: null as string | null,
+  phase: null as ContextRescuePhase | null,
+  receiptRevision: null as number | null,
+};
+
+interface RescueStoreState {
+  readonly trackedThreads: Set<ThreadId>;
+  readonly stampedThreads: Set<ThreadId>;
+  readonly pendingBindings: Map<ProviderThreadId, ThreadId>;
+  pendingReservation: object | undefined;
+}
+
+const storeStates = new WeakMap<SqlClient.SqlClient, RescueStoreState>();
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  let state = storeStates.get(sql);
+  if (state === undefined) {
+    const [initialThreads, initialPromptThreads, initialReserved, initialPendingBindings] =
+      yield* Effect.all([
+        sql<{ readonly threadId: ThreadId }>`
+        SELECT thread_id AS threadId FROM orchestration_v2_context_rescue_threads
+        WHERE spent_sequence <> 0 OR prompt_sequence <> 0 OR queue_held <> 0 OR receipt_id IS NOT NULL
+      `,
+        sql<{ readonly threadId: ThreadId }>`
+        SELECT DISTINCT thread_id AS threadId FROM orchestration_v2_context_rescue_prompts
+      `,
+        sql`
+        SELECT 1 FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved' LIMIT 1
+      `,
+        sql<{ readonly providerThreadId: ProviderThreadId; readonly threadId: ThreadId }>`
+        SELECT json_extract(payload_json, '$.target.providerThreadId') AS providerThreadId,
+          thread_id AS threadId
+        FROM orchestration_v2_context_rescue_attempts
+        WHERE phase IN ('prepared', 'claimed', 'delivering', 'delivery-unconfirmed')
+          AND json_extract(payload_json, '$.target.binding.kind') = 'pending'
+          AND json_extract(payload_json, '$.target.confirmedNativeThreadId') IS NULL
+          AND json_extract(payload_json, '$.target.providerThreadId') IS NOT NULL
+      `,
+      ]).pipe(Effect.orDie);
+    state = {
+      trackedThreads: new Set(initialThreads.map((row) => row.threadId)),
+      stampedThreads: new Set(initialPromptThreads.map((row) => row.threadId)),
+      pendingReservation: initialReserved.length > 0 ? {} : undefined,
+      pendingBindings: new Map(
+        initialPendingBindings.map(({ providerThreadId, threadId }) => [
+          providerThreadId,
+          threadId,
+        ]),
+      ),
+    };
+    storeStates.set(sql, state);
+  }
+  const hints = state;
 
   const readThread = Effect.fn("ContextRescueStore.readThread")(function* (threadId: ThreadId) {
     const [row] = yield* sql<{
@@ -66,10 +132,15 @@ const make = Effect.gen(function* () {
     };
   });
 
+  // Fence-only rows are needed by rescue preflight and exact Stop, never by ordinary turns.
+  const readTrackedThread = (threadId: ThreadId) =>
+    hints.trackedThreads.has(threadId) ? readThread(threadId) : Effect.succeed(EMPTY_THREAD_STATE);
+
   const spend = Effect.fn("ContextRescueStore.spend")(function* (
     threadId: ThreadId,
     sequence: number,
   ) {
+    hints.trackedThreads.add(threadId);
     yield* sql`
       INSERT INTO orchestration_v2_context_rescue_threads (thread_id, spent_sequence)
       VALUES (${threadId}, ${sequence})
@@ -89,6 +160,7 @@ const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     sequence: number,
   ) {
+    hints.stampedThreads.add(run.threadId);
     yield* sql`
       INSERT INTO orchestration_v2_context_rescue_prompts
         (message_id, thread_id, run_id, message_sequence, revision)
@@ -101,6 +173,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     messageId: MessageId,
   ) {
+    if (!hints.stampedThreads.has(threadId)) return;
     yield* sql`
       DELETE FROM orchestration_v2_context_rescue_prompts
       WHERE thread_id = ${threadId} AND message_id = ${messageId}
@@ -111,6 +184,7 @@ const make = Effect.gen(function* () {
     run: OrchestrationV2Run,
     message: OrchestrationV2ConversationMessage | undefined,
   ) {
+    if (!hints.stampedThreads.has(run.threadId)) return;
     const [stamp] = yield* sql<{
       readonly messageSequence: number;
       readonly revision: string;
@@ -144,6 +218,7 @@ const make = Effect.gen(function* () {
   });
 
   const getCurrent = Effect.fn("ContextRescueStore.getCurrent")(function* (threadId: ThreadId) {
+    if (!hints.trackedThreads.has(threadId)) return undefined;
     const [row] = yield* sql<AttemptRow>`
       SELECT a.revision, a.payload_json
       FROM orchestration_v2_context_rescue_threads AS t
@@ -154,10 +229,21 @@ const make = Effect.gen(function* () {
   });
 
   const nextReserved = Effect.fn("ContextRescueStore.nextReserved")(function* () {
+    const observed = hints.pendingReservation;
+    if (observed === undefined) return undefined;
     const [row] = yield* sql<AttemptRow>`
       SELECT revision, payload_json
       FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved' ORDER BY rowid LIMIT 1
     `;
+    if (row === undefined) {
+      // An empty probe can clear only the hint it saw, and only if its transaction commits.
+      yield* sql.afterCommit(
+        Effect.sync(() => {
+          if (hints.pendingReservation === observed) hints.pendingReservation = undefined;
+        }),
+      );
+      return undefined;
+    }
     return yield* readAttempt(row);
   });
 
@@ -175,6 +261,8 @@ const make = Effect.gen(function* () {
       ON CONFLICT DO NOTHING RETURNING id
     `;
     if (inserted.length === 0) return false;
+    hints.trackedThreads.add(receipt.threadId);
+    if (receipt.phase === "reserved") hints.pendingReservation = {};
     yield* sql`
       INSERT INTO orchestration_v2_context_rescue_threads (thread_id, queue_held, receipt_id)
       VALUES (${receipt.threadId}, ${receipt.queueHeld ? 1 : 0}, ${receipt.id})
@@ -191,9 +279,31 @@ const make = Effect.gen(function* () {
     const rows = yield* sql`
       UPDATE orchestration_v2_context_rescue_attempts
       SET phase = ${receipt.phase}, payload_json = ${yield* encodeAttempt(next)}, revision = revision + 1
-      WHERE id = ${expected.record.receipt.id} AND revision = ${expected.revision} RETURNING id
+      WHERE id = ${expected.record.receipt.id}
+        AND revision = ${expected.revision}
+        AND (phase <> 'stopped' OR ${receipt.phase} = 'stopped')
+      RETURNING id
     `;
     if (rows.length === 0) return false;
+    hints.trackedThreads.add(receipt.threadId);
+    const pendingProviderThreadId =
+      next.target?.binding.kind === "pending"
+        ? next.target.providerThreadId
+        : expected.record.target?.binding.kind === "pending"
+          ? expected.record.target.providerThreadId
+          : undefined;
+    if (pendingProviderThreadId !== undefined) {
+      const keepPending = isUnprovedPendingBinding(next);
+      yield* sql.afterCommit(
+        Effect.sync(() => {
+          if (keepPending) {
+            hints.pendingBindings.set(pendingProviderThreadId, receipt.threadId);
+          } else {
+            hints.pendingBindings.delete(pendingProviderThreadId);
+          }
+        }),
+      );
+    }
     yield* sql`
       UPDATE orchestration_v2_context_rescue_threads SET queue_held = ${receipt.queueHeld ? 1 : 0}
       WHERE thread_id = ${receipt.threadId} AND receipt_id = ${receipt.id}
@@ -205,13 +315,23 @@ const make = Effect.gen(function* () {
     readonly driver: string;
     readonly instanceId: string;
     readonly nativeThreadId: string;
+    readonly excludeProviderThreadId?: ProviderThreadId;
   }) {
-    const rows = yield* sql`
-      SELECT 1 FROM orchestration_v2_projection_provider_threads
-      WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
-        AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
-      LIMIT 1
-    `;
+    const rows =
+      input.excludeProviderThreadId === undefined
+        ? yield* sql`
+            SELECT 1 FROM orchestration_v2_projection_provider_threads
+            WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
+              AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
+            LIMIT 1
+          `
+        : yield* sql`
+            SELECT 1 FROM orchestration_v2_projection_provider_threads
+            WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
+              AND provider_thread_id <> ${input.excludeProviderThreadId}
+              AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
+            LIMIT 1
+          `;
     return rows.length > 0;
   });
 
@@ -248,17 +368,31 @@ const make = Effect.gen(function* () {
 
   const removeThread = Effect.fn("ContextRescueStore.removeThread")(function* (threadId: ThreadId) {
     yield* sql`DELETE FROM orchestration_v2_context_rescue_threads WHERE thread_id = ${threadId}`;
+    if (!hints.trackedThreads.has(threadId) && !hints.stampedThreads.has(threadId)) return;
     yield* sql`DELETE FROM orchestration_v2_context_rescue_prompts WHERE thread_id = ${threadId}`;
-    yield* sql`DELETE FROM orchestration_v2_context_rescue_attempts WHERE thread_id = ${threadId}`;
+    yield* sql`
+      DELETE FROM orchestration_v2_context_rescue_attempts
+      WHERE thread_id = ${threadId}
+    `;
+    yield* sql.afterCommit(
+      Effect.sync(() => {
+        for (const [providerThreadId, owner] of hints.pendingBindings) {
+          if (owner === threadId) hints.pendingBindings.delete(providerThreadId);
+        }
+      }),
+    );
   });
 
   return {
     readThread,
+    readTrackedThread,
     spend,
     isNewMessage,
     stampPrompt,
     invalidatePrompt,
     admitPrompt,
+    hasStampedPrompts: (threadId: ThreadId) => hints.stampedThreads.has(threadId),
+    hasPendingReserved: () => hints.pendingReservation !== undefined,
     removeThread,
     get,
     getByRequest,
@@ -267,6 +401,9 @@ const make = Effect.gen(function* () {
     reserve,
     update,
     hasNativeBinding,
+    hasPendingBindings: () => hints.pendingBindings.size > 0,
+    isPendingBinding: (providerThreadId: ProviderThreadId) =>
+      hints.pendingBindings.has(providerThreadId),
     stop,
     resume,
     listUnsettled,

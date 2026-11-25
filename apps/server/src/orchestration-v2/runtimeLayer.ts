@@ -327,6 +327,8 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
       layerThreadWorktreeRestore,
+      ContextRescueStore.layer,
+      layerEventSink,
     ),
   ),
 );

@@ -66,6 +66,8 @@ import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
+import { contextRescueJsonDigest } from "./ContextRescueRecord.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as EventSink from "./EventSink.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -3499,3 +3501,646 @@ effectIt.effect(
       ).toEqual([{ key: "ext:1", text: "Ext [image omitted]" }]);
     }),
 );
+
+effectIt.effect(
+  "attaches a freshly prepared confirmed rescue binding without importedNativeSession",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
+      const threadId = ThreadId.make("thread-rescue-claude");
+      const runId = RunId.make("run-rescue-claude");
+      const rootNodeId = NodeId.make("root-rescue-claude");
+      const attemptId = RunAttemptId.make("attempt-rescue-claude");
+      const providerThreadId = ProviderThreadId.make("rescue:receipt-1");
+      const providerSessionId = ProviderSessionId.make("session-rescue-claude");
+      const instanceId = ProviderInstanceId.make("claude-personal");
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const modelSelection = { instanceId, model: "claude-opus-4-6" };
+      const messageId = MessageId.make("msg-rescue-claude");
+      const checkpointScopeId = CheckpointScopeId.make("scope-rescue-claude");
+      const nativeThreadId = "fresh-claude-uuid";
+
+      const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
+        id: providerThreadId,
+        driver,
+        providerInstanceId: instanceId,
+        providerSessionId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: { driver, nativeId: nativeThreadId, strength: "strong" },
+        nativeConversationHeadRef: null,
+        status: "not_loaded",
+        firstRunOrdinal: 2,
+        lastRunOrdinal: 2,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const run: OrchestrationV2ThreadProjection["runs"][number] = {
+        id: runId,
+        threadId,
+        ordinal: 2,
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId,
+        userMessageId: messageId,
+        rootNodeId,
+        activeAttemptId: attemptId,
+        status: "starting",
+        requestedAt: now,
+        startedAt: null,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      let projection: OrchestrationV2ThreadProjection = {
+        thread: {
+          id: threadId,
+          projectId: ProjectId.make("project-rescue-claude"),
+          title: "Rescue Claude",
+          createdBy: "user",
+          creationSource: "web",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: "/tmp/rescue-claude",
+          activeProviderThreadId: providerThreadId,
+          lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          deletedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          contextRescueBoundaryOrdinal: 2,
+        },
+        runs: [run],
+        attempts: [
+          {
+            id: attemptId,
+            runId,
+            rootNodeId,
+            attemptOrdinal: 1,
+            providerInstanceId: instanceId,
+            providerThreadId,
+            providerTurnId: null,
+            reason: "initial",
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        nodes: [
+          {
+            id: rootNodeId,
+            threadId,
+            runId,
+            parentNodeId: null,
+            rootNodeId,
+            kind: "root_turn",
+            status: "pending",
+            countsForRun: true,
+            providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId,
+            startedAt: null,
+            completedAt: null,
+          },
+        ],
+        providerThreads: [providerThread],
+        messages: [
+          {
+            id: messageId,
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            role: "user",
+            text: "Continue after rescue",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        checkpointScopes: [
+          {
+            id: checkpointScopeId,
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            parentScopeId: null,
+            providerThreadId,
+            kind: "root_run",
+            ordinalWithinParent: 0,
+            advancesAppRunCount: true,
+            cwd: "/tmp/rescue-claude",
+            createdAt: now,
+          },
+        ],
+        providerSessions: [],
+        providerTurns: [],
+        contextHandoffs: [],
+        contextTransfers: [],
+        turnItems: [],
+        visibleTurnItems: [],
+        runtimeRequests: [],
+        subagents: [],
+        plans: [],
+        checkpoints: [],
+        updatedAt: now,
+      };
+      const resumeCalls: Array<{
+        readonly importedNativeSession?: boolean | undefined;
+        readonly rescueSeedBinding?: boolean | undefined;
+      }> = [];
+      const startRootRun = vi.fn(() => Effect.void);
+      const releaseUnissued = vi.fn(() => Effect.void);
+      const session = {
+        instanceId,
+        driver,
+        providerSessionId,
+        providerSession: {
+          id: providerSessionId,
+          driver,
+          providerInstanceId: instanceId,
+          status: "ready" as const,
+          cwd: "/tmp/rescue-claude",
+          model: null,
+          capabilities: CodexProviderCapabilitiesV2,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+        resumeThread: (resumeInput: {
+          readonly providerThread: OrchestrationV2ThreadProjection["providerThreads"][number];
+          readonly importedNativeSession?: boolean;
+          readonly rescueSeedBinding?: boolean;
+        }) => {
+          resumeCalls.push({
+            importedNativeSession: resumeInput.importedNativeSession,
+            rescueSeedBinding: resumeInput.rescueSeedBinding,
+          });
+          if (resumeInput.importedNativeSession === true) {
+            return Effect.fail(
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail: `Claude session ${nativeThreadId} has no conversation to resume.`,
+              }),
+            );
+          }
+          return Effect.succeed(resumeInput.providerThread);
+        },
+        ensureThread: () => Effect.die("Unexpected ensureThread for confirmed rescue binding."),
+        startTurn: () => Effect.void,
+      };
+      const claimedRow = {
+        revision: 3,
+        record: {
+          receipt: {
+            version: 1 as const,
+            id: "receipt-1",
+            requestId: CommandId.make("req-rescue-1"),
+            threadId,
+            actor: "human" as const,
+            route: "fresh" as const,
+            phase: "claimed" as const,
+            order: ["shake", "handoff", "snapcompact", "soft", "promotion"] as const,
+            candidates: [],
+            queueHeld: false,
+            replacementCommitted: true,
+            seedTransfer: "not-sent" as const,
+            runId,
+            messageId,
+          },
+          principal: { kind: "human" as const, key: "owner" },
+          cutDigest: "cut-digest",
+          sourceKey: "source-key",
+          source: {
+            providerThreadId: ProviderThreadId.make("old-provider-thread"),
+            providerSessionId: null,
+            nativeThreadId: "old-claude-uuid",
+            historyHead: "head-1",
+            selection: modelSelection,
+          },
+          stopGeneration: 0,
+          markerOrdinal: 1,
+          deadline: 0,
+          plans: [],
+          target: {
+            providerThreadId,
+            binding: { kind: "confirmed" as const, nativeThreadId },
+            confirmedNativeThreadId: nativeThreadId,
+            selection: modelSelection,
+          },
+          seed: {
+            method: "soft" as const,
+            format: "text" as const,
+            payload: "Rescued summary.",
+            digest: contextRescueJsonDigest("Rescued summary."),
+          },
+        },
+      };
+      const layer = ProviderTurnStart.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+            Layer.mock(ContextRescueService.ContextRescueService)({
+              hasPendingWork: () => false,
+              getDelivery: () => Effect.succeed(claimedRow as never),
+              releaseUnissued,
+              deliver: () => Effect.void,
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              write: () => Effect.succeed({ storedEvents: [] } as never),
+              writeIfRunCurrent: (writeInput) => {
+                for (const event of writeInput.events) {
+                  projection = ProjectionStore.applyToProjection(projection, event);
+                }
+                return Effect.succeed({ committed: true, storedEvents: [] } as never);
+              },
+            }),
+            IdAllocator.layer,
+            Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+            FileSystem.layerNoop({
+              exists: () => Effect.succeed(true),
+              realPath: (target: string) => Effect.succeed(target),
+            }),
+            layerWorktreeLocation(),
+            layerNoTaskFolders,
+            Layer.mock(GitWorkflow.GitWorkflowService)({}),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedNone,
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadRecords: () => Effect.succeed(projection as never),
+              getTurnStartContext: () =>
+                Effect.succeed({ ...projection, hasConversation: true } as never),
+              getRuntimeRecoveryProjection: () => Effect.succeed(projection as never),
+              getRun: (_threadId, id) =>
+                Effect.succeed(projection.runs.find((candidate) => candidate.id === id)),
+              getTurnStartHistory: () => Effect.succeed([]),
+            }),
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              open: () => Effect.succeed(session as never),
+              get: () => Effect.succeedNone,
+              isLive: () => Effect.succeed(false),
+            }),
+            Layer.mock(ProviderAuthService.ProviderAuthService)({
+              tryHandlePromptCommand: () => Effect.succeed(false),
+            }),
+            Layer.mock(RunExecutionService.RunExecutionServiceV2)({
+              forkBaseline: () => Effect.succeed(null as never),
+              startRootRun,
+            }),
+            Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+              resolve: () =>
+                Effect.succeed({
+                  cwd: "/tmp/rescue-claude",
+                  runtimeMode: "approval-required",
+                  interactionMode: "default",
+                } as never),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.flatMap(ProviderTurnStart.ProviderTurnStartServiceV2, (service) =>
+        service.start({ threadId, runId }),
+      ).pipe(Effect.provide(layer));
+      expect(releaseUnissued).not.toHaveBeenCalled();
+      expect(startRootRun).toHaveBeenCalledTimes(1);
+      expect(resumeCalls).toEqual([{ importedNativeSession: undefined, rescueSeedBinding: true }]);
+    }),
+);
+
+for (const mode of ["ensureThread", "attachRescueThread"] as const) {
+  effectIt.effect(
+    `attaches a pending rescue binding via ${mode} without calling resumeThread`,
+    () =>
+      Effect.gen(function* () {
+        const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
+        const threadId = ThreadId.make(`thread-rescue-pending-${mode}`);
+        const runId = RunId.make(`run-rescue-pending-${mode}`);
+        const rootNodeId = NodeId.make(`root-rescue-pending-${mode}`);
+        const attemptId = RunAttemptId.make(`attempt-rescue-pending-${mode}`);
+        const providerThreadId = ProviderThreadId.make(`rescue:pending-${mode}`);
+        const providerSessionId = ProviderSessionId.make(`session-rescue-pending-${mode}`);
+        const instanceId = ProviderInstanceId.make("acp-personal");
+        const driver = ProviderDriverKind.make("acpRegistry");
+        const modelSelection = { instanceId, model: "acp-default" };
+        const messageId = MessageId.make(`msg-rescue-pending-${mode}`);
+        const checkpointScopeId = CheckpointScopeId.make(`scope-rescue-pending-${mode}`);
+
+        const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
+          id: providerThreadId,
+          driver,
+          providerInstanceId: instanceId,
+          providerSessionId,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "not_loaded",
+          firstRunOrdinal: 2,
+          lastRunOrdinal: 2,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const run: OrchestrationV2ThreadProjection["runs"][number] = {
+          id: runId,
+          threadId,
+          ordinal: 2,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId,
+          userMessageId: messageId,
+          rootNodeId,
+          activeAttemptId: attemptId,
+          status: "starting",
+          requestedAt: now,
+          startedAt: null,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+        let projection: OrchestrationV2ThreadProjection = {
+          thread: {
+            id: threadId,
+            projectId: ProjectId.make(`project-rescue-pending-${mode}`),
+            title: "Rescue Pending",
+            createdBy: "user",
+            creationSource: "web",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: "/tmp/rescue-pending",
+            activeProviderThreadId: providerThreadId,
+            lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            deletedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            contextRescueBoundaryOrdinal: 2,
+          },
+          runs: [run],
+          attempts: [
+            {
+              id: attemptId,
+              runId,
+              rootNodeId,
+              attemptOrdinal: 1,
+              providerInstanceId: instanceId,
+              providerThreadId,
+              providerTurnId: null,
+              reason: "initial",
+              status: "pending",
+              startedAt: null,
+              completedAt: null,
+            },
+          ],
+          nodes: [
+            {
+              id: rootNodeId,
+              threadId,
+              runId,
+              parentNodeId: null,
+              rootNodeId,
+              kind: "root_turn",
+              status: "pending",
+              countsForRun: true,
+              providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId,
+              startedAt: null,
+              completedAt: null,
+            },
+          ],
+          providerThreads: [providerThread],
+          messages: [
+            {
+              id: messageId,
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              role: "user",
+              text: "Start fresh ACP session",
+              attachments: [],
+              streaming: false,
+              createdBy: "user",
+              creationSource: "web",
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          checkpointScopes: [
+            {
+              id: checkpointScopeId,
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              parentScopeId: null,
+              providerThreadId,
+              kind: "root_run",
+              ordinalWithinParent: 0,
+              advancesAppRunCount: true,
+              cwd: "/tmp/rescue-pending",
+              createdAt: now,
+            },
+          ],
+          providerSessions: [],
+          providerTurns: [],
+          contextHandoffs: [],
+          contextTransfers: [],
+          turnItems: [],
+          visibleTurnItems: [],
+          runtimeRequests: [],
+          subagents: [],
+          plans: [],
+          checkpoints: [],
+          updatedAt: now,
+        };
+        const startRootRun = vi.fn(() => Effect.void);
+        const releaseUnissued = vi.fn(() => Effect.void);
+        const ensureThread = vi.fn(
+          (ensureInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) =>
+            Effect.succeed({
+              ...ensureInput.existingProviderThread!,
+              nativeThreadRef: { driver, nativeId: "acp-fresh-1", strength: "strong" as const },
+            }),
+        );
+        const attachRescueThread = vi.fn(
+          (attachInput: {
+            readonly receiptId: string;
+            readonly providerThread: OrchestrationV2ThreadProjection["providerThreads"][number];
+            readonly binding: ProviderAdapter.ProviderContextRescueTargetBinding;
+          }) => {
+            expect(attachInput.binding).toEqual({
+              kind: "pending",
+              reservationKey: `res-${mode}`,
+            });
+            // Leave nativeThreadRef null so deliverRescueSeed assigns it on first send.
+            return Effect.succeed({ ...attachInput.providerThread, nativeThreadRef: null });
+          },
+        );
+        const session = {
+          instanceId,
+          driver,
+          providerSessionId,
+          providerSession: {
+            id: providerSessionId,
+            driver,
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: "/tmp/rescue-pending",
+            model: null,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          ...(mode === "attachRescueThread" ? { attachRescueThread } : {}),
+          resumeThread: () => Effect.die("Pending rescue binding must not call resumeThread."),
+          ensureThread,
+          startTurn: () => Effect.void,
+        };
+        const claimedRow = {
+          revision: 3,
+          record: {
+            receipt: {
+              version: 1 as const,
+              id: `receipt-pending-${mode}`,
+              requestId: CommandId.make(`req-pending-${mode}`),
+              threadId,
+              actor: "human" as const,
+              route: "fresh" as const,
+              phase: "claimed" as const,
+              order: ["shake", "handoff", "snapcompact", "soft", "promotion"] as const,
+              candidates: [],
+              queueHeld: false,
+              replacementCommitted: true,
+              seedTransfer: "not-sent" as const,
+              runId,
+              messageId,
+            },
+            principal: { kind: "human" as const, key: "owner" },
+            cutDigest: "cut-digest",
+            sourceKey: "source-key",
+            source: {
+              providerThreadId: ProviderThreadId.make("old-acp-thread"),
+              providerSessionId: null,
+              nativeThreadId: "old-acp-session",
+              historyHead: "head-1",
+              selection: modelSelection,
+            },
+            stopGeneration: 0,
+            markerOrdinal: 1,
+            deadline: 0,
+            plans: [],
+            target: {
+              providerThreadId,
+              binding: { kind: "pending" as const, reservationKey: `res-${mode}` },
+              selection: modelSelection,
+            },
+            seed: {
+              method: "soft" as const,
+              format: "text" as const,
+              payload: "Rescued summary.",
+              digest: contextRescueJsonDigest("Rescued summary."),
+            },
+          },
+        };
+        const layer = ProviderTurnStart.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+              Layer.mock(ContextRescueService.ContextRescueService)({
+                hasPendingWork: () => false,
+                getDelivery: () => Effect.succeed(claimedRow as never),
+                releaseUnissued,
+                deliver: () => Effect.void,
+              }),
+              Layer.mock(EventSink.EventSinkV2)({
+                write: () => Effect.succeed({ storedEvents: [] } as never),
+                writeIfRunCurrent: (writeInput) => {
+                  for (const event of writeInput.events) {
+                    projection = ProjectionStore.applyToProjection(projection, event);
+                  }
+                  return Effect.succeed({ committed: true, storedEvents: [] } as never);
+                },
+              }),
+              IdAllocator.layer,
+              Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+              FileSystem.layerNoop({
+                exists: () => Effect.succeed(true),
+                realPath: (target: string) => Effect.succeed(target),
+              }),
+              layerWorktreeLocation(),
+              layerNoTaskFolders,
+              Layer.mock(GitWorkflow.GitWorkflowService)({}),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () => Effect.succeedNone,
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThreadRecords: () => Effect.succeed(projection as never),
+                getTurnStartContext: () =>
+                  Effect.succeed({ ...projection, hasConversation: true } as never),
+                getRuntimeRecoveryProjection: () => Effect.succeed(projection as never),
+                getRun: (_threadId, id) =>
+                  Effect.succeed(projection.runs.find((candidate) => candidate.id === id)),
+                getTurnStartHistory: () => Effect.succeed([]),
+              }),
+              Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+                open: () => Effect.succeed(session as never),
+                get: () => Effect.succeedNone,
+                isLive: () => Effect.succeed(false),
+              }),
+              Layer.mock(ProviderAuthService.ProviderAuthService)({
+                tryHandlePromptCommand: () => Effect.succeed(false),
+              }),
+              Layer.mock(RunExecutionService.RunExecutionServiceV2)({
+                forkBaseline: () => Effect.succeed(null as never),
+                startRootRun,
+              }),
+              Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+                resolve: () =>
+                  Effect.succeed({
+                    cwd: "/tmp/rescue-pending",
+                    runtimeMode: "approval-required",
+                    interactionMode: "default",
+                  } as never),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.flatMap(ProviderTurnStart.ProviderTurnStartServiceV2, (service) =>
+          service.start({ threadId, runId }),
+        ).pipe(Effect.provide(layer));
+        expect(releaseUnissued).not.toHaveBeenCalled();
+        expect(startRootRun).toHaveBeenCalledTimes(1);
+        if (mode === "attachRescueThread") {
+          expect(attachRescueThread).toHaveBeenCalledTimes(1);
+          expect(ensureThread).not.toHaveBeenCalled();
+        } else {
+          expect(ensureThread).toHaveBeenCalledTimes(1);
+        }
+      }),
+  );
+}

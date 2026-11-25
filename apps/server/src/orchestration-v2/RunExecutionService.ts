@@ -31,6 +31,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -641,6 +642,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly startRescueTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
+  readonly pendingRescueBinding?: boolean;
   readonly run: OrchestrationV2Run;
   readonly rootNode: OrchestrationV2ExecutionNode;
   readonly checkpointScope: OrchestrationV2CheckpointScope;
@@ -748,6 +750,7 @@ export const layer: Layer.Layer<
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
+        readonly pendingRescueBinding?: boolean;
         readonly writeIfRunCurrent?: {
           readonly activeAttemptId: RunAttemptId;
           readonly expectedStatus: OrchestrationV2Run["status"];
@@ -1023,6 +1026,14 @@ export const layer: Layer.Layer<
             threadId: input.run.threadId,
             runId: input.run.id,
             activeAttemptId: input.writeIfRunCurrent.activeAttemptId,
+            ...(input.pendingRescueBinding === true
+              ? {
+                  pendingRescueBinding: {
+                    providerThreadId: input.providerThread.id,
+                    kind: "finalize" as const,
+                  },
+                }
+              : {}),
             expectedStatus: input.writeIfRunCurrent.expectedStatus,
             ...(input.writeIfRunCurrent.unlessInterruptRequested === true
               ? {
@@ -1168,6 +1179,7 @@ export const layer: Layer.Layer<
                 ),
                 failureItemPersisted: false,
                 refreshAfterTurn,
+                ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
                 writeIfRunCurrent: {
                   activeAttemptId: input.attemptId,
                   expectedStatus: "running",
@@ -1319,6 +1331,7 @@ export const layer: Layer.Layer<
               terminal: settledTerminal,
               failureItemPersisted: settledTerminal.status === "failed",
               refreshAfterTurn,
+              ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
             }).pipe(
               Effect.mapError(
                 (cause) => new RunExecutionIngestError({ runId: input.run.id, cause }),
@@ -1985,9 +1998,16 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           yield* scheduleIdleFlush;
         });
+        // Early snapshots and terminal events are usable only after the native binding commits.
+        const rescueProof =
+          input.pendingRescueBinding === true ? yield* Deferred.make<void>() : undefined;
+        const providerEvents =
+          rescueProof === undefined
+            ? eventSubscription.events
+            : Stream.unwrap(Deferred.await(rescueProof).pipe(Effect.as(eventSubscription.events)));
         const providerEventFiber = yield* eventSink
           .consumeProviderEvents(
-            eventSubscription.events.pipe(
+            providerEvents.pipe(
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
@@ -2166,6 +2186,7 @@ export const layer: Layer.Layer<
                     ),
                     failureItemPersisted: false,
                     refreshAfterTurn,
+                    ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
                   }).pipe(
                     // Storage failures can be defects; retry both failure channels.
                     Effect.catchCause((writeCause) =>
@@ -2319,6 +2340,9 @@ export const layer: Layer.Layer<
             ? startTurn
             : Effect.suspend(() => startRescueTurn(turnInput)),
         ).pipe(
+          Effect.tap(() =>
+            rescueProof === undefined ? Effect.void : Deferred.succeed(rescueProof, undefined),
+          ),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>
@@ -2359,6 +2383,9 @@ export const layer: Layer.Layer<
                           ),
                           failureItemPersisted: false,
                           refreshAfterTurn,
+                          ...(input.pendingRescueBinding === true
+                            ? { pendingRescueBinding: true }
+                            : {}),
                         }),
                       ),
                     ),

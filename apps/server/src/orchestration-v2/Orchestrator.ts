@@ -1584,12 +1584,13 @@ function dispatchProviderThread(
 
 /** Threads with no started run (imported, or reserved by another queued run) never cross it. */
 function providerThreadPredatesBoundary(
-  providerThread: Pick<OrchestrationV2ProviderThread, "firstRunOrdinal">,
+  providerThread: Pick<OrchestrationV2ProviderThread, "firstRunOrdinal" | "contextRescueRetired">,
   boundary: number,
 ): boolean {
   return (
-    boundary > 0 &&
-    (providerThread.firstRunOrdinal === null || providerThread.firstRunOrdinal < boundary)
+    providerThread.contextRescueRetired === true ||
+    (boundary > 0 &&
+      (providerThread.firstRunOrdinal === null || providerThread.firstRunOrdinal < boundary))
   );
 }
 
@@ -2496,7 +2497,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     cause: unknown,
     queuedRunId?: RunId,
   ) {
-    if ((yield* rescueStore.readThread(threadId)).queueHeld) return;
+    if ((yield* rescueStore.readTrackedThread(threadId)).queueHeld) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "nodes", "attempts", "providerThreads", "turnItems", "messages"],
@@ -2787,7 +2788,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
       },
     ) {
-      const rescue = yield* rescueStore.readThread(threadId);
+      const rescue = yield* rescueStore.readTrackedThread(threadId);
       if (rescue.queueHeld) return;
       yield* reconcileRuntimeModeChange(threadId);
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -7742,7 +7743,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined,
     );
     const rescue = yield* rescueStore
-      .readThread(incoming.threadId)
+      .readTrackedThread(incoming.threadId)
       .pipe(mapDispatchError(incoming));
     const deliveringSeed = rescue.phase === "claimed" || rescue.phase === "delivering";
     if (
@@ -12552,6 +12553,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is not active.`,
       });
     }
+    const rescue = yield* rescueStore
+      .readTrackedThread(command.threadId)
+      .pipe(mapDispatchError(command));
+    if (
+      rescue.queueHeld ||
+      rescue.phase === "prepared" ||
+      rescue.phase === "claimed" ||
+      rescue.phase === "delivering" ||
+      (rescue.phase !== null && contextRescuePhaseBlocksQueue(rescue.phase))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Context rescue is holding this thread's queue.",
+      });
+    }
     const queuedRun = projection.runs.find((candidate) => candidate.id === command.queuedRunId);
     if (queuedRun === undefined || queuedRun.status !== "queued") {
       return yield* new OrchestratorDispatchError({
@@ -13526,8 +13543,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: { ...state.run, status: "preparing", completedAt: null },
     });
     // Messages held when this preparation failed follow the run again. A hold
-    // from a later run (a stop, say) is not this failure's to release.
-    const failureOwnsQueue = latestExecutedRun(projection.runs)?.id === state.run.id;
+    // from a later run (a stop, say) or an active context rescue is not this
+    // failure's to release.
+    const rescueHeld = (yield* rescueStore
+      .readTrackedThread(command.threadId)
+      .pipe(mapDispatchError(command))).queueHeld;
+    const failureOwnsQueue = !rescueHeld && latestExecutedRun(projection.runs)?.id === state.run.id;
     for (const run of projection.runs) {
       if (!failureOwnsQueue || run.status !== "queued" || run.queueHeld !== true) continue;
       yield* emitEvent({

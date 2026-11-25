@@ -1119,15 +1119,16 @@ export const make = Effect.gen(function* () {
   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
     trigger: "startup" | "shutdown",
   ) {
-    if (rescue !== undefined) {
-      yield* rescue
-        .recover()
-        .pipe(
-          Effect.mapError(
-            (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
-          ),
-        );
-    }
+    const recoveredRescueRunIds =
+      rescue !== undefined
+        ? yield* rescue
+            .recover()
+            .pipe(
+              Effect.mapError(
+                (cause) => new ProviderRuntimeRecoveryError({ operation: "reconcile", cause }),
+              ),
+            )
+        : undefined;
     const continueAfterRestart = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     const threadIds = yield* projections
       .getRecoveryThreadIds("runtime")
@@ -1168,15 +1169,15 @@ export const make = Effect.gen(function* () {
               run.status === "starting" || run.status === "running" || run.status === "waiting",
           );
           const rescueDelivery =
-            projection.thread.contextRescueBoundaryOrdinal !== undefined &&
-            rescue !== undefined &&
-            currentRun !== undefined
-              ? yield* rescue.getDelivery(threadId, currentRun.id)
-              : undefined;
+            currentRun !== undefined &&
+            (recoveredRescueRunIds?.has(currentRun.id) === true ||
+              (projection.thread.contextRescueBoundaryOrdinal !== undefined &&
+                rescue !== undefined &&
+                (yield* rescue.getDelivery(threadId, currentRun.id)) !== undefined));
           const result = yield* reconcileProjection(
             projection,
             trigger,
-            enabled && rescueDelivery === undefined,
+            enabled && !rescueDelivery,
             stoppedThisPass,
           );
           for (const session of projection.providerSessions) {

@@ -18,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -1690,3 +1691,157 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "suppresses continueThreadsAfterServerUpdate for a claimed rescue run even after recover clears its runId",
+  () => {
+    const threadId = ThreadId.make("thread_rescue_recover_continue");
+    const runId = RunId.make("run_rescue_recover_continue");
+    const attemptId = RunAttemptId.make("attempt_rescue_recover_continue");
+    const nodeId = NodeId.make("node_rescue_recover_continue");
+    const messageId = MessageId.make("message_rescue_recover_continue");
+    const providerThreadId = ProviderThreadId.make("provider_thread_rescue_recover_continue");
+    const now = DateTime.makeUnsafe("2026-08-13T00:00:00.000Z");
+    const committed: Array<Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0]> = [];
+    const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+    const projection = {
+      thread: {
+        id: threadId,
+        projectId: "project-rescue",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+        contextRescueBoundaryOrdinal: 1,
+      },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "fresh-native",
+            strength: "strong",
+          },
+          status: "idle",
+        },
+      ],
+      runs: [
+        {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+          providerThreadId,
+          userMessageId: messageId,
+          rootNodeId: nodeId,
+          activeAttemptId: attemptId,
+          status: "running",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      ],
+      attempts: [{ id: attemptId, runId, status: "running", startedAt: now, completedAt: null }],
+      nodes: [{ id: nodeId, runId, status: "running", startedAt: now, completedAt: null }],
+      messages: [
+        {
+          id: messageId,
+          threadId,
+          runId,
+          nodeId,
+          role: "user",
+          text: "First prompt",
+          attachments: [],
+          streaming: false,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("pturn_rescue_recover_continue"),
+          providerThreadId,
+          nodeId,
+          runAttemptId: attemptId,
+          nativeTurnRef: {
+            driver: ProviderDriverKind.make("codex"),
+            nativeId: "native-turn-1",
+            strength: "strong",
+          },
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      ],
+      turnItems: [],
+      subagents: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ContextRescueService.ContextRescueService)({
+            hasPendingWork: () => false,
+            recover: () => Effect.succeed(new Set([runId])),
+            getDelivery: () => Effect.undefined,
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            getThreadRecords: () =>
+              Effect.succeed({ providerTurns: projection.providerTurns } as never),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committed.push(input);
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+            writeWithEffects: (input) => {
+              resends.push(...input.effects);
+              return Effect.succeed({ storedEvents: [] } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      const events = committed.flatMap((c) => c.events);
+      const effects = [...committed.flatMap((c) => c.effects ?? []), ...resends];
+      expect(
+        events.some(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === runId &&
+            event.payload.status === "cancelled",
+        ),
+      ).toBe(true);
+      expect(
+        effects.some(
+          (effect) =>
+            effect.request.type === "provider-runtime.continue" ||
+            effect.request.type === "provider-turn.start",
+        ),
+      ).toBe(false);
+    }).pipe(Effect.provide(layer));
+  },
+);

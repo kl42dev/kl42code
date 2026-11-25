@@ -307,6 +307,83 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
     }),
 );
 
+describe("contextRescueDetails authorization", () => {
+  const detailsMethod = ORCHESTRATION_V2_WS_METHODS.contextRescueDetails;
+  const group = WsRpcGroup.omit(
+    ...[...WsRpcGroup.requests.keys()].filter(
+      (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof detailsMethod> =>
+        tag !== detailsMethod,
+    ),
+  );
+
+  it.effect.each([
+    { scopes: [AuthFilesystemReadScope], missing: AuthOrchestrationReadScope },
+    { scopes: [AuthOrchestrationReadScope], missing: AuthFilesystemReadScope },
+  ])(
+    "rejects contextRescueDetails when only $scopes is granted (missing $missing)",
+    ({ scopes, missing }) =>
+      Effect.gen(function* () {
+        let called = false;
+        const client = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              group.toLayerHandler(detailsMethod, () =>
+                Effect.sync(() => {
+                  called = true;
+                  return null;
+                }),
+              ),
+              RpcAuthorization.layer(scopes),
+            ),
+          ),
+        );
+        expect(
+          yield* client[detailsMethod]({ threadId: ThreadId.make("t-details") }).pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: missing,
+        });
+        expect(called).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "allows contextRescueDetails when both orchestration:read and filesystem:read are granted, and denies team host profiles",
+    () =>
+      Effect.gen(function* () {
+        const handler = group.toLayerHandler(detailsMethod, () => Effect.succeed(null));
+        const allowed = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              handler,
+              RpcAuthorization.layer([AuthOrchestrationReadScope, AuthFilesystemReadScope]),
+            ),
+          ),
+        );
+        expect(yield* allowed[detailsMethod]({ threadId: ThreadId.make("t-details") })).toBeNull();
+
+        // Even if a team host session had filesystem:read, trusted-operator is not allowlisted for rescue details.
+        const teamOperator = yield* RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              handler,
+              RpcAuthorization.layer(
+                [...TEAM_HOST_PERMISSIONS["trusted-operator"], AuthFilesystemReadScope],
+                undefined,
+                { profile: "trusted-operator", isActive: Effect.succeed(true) },
+              ),
+            ),
+          ),
+        );
+        expect(
+          yield* teamOperator[detailsMethod]({ threadId: ThreadId.make("t-details") }).pipe(
+            Effect.flip,
+          ),
+        ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      }),
+  );
+});
+
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {
     const tested = [WS_METHODS.issuesList, WS_METHODS.issuesComment] as const;

@@ -327,6 +327,9 @@ const requiredScopesForRpcCall = (
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
+  if (method === ORCHESTRATION_V2_WS_METHODS.contextRescueDetails) {
+    return [AuthOrchestrationReadScope, AuthFilesystemReadScope];
+  }
   if (method === WS_METHODS.assetsCreateUrl) {
     const { resource } = decodeAssetCreateUrlInput(payload);
     return [
@@ -385,7 +388,6 @@ const viewerMethods = new Set<string>([
 const trustedOperatorMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.contextRescueStart,
   ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard,
-  ORCHESTRATION_V2_WS_METHODS.contextRescueDetails,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.stopWorkflow,

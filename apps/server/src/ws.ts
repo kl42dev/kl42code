@@ -1659,21 +1659,21 @@ export const layerWsRpc = (
         Effect.fail(new ContextRescueError({ threadId, reason: "unsupported" }));
       const rescueAccess: ContextRescueService.ContextRescueAccess = {
         principal: { kind: "human", key: currentSessionId },
-        authorize: (_threadId, operation) => {
-          const scope =
+        authorize: Effect.fn("ContextRescueAccess.authorize")(function* (_threadId, operation) {
+          const requiredScopes =
             operation === "operate"
-              ? AuthOrchestrationOperateScope
+              ? [AuthOrchestrationOperateScope]
               : operation === "content"
-                ? AuthFilesystemReadScope
-                : AuthOrchestrationReadScope;
-          if (!currentSession.scopes.includes(scope)) return Effect.succeed(false);
-          if (teamHost === undefined) return Effect.succeed(true);
-          if (operation !== "read" && teamHost.profile !== "trusted-operator")
-            return Effect.succeed(false);
-          return sessions
+                ? [AuthOrchestrationReadScope, AuthFilesystemReadScope]
+                : [AuthOrchestrationReadScope];
+          if (requiredScopes.some((scope) => !currentSession.scopes.includes(scope))) return false;
+          if (teamHost === undefined) return true;
+          if (operation === "content") return false;
+          if (operation !== "read" && teamHost.profile !== "trusted-operator") return false;
+          return yield* sessions
             .isTeamSessionActive(currentSessionId, teamHost.deadlineNanos)
             .pipe(Effect.orElseSucceed(() => false));
-        },
+        }),
       };
       const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
       const triage = yield* TriageService.TriageService;

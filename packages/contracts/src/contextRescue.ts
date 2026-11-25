@@ -160,6 +160,7 @@ export const ContextRescueDetailsInput = Schema.Struct({
   threadId: ThreadId,
   receiptId: Schema.optionalKey(OpaqueId),
   cut: Schema.optionalKey(OpaqueId),
+  method: Schema.optionalKey(ContextRescueMethod),
 });
 export type ContextRescueDetailsInput = typeof ContextRescueDetailsInput.Type;
 
