@@ -2508,6 +2508,7 @@ describe("OpenCodeAdapterV2", () => {
       Effect.gen(function* () {
         const nativeEvents = asyncEventStream();
         let promptId = "";
+        let summarizeResponse: { data?: boolean; error?: unknown } = { data: false };
         const harness = yield* makeOpenCodeRuntimeHarness(
           `policyless-v1-${policyMode}`,
           `root-pl-v1-${policyMode}`,
@@ -2536,7 +2537,7 @@ describe("OpenCodeAdapterV2", () => {
                 promptId = input.messageID;
                 return { data: true };
               },
-              summarize: async () => ({ data: false }),
+              summarize: async () => summarizeResponse,
               abort: async () => ({ data: true }),
               children: async () => ({ data: [] }),
             },
@@ -2712,11 +2713,18 @@ describe("OpenCodeAdapterV2", () => {
         assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
         assert.isUndefined(turn1.providerThread.contextUsage);
 
-        // 2. Manual compactThread without admitted policy preserves baseline completed outcome on { data: false }.
+        // 2. Manual compactThread without admitted policy preserves baseline completed outcome on { data: false } and {}.
+        summarizeResponse = { data: false };
         const fiber2 = yield* startAttached("ignored", true);
         const turn2 = yield* collectTurn(fiber2);
         assert.equal(turn2.terminal.status, "completed");
         assert.equal(turn2.compactions.length, 1);
+
+        summarizeResponse = {};
+        const fiber2b = yield* startAttached("ignored", true);
+        const turn2b = yield* collectTurn(fiber2b);
+        assert.equal(turn2b.terminal.status, "completed");
+        assert.equal(turn2b.compactions.length, 1);
 
         // 3. Delayed pre-compaction step resolved after session.compacted preserves 0cbb7ab0ba display usage (145,500).
         const fiber3 = yield* startAttached("delayed pre-compaction step");
@@ -3003,7 +3011,10 @@ describe("OpenCodeAdapterV2", () => {
           type: "session.status" as const,
           properties: { sessionID, status: { type } },
         });
-        let summarizeHandler: () => Promise<{ data?: boolean; error?: unknown }> = async () => ({
+        let summarizeHandler: (
+          input?: unknown,
+          options?: { readonly signal?: AbortSignal },
+        ) => Promise<{ data?: boolean; error?: unknown }> = async () => ({
           data: true,
         });
         const harness = yield* makeOpenCodeRuntimeHarness("compact-settlement-p2-5", "root-p2-5", {
@@ -3017,7 +3028,14 @@ describe("OpenCodeAdapterV2", () => {
             create: async () => ({
               data: { id: "root-p2-5", time: { created: 1, updated: 1 } },
             }),
-            summarize: () => summarizeHandler(),
+            get: async () => ({
+              data: { id: "root-p2-5", time: { created: 1, updated: 1 } },
+            }),
+            messages: async () => ({ data: [] }),
+            summarize: (input?: unknown, options?: { readonly signal?: AbortSignal }) =>
+              summarizeHandler(input, options),
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
           },
         });
         const modelSelection = {
@@ -3206,6 +3224,153 @@ describe("OpenCodeAdapterV2", () => {
         const r5 = yield* collectResult(h5);
         assert.equal(r5.terminal.status, "failed");
         assert.deepEqual(r5.compactions, []);
+
+        // 6. P2-1: Empty successful wrapper {} is not an explicit true receipt and must fail cleanly.
+        summarizeHandler = async () => ({});
+        const h6 = yield* startCompact();
+        const r6 = yield* collectResult(h6);
+        assert.equal(r6.terminal.status, "failed");
+        assert.deepEqual(r6.compactions, []);
+
+        // 7. P2-1: Unowned session.error events while policy compact RPC is outstanding do not settle it.
+        const rpc7Started = yield* Deferred.make<void>();
+        const rpc7Result = promiseGate<{ data?: boolean; error?: unknown }>();
+        summarizeHandler = () => {
+          Deferred.doneUnsafe(rpc7Started, Exit.void);
+          return rpc7Result.promise;
+        };
+        const h7 = yield* startCompact();
+        yield* Deferred.await(rpc7Started);
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "session.error",
+            properties: {
+              sessionID: "root-p2-5",
+              error: { name: "APIError", data: { message: "unrelated stream error" } },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "session.error",
+            properties: {
+              sessionID: "root-p2-5",
+              error: {
+                name: "ContextOverflowError",
+                data: { message: "unrelated overflow error" },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "session.error",
+            properties: {
+              error: { name: "UnknownError", data: { message: "sessionless error" } },
+            },
+          }),
+        );
+        rpc7Result.resolve({ data: true });
+        const r7 = yield* collectResult(h7);
+        assert.equal(r7.terminal.status, "completed");
+        assert.equal(r7.compactions.length, 1);
+        assert.isNull(r7.providerThread.contextUsage);
+
+        // 8. P2-1: Transport rejection fails both the compact RPC and the turn terminal with zero compactions.
+        summarizeHandler = async () => {
+          throw new Error("summarize transport down");
+        };
+        const h8 = yield* startCompact();
+        const h8Exit = yield* Fiber.join(h8.turnFiber).pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(h8Exit));
+        const h8Events = Array.from(yield* Fiber.join(h8.collected));
+        const h8Terminal = h8Events.findLast((e) => e.type === "turn.terminal");
+        assert(h8Terminal?.type === "turn.terminal");
+        assert.equal(h8Terminal.status, "failed");
+        assert.deepEqual(
+          h8Events.filter(
+            (e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction",
+          ),
+          [],
+        );
+
+        // 9a. P2-1: Stop while policy compact RPC is deferred and honors AbortSignal interrupts cleanly.
+        const rpc9aStarted = yield* Deferred.make<void>();
+        summarizeHandler = (_input, options) => {
+          Deferred.doneUnsafe(rpc9aStarted, Exit.void);
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => reject(new Error("aborted"));
+            if (options?.signal?.aborted) onAbort();
+            else options?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        };
+        const h9a = yield* startCompact();
+        yield* Deferred.await(rpc9aStarted);
+        const h9aRunningTurnId = (yield* harness.runtime.readThreadSnapshot({
+          providerThread: harness.providerThread,
+        })).providerTurns.at(-1)?.id;
+        assert.isDefined(h9aRunningTurnId);
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: h9aRunningTurnId!,
+        });
+        const r9a = yield* collectResult(h9a);
+        assert.equal(r9a.terminal.status, "interrupted");
+        assert.deepEqual(r9a.compactions, []);
+
+        // 9b. P2-1: Stop while policy compact RPC ignores AbortSignal and resolves { data: true } later still interrupts.
+        const rpc9bStarted = yield* Deferred.make<void>();
+        const rpc9bResult = promiseGate<{ data?: boolean; error?: unknown }>();
+        summarizeHandler = () => {
+          Deferred.doneUnsafe(rpc9bStarted, Exit.void);
+          return rpc9bResult.promise;
+        };
+        const h9b = yield* startCompact();
+        yield* Deferred.await(rpc9bStarted);
+        const h9bRunningTurnId = (yield* harness.runtime.readThreadSnapshot({
+          providerThread: harness.providerThread,
+        })).providerTurns.at(-1)?.id;
+        assert.isDefined(h9bRunningTurnId);
+        yield* harness.runtime.interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: h9bRunningTurnId!,
+        });
+        rpc9bResult.resolve({ data: true });
+        const r9b = yield* collectResult(h9b);
+        assert.equal(r9b.terminal.status, "interrupted");
+        assert.deepEqual(r9b.compactions, []);
+
+        // 10. P2-1: Known stream loss while policy compact RPC is outstanding fails with broken thread and zero compactions.
+        const rpc10Started = yield* Deferred.make<void>();
+        const rpc10Aborted = yield* Deferred.make<void>();
+        summarizeHandler = (_input, options) => {
+          Deferred.doneUnsafe(rpc10Started, Exit.void);
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => {
+              Deferred.doneUnsafe(rpc10Aborted, Exit.void);
+              reject(new Error("stream-loss-abort"));
+            };
+            if (options?.signal?.aborted) onAbort();
+            else options?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        };
+        const h10 = yield* startCompact();
+        yield* Deferred.await(rpc10Started);
+        nativeEvents.close();
+        yield* Deferred.await(rpc10Aborted);
+        const h10Exit = yield* Fiber.join(h10.turnFiber).pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(h10Exit));
+        const h10Events = Array.from(yield* Fiber.join(h10.collected));
+        const h10Terminal = h10Events.findLast((e) => e.type === "turn.terminal");
+        assert(h10Terminal?.type === "turn.terminal");
+        assert.equal(h10Terminal.status, "failed");
+        assert.equal(h10Terminal.threadDisposition, "broken");
+        assert.deepEqual(
+          h10Events.filter(
+            (e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction",
+          ),
+          [],
+        );
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

@@ -3675,7 +3675,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   advanceOpenCodePromptAdmission(state.activeTurn, "idle");
                   return;
                 }
-                if (state.activeTurn.summarizePending) {
+                if (state.activeTurn.summarizePending && !state.activeTurn.interrupted) {
                   return;
                 }
                 yield* finalizeTurn(
@@ -3705,7 +3705,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   advanceOpenCodePromptAdmission(state.activeTurn, "idle");
                   return;
                 }
-                if (state.activeTurn.summarizePending) {
+                if (state.activeTurn.summarizePending && !state.activeTurn.interrupted) {
                   return;
                 }
                 yield* finalizeTurn(
@@ -3718,10 +3718,18 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               return;
             }
             case "session.error": {
+              const targetState =
+                event.properties.sessionID === undefined
+                  ? undefined
+                  : threads.get(event.properties.sessionID);
+              // OpenCode 1.x session.error names no operation; keep it independent of an
+              // outstanding policy-active session.summarize RPC until that RPC settles.
+              if (targetState?.activeTurn?.summarizePending === true) {
+                return;
+              }
               const overflowTurn =
-                event.properties.error?.name === "ContextOverflowError" &&
-                event.properties.sessionID !== undefined
-                  ? threads.get(event.properties.sessionID)?.activeTurn
+                event.properties.error?.name === "ContextOverflowError"
+                  ? targetState?.activeTurn
                   : undefined;
               if (overflowTurn !== undefined && overflowTurn !== null) {
                 // OpenCode stays busy and auto-compacts; the turn fails only if it idles uncompacted.
@@ -3732,6 +3740,17 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 });
                 return;
               }
+              const allActiveStates =
+                event.properties.sessionID === undefined
+                  ? Array.from(threads.values()).filter((state) => state.activeTurn !== null)
+                  : [];
+              if (
+                event.properties.sessionID === undefined &&
+                allActiveStates.length > 0 &&
+                allActiveStates.every((state) => state.activeTurn?.summarizePending === true)
+              ) {
+                return;
+              }
               if (event.properties.sessionID !== undefined) {
                 sessionErrorOutcomes.set(
                   event.properties.sessionID,
@@ -3740,10 +3759,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               const states =
                 event.properties.sessionID === undefined
-                  ? Array.from(threads.values()).filter((state) => state.activeTurn !== null)
-                  : [threads.get(event.properties.sessionID)].filter(
-                      (state): state is OpenCodeThreadState => state !== undefined,
-                    );
+                  ? allActiveStates.filter((state) => state.activeTurn?.summarizePending !== true)
+                  : targetState === undefined
+                    ? []
+                    : [targetState];
               const error = event.properties.error;
               const usageLimit = error?.name === "APIError" && error.data.statusCode === 429;
               const failure = makeProviderFailure({
@@ -3816,11 +3835,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               for (const state of threads.values()) {
                 // No continuation can admit a wake this stream will never finish.
                 state.wake = null;
-                if (state.activeTurn !== null)
+                if (state.activeTurn !== null) {
+                  state.activeTurn.summarizePending = false;
+                  if (state.activeTurn.isCompaction && state.activeTurn.policyActive) {
+                    state.activeTurn.admissionAbortController?.abort();
+                  }
                   yield* finalizeTurn(state, state.activeTurn, "failed", {
                     failure: makeProviderFailure({ message: detail, class: "transport_error" }),
                     threadDisposition: "broken",
                   });
+                }
                 yield* settleLaunchedSubagents(state.nativeSessionId, "failed");
               }
               yield* Queue.end(events);
@@ -3844,6 +3868,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     for (const state of threads.values()) {
                       state.wake = null;
                       if (state.activeTurn !== null) {
+                        state.activeTurn.summarizePending = false;
+                        if (state.activeTurn.isCompaction && state.activeTurn.policyActive) {
+                          state.activeTurn.admissionAbortController?.abort();
+                        }
                         yield* finalizeTurn(state, state.activeTurn, "failed", {
                           failure: makeProviderFailure({
                             message: detail,
@@ -4515,7 +4543,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     eventPermit.withPermit(
                       Effect.gen(function* () {
                         turn.summarizePending = false;
-                        if (!turnIsLive(state, turn)) return;
+                        if (state.activeTurn !== turn || turn.finalized) return;
+                        if (nativeStreamFailure !== null) {
+                          return yield* finalizeTurn(state, turn, "failed", {
+                            failure: nativeStreamFailure,
+                            threadDisposition: "broken",
+                          });
+                        }
+                        if (turn.interrupted) {
+                          return yield* finalizeTurn(state, turn, "interrupted");
+                        }
                         const responseError =
                           response !== null &&
                           response !== undefined &&
@@ -4530,35 +4567,26 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                           "data" in response
                             ? response.data
                             : undefined;
-                        if (
-                          turn.policyActive &&
-                          responseError !== undefined &&
-                          responseError !== null
-                        ) {
-                          return yield* finalizeTurn(
-                            state,
-                            turn,
-                            turn.interrupted ? "interrupted" : "failed",
-                            {
+                        if (turn.policyActive) {
+                          if (responseError !== undefined && responseError !== null) {
+                            return yield* finalizeTurn(state, turn, "failed", {
                               failure: makeProviderFailure({
                                 cause: responseError,
                                 class: "provider_error",
                               }),
-                            },
-                          );
-                        }
-                        if (turn.policyActive && responseData === false) {
-                          return yield* finalizeTurn(
-                            state,
-                            turn,
-                            turn.interrupted ? "interrupted" : "failed",
-                            {
+                            });
+                          }
+                          if (responseData !== true) {
+                            return yield* finalizeTurn(state, turn, "failed", {
                               failure: makeProviderFailure({
-                                message: "OpenCode reported that session compaction did not run.",
+                                message:
+                                  responseData === false
+                                    ? "OpenCode reported that session compaction did not run."
+                                    : "OpenCode did not confirm session compaction with an explicit true result.",
                                 class: "provider_error",
                               }),
-                            },
-                          );
+                            });
+                          }
                         }
                         if (
                           !turn.interrupted &&
@@ -4580,21 +4608,41 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     eventPermit.withPermit(
                       Effect.gen(function* () {
                         turn.summarizePending = false;
+                        if (state.activeTurn !== turn || turn.finalized) return;
+                        if (nativeStreamFailure !== null) {
+                          return yield* finalizeTurn(state, turn, "failed", {
+                            failure: nativeStreamFailure,
+                            threadDisposition: "broken",
+                          });
+                        }
                         yield* finalizeTurn(
                           state,
                           turn,
                           turn.interrupted ? "interrupted" : "failed",
-                          {
-                            failure: makeProviderFailure({ cause, class: "provider_error" }),
-                          },
+                          turn.interrupted
+                            ? undefined
+                            : {
+                                failure: makeProviderFailure({ cause, class: "provider_error" }),
+                              },
                         );
                       }),
                     ),
                   ),
+                  Effect.catch((cause) =>
+                    turn.interrupted && admissionAbortController!.signal.aborted
+                      ? Effect.void
+                      : Effect.fail(cause),
+                  ),
                   Effect.ensuring(
-                    Effect.sync(() => {
-                      turn.summarizePending = false;
-                    }).pipe(Effect.andThen(Deferred.succeed(admissionSettled, undefined))),
+                    Effect.all([
+                      Effect.sync(() => {
+                        turn.summarizePending = false;
+                        if (turn.admissionAbortController === admissionAbortController) {
+                          turn.admissionAbortController = null;
+                        }
+                      }),
+                      Deferred.succeed(admissionSettled, undefined).pipe(Effect.ignore),
+                    ]).pipe(Effect.asVoid),
                   ),
                 );
                 return;
