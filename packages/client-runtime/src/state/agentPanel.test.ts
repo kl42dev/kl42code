@@ -1076,7 +1076,13 @@ describe("selectAgentPanel", () => {
         { percent: 80, tokens: 160_000, kinds: ["applied"] },
       ]);
       const presentedEdit = presentContextPolicy(pendingEdit.context.policy!, "en", mFallback);
-      expect(presentedEdit.activeAppliedNote).toContain("160,000 tokens");
+      expect(presentedEdit.activeAppliedNote).toBe(
+        "Current session still compacts at 160,000 tokens.",
+      );
+      expect(presentedEdit.activeAppliedNote).not.toContain("takes effect");
+      expect(presentedEdit.statusDetail).not.toMatch(/takes effect/i);
+      expect(presentedEdit.statusDetail).toContain("if this harness applies it");
+      expect(presentedEdit.timingNote).toBeNull();
 
       const pendingReset = select(
         policyProjection({
@@ -1166,7 +1172,66 @@ describe("selectAgentPanel", () => {
       });
       expect(
         presentContextPolicy(appliedOff.context.policy!, "en", mFallback).claudeIdleCompactionNote,
-      ).toContain("paused while this applied policy is active");
+      ).toBe(
+        "On-return compaction prompt and pre-send compaction are paused while this applied policy is active.",
+      );
+
+      // Before the cache expires (beta): server timer still follows the Claude idle setting.
+      const beforeCacheApplied = select(
+        policyProjection({
+          maxTokens: 200_000,
+          thread: {
+            contextPolicy: { mode: "off" },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "off" },
+          },
+          providerThread: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: { status: "applied", target: { mode: "off" } },
+            },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff, {
+          driver: "claudeAgent",
+          settings: { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "beforeCacheExpires" },
+        }),
+      )!;
+      const beforeCacheNote = presentContextPolicy(
+        beforeCacheApplied.context.policy!,
+        "en",
+        mFallback,
+      ).claudeIdleCompactionNote;
+      expect(beforeCacheNote).toContain("On-return compaction is paused");
+      expect(beforeCacheNote).toContain("before the prompt cache expires");
+
+      // Unknown window pending state does not emit an unconditional timing note.
+      const unknownWindowPending = select(
+        policyProjection({
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff),
+      )!;
+      expect(
+        presentContextPolicy(unknownWindowPending.context.policy!, "en", mFallback).timingNote,
+      ).toBeNull();
+      // Applied native policy carries conditional timing note.
+      expect(presentContextPolicy(appliedOff.context.policy!, "en", mFallback).timingNote).toBe(
+        "When this harness applies it, changes apply on the next request.",
+      );
     });
 
     it("handles divergent provider/model handoff without borrowing old session window or capabilities", () => {
@@ -1628,9 +1693,7 @@ describe("selectAgentPanel", () => {
       expect(formatContextPoint({ unit: "windowShare", basisPoints: 8_000 }, "en", mFallback)).toBe(
         "80% of window",
       );
-      expect(formatSavedContextPolicy({ mode: "off" }, "en", mFallback)).toBe(
-        "Off (disable automatic compaction)",
-      );
+      expect(formatSavedContextPolicy({ mode: "off" }, "en", mFallback)).toBe("Off");
       expect(classifyContextPolicyCommandError({ _tag: "TimeoutError" })).toBe("unknown");
       expect(classifyContextPolicyCommandError({ _tag: "ConnectionTransientError" })).toBe(
         "unknown",

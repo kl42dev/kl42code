@@ -145,8 +145,8 @@ const CONTEXT_POLICY_SOURCE_LABELS: Record<AgentPanelContextPolicySource, string
 const CONTEXT_POLICY_PENDING_REASONS: Record<AgentPanelContextPolicyPendingReason, string> = {
   unknownWindow: msg("Waiting for the session to report a qualified context window size."),
   sessionCheck: msg("Waiting for the session to report whether it supports compaction."),
-  safeSession: msg("Takes effect when a new session starts for this thread."),
-  nextRequest: msg("Takes effect on the next request."),
+  safeSession: msg("Applies when a new session starts if this harness applies it."),
+  nextRequest: msg("Applies on the next request if this harness applies it."),
   qualifiedUsage: msg("Waiting for a qualified context usage measurement."),
   idleBoundary: msg("Waiting for the current turn to finish."),
   turnBoundaryUnavailable: msg("Automatic turn-boundary compaction is not active in this release."),
@@ -194,7 +194,7 @@ export function formatSavedContextPolicy(
     return resolve(msg("Provider defaults"));
   }
   if (policy.mode === "off") {
-    return resolve(msg("Off (disable automatic compaction)"));
+    return resolve(msg("Off"));
   }
   const at = formatContextPoint(policy.at, locale, resolve);
   if (policy.backgroundAt !== undefined) {
@@ -373,24 +373,19 @@ export function presentContextPolicy(
     const activeTarget = policy.activeApplied.target;
     if (activeTarget.mode === "off") {
       activeAppliedNote = resolve(
-        msg(
-          "Current session still has automatic compaction turned off until the change takes effect.",
-        ),
+        msg("Current session still has automatic compaction turned off."),
       );
     } else if (activeTarget.mode === "threshold") {
       activeAppliedNote =
         activeTarget.backgroundAtTokens !== undefined
           ? resolve(
-              msg(
-                "Current session still compacts at {at} tokens (background {background}) until the change takes effect.",
-                {
-                  at: formatCount(activeTarget.atTokens, locale),
-                  background: formatCount(activeTarget.backgroundAtTokens, locale),
-                },
-              ),
+              msg("Current session still compacts at {at} tokens (background {background}).", {
+                at: formatCount(activeTarget.atTokens, locale),
+                background: formatCount(activeTarget.backgroundAtTokens, locale),
+              }),
             )
           : resolve(
-              msg("Current session still compacts at {at} tokens until the change takes effect.", {
+              msg("Current session still compacts at {at} tokens.", {
                 at: formatCount(activeTarget.atTokens, locale),
               }),
             );
@@ -401,13 +396,11 @@ export function presentContextPolicy(
     policy.evidenceCurrent &&
     policy.capability !== undefined &&
     policy.capability.mode === "native" &&
-    policy.status.kind !== "parked" &&
-    policy.status.kind !== "failed" &&
-    policy.status.kind !== "unknown"
+    (policy.status.kind === "applied" || policy.status.kind === "defaults")
       ? policy.capability.applies === "nextRequest"
-        ? resolve(msg("Changes apply on the next request."))
+        ? resolve(msg("When this harness applies it, changes apply on the next request."))
         : policy.capability.applies === "nextSession"
-          ? resolve(msg("Changes apply on the next new session."))
+          ? resolve(msg("When this harness applies it, changes apply on the next new session."))
           : null
       : null;
 
@@ -435,9 +428,18 @@ export function presentContextPolicy(
     policy.claudeLegacyIdleCompaction.mode !== "off"
   ) {
     if (policy.claudeLegacyIdleCompaction.suppressedByAppliedPolicy) {
-      claudeIdleCompactionNote = resolve(
-        msg("Claude idle compaction is paused while this applied policy is active."),
-      );
+      claudeIdleCompactionNote =
+        policy.claudeLegacyIdleCompaction.mode === "beforeCacheExpires"
+          ? resolve(
+              msg(
+                "On-return compaction is paused while this applied policy is active; server compaction before the prompt cache expires still follows the Claude idle setting.",
+              ),
+            )
+          : resolve(
+              msg(
+                "On-return compaction prompt and pre-send compaction are paused while this applied policy is active.",
+              ),
+            );
     } else if (policy.effectivePolicy?.mode === "off") {
       claudeIdleCompactionNote = resolve(
         msg("Claude idle compaction is still active because Off is not applied on this session."),
