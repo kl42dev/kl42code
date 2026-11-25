@@ -1,5 +1,6 @@
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools/contracts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
@@ -65,22 +66,30 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { createAttachmentId } from "../attachmentStore.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
@@ -91,10 +100,17 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import { contextRescueJsonDigest } from "./ContextRescueRecord.ts";
 import * as ContextRescueService from "./ContextRescueService.ts";
+import * as ContextRescueSeeds from "./ContextRescueSeeds.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
+import {
+  ingestRealOmpTurns,
+  REAL_OMP_DRIVER,
+  REAL_OMP_INSTANCE_ID,
+  REAL_OMP_SELECTION,
+} from "./testkit/RealOmpRescueTurns.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestWatchReactor from "./PullRequestWatchReactor.ts";
 import { PULL_REQUEST_WATCH_WAKE_LIMIT } from "./pullRequestWatch.ts";
@@ -117,6 +133,8 @@ import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
+import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
@@ -396,20 +414,12 @@ const layerProjectionReplayTest = ProjectionReplay.layer.pipe(
   ),
 );
 
-const makeRuntimeTestLayer = (
+const withRuntimeTestDependencies = <A, E, R>(
+  runtime: Layer.Layer<A, E, R>,
   registry = layerTestProviderInstanceRegistry,
   database = SqlitePersistence.layerMemory,
 ) =>
-  Layer.mergeAll(
-    RuntimeLayer.layer,
-    layerProjectionReplayTest,
-    RuntimeLayer.layerEventSink,
-    ContextRescueStore.layer,
-    ProjectStore.layer,
-    ProjectionStore.layer,
-    EffectOutbox.layer,
-    ThreadCommandExecutor.layer,
-  ).pipe(
+  runtime.pipe(
     Layer.provide(McpSessionRegistryTestkit.layer),
     Layer.provide(McpProviderSessions.layer),
     Layer.provide(database),
@@ -422,7 +432,118 @@ const makeRuntimeTestLayer = (
     Layer.provide(layerPlatformTest),
   );
 
+const makeRuntimeTestLayer = (
+  registry = layerTestProviderInstanceRegistry,
+  database = SqlitePersistence.layerMemory,
+) =>
+  withRuntimeTestDependencies(
+    Layer.mergeAll(
+      RuntimeLayer.layer,
+      layerProjectionReplayTest,
+      RuntimeLayer.layerEventSink,
+      ContextRescueStore.layer,
+      ProjectStore.layer,
+      ProjectionStore.layer,
+      EffectOutbox.layer,
+      ThreadCommandExecutor.layer,
+    ),
+    registry,
+    database,
+  );
+
 const layerTest = makeRuntimeTestLayer();
+
+it.effect("production preflight offers Shake from the composed rescue seed layer", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const ingested = yield* ingestRealOmpTurns({
+      name: "production-rescue-seeds",
+      turns: [{ user: "Keep UTC in the export.", assistant: "The export preserves UTC." }],
+    });
+    const fixtureInstance = {
+      ...providerInstance,
+      instanceId: REAL_OMP_INSTANCE_ID,
+      driverKind: REAL_OMP_DRIVER,
+      continuationIdentity: { driverKind: REAL_OMP_DRIVER, continuationKey: "omp:seed-test" },
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        instanceId: REAL_OMP_INSTANCE_ID,
+        driver: REAL_OMP_DRIVER,
+      },
+    } satisfies ProviderInstance;
+    const registry = Layer.merge(
+      ModelManifest.layerTest,
+      Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+        getInstance: (instanceId) =>
+          Effect.succeed(instanceId === fixtureInstance.instanceId ? fixtureInstance : undefined),
+        listInstances: Effect.succeed([fixtureInstance]),
+      }),
+    );
+    const runtime = RuntimeLayer.layerProduction.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(ContextRescueSeeds.ContextRescuePlanning, {
+            assess: () =>
+              Effect.succeed({
+                current: {
+                  selection: REAL_OMP_SELECTION,
+                  windowTokens: 200_000,
+                  maxWireBytes: 16_384,
+                  reservedWireBytes: 512,
+                  reservedContextTokens: 16_000,
+                  formats: ["history"],
+                },
+                promotions: [],
+              }),
+          }),
+          ProviderInstallationGate.layer,
+          ServerSecretStore.layer,
+          ManagedPolicy.layerTest(),
+          ProjectStore.layer,
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(CloudManagedEndpointRuntime)({}),
+          Layer.mock(DocumentText.DocumentText)({}),
+          Layer.mock(AnalyticsService.AnalyticsService)({}),
+          Layer.mock(TerminalManager.TerminalManager)({}),
+          Layer.mock(PreviewManager.PreviewManager)({}),
+          Layer.mock(DeviceService.DeviceService)({}),
+          Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+          Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({}),
+          Layer.mock(WorktreeSetupTracker.WorktreeSetupTracker)({}),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
+          Layer.mock(WorkspacePaths.WorkspacePaths)({}),
+          Layer.mock(SecretResolver.SecretResolver)({}),
+          Layer.mock(TextGeneration.TextGeneration)({}),
+        ),
+      ),
+      Layer.provide(
+        ServerSettings.layerTest({
+          providerInstances: {
+            [REAL_OMP_INSTANCE_ID]: { driver: REAL_OMP_DRIVER, enabled: true },
+          },
+        }),
+      ),
+    );
+    const preflight = yield* Effect.flatMap(ContextRescueService.ContextRescueService, (rescue) =>
+      rescue.preflight(
+        { threadId: ingested.threadId, route: "fresh" },
+        {
+          principal: { kind: "human", key: "production-seeds-test" },
+          authorize: () => Effect.succeed(true),
+        },
+      ),
+    ).pipe(
+      Effect.provide(
+        withRuntimeTestDependencies(runtime, registry, Layer.succeed(SqlClient.SqlClient, sql)),
+      ),
+    );
+    const shake = preflight.candidates.find(({ method }) => method === "shake");
+    assert.strictEqual(shake?.disposition, "available", preflight.blocked ?? shake?.reason);
+    assert.strictEqual(shake?.coverage?.records, 2);
+    assert.isDefined(preflight.cut);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+);
 
 const layerRescueMethodsFixture = Layer.succeed(ContextRescueService.ContextRescueMethods, {
   plan: () => Effect.succeed([{ candidate: { method: "shake", disposition: "available" } }]),
