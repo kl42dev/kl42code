@@ -832,7 +832,12 @@ function selectThreadAttachmentGeneration(
     const value = (source as { readonly attachmentGeneration?: unknown }).attachmentGeneration;
     return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
   };
-  return read(detailThread) ?? read(shellThread);
+  const detailGen = read(detailThread);
+  const shellGen = read(shellThread);
+  if (detailGen !== undefined && shellGen !== undefined) {
+    return Math.max(detailGen, shellGen);
+  }
+  return detailGen ?? shellGen;
 }
 
 export function deriveThreadToolsSettingsSignature(

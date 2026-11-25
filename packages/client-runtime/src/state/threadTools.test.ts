@@ -1436,6 +1436,77 @@ describe("threadTools state", () => {
           unmount();
         }
 
+        // 2b. When shell carries a newer attachmentGeneration than a lagging warm detail row,
+        // the client honors the newest authoritative generation across detail and shell.
+        {
+          const detailAtom = Atom.make<ThreadStructure | null>({
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              id: THREAD_ID,
+              attachmentGeneration: 4,
+            } as typeof v2Projection.thread,
+          } as unknown as ThreadStructure);
+          const shellAtom = Atom.make<EnvironmentThreadShell | null>(
+            presentThreadShell(ENV_A, {
+              ...v2ThreadShell,
+              id: THREAD_ID,
+              attachmentGeneration: 4,
+            } as typeof v2ThreadShell),
+          );
+          let calls = 0;
+          const runtime = Atom.runtime(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+              run: () => Effect.die("unexpected run"),
+              followStream: () => Stream.empty,
+            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          );
+          const tools = createEnvironmentThreadToolsAtoms(runtime, {
+            serverConfigAtom: () =>
+              Atom.make<ServerConfig | null>({
+                environment: { capabilities: { threadToolsReadVersion: 1 } },
+                settings: DEFAULT_SERVER_SETTINGS,
+              } as unknown as ServerConfig),
+            sessionStateAtom: () =>
+              Atom.make(
+                AsyncResult.success({
+                  authenticated: true,
+                  sessionMethod: "bearer",
+                  permissions: AuthStandardClientScopes,
+                } as unknown as AuthSessionState),
+              ),
+            threadStructureAtom: () => detailAtom,
+            threadShellAtom: () => shellAtom,
+            read: () => {
+              calls += 1;
+              return Effect.succeed(ownerWarmSnapshot); // attachmentGeneration: 4
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          // Shell advances to authoritative generation 5 before warm detail catches up.
+          registry.set(
+            shellAtom,
+            presentThreadShell(ENV_A, {
+              ...v2ThreadShell,
+              id: THREAD_ID,
+              attachmentGeneration: 5,
+            } as typeof v2ThreadShell),
+          );
+          expect(registry.get(atom)).toEqual({ status: "stale", snapshot: ownerWarmSnapshot });
+          expect(calls).toBe(3);
+          unmount();
+        }
+
         // 3. Transport disconnect with SWR cached auth must leave live ready without sending RPCs,
         // then refetch automatically when transport reconnects.
         {
