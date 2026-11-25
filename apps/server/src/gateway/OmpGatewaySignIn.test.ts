@@ -3519,13 +3519,17 @@ it.live(
               yield* owner.disableProfile("preset-1");
               expect(states.get("preset-1")).toBe("disabled");
             } else if (op === "sign-out") {
-              const busyErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
-              expect(busyErr.reason).toBe("busy");
+              const pendingErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+              expect(pendingErr.reason).toBe("cleanup-pending");
               expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+              const enableErr = yield* owner.enableProfile("preset-1").pipe(Effect.flip);
+              expect(enableErr.reason).toBe("profile-fenced");
             } else {
-              const busyErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
-              expect(busyErr.reason).toBe("busy");
+              const pendingErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+              expect(pendingErr.reason).toBe("cleanup-pending");
               expect(states.get("preset-1")).toBe("remove-pending-cleanup");
+              const enableErr = yield* owner.enableProfile("preset-1").pipe(Effect.flip);
+              expect(enableErr.reason).toBe("profile-fenced");
             }
 
             yield* Deferred.succeed(releaseGate, undefined);
@@ -3623,13 +3627,17 @@ it.live(
               yield* owner.disableProfile("preset-1");
               expect(states.get("preset-1")).toBe("disabled");
             } else if (scenario === "signout-exchange") {
-              const busyErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
-              expect(busyErr.reason).toBe("busy");
+              const pendingErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+              expect(pendingErr.reason).toBe("cleanup-pending");
               expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+              const enableErr = yield* owner.enableProfile("preset-1").pipe(Effect.flip);
+              expect(enableErr.reason).toBe("profile-fenced");
             } else {
-              const busyErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
-              expect(busyErr.reason).toBe("busy");
+              const pendingErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+              expect(pendingErr.reason).toBe("cleanup-pending");
               expect(states.get("preset-1")).toBe("remove-pending-cleanup");
+              const enableErr = yield* owner.enableProfile("preset-1").pipe(Effect.flip);
+              expect(enableErr.reason).toBe("profile-fenced");
             }
 
             yield* rdv.release;

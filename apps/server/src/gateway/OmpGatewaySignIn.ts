@@ -102,6 +102,7 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
     "child-generation-mismatch",
     "child-failed",
     "profile-fenced",
+    "cleanup-pending",
     "cleanup-store-unavailable",
     "cleanup-failed",
   ]),
@@ -147,6 +148,8 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
         return "Managed WS OMP gateway process failed.";
       case "profile-fenced":
         return "Managed Claude gateway profile is disabled or awaiting cleanup.";
+      case "cleanup-pending":
+        return "Managed Claude gateway sign-out or removal was accepted and fenced admission; retry once the in-flight child start aborts to finish cleanup.";
       case "cleanup-store-unavailable":
         return "Durable profile cleanup state persistence (package C3) is not configured on this server.";
       case "cleanup-failed":
@@ -2028,13 +2031,14 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         }
         if (startingChild !== null && startingChild.profileId === presetId) {
           // Fence admission durably and mark the in-flight start so it aborts at commit;
-          // refuse busy rather than mutating credentials while a child start is still in flight.
+          // return cleanup-pending (accepted, call again to finish) rather than busy or mutating
+          // credentials concurrently with a spawning child.
           yield* writeProfileFence(presetId, "sign-out-pending-cleanup");
           fenceStartingClaimsForProfile(presetId, "disable");
           return yield* new OmpGatewaySignInError({
-            reason: "busy",
+            reason: "cleanup-pending",
             detail:
-              "Managed gateway child startup is in flight; admission is fenced for sign-out. Retry sign-out once startup aborts.",
+              "Sign-out accepted and admission is fenced in 'sign-out-pending-cleanup' while the in-flight child start aborts. Retry sign-out to finish credential cleanup.",
           });
         }
         yield* writeProfileFence(presetId, "signing-out");
@@ -2158,9 +2162,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         fenceStartingClaimsForProfile(presetId, "remove");
         if (startingChild !== null && startingChild.profileId === presetId) {
           return yield* new OmpGatewaySignInError({
-            reason: "busy",
+            reason: "cleanup-pending",
             detail:
-              "Managed gateway child startup is in flight; admission is fenced for removal. Retry removal once startup aborts.",
+              "Removal accepted and admission is fenced in 'remove-pending-cleanup' while the in-flight child start aborts. Retry removal to finish profile deletion.",
           });
         }
         const flow = activeSignIn;
