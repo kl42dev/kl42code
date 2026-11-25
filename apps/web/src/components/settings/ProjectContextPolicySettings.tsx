@@ -396,7 +396,7 @@ export function ProjectContextPolicySettings() {
         <div className="px-3 pt-2 sm:px-4">
           <Alert variant="warning">
             <AlertTriangleIcon aria-hidden />
-            <AlertDescription>
+            <AlertDescription className="min-w-0 wrap-anywhere">
               {state.isAggregate
                 ? state.unstampedCheckoutLabels.length > 0
                   ? gt(
