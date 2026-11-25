@@ -3251,7 +3251,7 @@ it.effect(
 );
 
 it.effect(
-  "t3_thread_configure keeps T3 thresholds pending/qualifiedUsage until a completed ordinary boundary matches the current revision",
+  "t3_thread_configure reports T3 turn-boundary thresholds as pending/qualifiedUsage via the G3b seam while preserving native binding status",
   () => {
     const t3Id = ProviderInstanceId.make("t3-boundary-provider");
     const t3Cap: ContextPolicyCapability = {
@@ -3302,16 +3302,29 @@ it.effect(
         worktreePath: null,
       });
 
-      const oldRunId = RunId.make("run:p2-2-old");
-      const oldAttemptId = RunAttemptId.make("att:p2-2-old");
-      const oldTurnId = ProviderTurnId.make("pturn:p2-2-old");
-      const oldMeasurement = {
-        boundary: { runId: oldRunId, attemptId: oldAttemptId, providerTurnId: oldTurnId },
-        attachment,
-        basis: { modelSelection: selection, windowTokens: 200_000 },
-        quality: "exact" as const,
-        source: "modelStep" as const,
-        sampleOrdinal: 1,
+      const rev1 = CommandId.make("p2-2-rev-1");
+      const policy100k = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: rev1,
+        threadId: targetId,
+        contextPolicy: policy100k,
+      });
+
+      const runId = RunId.make("run:p2-2-completed");
+      const attemptId = RunAttemptId.make("att:p2-2-completed");
+      const turnId = ProviderTurnId.make("pturn:p2-2-completed");
+      const basis = { modelSelection: selection, windowTokens: 200_000 };
+      const admittedSnapshot = {
+        key: { source: "thread" as const, revision: rev1 },
+        threadRevision: rev1,
+        basis,
+        policy: policy100k,
+        capability: t3Cap,
+        resolution: {
+          status: "ready" as const,
+          target: { mode: "threshold" as const, atTokens: 100_000 },
+        },
       };
       const baseProviderThread = {
         id: providerThreadId,
@@ -3334,6 +3347,26 @@ it.effect(
         createdAt: now,
         updatedAt: now,
       };
+      const baseTurn = {
+        id: turnId,
+        providerThreadId,
+        nodeId: NodeId.make("node:p2-2-completed"),
+        runAttemptId: attemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+      };
+      const baseMeasurement = {
+        boundary: { runId, attemptId, providerTurnId: turnId },
+        attachment,
+        basis,
+        quality: "exact" as const,
+        source: "modelStep" as const,
+        sampleOrdinal: 1,
+      };
+
       yield* eventSink.write({
         events: [
           {
@@ -3357,252 +3390,22 @@ it.effect(
             },
           },
           {
-            id: EventId.make("p2-2-old-run"),
+            id: EventId.make("p2-2-run"),
             type: "run.created",
             threadId: targetId,
-            runId: oldRunId,
+            runId,
             providerInstanceId: t3Id,
             occurredAt: now,
             payload: {
-              id: oldRunId,
+              id: runId,
               threadId: targetId,
               ordinal: 1,
               providerInstanceId: t3Id,
               modelSelection: selection,
               providerThreadId,
-              userMessageId: MessageId.make("msg:p2-2-old"),
-              rootNodeId: NodeId.make("node:p2-2-old"),
-              activeAttemptId: oldAttemptId,
-              status: "running",
-              requestedAt: now,
-              startedAt: now,
-              completedAt: null,
-              checkpointId: null,
-              contextHandoffId: null,
-            },
-          },
-          {
-            id: EventId.make("p2-2-old-attempt"),
-            type: "run-attempt.updated",
-            threadId: targetId,
-            runId: oldRunId,
-            providerInstanceId: t3Id,
-            occurredAt: now,
-            payload: {
-              id: oldAttemptId,
-              runId: oldRunId,
-              attemptOrdinal: 1,
-              rootNodeId: NodeId.make("node:p2-2-old"),
-              providerInstanceId: t3Id,
-              providerThreadId,
-              providerTurnId: oldTurnId,
-              reason: "initial",
-              status: "running",
-              startedAt: now,
-              completedAt: null,
-            },
-          },
-          {
-            id: EventId.make("p2-2-old-turn"),
-            type: "provider-turn.updated",
-            threadId: targetId,
-            runId: oldRunId,
-            providerInstanceId: t3Id,
-            driver: ProviderDriverKind.make("codex"),
-            occurredAt: now,
-            payload: {
-              id: oldTurnId,
-              providerThreadId,
-              nodeId: NodeId.make("node:p2-2-old"),
-              runAttemptId: oldAttemptId,
-              nativeTurnRef: null,
-              ordinal: 1,
-              status: "running",
-              startedAt: now,
-              completedAt: null,
-            },
-          },
-          {
-            id: EventId.make("p2-2-old-pt"),
-            type: "provider-thread.updated",
-            threadId: targetId,
-            driver: ProviderDriverKind.make("codex"),
-            providerInstanceId: t3Id,
-            occurredAt: now,
-            payload: {
-              ...baseProviderThread,
-              contextUsage: {
-                usedTokens: 10_000,
-                maxTokens: 200_000,
-                policyMeasurement: oldMeasurement,
-              },
-            },
-          },
-        ],
-      });
-
-      // Save a new 100k threshold after the pre-edit running sample: resolvedTokens stay visible,
-      // but effectiveStatus must remain pending/qualifiedUsage.
-      const rev1 = CommandId.make("p2-2-rev-1");
-      const policy100k = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
-      yield* orchestrator.dispatch({
-        type: "thread.context-policy.set",
-        commandId: rev1,
-        threadId: targetId,
-        contextPolicy: policy100k,
-      });
-
-      const afterPreEditSample = yield* read();
-      expect(afterPreEditSample.structuredContent).toMatchObject({
-        contextPolicy: policy100k,
-        contextPolicyState: {
-          threadRevision: rev1,
-          windowTokens: 200_000,
-          resolvedTokens: { atTokens: 100_000 },
-          effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
-        },
-      });
-
-      // A new ordinary run admitted under rev1 that is still running does NOT mark it applied yet.
-      const newRunId = RunId.make("run:p2-2-new");
-      const newAttemptId = RunAttemptId.make("att:p2-2-new");
-      const newTurnId = ProviderTurnId.make("pturn:p2-2-new");
-      const admittedSnapshot = {
-        key: { source: "thread" as const, revision: rev1 },
-        threadRevision: rev1,
-        basis: { modelSelection: selection, windowTokens: 200_000 },
-        policy: policy100k,
-        capability: t3Cap,
-        resolution: {
-          status: "ready" as const,
-          target: { mode: "threshold" as const, atTokens: 100_000 },
-        },
-      };
-      const newMeasurement = {
-        boundary: { runId: newRunId, attemptId: newAttemptId, providerTurnId: newTurnId },
-        attachment,
-        basis: { modelSelection: selection, windowTokens: 200_000 },
-        quality: "exact" as const,
-        source: "modelStep" as const,
-        sampleOrdinal: 2,
-      };
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make("p2-2-new-run-running"),
-            type: "run.created",
-            threadId: targetId,
-            runId: newRunId,
-            providerInstanceId: t3Id,
-            occurredAt: now,
-            payload: {
-              id: newRunId,
-              threadId: targetId,
-              ordinal: 2,
-              providerInstanceId: t3Id,
-              modelSelection: selection,
-              providerThreadId,
-              userMessageId: MessageId.make("msg:p2-2-new"),
-              rootNodeId: NodeId.make("node:p2-2-new"),
-              activeAttemptId: newAttemptId,
-              status: "running",
-              contextPolicy: admittedSnapshot,
-              requestedAt: now,
-              startedAt: now,
-              completedAt: null,
-              checkpointId: null,
-              contextHandoffId: null,
-            },
-          },
-          {
-            id: EventId.make("p2-2-new-attempt-running"),
-            type: "run-attempt.updated",
-            threadId: targetId,
-            runId: newRunId,
-            providerInstanceId: t3Id,
-            occurredAt: now,
-            payload: {
-              id: newAttemptId,
-              runId: newRunId,
-              attemptOrdinal: 1,
-              rootNodeId: NodeId.make("node:p2-2-new"),
-              providerInstanceId: t3Id,
-              providerThreadId,
-              providerTurnId: newTurnId,
-              reason: "initial",
-              status: "running",
-              startedAt: now,
-              completedAt: null,
-            },
-          },
-          {
-            id: EventId.make("p2-2-new-turn-running"),
-            type: "provider-turn.updated",
-            threadId: targetId,
-            runId: newRunId,
-            providerInstanceId: t3Id,
-            driver: ProviderDriverKind.make("codex"),
-            occurredAt: now,
-            payload: {
-              id: newTurnId,
-              providerThreadId,
-              nodeId: NodeId.make("node:p2-2-new"),
-              runAttemptId: newAttemptId,
-              nativeTurnRef: null,
-              ordinal: 2,
-              status: "running",
-              startedAt: now,
-              completedAt: null,
-            },
-          },
-          {
-            id: EventId.make("p2-2-new-pt"),
-            type: "provider-thread.updated",
-            threadId: targetId,
-            driver: ProviderDriverKind.make("codex"),
-            providerInstanceId: t3Id,
-            occurredAt: now,
-            payload: {
-              ...baseProviderThread,
-              lastRunOrdinal: 2,
-              contextUsage: {
-                usedTokens: 45_000,
-                maxTokens: 200_000,
-                policyMeasurement: newMeasurement,
-              },
-            },
-          },
-        ],
-      });
-
-      const whileNewRunning = yield* read();
-      expect(whileNewRunning.structuredContent).toMatchObject({
-        contextPolicyState: {
-          resolvedTokens: { atTokens: 100_000 },
-          effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
-        },
-      });
-
-      // Completing the admitted run, attempt, and latest provider turn qualifies the boundary.
-      yield* eventSink.write({
-        events: [
-          {
-            id: EventId.make("p2-2-new-run-done"),
-            type: "run.updated",
-            threadId: targetId,
-            runId: newRunId,
-            providerInstanceId: t3Id,
-            occurredAt: now,
-            payload: {
-              id: newRunId,
-              threadId: targetId,
-              ordinal: 2,
-              providerInstanceId: t3Id,
-              modelSelection: selection,
-              providerThreadId,
-              userMessageId: MessageId.make("msg:p2-2-new"),
-              rootNodeId: NodeId.make("node:p2-2-new"),
-              activeAttemptId: newAttemptId,
+              userMessageId: MessageId.make("msg:p2-2-completed"),
+              rootNodeId: NodeId.make("node:p2-2-completed"),
+              activeAttemptId: attemptId,
               status: "completed",
               contextPolicy: admittedSnapshot,
               requestedAt: now,
@@ -3613,20 +3416,20 @@ it.effect(
             },
           },
           {
-            id: EventId.make("p2-2-new-attempt-done"),
+            id: EventId.make("p2-2-attempt"),
             type: "run-attempt.updated",
             threadId: targetId,
-            runId: newRunId,
+            runId,
             providerInstanceId: t3Id,
             occurredAt: now,
             payload: {
-              id: newAttemptId,
-              runId: newRunId,
+              id: attemptId,
+              runId,
               attemptOrdinal: 1,
-              rootNodeId: NodeId.make("node:p2-2-new"),
+              rootNodeId: NodeId.make("node:p2-2-completed"),
               providerInstanceId: t3Id,
               providerThreadId,
-              providerTurnId: newTurnId,
+              providerTurnId: turnId,
               reason: "initial",
               status: "completed",
               startedAt: now,
@@ -3634,30 +3437,181 @@ it.effect(
             },
           },
           {
-            id: EventId.make("p2-2-new-turn-done"),
+            id: EventId.make("p2-2-turn"),
             type: "provider-turn.updated",
             threadId: targetId,
-            runId: newRunId,
+            runId,
             providerInstanceId: t3Id,
             driver: ProviderDriverKind.make("codex"),
             occurredAt: now,
-            payload: {
-              id: newTurnId,
-              providerThreadId,
-              nodeId: NodeId.make("node:p2-2-new"),
-              runAttemptId: newAttemptId,
-              nativeTurnRef: null,
-              ordinal: 2,
-              status: "completed",
-              startedAt: now,
-              completedAt: now,
-            },
+            payload: baseTurn,
+          },
+          {
+            id: EventId.make("p2-2-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: baseProviderThread,
           },
         ],
       });
 
-      const afterQualifiedBoundary = yield* read();
-      expect(afterQualifiedBoundary.structuredContent).toMatchObject({
+      const checkBoundaryCase = (
+        label: string,
+        threadMeasurement:
+          | typeof baseMeasurement
+          | (Omit<typeof baseMeasurement, "quality"> & { quality: "lowerBound" })
+          | (typeof baseMeasurement & { nativeHeadId: string })
+          | undefined,
+        turnMeasurement: typeof baseMeasurement | undefined,
+        negotiation?: {
+          readonly attachment: typeof attachment;
+          readonly basis: typeof basis;
+          readonly canCompact: boolean;
+        },
+      ) =>
+        Effect.gen(function* () {
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`p2-2-pt-${label}`),
+                type: "provider-thread.updated",
+                threadId: targetId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: t3Id,
+                occurredAt: now,
+                payload: {
+                  ...baseProviderThread,
+                  ...(negotiation === undefined ? {} : { contextPolicyNegotiation: negotiation }),
+                  contextUsage: {
+                    usedTokens: 120_000,
+                    maxTokens: 200_000,
+                    ...(threadMeasurement === undefined
+                      ? {}
+                      : { policyMeasurement: threadMeasurement }),
+                  },
+                },
+              },
+              {
+                id: EventId.make(`p2-2-turn-${label}`),
+                type: "provider-turn.updated",
+                threadId: targetId,
+                runId,
+                providerInstanceId: t3Id,
+                driver: ProviderDriverKind.make("codex"),
+                occurredAt: now,
+                payload: {
+                  ...baseTurn,
+                  tokenUsage: {
+                    usedTokens: 120_000,
+                    maxTokens: 200_000,
+                    updatedAt: DateTime.formatIso(now),
+                    ...(turnMeasurement === undefined
+                      ? {}
+                      : { policyMeasurement: turnMeasurement }),
+                  },
+                },
+              },
+            ],
+          });
+          const reply = yield* read();
+          expect(reply.isError, label).toBe(false);
+          expect(reply.structuredContent, label).toMatchObject({
+            contextPolicy: policy100k,
+            contextPolicyState: {
+              threadRevision: rev1,
+              windowTokens: 200_000,
+              resolvedTokens: { atTokens: 100_000 },
+              effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
+            },
+          });
+        });
+
+      // G3h never reports `applied` for a T3-enforced threshold on its own evidence:
+      // all boundary variants stay pending/qualifiedUsage with stored policy & resolvedTokens visible.
+      yield* checkBoundaryCase("exact-thread", baseMeasurement, undefined);
+      yield* checkBoundaryCase(
+        "lower-bound-only",
+        { ...baseMeasurement, quality: "lowerBound", sampleOrdinal: 2 },
+        undefined,
+      );
+      yield* checkBoundaryCase(
+        "exact-turn-only",
+        undefined,
+        { ...baseMeasurement, sampleOrdinal: 3 },
+        { attachment, basis, canCompact: true },
+      );
+      yield* checkBoundaryCase(
+        "unsaved-native-head",
+        { ...baseMeasurement, sampleOrdinal: 4, nativeHeadId: "qa-recorded-head" },
+        undefined,
+      );
+
+      // A spent gate from an earlier session on the same native conversation never reports applied either.
+      const { thread: withPolicy } = yield* orchestrator.getThreadRecords(targetId, []);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p2-2-spent-reattached"),
+            type: "thread.metadata-updated",
+            threadId: targetId,
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              ...withPolicy,
+              contextPolicyGate: {
+                key: { source: "thread", revision: rev1 },
+                disposition: "spent",
+                boundary: baseMeasurement.boundary,
+                basis,
+                attachment: {
+                  ...attachment,
+                  providerSessionId: ProviderSessionId.make("ps:p2-2-before-restart"),
+                  generation: "gen-before-restart",
+                },
+              },
+            },
+          },
+        ],
+      });
+      yield* checkBoundaryCase(
+        "spent-same-conversation-reattached",
+        { ...baseMeasurement, sampleOrdinal: 5 },
+        undefined,
+      );
+
+      // Where a provider thread publishes its own live binding matching the current policy, keep reporting it.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("p2-2-binding-control"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: t3Id,
+            occurredAt: now,
+            payload: {
+              ...baseProviderThread,
+              contextPolicyBinding: {
+                key: { source: "thread", revision: rev1 },
+                threadRevision: rev1,
+                basis,
+                attachment,
+                result: {
+                  status: "applied",
+                  target: { mode: "threshold", atTokens: 100_000 },
+                },
+              },
+            },
+          },
+        ],
+      });
+      const bindingReply = yield* read();
+      expect(bindingReply.isError).toBe(false);
+      expect(bindingReply.structuredContent).toMatchObject({
+        contextPolicy: policy100k,
         contextPolicyState: {
           threadRevision: rev1,
           windowTokens: 200_000,
@@ -3666,27 +3620,6 @@ it.effect(
             status: "applied",
             target: { mode: "threshold", atTokens: 100_000 },
           },
-        },
-      });
-
-      // Saving a newer threshold drops back to pending/qualifiedUsage until a boundary under rev2.
-      const rev2 = CommandId.make("p2-2-rev-2");
-      const policy90k = { mode: "threshold", at: { unit: "tokens", value: 90_000 } } as const;
-      yield* orchestrator.dispatch({
-        type: "thread.context-policy.set",
-        commandId: rev2,
-        threadId: targetId,
-        contextPolicy: policy90k,
-      });
-
-      const afterSecondEdit = yield* read();
-      expect(afterSecondEdit.structuredContent).toMatchObject({
-        contextPolicy: policy90k,
-        contextPolicyState: {
-          threadRevision: rev2,
-          windowTokens: 200_000,
-          resolvedTokens: { atTokens: 90_000 },
-          effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
         },
       });
     }).pipe(

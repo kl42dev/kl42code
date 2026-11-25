@@ -3,16 +3,12 @@ import {
   type ContextPolicyAttachment,
   type ContextPolicyBinding,
   type ContextPolicyCapability,
-  type ContextPolicyMeasurement,
   isProviderNativeSubagentThread,
-  latestProviderTurnForAttempt,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
-  type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   OrchestratorMcpFailure,
   resolveContextPoint,
@@ -141,68 +137,32 @@ type ThreadConfigureContextPolicyState = NonNullable<
   >["contextPolicyState"]
 >;
 
-const hasQualifiedT3BoundaryEvidence = (input: {
+type T3TurnBoundaryStatusAssessment =
+  | { readonly kind: "not_established" }
+  | { readonly kind: "applied" }
+  | { readonly kind: "paused_after_attempt" };
+
+/**
+ * Integration seam for `t3/context-policy-g3b`: returns `"not_established"` until G3b's boundary
+ * evidence predicate is wired here. Projection lookups added here must fail in Effect so callers
+ * report `unavailable` instead of missing usage.
+ */
+const assessT3TurnBoundaryStatus = (input: {
+  readonly threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getProjectThreadRecords"
+  >;
   readonly thread: OrchestrationV2AppThread;
   readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
-  readonly measurement: ContextPolicyMeasurement | undefined;
+  readonly providerSessions: ReadonlyArray<OrchestrationV2ProviderSession>;
   readonly effective: ReturnType<typeof resolveEffectiveContextPolicy>;
-  readonly latestRun: OrchestrationV2Run | undefined;
-  readonly boundaryAttempt: OrchestrationV2RunAttempt | undefined;
-  readonly boundaryProviderTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
-}): boolean => {
-  const {
-    thread,
-    activeProviderThread,
-    measurement,
-    effective,
-    latestRun,
-    boundaryAttempt,
-    boundaryProviderTurns,
-  } = input;
-  if (activeProviderThread === undefined || measurement === undefined) return false;
-  if (
-    measurement.nativeHeadId !== undefined &&
-    activeProviderThread.nativeConversationHeadRef?.nativeId !== measurement.nativeHeadId
-  ) {
-    return false;
-  }
-  if (
-    latestRun === undefined ||
-    latestRun.id !== measurement.boundary.runId ||
-    latestRun.status !== "completed" ||
-    latestRun.automaticCompaction !== undefined ||
-    latestRun.providerThreadId !== activeProviderThread.id ||
-    !modelSelectionsEqual(latestRun.modelSelection, thread.modelSelection)
-  ) {
-    return false;
-  }
-  const admitted = latestRun.contextPolicy;
-  if (
-    admitted === undefined ||
-    !Equal.equals(admitted.key, effective.key) ||
-    admitted.threadRevision !== effective.threadRevision ||
-    !modelSelectionsEqual(admitted.basis.modelSelection, thread.modelSelection)
-  ) {
-    return false;
-  }
-  if (
-    latestRun.activeAttemptId === null ||
-    latestRun.activeAttemptId !== measurement.boundary.attemptId ||
-    boundaryAttempt === undefined ||
-    boundaryAttempt.id !== measurement.boundary.attemptId ||
-    boundaryAttempt.runId !== latestRun.id ||
-    boundaryAttempt.status !== "completed" ||
-    boundaryAttempt.providerThreadId !== activeProviderThread.id
-  ) {
-    return false;
-  }
-  const latestTurn = latestProviderTurnForAttempt(boundaryProviderTurns, boundaryAttempt.id);
-  return (
-    latestTurn !== undefined &&
-    latestTurn.id === measurement.boundary.providerTurnId &&
-    latestTurn.status === "completed" &&
-    latestTurn.providerThreadId === activeProviderThread.id
-  );
+  readonly capability: ContextPolicyCapability | undefined;
+}): Effect.Effect<
+  T3TurnBoundaryStatusAssessment,
+  ThreadManagement.ThreadManagementProjectionLoadError
+> => {
+  void input;
+  return Effect.succeed({ kind: "not_established" });
 };
 
 const buildThreadContextPolicyState = (input: {
@@ -210,9 +170,8 @@ const buildThreadContextPolicyState = (input: {
   readonly activeProviderThread: OrchestrationV2ProviderThread | undefined;
   readonly providerSessions: ReadonlyArray<OrchestrationV2ProviderSession>;
   readonly providerTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
-  readonly latestRun: OrchestrationV2Run | undefined;
-  readonly boundaryAttempt: OrchestrationV2RunAttempt | undefined;
-  readonly boundaryProviderTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
+  readonly effective: ReturnType<typeof resolveEffectiveContextPolicy>;
+  readonly t3BoundaryStatus: T3TurnBoundaryStatusAssessment;
   readonly settings: Pick<ServerSettingsValue, "projectSettingsOverrides">;
   readonly capability: ContextPolicyCapability | undefined;
   readonly editable: boolean;
@@ -222,14 +181,12 @@ const buildThreadContextPolicyState = (input: {
     activeProviderThread,
     providerSessions,
     providerTurns,
-    latestRun,
-    boundaryAttempt,
-    boundaryProviderTurns,
+    effective,
+    t3BoundaryStatus,
     settings,
     capability,
     editable,
   } = input;
-  const effective = resolveEffectiveContextPolicy(thread, settings);
   const rawProjectOverrides = settings.projectSettingsOverrides[thread.projectId];
   const projectOverrides =
     rawProjectOverrides === undefined
@@ -297,14 +254,6 @@ const buildThreadContextPolicyState = (input: {
           }
         : liveBinding.previousApplied;
 
-  const activeGate =
-    thread.contextPolicyGate !== undefined &&
-    isLiveEvidence(thread.contextPolicyGate.attachment) &&
-    Equal.equals(thread.contextPolicyGate.key, effective.key) &&
-    modelSelectionsEqual(thread.contextPolicyGate.basis.modelSelection, thread.modelSelection)
-      ? thread.contextPolicyGate
-      : undefined;
-
   const bindingMatchesCurrent =
     liveBinding !== undefined &&
     sameInstance &&
@@ -343,20 +292,10 @@ const buildThreadContextPolicyState = (input: {
     } else if (resolution.target.mode === "off") {
       effectiveStatus = { status: "applied", target: resolution.target };
       previousApplied = currentLiveApplied;
-    } else if (activeGate?.disposition === "spent") {
+    } else if (t3BoundaryStatus.kind === "paused_after_attempt") {
       effectiveStatus = { status: "parked", reason: "pausedAfterAttempt" };
       previousApplied = currentLiveApplied;
-    } else if (
-      hasQualifiedT3BoundaryEvidence({
-        thread,
-        activeProviderThread,
-        measurement: liveMeasurement,
-        effective,
-        latestRun,
-        boundaryAttempt,
-        boundaryProviderTurns,
-      })
-    ) {
+    } else if (t3BoundaryStatus.kind === "applied") {
       effectiveStatus = { status: "applied", target: resolution.target };
       previousApplied = currentLiveApplied;
     } else {
@@ -491,7 +430,6 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
     readonly editable: boolean;
     readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread> | undefined;
     readonly providerSessions?: ReadonlyArray<OrchestrationV2ProviderSession> | undefined;
-    readonly runs?: ReadonlyArray<OrchestrationV2Run> | undefined;
   }) {
     const settings = yield* readProjectContextPolicies().pipe(Effect.mapError(unavailable));
     const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -520,38 +458,25 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
               Effect.map((records) => records.providerTurns ?? []),
               Effect.orElseSucceed(() => []),
             );
-    const latestRun = (input.runs ?? []).toSorted((left, right) => right.ordinal - left.ordinal)[0];
-    const measurement = activeProviderThread?.contextUsage?.policyMeasurement;
-    let boundaryAttempt: OrchestrationV2RunAttempt | undefined;
-    let boundaryProviderTurns: ReadonlyArray<OrchestrationV2ProviderTurn> = [];
-    if (
-      measurement !== undefined &&
-      latestRun !== undefined &&
-      latestRun.id === measurement.boundary.runId &&
-      latestRun.activeAttemptId !== null &&
-      latestRun.activeAttemptId === measurement.boundary.attemptId
-    ) {
-      const attemptId = latestRun.activeAttemptId;
-      const boundaryRecords = yield* input.threads
-        .getProjectThreadRecords(
-          { projectId: input.thread.projectId, threadId: input.thread.id },
-          ["attempts", "providerTurns"],
-          { attemptIds: [attemptId], providerTurnAttemptIds: [attemptId] },
-        )
-        .pipe(Effect.orElseSucceed(() => undefined));
-      boundaryAttempt = (boundaryRecords?.attempts ?? []).find(
-        (candidate) => candidate.id === attemptId,
-      );
-      boundaryProviderTurns = boundaryRecords?.providerTurns ?? [];
-    }
+    const effective = resolveEffectiveContextPolicy(input.thread, settings);
+    const t3BoundaryStatus =
+      capability?.mode === "t3"
+        ? yield* assessT3TurnBoundaryStatus({
+            threads: input.threads,
+            thread: input.thread,
+            activeProviderThread,
+            providerSessions: input.providerSessions ?? [],
+            effective,
+            capability,
+          }).pipe(Effect.mapError(unavailable))
+        : ({ kind: "not_established" } as const);
     return buildThreadContextPolicyState({
       thread: input.thread,
       activeProviderThread,
       providerSessions: input.providerSessions ?? [],
       providerTurns: usageTurns,
-      latestRun,
-      boundaryAttempt,
-      boundaryProviderTurns,
+      effective,
+      t3BoundaryStatus,
       settings,
       capability,
       editable: input.editable,
@@ -674,11 +599,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       input.contextPolicy === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
-        const readContext = yield* readThread(
-          input.threadId,
-          ["providerThreads", "providerSessions", "runs"],
-          { latestRunLimit: 1 },
-        );
+        const readContext = yield* readThread(input.threadId, [
+          "providerThreads",
+          "providerSessions",
+        ]);
         const { threads, projection } = readContext;
         const { thread } = projection;
         const nativeSubagent =
@@ -721,11 +645,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
                 "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
             });
           }
-          const { threads, projection } = yield* readThread(
-            input.threadId,
-            ["providerThreads", "providerSessions", "runs"],
-            { latestRunLimit: 1 },
-          );
+          const { threads, projection } = yield* readThread(input.threadId, [
+            "providerThreads",
+            "providerSessions",
+          ]);
           const { thread } = projection;
           if (thread.lineage?.relationshipToParent === "subagent") {
             return yield* new OrchestratorMcpFailure({
