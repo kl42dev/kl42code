@@ -3613,8 +3613,14 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 runtimePolicy: input.runtimePolicy,
               });
               const now = yield* DateTime.now;
+              const displayContextUsage = stripPolicyMeasurement(
+                threadInput.providerThread.contextUsage,
+              );
               return {
                 ...threadInput.providerThread,
+                ...(displayContextUsage === threadInput.providerThread.contextUsage
+                  ? {}
+                  : { contextUsage: displayContextUsage }),
                 nativeMetadata: {
                   ...threadInput.providerThread.nativeMetadata,
                   cursorStoreCwd: opened.storeCwd,

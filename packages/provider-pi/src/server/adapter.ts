@@ -4181,11 +4181,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               if (approvalSession !== null)
                 approvalSession = { ...approvalSession, grants: new Map() };
               const displayUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
-              return piThreadSnapshot(
-                displayUsage === state.providerThread.contextUsage
-                  ? state.providerThread
-                  : { ...state.providerThread, contextUsage: displayUsage },
-              );
+              if (displayUsage !== state.providerThread.contextUsage) {
+                state.providerThread = { ...state.providerThread, contextUsage: displayUsage };
+              }
+              return piThreadSnapshot(state.providerThread);
             }
             const forkEntryId = yield* piForkEntry(
               boundary,

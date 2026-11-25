@@ -7613,6 +7613,42 @@ it.effect(
           storedThread?.contextUsage?.policyMeasurement,
           makeMeasurement(generation, 3),
         );
+
+        // 3. With sessionScoped: true, clearing policyMeasurement also persists durably with zero subscribers.
+        const afterSeqBeforeClear = yield* eventSink.latestSequence({ threadId });
+        const clearFiber = yield* eventSink
+          .stream({ threadId, afterSequence: afterSeqBeforeClear })
+          .pipe(
+            Stream.filter((stored) => stored.event.type === "provider-thread.updated"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+        yield* Queue.offer(adapterEvents!, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          sessionScoped: true,
+          providerThread: {
+            ...providerThread,
+            contextUsage: {
+              usedTokens: 95_000,
+              maxTokens: 200_000,
+            },
+          },
+        });
+        const clearedEvents = Array.from(yield* Fiber.join(clearFiber));
+        assert.lengthOf(clearedEvents, 1);
+        const [clearEvent] = clearedEvents;
+        assert(clearEvent?.event.type === "provider-thread.updated");
+        assert.equal(clearEvent.event.payload.contextUsage?.usedTokens, 95_000);
+        assert.isUndefined(clearEvent.event.payload.contextUsage?.policyMeasurement);
+
+        const projectionAfterClear = yield* projectionStore.getThreadProjection(threadId);
+        const storedAfterClear = projectionAfterClear.providerThreads.find(
+          (t) => t.id === providerThread.id,
+        );
+        assert.equal(storedAfterClear?.contextUsage?.usedTokens, 95_000);
+        assert.isUndefined(storedAfterClear?.contextUsage?.policyMeasurement);
       });
       yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),

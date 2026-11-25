@@ -1445,6 +1445,13 @@ describe("CursorAdapterV2", () => {
         });
         assert.equal(snapshot.providerThread.contextUsage?.usedTokens, 110_000);
         assert.isUndefined(snapshot.providerThread.contextUsage?.policyMeasurement);
+
+        // 3. Raw resumeThread must also strip caller-supplied policyMeasurement while preserving display usage.
+        const resumedThread = yield* runtime.resumeThread({
+          providerThread: staleProviderThread,
+        });
+        assert.equal(resumedThread.contextUsage?.usedTokens, 110_000);
+        assert.isUndefined(resumedThread.contextUsage?.policyMeasurement);
       }).pipe(
         Effect.scoped,
         Effect.provide(

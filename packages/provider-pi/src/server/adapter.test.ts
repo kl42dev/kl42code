@@ -7325,6 +7325,20 @@ describe("PiAdapterV2", () => {
       assert.equal(directSnap.providerThread.contextUsage?.usedTokens, 120_000);
       assert.isUndefined(directSnap.providerThread.contextUsage?.policyMeasurement);
 
+      // 1b. No-op rollback (boundary.type === "nothing") strips policyMeasurement in both return and cached state.
+      const noopRolledBack = yield* runtime.rollbackThread({
+        providerThread: registeredThread,
+        target: {
+          type: "provider_turn",
+          providerTurn: turn1.providerTurn,
+          checkpointId: CheckpointId.make("checkpoint-pi-p2-2-noop"),
+          appRunOrdinal: 1,
+        },
+        providerThreadTurns: [turn1.providerTurn],
+      });
+      assert.equal(noopRolledBack.providerThread.contextUsage?.usedTokens, 120_000);
+      assert.isUndefined(noopRolledBack.providerThread.contextUsage?.policyMeasurement);
+
       // 2. Rollback to a forked session file clears stale policyMeasurement in event, return, and later snapshot.
       const forkFile = "/tmp/pi-p2-2-fork.jsonl";
       fake.queueEntries({

@@ -919,7 +919,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
       });
       const syncBackground = Effect.fnUntraced(function* () {
+        const clearedUsage = stripUsagePolicyMeasurement(thread?.contextUsage);
         yield* updateThread({
+          ...(clearedUsage === thread?.contextUsage ? {} : { contextUsage: clearedUsage }),
           pendingBackgroundTasks: [...observedChildren].flatMap(([itemId, owner]) => {
             const item = owner.items.get(itemId);
             const description = item?.objective ?? item?.entryId ?? item?.fallbackText;
@@ -1324,6 +1326,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             : {}),
         });
         yield* updateSession(disposition === "broken" ? "error" : "ready", detail ?? null);
+        // Clear per-turn policy caches so completed turns retained in observedChildren hold no dead state.
+        turn.tokenUsageModelByFact.clear();
+        turn.qualifiedContextUsage = undefined;
+        turn.pendingContextUsage = undefined;
         active = undefined;
         if (status === "failed") {
           const usageLimited =
@@ -1404,10 +1410,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         if (turn) yield* finish(turn, "failed", detail, "broken");
         else {
           const clearedUsage = stripUsagePolicyMeasurement(thread?.contextUsage);
-          yield* updateThread({
-            status: "error",
-            ...(clearedUsage === thread?.contextUsage ? {} : { contextUsage: clearedUsage }),
-          });
+          const clearedPolicy = clearedUsage !== thread?.contextUsage;
+          yield* updateThread(
+            {
+              status: "error",
+              ...(clearedPolicy ? { contextUsage: clearedUsage } : {}),
+            },
+            clearedPolicy ? { sessionScoped: true } : undefined,
+          );
           yield* updateSession("error", detail);
         }
         yield* settleObservedChildren("failed");
@@ -1673,12 +1683,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               active.qualifiedContextUsage = undefined;
               active.pendingContextUsage = undefined;
             }
-            if (
-              active === undefined &&
-              lastCompletedBoundary !== undefined &&
-              changedModelId !== lastCompletedBoundary.expectedModelId
-            ) {
+            if (active === undefined && changedModelId !== lastCompletedBoundary?.expectedModelId) {
               lastCompletedBoundary = undefined;
+              if (thread?.contextUsage?.policyMeasurement !== undefined) {
+                yield* updateThread(
+                  { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
+                  { sessionScoped: true },
+                );
+              }
             }
           }
           return;
@@ -1915,9 +1927,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           else if (!active && !wake) {
             lastCompletedBoundary = undefined;
             if (thread?.contextUsage?.policyMeasurement !== undefined) {
-              yield* updateThread({
-                contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
-              });
+              yield* updateThread(
+                { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
+                { sessionScoped: true },
+              );
             }
             const held = { nativeId: params.turnId, events: [] };
             wake = held;
@@ -1976,16 +1989,18 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   compSeq >= boundary.lastPublishedSeq &&
                   thread?.contextUsage?.policyMeasurement !== undefined
                 ) {
-                  yield* updateThread({
-                    contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
-                  });
+                  yield* updateThread(
+                    { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
+                    { sessionScoped: true },
+                  );
                 }
               } else {
                 lastCompletedBoundary = undefined;
                 if (thread?.contextUsage?.policyMeasurement !== undefined) {
-                  yield* updateThread({
-                    contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
-                  });
+                  yield* updateThread(
+                    { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
+                    { sessionScoped: true },
+                  );
                 }
               }
             }
@@ -2536,8 +2551,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           thread &&
           (!requestedId || requestedId === nativeSessionId) &&
           thread.appThreadId === args.threadId
-        )
+        ) {
+          lastCompletedBoundary = undefined;
+          const clearedUsage = stripUsagePolicyMeasurement(thread.contextUsage);
+          if (clearedUsage !== thread.contextUsage) {
+            thread = { ...thread, contextUsage: clearedUsage };
+          }
           return thread;
+        }
         if (thread) return yield* protocolError("Open a new host to attach another Muse session");
         let missingNativeSession = false;
         return yield* Effect.gen(function* () {
@@ -3000,8 +3021,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               args.requestRuntimeRestart === true &&
               observedChildren.size === 0 &&
               wake === undefined
-            )
+            ) {
+              lastCompletedBoundary = undefined;
+              if (thread?.contextUsage?.policyMeasurement !== undefined) {
+                yield* updateThread(
+                  { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
+                  { sessionScoped: true },
+                );
+              }
               return;
+            }
             if (
               !turn ||
               turn.providerTurn.id !== args.providerTurnId ||

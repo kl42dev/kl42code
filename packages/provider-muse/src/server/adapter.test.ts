@@ -3228,6 +3228,172 @@ describe("MuseAdapterV2", () => {
         );
         assert.isUndefined(wakeLateThread.providerThread.contextUsage?.policyMeasurement);
         assert.isUndefined(wakeLateThread.sessionScoped);
+
+        // 4. Same-binding ensureThread/resumeThread strips cached policyMeasurement and disarms late boundary.
+        const runQualifiedOnFake2 = Effect.fnUntraced(function* (
+          ordinal: number,
+          baseThread: OrchestrationV2ProviderThread,
+          seq: number,
+          usedTokens: number,
+        ) {
+          const base = yield* turnInput(baseThread, ordinal, harness.policy);
+          yield* harness.runtime.startTurn({
+            ...base,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make(`cmd-muse-p2-2-${ordinal}`) },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: base.modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
+            contextPolicyAttachment: attachment,
+          });
+          const started = yield* fake2.takeCall("turn/start");
+          const nativeId = started.commandId!;
+          yield* fake2.emit("session/tokenUsage", {
+            turnId: nativeId,
+            modelId: base.modelSelection.model,
+            promptTokens: usedTokens - 1_000,
+            usage: {
+              inputTokens: usedTokens - 1_000,
+              outputTokens: 1_000,
+              cachedTokens: 0,
+              reasoningTokens: 0,
+            },
+            sourceRange: sourceRange(nativeId, seq),
+          });
+          yield* fake2.emit("session/contextUsage", {
+            usedTokens,
+            windowTokens: 200_000,
+            sourceRange: sourceRange(nativeId, seq),
+          });
+          yield* fake2.emit("turn/completed", { turnId: nativeId, terminal: "completed" });
+          const turnDone = yield* harness.takeEvent(
+            "provider_turn.updated",
+            (e) => e.providerTurn.completedAt !== null && e.providerTurn.ordinal === ordinal,
+          );
+          const threadDone = yield* harness.takeEvent(
+            "provider_thread.updated",
+            (e) =>
+              e.providerThread.status === "idle" && e.providerThread.lastRunOrdinal === ordinal,
+          );
+          yield* harness.takeEvent("turn.terminal");
+          assert.isDefined(threadDone.providerThread.contextUsage?.policyMeasurement);
+          return {
+            nativeId,
+            model: base.modelSelection.model,
+            turn: turnDone.providerTurn,
+            thread: threadDone.providerThread,
+          };
+        });
+
+        const t3 = yield* runQualifiedOnFake2(3, wakeLateThread.providerThread, 30, 70_000);
+        const sameBinding = yield* harness.runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection(),
+          runtimePolicy: harness.policy,
+          existingProviderThread: t3.thread,
+        });
+        assert.equal(sameBinding.contextUsage?.usedTokens, 70_000);
+        assert.isUndefined(sameBinding.contextUsage?.policyMeasurement);
+        yield* fake2.emit("session/tokenUsage", {
+          turnId: t3.nativeId,
+          modelId: t3.model,
+          promptTokens: 71_000,
+          usage: { inputTokens: 71_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(t3.nativeId, 31),
+        });
+        yield* fake2.emit("session/contextUsage", {
+          usedTokens: 72_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(t3.nativeId, 31),
+        });
+        const afterSameBinding = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 72_000,
+        );
+        assert.isUndefined(afterSameBinding.providerThread.contextUsage?.policyMeasurement);
+
+        // 5. Idle recovery Stop retires lastCompletedBoundary and emits sessionScoped clear.
+        const t4 = yield* runQualifiedOnFake2(4, afterSameBinding.providerThread, 40, 75_000);
+        yield* harness.runtime.interruptTurn({
+          providerThread: t4.thread,
+          providerTurnId: t4.turn.id,
+          requestRuntimeRestart: true,
+        });
+        const stopClear = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) =>
+            e.sessionScoped === true &&
+            e.providerThread.contextUsage?.policyMeasurement === undefined,
+        );
+        assert.equal(stopClear.providerThread.contextUsage?.usedTokens, 75_000);
+        yield* fake2.emit("session/tokenUsage", {
+          turnId: t4.nativeId,
+          modelId: t4.model,
+          promptTokens: 76_000,
+          usage: { inputTokens: 76_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(t4.nativeId, 41),
+        });
+        yield* fake2.emit("session/contextUsage", {
+          usedTokens: 77_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(t4.nativeId, 41),
+        });
+        const afterStopLate = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 77_000,
+        );
+        assert.isUndefined(afterStopLate.providerThread.contextUsage?.policyMeasurement);
+
+        // 6. Idle session/modelChanged emits sessionScoped clear and disarms late boundary.
+        const t5 = yield* runQualifiedOnFake2(5, afterStopLate.providerThread, 50, 82_000);
+        yield* fake2.emit("session/modelChanged", { modelId: "different-idle-model" });
+        const modelClear = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) =>
+            e.sessionScoped === true &&
+            e.providerThread.contextUsage?.policyMeasurement === undefined,
+        );
+        assert.equal(modelClear.providerThread.contextUsage?.usedTokens, 82_000);
+        yield* fake2.emit("session/tokenUsage", {
+          turnId: t5.nativeId,
+          modelId: t5.model,
+          promptTokens: 82_500,
+          usage: { inputTokens: 82_500, outputTokens: 500, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(t5.nativeId, 51),
+        });
+        yield* fake2.emit("session/contextUsage", {
+          usedTokens: 83_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(t5.nativeId, 51),
+        });
+        const afterModelChangeLate = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 83_000,
+        );
+        assert.isUndefined(afterModelChangeLate.providerThread.contextUsage?.policyMeasurement);
+
+        // 7. Idle compaction emits sessionScoped clear so ProviderSessionManager persists it without subscribers.
+        const t6 = yield* runQualifiedOnFake2(6, afterModelChangeLate.providerThread, 60, 84_000);
+        yield* fake2.emit("item/completed", {
+          turnId: t6.nativeId,
+          sourceRange: sourceRange(t6.nativeId, 61),
+          item: {
+            itemId: "idle-cmp-p2-2",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            turnId: t6.nativeId,
+          },
+        });
+        const cmpClear = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) =>
+            e.sessionScoped === true &&
+            e.providerThread.contextUsage?.policyMeasurement === undefined,
+        );
+        assert.equal(cmpClear.providerThread.contextUsage?.usedTokens, 84_000);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
