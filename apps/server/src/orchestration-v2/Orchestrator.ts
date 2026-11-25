@@ -10845,14 +10845,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     if (run === undefined || run.delegatedTaskId !== undefined) return;
     // A wake continues the latest follow-up while it is open, as it continues the original task.
-    const latestFollowupId =
+    const childRuns =
       command.notification === undefined
-        ? undefined
+        ? []
         : (yield* projectionStore
             .getThreadRecords(command.threadId, ["runs"])
-            .pipe(mapDispatchError(command))).runs
-            .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
-            .toSorted((a, b) => b.ordinal - a.ordinal)[0]?.delegatedTaskId;
+            .pipe(mapDispatchError(command))).runs;
+    const latestFollowupRun = childRuns
+      .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
+      .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+    const latestFollowupId = latestFollowupRun?.delegatedTaskId;
     const parent = yield* projectionStore
       .getThreadRecords(parentThreadId, ["runs", "subagents"], {
         // Every run followUpOwnerRun can pick, so a long parent's history stays unread.
@@ -10871,14 +10873,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.id === (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : undefined),
     );
     if (original === undefined || original.result === null) return;
-    const openFollowup = parent.subagents.find(
-      (task) =>
-        task.id === latestFollowupId &&
-        task.origin === "app_owned" &&
-        task.childThreadId === child.id &&
-        task.cancelledRunId === undefined &&
-        task.result === null,
-    );
+    const openFollowup = parent.subagents.find((task) => {
+      if (
+        task.id !== latestFollowupId ||
+        task.origin !== "app_owned" ||
+        task.childThreadId !== child.id ||
+        task.result !== null
+      ) {
+        return false;
+      }
+      if (task.cancelledRunId === undefined) return true;
+      if (task.cancelledAttemptId === undefined) return false;
+      const cancelledTargetRun =
+        latestFollowupRun?.id === task.cancelledRunId
+          ? latestFollowupRun
+          : childRuns.find((candidate) => candidate.id === task.cancelledRunId);
+      return !isOrchestrationV2SubagentCancelledForRun(task, cancelledTargetRun);
+    });
     if (openFollowup !== undefined) {
       yield* emit(
         events,

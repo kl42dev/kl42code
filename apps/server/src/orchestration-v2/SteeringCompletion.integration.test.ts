@@ -5144,3 +5144,464 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }),
 );
+
+it.effect(
+  "evaluates attempt-scoped cancellation markers against the follow-up attempt during wake intake while preserving legacy unscoped cancellation markers",
+  () =>
+    Effect.gen(function* () {
+      const { layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        "tasks-native-followup-wake-marker",
+        true,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const store = yield* ThreadTaskStopStore;
+        const authSessions = yield* AuthSessions.AuthSessionRepository;
+
+        const now0 = yield* DateTime.now;
+        const sessionId = AuthSessionId.make("sess:native-followup-wake-marker");
+        const authority = {
+          audience: "ordinary" as const,
+          sessionId,
+          principal: "op-native-followup-wake",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        };
+        yield* authSessions.createIfAbsent({
+          sessionId,
+          subject: authority.principal,
+          scopes: [...authority.scopes],
+          method: "browser-session-cookie",
+          client: {
+            label: "Native follow-up wake operator",
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "unknown",
+            os: null,
+            browser: null,
+          },
+          issuedAt: now0,
+          expiresAt: DateTime.add(now0, { days: 30 }),
+        });
+
+        const parentId = yield* startFirstTurn;
+        const envId = EnvironmentId.make("env:native-followup-wake");
+        const owner = { environmentId: envId, threadId: parentId };
+        const parentRun0 = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+
+        const runningTurnFrom = (childThreadId: ThreadId, afterSequence: number) =>
+          sink.stream({ afterSequence, eventType: "provider-turn.updated" }).pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.threadId === childThreadId &&
+                event.type === "provider-turn.updated" &&
+                event.payload.status === "running",
+            ),
+            Stream.runHead,
+          );
+
+        const spawnFollowupDelegate = (tag: "replacement" | "stillCancelled" | "legacy") =>
+          Effect.gen(function* () {
+            const before = yield* sink.latestSequence();
+            yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`req-delegate-wake-${tag}`),
+              parentThreadId: parentId,
+              parentRunId: parentRun0.id,
+              parentNodeId: parentRun0.rootNodeId!,
+              task: `Delegate ${tag}`,
+              title: `Delegate ${tag}`,
+              modelSelection: runSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              completionWake: "always",
+            });
+            const initialTask = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+              (candidate) =>
+                candidate.title === `Delegate ${tag}` && candidate.prompt === `Delegate ${tag}`,
+            )!;
+            const childThreadId = initialTask.childThreadId!;
+            yield* worker.drain();
+            const firstRunning = Option.getOrThrow(
+              yield* runningTurnFrom(childThreadId, before),
+            ).event;
+            if (firstRunning.type !== "provider-turn.updated") {
+              return assert.fail("expected initial running turn");
+            }
+            const initialRun = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+            const now = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`wake-first-native-done-${tag}`),
+                  type: "provider-turn.updated",
+                  threadId: childThreadId,
+                  runId: initialRun.id,
+                  occurredAt: now,
+                  payload: { ...firstRunning.payload, status: "completed", completedAt: now },
+                },
+                {
+                  id: EventId.make(`wake-first-reply-${tag}`),
+                  type: "message.updated",
+                  threadId: childThreadId,
+                  runId: initialRun.id,
+                  occurredAt: now,
+                  payload: {
+                    id: MessageId.make(`message:wake-first-reply-${tag}`),
+                    threadId: childThreadId,
+                    runId: initialRun.id,
+                    nodeId: null,
+                    role: "assistant",
+                    text: `First answer ${tag}`,
+                    attachments: [],
+                    streaming: false,
+                    createdBy: "agent",
+                    creationSource: "server",
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+                {
+                  id: EventId.make(`wake-first-done-${tag}`),
+                  type: "run.updated",
+                  threadId: childThreadId,
+                  runId: initialRun.id,
+                  occurredAt: now,
+                  payload: { ...initialRun, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* orchestrator.recoverDelegatedTasks;
+            const followupSequence = yield* sink.latestSequence();
+            const followupMessageId = MessageId.make(`message:wake-followup-${tag}`);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`start-followup-${tag}`),
+              threadId: childThreadId,
+              messageId: followupMessageId,
+              text: `Follow up ${tag}`,
+              attachments: [],
+              modelSelection: runSelection,
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain();
+            const followupRun = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+              (run) => run.userMessageId === followupMessageId,
+            )!;
+            const followupTask = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+              (candidate) => candidate.id === followupRun.delegatedTaskId,
+            )!;
+            const ready = Option.getOrThrow(
+              yield* runningTurnFrom(childThreadId, followupSequence),
+            ).event;
+            if (ready.type !== "provider-turn.updated") {
+              return assert.fail("expected follow-up running turn");
+            }
+            const regKey = (
+              tag === "replacement" ? "d" : tag === "stillCancelled" ? "e" : "f"
+            ).repeat(64) as ThreadTaskKey;
+            const fence = {
+              kind: "localDelegate" as const,
+              taskId: followupTask.id,
+              child: { environmentId: envId, threadId: childThreadId },
+              runId: followupRun.id,
+              messageId: followupRun.userMessageId,
+              execution: {
+                kind: "provider" as const,
+                handle: {
+                  action: "interruptTurn" as const,
+                  threadId: childThreadId,
+                  providerInstanceId: instanceId,
+                  providerSessionId: ProviderSessionId.make(`sess:wake:${tag}`),
+                  providerThreadId: followupRun.providerThreadId!,
+                  runtimeIncarnation: `rt:wake:${tag}`,
+                  bindingIncarnation: `bind:wake:${tag}`,
+                  registrationKey: regKey,
+                  incarnation: `inc:wake:${tag}`,
+                  runId: followupRun.id,
+                  attemptId: followupRun.activeAttemptId!,
+                  providerTurnId: ready.payload.id,
+                  nativeThreadId: `nt:wake:${tag}`,
+                  nativeTurnId: `native-turn:wake:${tag}`,
+                },
+              },
+            };
+            const selection = {
+              kind: "row" as const,
+              action: "interruptDelegatedTurn" as const,
+              locator: { kind: "subagent" as const, taskId: followupTask.id },
+              expectedGeneration: ThreadTaskStopService.computeThreadTaskGeneration({
+                destinationEnvironmentId: envId,
+                threadId: parentId,
+                action: "interruptDelegatedTurn",
+                fence,
+              }),
+            };
+            return {
+              initialTask,
+              task: followupTask,
+              childThreadId,
+              childRun: followupRun,
+              regKey,
+              fence,
+              selection,
+            };
+          });
+
+        const delReplacement = yield* spawnFollowupDelegate("replacement");
+        const delStillCancelled = yield* spawnFollowupDelegate("stillCancelled");
+        const delLegacy = yield* spawnFollowupDelegate("legacy");
+
+        const nowParent = yield* DateTime.now;
+        const parentCurrent = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("native-followup-wake-parent-done"),
+              type: "run.updated",
+              threadId: parentId,
+              runId: parentCurrent.id,
+              occurredAt: nowParent,
+              payload: { ...parentCurrent, status: "completed", completedAt: nowParent },
+            },
+          ],
+        });
+
+        const workRef = yield* Ref.make({
+          owner,
+          ownerAvailability: "complete" as const,
+          sources: [],
+          backgroundOwners: [],
+          rows: [delReplacement, delStillCancelled].map((d) => ({
+            key: d.regKey,
+            kind: "delegate" as const,
+            status: "running" as const,
+            control: d.selection,
+          })),
+          candidates: [delReplacement, delStillCancelled].map((d) => ({
+            rowKey: d.regKey,
+            owner,
+            kind: "row" as const,
+            selection: d.selection,
+            fence: d.fence,
+          })),
+        });
+
+        const providerIssuer: ThreadTaskStopService.ThreadTaskProviderStopIssuer["Service"] = {
+          issue: () =>
+            Effect.succeed({
+              state: "confirmed" as const,
+              disposition: "interrupted" as const,
+            }),
+        };
+        const tasksLayer = Layer.succeed(ThreadTasksService, {
+          readLocal: () => Ref.get(workRef),
+          readSnapshot: () => Effect.die("unused"),
+          subscribe: () => Stream.empty,
+        });
+        const issuerLayer = Layer.succeed(
+          ThreadTaskStopService.ThreadTaskProviderStopIssuer,
+          providerIssuer,
+        );
+        const stopService = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
+          Effect.provide(
+            Layer.fresh(ThreadTaskStopService.layer).pipe(
+              Layer.provide(Layer.mergeAll(tasksLayer, issuerLayer)),
+            ),
+          ),
+        );
+        const stopWorker = yield* ThreadTaskStopService.ThreadTaskStopWorker.pipe(
+          Effect.provide(
+            Layer.fresh(ThreadTaskStopService.layerWorker).pipe(Layer.provide(issuerLayer)),
+          ),
+        );
+
+        // 1. Review fixture: first attempt confirmed through persisted Tasks worker, then
+        //    restart_active creates attempt 2, then command-completion notification arrives while
+        //    attempt 2 runs -> must keep one follow-up identity and two tasks.
+        const opReplacement = ThreadTaskRequestId.make("71111111-1111-4111-8111-111111111111");
+        yield* stopService.apply({
+          owner,
+          authority,
+          request: {
+            threadId: parentId,
+            requestId: opReplacement,
+            selection: delReplacement.selection,
+          },
+        });
+        assert.isTrue(yield* stopWorker.runOnce);
+        assert.deepEqual(
+          Option.getOrThrow(yield* store.getOperation(opReplacement)).targets[0]?.outcome,
+          {
+            state: "confirmed",
+            disposition: "interrupted",
+          },
+        );
+
+        const beforeRestart = yield* sink.latestSequence();
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("restart-followup-replacement"),
+          threadId: delReplacement.childThreadId,
+          messageId: MessageId.make("message:restart-followup-replacement"),
+          text: "Replacement follow-up attempt 2",
+          attachments: [],
+          modelSelection: runSelection,
+          dispatchMode: { type: "restart_active", targetRunId: delReplacement.childRun.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.isTrue(
+          Option.isSome(yield* runningTurnFrom(delReplacement.childThreadId, beforeRestart)),
+        );
+        const activeReplacement = (yield* orchestrator.getThreadProjection(
+          delReplacement.childThreadId,
+        )).runs.find((candidate) => candidate.id === delReplacement.childRun.id)!;
+        assert.equal(activeReplacement.delegatedTaskId, delReplacement.task.id);
+        assert.notEqual(activeReplacement.activeAttemptId, delReplacement.childRun.activeAttemptId);
+
+        const parentBeforeWake = yield* orchestrator.getThreadProjection(parentId);
+        const liveTask = parentBeforeWake.subagents.find(
+          (candidate) => candidate.id === delReplacement.task.id,
+        )!;
+        const previousTaskIds = parentBeforeWake.subagents
+          .filter((candidate) => candidate.childThreadId === delReplacement.childThreadId)
+          .map((candidate) => candidate.id);
+        assert.equal(previousTaskIds.length, 2);
+        assert.equal(liveTask.cancelledAttemptId, delReplacement.childRun.activeAttemptId);
+        assert.isNull(liveTask.result);
+
+        const wakeMsgId = MessageId.make("message:replacement-followup-wake");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("wake-replacement-followup"),
+          threadId: delReplacement.childThreadId,
+          messageId: wakeMsgId,
+          text: "Background activity updated",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: "Background command finished",
+          },
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const wakeRun = (yield* orchestrator.getThreadProjection(
+          delReplacement.childThreadId,
+        )).runs.find((candidate) => candidate.userMessageId === wakeMsgId)!;
+        const afterTaskIds = (yield* orchestrator.getThreadProjection(parentId)).subagents
+          .filter((candidate) => candidate.childThreadId === delReplacement.childThreadId)
+          .map((candidate) => candidate.id);
+        assert.equal(
+          wakeRun.delegatedTaskId,
+          delReplacement.task.id,
+          "provider wake must continue the active replacement follow-up",
+        );
+        assert.deepEqual(afterTaskIds, previousTaskIds);
+
+        // 2. Control: attempt-scoped marker still matching the current active attempt (no restart)
+        //    must NOT attach the wake to the cancelled follow-up.
+        const opStillCancelled = ThreadTaskRequestId.make("72222222-2222-4222-8222-222222222222");
+        yield* stopService.apply({
+          owner,
+          authority,
+          request: {
+            threadId: parentId,
+            requestId: opStillCancelled,
+            selection: delStillCancelled.selection,
+          },
+        });
+        assert.isTrue(yield* stopWorker.runOnce);
+        const stillCancelledWakeMsg = MessageId.make("message:still-cancelled-wake");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("wake-still-cancelled-followup"),
+          threadId: delStillCancelled.childThreadId,
+          messageId: stillCancelledWakeMsg,
+          text: "Background activity updated",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: "Background command finished",
+          },
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const stillCancelledWakeRun = (yield* orchestrator.getThreadProjection(
+          delStillCancelled.childThreadId,
+        )).runs.find((candidate) => candidate.userMessageId === stillCancelledWakeMsg)!;
+        assert.notEqual(stillCancelledWakeRun.delegatedTaskId, delStillCancelled.task.id);
+
+        // 3. Control: unscoped legacy cancellation marker (cancelledRunId set, cancelledAttemptId
+        //    absent) preserves its presence check even after restart_active.
+        const legacyNow = yield* DateTime.now;
+        const legacyTaskBefore = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+          (candidate) => candidate.id === delLegacy.task.id,
+        )!;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("legacy-unscoped-cancel-marker"),
+              type: "subagent.updated",
+              threadId: parentId,
+              nodeId: delLegacy.task.id,
+              occurredAt: legacyNow,
+              payload: {
+                ...legacyTaskBefore,
+                cancelledRunId: delLegacy.childRun.id,
+                cancelledAttemptId: undefined,
+              },
+            },
+          ],
+        });
+        const beforeLegacyRestart = yield* sink.latestSequence();
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("restart-followup-legacy"),
+          threadId: delLegacy.childThreadId,
+          messageId: MessageId.make("message:restart-followup-legacy"),
+          text: "Legacy replacement attempt 2",
+          attachments: [],
+          modelSelection: runSelection,
+          dispatchMode: { type: "restart_active", targetRunId: delLegacy.childRun.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.isTrue(
+          Option.isSome(yield* runningTurnFrom(delLegacy.childThreadId, beforeLegacyRestart)),
+        );
+        const legacyWakeMsg = MessageId.make("message:legacy-marker-wake");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("wake-legacy-followup"),
+          threadId: delLegacy.childThreadId,
+          messageId: legacyWakeMsg,
+          text: "Background activity updated",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: "Background command finished",
+          },
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const legacyWakeRun = (yield* orchestrator.getThreadProjection(
+          delLegacy.childThreadId,
+        )).runs.find((candidate) => candidate.userMessageId === legacyWakeMsg)!;
+        assert.notEqual(legacyWakeRun.delegatedTaskId, delLegacy.task.id);
+      }).pipe(Effect.provide(layer));
+    }),
+);
