@@ -3,6 +3,9 @@ import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
   type OrchestrationV2Run,
+  type OrchestrationV2ConversationMessage,
+  OrchestrationV2ConversationMessageJson,
+  withMessageSenderNote,
   MessageId,
   NodeId,
   ProviderInstanceId,
@@ -33,9 +36,11 @@ import {
   PI_DURABLE_DRIVER,
   protectedSteerFingerprint,
 } from "@t3tools/provider-pi-durable/server";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -286,6 +291,68 @@ export const getProtectedSteer = Effect.fn("PiDurableDeliveryStore.getProtectedS
   };
 });
 
+const queuedFollowUpQuery = (
+  sql: SqlClient.SqlClient,
+  input: {
+    readonly threadId: string;
+    readonly instanceId: string;
+    readonly messageId: string;
+    readonly followUp: Pick<
+      PiDurableQueuedFollowUp,
+      "runId" | "attemptId" | "rootNodeId" | "queueOrdinal"
+    >;
+  },
+) => sql`
+  FROM orchestration_v2_projection_runs AS follow
+  WHERE follow.run_id = ${input.followUp.runId} AND follow.thread_id = ${input.threadId}
+    AND follow.provider_instance_id = ${input.instanceId} AND follow.status = 'queued'
+    AND json_extract(follow.payload_json, '$.rootNodeId') = ${input.followUp.rootNodeId}
+    AND json_extract(follow.payload_json, '$.activeAttemptId') = ${input.followUp.attemptId}
+    AND json_extract(follow.payload_json, '$.userMessageId') = ${input.messageId}
+    AND COALESCE(json_extract(follow.payload_json, '$.queuePosition'), follow.ordinal) = ${input.followUp.queueOrdinal}
+`;
+
+export const protectedSteerText = (
+  message: Parameters<typeof withMessageSenderNote>[0] &
+    Pick<OrchestrationV2ConversationMessage, "text" | "context">,
+) =>
+  withMessageSenderNote(
+    message,
+    projectComposerContextForProvider({
+      text: message.text,
+      records: message.context?.records ?? [],
+    }),
+  );
+
+const decodeQueuedMessage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2ConversationMessageJson),
+);
+
+const readPromotedFollowUp = Effect.fn("PiDurableDeliveryStore.readPromotedFollowUp")(function* (
+  input: Parameters<typeof queuedFollowUpQuery>[1] & { readonly text: string },
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [queued] = yield* sql<{
+    readonly explicit_hold: number;
+    readonly message_json: string | null;
+  }>`
+    SELECT COALESCE(json_extract(follow.payload_json, '$.queueHoldReason'), 'automatic') <> 'automatic' AS explicit_hold,
+      (SELECT message.payload_json FROM orchestration_v2_projection_messages AS message
+        WHERE message.message_id = ${input.messageId} AND message.thread_id = follow.thread_id
+          AND message.run_id = follow.run_id AND message.role = 'user') AS message_json
+    ${queuedFollowUpQuery(sql, input)}
+  `.pipe(NodeSqliteClient.readOnly);
+  if (queued?.message_json == null) return "missing";
+  const message = yield* decodeQueuedMessage(queued.message_json).pipe(Effect.option);
+  if (
+    Option.isNone(message) ||
+    message.value.attachments.length !== 0 ||
+    protectedSteerText(message.value) !== input.text
+  )
+    return "missing";
+  return queued.explicit_hold === 1 ? "held" : "available";
+});
+
 export const reserveProtectedSteer = Effect.fn("PiDurableDeliveryStore.reserveProtectedSteer")(
   function* (input: {
     readonly effectId: string;
@@ -323,16 +390,17 @@ export const reserveProtectedSteer = Effect.fn("PiDurableDeliveryStore.reservePr
     `.pipe(NodeSqliteClient.readOnly);
     if (target === undefined) return yield* new PiDurableDeliveryConflict({ effectId });
     const follow = reservation.followUp;
-    if (reservation.promoted) {
-      const [queued] = yield* sql`
-        SELECT 1 FROM orchestration_v2_projection_runs AS run
-        WHERE run.run_id = ${follow.runId} AND run.thread_id = ${threadId} AND run.status = 'queued'
-          AND json_extract(run.payload_json, '$.activeAttemptId') = ${follow.attemptId}
-          AND json_extract(run.payload_json, '$.rootNodeId') = ${follow.rootNodeId}
-          AND json_extract(run.payload_json, '$.userMessageId') = ${messageId}
-          AND COALESCE(json_extract(run.payload_json, '$.queuePosition'), run.ordinal) = ${follow.queueOrdinal}
-      `.pipe(NodeSqliteClient.readOnly);
-      if (queued === undefined) return yield* new PiDurableDeliveryConflict({ effectId });
+    if (
+      reservation.promoted &&
+      (yield* readPromotedFollowUp({
+        threadId,
+        instanceId: source.instanceId,
+        messageId,
+        followUp: follow,
+        text: reservation.text,
+      })) !== "available"
+    ) {
+      return yield* new PiDurableDeliveryConflict({ effectId });
     }
     const stopSequence = yield* queueStopSequence(threadId, source.instanceId);
     yield* sql`
@@ -356,16 +424,16 @@ const promotedFollowUpState = Effect.fn("PiDurableDeliveryStore.promotedFollowUp
   promoted,
   delivery,
   followUp,
+  request,
 }: PiDurableProtectedSteerState) {
   if (!promoted) return "available";
-  const sql = yield* SqlClient.SqlClient;
-  const [queued] = yield* sql<{ readonly explicit_hold: number }>`
-      SELECT COALESCE(json_extract(payload_json, '$.queueHoldReason'), 'automatic') <> 'automatic' AS explicit_hold
-      FROM orchestration_v2_projection_runs
-      WHERE thread_id = ${delivery.threadId} AND run_id = ${followUp.runId} AND status = 'queued'
-        AND json_extract(payload_json, '$.activeAttemptId') = ${followUp.attemptId}
-    `.pipe(NodeSqliteClient.readOnly);
-  return queued === undefined ? "missing" : queued.explicit_hold === 1 ? "held" : "available";
+  return yield* readPromotedFollowUp({
+    threadId: delivery.threadId,
+    instanceId: delivery.instanceId,
+    messageId: request.identity.messageId,
+    followUp,
+    text: request.text,
+  });
 });
 
 export const authorizeProtectedSteer = Effect.fn("PiDurableDeliveryStore.authorizeProtectedSteer")(
@@ -922,13 +990,12 @@ export const checkHandoff = Effect.fn("PiDurableDeliveryStore.checkHandoff")(fun
     return yield* new PiDurableDeliveryConflict({ effectId });
   }
   const queued = yield* sql`
-    SELECT 1 FROM orchestration_v2_projection_runs AS follow
-    WHERE follow.run_id = ${followUp.runId} AND follow.thread_id = ${row.thread_id}
-      AND follow.provider_instance_id = ${row.instance_id} AND follow.status = 'queued'
-      AND json_extract(follow.payload_json, '$.rootNodeId') = ${followUp.rootNodeId}
-      AND json_extract(follow.payload_json, '$.activeAttemptId') = ${followUp.attemptId}
-      AND json_extract(follow.payload_json, '$.userMessageId') = ${followUp.messageId}
-      AND COALESCE(json_extract(follow.payload_json, '$.queuePosition'), follow.ordinal) = ${followUp.queueOrdinal}
+    SELECT 1 ${queuedFollowUpQuery(sql, {
+      threadId: row.thread_id,
+      instanceId: row.instance_id,
+      messageId: followUp.messageId,
+      followUp,
+    })}
       AND COALESCE(json_extract(follow.payload_json, '$.queueHeld'), 0) = ${followUp.held ? 1 : 0}
       AND (
         ${followUp.held ? 1 : 0} = 1 OR NOT EXISTS (

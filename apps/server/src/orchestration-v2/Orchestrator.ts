@@ -224,10 +224,11 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
-import type {
-  PiDurableClaim,
-  PiDurableProtectedSteerState,
-  PiDurableQueueSelection,
+import {
+  protectedSteerText,
+  type PiDurableClaim,
+  type PiDurableProtectedSteerState,
+  type PiDurableQueueSelection,
 } from "./PiDurableDeliveryStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -7659,13 +7660,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
         piDurableProtectedSteer: {
           sourceEffectId: start.effectId,
-          text: withMessageSenderNote(
-            input,
-            projectComposerContextForProvider({
-              text: input.text,
-              records: input.context?.records ?? [],
-            }),
-          ),
+          text: protectedSteerText(input),
           followUp,
           promoted: input.promotion !== undefined,
         },
@@ -10200,6 +10195,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           events,
           effects,
           projection: yield* getProjectionWithPendingEvents(command.threadId, events),
+          hasProtectedSlots:
+            projection.providerThreads.some(({ driver }) => isPiDurableDriver(driver)) &&
+            (yield* eventSink
+              .pendingPiDurableProtectedSteerSlots(command.threadId)
+              .pipe(mapDispatchError(command))).length > 0,
           queuedRunId: runId,
           targetRunId: queuedRunStop.runId,
           reason: queuedRunStop.reason,
@@ -13913,6 +13913,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         events,
         effects,
         projection,
+        hasProtectedSlots: slots.length > 0,
         queuedRunId: queuedRun.id,
         targetRunId: stops ? target.id : undefined,
         reason: "Skipped compaction to send a queued message",
@@ -14086,6 +14087,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         events,
         effects,
         projection,
+        hasProtectedSlots: slots.length > 0,
         queuedRunId: queuedRun.id,
         targetRunId: stops ? target.id : undefined,
         reason: "Stopped to apply /goal",
@@ -16521,12 +16523,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
       readonly effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>;
       readonly projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">;
+      readonly hasProtectedSlots: boolean;
       readonly queuedRunId: RunId;
       readonly targetRunId: RunId | undefined;
       readonly reason: string;
       readonly now: DateTime.Utc;
     }) {
       const { command, events, effects, projection, now, targetRunId } = input;
+      if (input.hasProtectedSlots) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Wait for the protected steer to settle before changing its queue slot.",
+        });
+      }
       const others = queuedRunsInDeliveryOrder(projection).filter(
         (run) => run.id !== input.queuedRunId && !isAutomaticCompletionRun(projection, run),
       );

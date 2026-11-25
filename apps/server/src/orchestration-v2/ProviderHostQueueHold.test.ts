@@ -748,7 +748,31 @@ it.effect.each(["admitted", "recovery-fenced"] as const)(
     }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect.each(["Tasks-held", "cancelled"] as const)(
+it.effect("refuses a sibling slash command that would move a protected queue slot", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const { followUp, queued, source, claim, owner } = yield* reservePromotedSteer();
+    const compact = message(stoppedThread, "/compact");
+    yield* orchestrator.dispatch({ ...compact, dispatchMode: { type: "queue_after_active" } });
+    const sibling = yield* runFor(compact);
+    const result = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("promote-sibling-compact"),
+        threadId: stoppedThread,
+        queuedRunId: sibling.id,
+        targetRunId: source.id,
+      }),
+    );
+    assert.equal(result._tag, "Failure");
+    assert.equal((yield* runFor(followUp)).queuePosition, queued.queuePosition);
+    assert.equal((yield* runFor(compact)).queuePosition, sibling.queuePosition);
+    assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+  }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect.each(["Tasks-held", "cancelled", "reordered", "edited"] as const)(
   "settles a promoted steer without authorizing it when its queue entry is already %s",
   (entry) =>
     Effect.gen(function* () {
@@ -760,19 +784,34 @@ it.effect.each(["Tasks-held", "cancelled"] as const)(
       const changed: Partial<OrchestrationV2Run> =
         entry === "Tasks-held"
           ? { queueHeld: true, queueHoldReason: "tasks_stop" }
-          : { status: "cancelled", queuePosition: null, completedAt: now };
-      // Replay a projection left by the older Tasks writer before the slot guard existed.
+          : entry === "cancelled"
+            ? { status: "cancelled", queuePosition: null, completedAt: now }
+            : entry === "reordered"
+              ? { queuePosition: (queued.queuePosition ?? queued.ordinal) + 1 }
+              : {};
+      const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+      const queuedMessage = projection.messages.find(({ id }) => id === followUp.messageId);
+      assert.isDefined(queuedMessage);
       yield* sink.write({
         events: [
-          {
-            id: EventId.make("tasks-previously-mutated-protected-slot"),
-            type: "run.updated",
-            threadId: stoppedThread,
-            runId: queued.id,
-            providerInstanceId: queued.providerInstanceId,
-            occurredAt: now,
-            payload: { ...queued, ...changed },
-          },
+          entry === "edited"
+            ? {
+                id: EventId.make("legacy-queue-message-edit"),
+                type: "message.updated",
+                threadId: stoppedThread,
+                runId: queued.id,
+                occurredAt: now,
+                payload: { ...queuedMessage, text: "Edited queued prompt", updatedAt: now },
+              }
+            : {
+                id: EventId.make("legacy-queue-slot-update"),
+                type: "run.updated",
+                threadId: stoppedThread,
+                runId: queued.id,
+                providerInstanceId: queued.providerInstanceId,
+                occurredAt: now,
+                payload: { ...queued, ...changed },
+              },
         ],
       });
 
