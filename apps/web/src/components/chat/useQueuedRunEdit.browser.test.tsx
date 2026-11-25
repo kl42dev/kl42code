@@ -7,6 +7,8 @@ import {
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { useImperativeHandle, type RefObject } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
@@ -34,13 +36,23 @@ interface RunStatus {
   readonly id: RunId;
   readonly status: string;
   readonly activeAttemptId?: string;
+  readonly queueHeld?: boolean;
+  readonly queueHoldReason?: string;
 }
 
 const mocks = await vi.hoisted(async () => {
   const { Atom } = await import("effect/reactivity");
   return {
     editQueuedRun: vi.fn<(value: unknown) => Promise<{ readonly _tag: "Success" | "Failure" }>>(),
-    promoteQueuedRun: vi.fn<(value: unknown) => Promise<{ readonly _tag: "Success" }>>(),
+    promoteQueuedRun:
+      vi.fn<
+        (
+          value: unknown,
+        ) => Promise<
+          | { readonly _tag: "Success" }
+          | { readonly _tag: "Failure"; readonly cause: Cause.Cause<unknown> }
+        >
+      >(),
     promoteCommand: {},
     // The projection's runs per thread, written by each test to stand in for the server.
     threadRuns: Atom.family((_key: string) =>
@@ -309,6 +321,53 @@ describe("useQueuedRunEdit", () => {
       );
     },
   );
+
+  it("surfaces a refused steer toast while keeping the saved edit queued and ignores interrupted promotion failures", async () => {
+    const { hook } = setup();
+    const activeRun = RunId.make("run-active");
+    const refusalReason =
+      "This queued message is held by Stop all. Resume the queue or explicitly start it.";
+    mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
+    mocks.promoteQueuedRun.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error(refusalReason))),
+    );
+    appAtomRegistry.set(mocks.threadRuns(runsKey(THREAD_A)), [
+      { id: activeRun, status: "running", activeAttemptId: "attempt-1" },
+      { id: RUN, status: "queued", queueHeld: true, queueHoldReason: "tasks_stop" },
+    ]);
+    await using _screen = await render(view(THREAD_A, "queued", hook));
+    using toast = vi.spyOn(toastManager, "add");
+    await beginChangedEdit(hook);
+    await act(() =>
+      requireHook(hook).saveEdit(savedContent("changed"), () => {}, {
+        dispatchMode: "steer",
+        submissionIntent: "alternate",
+      }),
+    );
+    expect(mocks.editQueuedRun).toHaveBeenCalledOnce();
+    expect(requireHook(hook).isEditing).toBe(false);
+    expect(mocks.promoteQueuedRun).toHaveBeenCalledExactlyOnceWith({
+      environmentId: ENV,
+      input: { threadId: THREAD_A.threadId, queuedRunId: RUN, targetRunId: activeRun },
+    });
+    expect(toast).toHaveBeenCalledExactlyOnceWith({
+      type: "error",
+      title: "Could not send queued message",
+      description: refusalReason,
+    });
+
+    toast.mockClear();
+    mocks.promoteQueuedRun.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+    await beginChangedEdit(hook);
+    await act(() =>
+      requireHook(hook).saveEdit(savedContent("changed again"), () => {}, {
+        dispatchMode: "steer",
+        submissionIntent: "alternate",
+      }),
+    );
+    expect(requireHook(hook).isEditing).toBe(false);
+    expect(toast).not.toHaveBeenCalled();
+  });
 
   it("saves an effort-only prompt without claiming removed attachments remain", async () => {
     const { hook } = setup();
