@@ -2405,7 +2405,7 @@ describe("OpenCodeAdapterV2", () => {
                 id: "asst-16-steered",
                 role: "assistant",
                 time: { created: 82 },
-                parentID: promptId,
+                parentID: initialPromptId16,
                 providerID: "anthropic",
                 modelID: "claude-sonnet",
               },
