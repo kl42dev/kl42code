@@ -1335,3 +1335,103 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "notifies the intermediate bound thread when overlapping moves A->B and A->C commit in sequence",
+  () =>
+    Effect.gen(function* () {
+      const project = ProjectId.make("project:sched-overlap");
+      const threadA = ThreadId.make("thread:sched-overlap-a");
+      const threadB = ThreadId.make("thread:sched-overlap-b");
+      const threadC = ThreadId.make("thread:sched-overlap-c");
+      const taskId = ScheduledTaskId.make("task:sched-overlap");
+      const move2AtValidation = yield* Deferred.make<void>();
+      const releaseMove2 = yield* Deferred.make<void>();
+      const shells = new Map<ThreadId, { projectId: ProjectId; archivedAt: null; deletedAt: null }>(
+        [
+          [threadA, { projectId: project, archivedAt: null, deletedAt: null }],
+          [threadB, { projectId: project, archivedAt: null, deletedAt: null }],
+          [threadC, { projectId: project, archivedAt: null, deletedAt: null }],
+        ],
+      );
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) =>
+                id === threadC
+                  ? Deferred.succeed(move2AtValidation, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseMove2)),
+                      Effect.andThen(Effect.succeed((shells.get(id) ?? null) as never)),
+                    )
+                  : Effect.succeed((shells.get(id) ?? null) as never),
+              sendToThread: () =>
+                Effect.succeed({
+                  commandId: CommandId.make("cmd:sched-overlap"),
+                  threadId: threadA,
+                  runId: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({ runs: [], messages: [], turnItems: [] } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const baseInput = {
+          id: taskId,
+          prompt: "Run overlap",
+          enabled: true,
+          schedule: { type: "interval" as const, everyMs: 60_000 },
+          projectId: project,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+        };
+
+        // Start task bound to thread A.
+        yield* service.upsert({ ...baseInput, title: "On A", threadId: threadA });
+
+        // Start Move 2 (A -> C), which reads existingTask.threadId === A and pauses at destination validation.
+        const move2 = yield* service
+          .upsert({ ...baseInput, title: "Move to C", threadId: threadC })
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(move2AtValidation);
+
+        // Mount thread B watcher BEFORE Move 1 (A -> B) commits.
+        const threadBChanges = yield* Queue.unbounded<void>();
+        const subB = yield* Effect.forkScoped(
+          service
+            .watchThreadChanges(threadB)
+            .pipe(Stream.runForEach(() => Queue.offer(threadBChanges, undefined))),
+          { startImmediately: true },
+        );
+
+        // Move 1 (A -> B) commits and wakes B (task is now shown on B).
+        yield* service.upsert({ ...baseInput, title: "Move to B", threadId: threadB });
+        yield* Queue.take(threadBChanges);
+        assert.strictEqual((yield* service.listForThread(threadB)).length, 1);
+
+        // Release Move 2 (A -> C) -> commits C, overwriting B's binding.
+        // Thread B MUST wake so its mounted Tasks stream removes the stale row!
+        yield* Deferred.succeed(releaseMove2, undefined);
+        yield* Fiber.join(move2);
+        assert.strictEqual((yield* service.listForThread(threadB)).length, 0);
+        assert.strictEqual((yield* service.listForThread(threadC)).length, 1);
+        yield* Queue.take(threadBChanges);
+
+        yield* Fiber.interrupt(subB);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

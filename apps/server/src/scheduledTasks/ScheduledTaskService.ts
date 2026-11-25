@@ -706,113 +706,131 @@ export const layer = Layer.effect(
         readonly secret: string | null;
         readonly secretChanged: boolean;
       },
-    ) =>
-      sql<{ task_id: string; thread_id: string | null }>`
-        INSERT INTO scheduled_tasks (
-          task_id,
-          title,
-          prompt,
-          enabled,
-          schedule_json,
-          project_id,
-          thread_id,
-          thread_mode,
-          workspace_strategy_json,
-          model_selection_json,
-          runtime_mode,
-          interaction_mode,
-          created_by,
-          creation_source,
-          created_at,
-          updated_at,
-          next_run_at,
-          last_run_at,
-          last_run_status,
-          last_run_error,
-          run_count,
-          webhook_token,
-          webhook_secret
-        )
-        SELECT
-          ${task.id},
-          ${task.title},
-          ${task.prompt},
-          ${task.enabled ? 1 : 0},
-          ${JSON.stringify(task.schedule)},
-          ${task.projectId},
-          ${task.threadId},
-          ${scheduledTaskThreadMode(task)},
-          ${JSON.stringify(task.workspaceStrategy)},
-          ${JSON.stringify(task.modelSelection)},
-          ${task.runtimeMode},
-          ${task.interactionMode},
-          ${task.createdBy},
-          ${task.creationSource},
-          ${task.createdAt},
-          ${task.updatedAt},
-          ${task.nextRunAt},
-          ${task.lastRunAt},
-          ${task.lastRunStatus},
-          ${task.lastRunError},
-          ${task.runCount},
-          ${webhook.token},
-          ${webhook.secret}
-        WHERE ${requireExisting ? 0 : 1} = 1
-           OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
-        ON CONFLICT (task_id)
-        DO UPDATE SET
-          title = excluded.title,
-          prompt = excluded.prompt,
-          enabled = excluded.enabled,
-          schedule_json = excluded.schedule_json,
-          project_id = excluded.project_id,
-          -- A first run may bind the thread while this save is in flight, so a save
-          -- without a thread keeps any thread but the one it unbinds.
-          thread_id = CASE
-            WHEN excluded.thread_mode = 'new_thread' THEN NULL
-            WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
-            ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
-          END,
-          thread_mode = excluded.thread_mode,
-          workspace_strategy_json = excluded.workspace_strategy_json,
-          model_selection_json = excluded.model_selection_json,
-          runtime_mode = excluded.runtime_mode,
-          interaction_mode = excluded.interaction_mode,
-          creation_source = excluded.creation_source,
-          updated_at = excluded.updated_at,
-          -- Keep a next_run_at that a finishing run moved during this save, unless
-          -- another edit changed the schedule or enabled state meanwhile.
-          next_run_at = CASE
-            WHEN ${keptSchedule === null ? 0 : 1} = 1
-              AND scheduled_tasks.schedule_json IN (
-                excluded.schedule_json,
-                ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
+    ) => {
+      const scheduleJson = JSON.stringify(task.schedule);
+      const workspaceStrategyJson = JSON.stringify(task.workspaceStrategy);
+      const modelSelectionJson = JSON.stringify(task.modelSelection);
+      const keptScheduleJson = keptSchedule === null ? null : JSON.stringify(keptSchedule);
+      return sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const priorRows = yield* sql<{ readonly thread_id: string | null }>`
+              SELECT thread_id FROM scheduled_tasks WHERE task_id = ${task.id} LIMIT 1
+            `;
+            const rows = yield* sql<{ task_id: string; thread_id: string | null }>`
+              INSERT INTO scheduled_tasks (
+                task_id,
+                title,
+                prompt,
+                enabled,
+                schedule_json,
+                project_id,
+                thread_id,
+                thread_mode,
+                workspace_strategy_json,
+                model_selection_json,
+                runtime_mode,
+                interaction_mode,
+                created_by,
+                creation_source,
+                created_at,
+                updated_at,
+                next_run_at,
+                last_run_at,
+                last_run_status,
+                last_run_error,
+                run_count,
+                webhook_token,
+                webhook_secret
               )
-              AND scheduled_tasks.enabled = excluded.enabled
-            THEN scheduled_tasks.next_run_at
-            ELSE excluded.next_run_at
-          END,
-          -- Only rotate changes a live token, so a save racing a rotation
-          -- cannot bring the old URL back.
-          webhook_token = CASE
-            WHEN excluded.webhook_token IS NULL THEN NULL
-            ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token)
-          END,
-          webhook_secret = CASE
-            WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
-            ELSE scheduled_tasks.webhook_secret
-          END
-        RETURNING task_id, thread_id
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not save schedule task.", { taskId: task.id, cause }),
-        ),
-        Effect.flatMap((rows) =>
-          rows.length > 0
-            ? Effect.succeed(rows[0]!.thread_id)
-            : taskError("Schedule task not found.", { taskId: task.id }),
-        ),
-      );
+              SELECT
+                ${task.id},
+                ${task.title},
+                ${task.prompt},
+                ${task.enabled ? 1 : 0},
+                ${scheduleJson},
+                ${task.projectId},
+                ${task.threadId},
+                ${scheduledTaskThreadMode(task)},
+                ${workspaceStrategyJson},
+                ${modelSelectionJson},
+                ${task.runtimeMode},
+                ${task.interactionMode},
+                ${task.createdBy},
+                ${task.creationSource},
+                ${task.createdAt},
+                ${task.updatedAt},
+                ${task.nextRunAt},
+                ${task.lastRunAt},
+                ${task.lastRunStatus},
+                ${task.lastRunError},
+                ${task.runCount},
+                ${webhook.token},
+                ${webhook.secret}
+              WHERE ${requireExisting ? 0 : 1} = 1
+                 OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
+              ON CONFLICT (task_id)
+              DO UPDATE SET
+                title = excluded.title,
+                prompt = excluded.prompt,
+                enabled = excluded.enabled,
+                schedule_json = excluded.schedule_json,
+                project_id = excluded.project_id,
+                -- A first run may bind the thread while this save is in flight, so a save
+                -- without a thread keeps any thread but the one it unbinds.
+                thread_id = CASE
+                  WHEN excluded.thread_mode = 'new_thread' THEN NULL
+                  WHEN excluded.project_id != scheduled_tasks.project_id THEN excluded.thread_id
+                  ELSE COALESCE(excluded.thread_id, NULLIF(scheduled_tasks.thread_id, ${unboundThreadId}))
+                END,
+                thread_mode = excluded.thread_mode,
+                workspace_strategy_json = excluded.workspace_strategy_json,
+                model_selection_json = excluded.model_selection_json,
+                runtime_mode = excluded.runtime_mode,
+                interaction_mode = excluded.interaction_mode,
+                creation_source = excluded.creation_source,
+                updated_at = excluded.updated_at,
+                -- Keep a next_run_at that a finishing run moved during this save, unless
+                -- another edit changed the schedule or enabled state meanwhile.
+                next_run_at = CASE
+                  WHEN ${keptSchedule === null ? 0 : 1} = 1
+                    AND scheduled_tasks.schedule_json IN (
+                      excluded.schedule_json,
+                      ${keptScheduleJson}
+                    )
+                    AND scheduled_tasks.enabled = excluded.enabled
+                  THEN scheduled_tasks.next_run_at
+                  ELSE excluded.next_run_at
+                END,
+                -- Only rotate changes a live token, so a save racing a rotation
+                -- cannot bring the old URL back.
+                webhook_token = CASE
+                  WHEN excluded.webhook_token IS NULL THEN NULL
+                  ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token)
+                END,
+                webhook_secret = CASE
+                  WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
+                  ELSE scheduled_tasks.webhook_secret
+                END
+              RETURNING task_id, thread_id
+            `;
+            return {
+              previousThreadId: priorRows[0]?.thread_id ?? null,
+              savedRow: rows[0] ?? null,
+            };
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not save schedule task.", { taskId: task.id, cause }),
+          ),
+          Effect.flatMap(({ previousThreadId, savedRow }) =>
+            savedRow !== null
+              ? Effect.succeed({ previousThreadId, savedThreadId: savedRow.thread_id })
+              : taskError("Schedule task not found.", { taskId: task.id }),
+          ),
+        );
+    };
 
     const deleteRow = (id: ScheduledTaskId) =>
       sql
@@ -833,7 +851,7 @@ export const layer = Layer.effect(
         );
 
     const markRunning = (id: ScheduledTaskId, startedAtIso: string, webhookDeliveryId?: string) =>
-      sql<{ task_id: string }>`
+      sql<{ task_id: string; thread_id: string | null }>`
         UPDATE scheduled_tasks
         SET updated_at = ${startedAtIso},
             last_run_at = ${startedAtIso},
@@ -841,13 +859,15 @@ export const layer = Layer.effect(
             last_run_status = 'running',
             last_run_error = NULL
         WHERE task_id = ${id}
-        RETURNING task_id
+        RETURNING task_id, thread_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not mark schedule task as running.", { taskId: id, cause }),
         ),
         Effect.flatMap((rows) =>
-          rows.length > 0 ? Effect.void : taskError("Schedule task not found.", { taskId: id }),
+          rows.length > 0
+            ? Effect.succeed(rows[0]!.thread_id)
+            : taskError("Schedule task not found.", { taskId: id }),
         ),
       );
 
@@ -859,7 +879,7 @@ export const layer = Layer.effect(
       readonly error: string | null;
       readonly startedAtIso: string;
     }) =>
-      sql`
+      sql<{ task_id: string; thread_id: string | null }>`
         UPDATE scheduled_tasks
         SET updated_at = ${input.completedAtIso},
             next_run_at = ${input.nextRunAtIso},
@@ -869,9 +889,12 @@ export const layer = Layer.effect(
         WHERE task_id = ${input.id}
           AND last_run_status = 'running'
           AND last_run_at = ${input.startedAtIso}
-        RETURNING task_id
+        RETURNING task_id, thread_id
       `.pipe(
-        Effect.map((rows) => rows.length > 0),
+        Effect.map((rows) => ({
+          written: rows.length > 0,
+          threadId: rows[0]?.thread_id ?? null,
+        })),
         Effect.mapError((cause) =>
           taskError("Could not record schedule task run.", { taskId: input.id, cause }),
         ),
@@ -891,7 +914,7 @@ export const layer = Layer.effect(
         const reread = yield* Effect.result(findTask(task.id));
         if (Result.isSuccess(reread) && reread.success === null) return;
         const source = Result.isSuccess(reread) && reread.success !== null ? reread.success : task;
-        yield* sql`
+        const released = yield* sql<{ thread_id: string | null }>`
           UPDATE scheduled_tasks
           SET last_run_status = 'failed',
               last_run_error = ${message},
@@ -902,8 +925,13 @@ export const layer = Layer.effect(
                 WHERE delivery_id = ${pendingDeliveryId ?? null} AND state = 'running'
               ) THEN 0 ELSE 1 END
           WHERE task_id = ${task.id} AND last_run_status = 'running'
+          RETURNING thread_id
         `;
-        yield* notifyChanged([source.threadId, task.threadId]);
+        yield* notifyChanged([
+          source.threadId,
+          task.threadId,
+          ...released.map((row) => row.thread_id),
+        ]);
       },
       (effect, task, _startedAtIso, _message, _pendingDeliveryId) =>
         effect.pipe(
@@ -1115,23 +1143,29 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
-        if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
-        else
-          yield* sql
-            .withTransaction(
-              Effect.gen(function* () {
-                yield* markRunning(active.id, startedAtIso, webhook.deliveryId);
-                // Recovery must distinguish this delivery from other windows waiting on the same task.
-                yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`;
-              }),
-            )
-            .pipe(
-              Effect.mapError((cause) =>
-                taskError("Could not start webhook run.", { taskId: task.id, cause }),
-              ),
-            );
+        const runningThreadId =
+          webhook === undefined
+            ? yield* markRunning(active.id, startedAtIso)
+            : yield* sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    const boundThreadId = yield* markRunning(
+                      active.id,
+                      startedAtIso,
+                      webhook.deliveryId,
+                    );
+                    // Recovery must distinguish this delivery from other windows waiting on the same task.
+                    yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running' WHERE delivery_id = ${webhook.deliveryId}`;
+                    return boundThreadId;
+                  }),
+                )
+                .pipe(
+                  Effect.mapError((cause) =>
+                    taskError("Could not start webhook run.", { taskId: task.id, cause }),
+                  ),
+                );
 
-        yield* notifyChanged([active.threadId]);
+        yield* notifyChanged([active.threadId, runningThreadId]);
 
         const fireKey =
           webhook === undefined
@@ -1243,7 +1277,9 @@ export const layer = Layer.effect(
             lastRunError,
             runCount: scheduleSource.runCount + 1,
           };
-          if (current === null) return { recorded: completed, written: false };
+          if (current === null) {
+            return { recorded: completed, written: false, writtenThreadId: null };
+          }
           // startedAtIso in the guard ensures this writes only to the row this
           // run marked as running — a task deleted mid-run and recreated with
           // the same id (idempotent commandId replay) must not be stamped.
@@ -1255,23 +1291,30 @@ export const layer = Layer.effect(
             error: lastRunError,
             startedAtIso,
           });
-          let written = false;
-          if (webhook === undefined) written = yield* completion;
+          let completionResult: { readonly written: boolean; readonly threadId: string | null } = {
+            written: false,
+            threadId: null,
+          };
+          if (webhook === undefined) completionResult = yield* completion;
           else {
             const pending =
               yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId}`;
-            if (pending.length === 0) written = yield* completion;
+            if (pending.length === 0) completionResult = yield* completion;
             else {
               const counted =
                 yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${runSucceeded ? "completed" : "failed"}
                 WHERE delivery_id = ${webhook.deliveryId} AND state NOT IN ('completed', 'failed') RETURNING delivery_id`;
-              if (counted.length > 0) written = yield* completion;
+              if (counted.length > 0) completionResult = yield* completion;
             }
           }
           // A row recreated mid-run is not this run's, so report what is stored.
-          return { recorded: written ? completed : current, written };
+          return {
+            recorded: completionResult.written ? completed : current,
+            written: completionResult.written,
+            writtenThreadId: completionResult.threadId,
+          };
         });
-        const { recorded, written } = yield* sql
+        const { recorded, written, writtenThreadId } = yield* sql
           .withTransaction(record)
           .pipe(
             Effect.mapError((cause) =>
@@ -1285,7 +1328,9 @@ export const layer = Layer.effect(
                   ),
             ),
           );
-        if (written) yield* notifyChanged([active.threadId, recorded.threadId, threadId]);
+        if (written) {
+          yield* notifyChanged([active.threadId, recorded.threadId, writtenThreadId, threadId]);
+        }
         if (written && threadId !== null) {
           yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
             Effect.catchCause((cause) =>
@@ -1744,14 +1789,19 @@ export const layer = Layer.effect(
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
       };
-      const savedThreadId = yield* saveTask(
+      const { previousThreadId, savedThreadId } = yield* saveTask(
         task,
         input.requireExisting === true,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
       );
-      yield* notifyChanged([existingTask?.threadId, task.threadId, savedThreadId]);
+      yield* notifyChanged([
+        existingTask?.threadId,
+        previousThreadId,
+        task.threadId,
+        savedThreadId,
+      ]);
       return { task: (yield* findTask(id)) ?? task };
     });
 
