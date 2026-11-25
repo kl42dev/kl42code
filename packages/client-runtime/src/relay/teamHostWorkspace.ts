@@ -26,8 +26,27 @@ import {
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
+  isAppThreadRowEvent,
 } from "../state/orchestrationV2Projection.ts";
-import { applyShellStreamEvent, mergeShellSnapshotProjects } from "../state/shellReducer.ts";
+import {
+  advanceShellThreadSequences,
+  applyShellStreamEvent,
+  mergeShellSnapshotProjects,
+  shellThreadSequencesFromSnapshot,
+} from "../state/shellReducer.ts";
+import type {
+  ThreadToolsTargetResolution,
+  ToolkitPolicySummaryObservation,
+} from "../state/threadTools.ts";
+import type { ThreadToolsReadState } from "../state/threadToolsFixtures.ts";
+
+export {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostThreadToolsReadInput,
+  type TeamHostThreadToolsReader,
+  type ThreadToolsTargetResolution,
+  type ToolkitPolicySummaryObservation,
+} from "../state/threadTools.ts";
 
 export type TeamHostWorkspacePhase =
   | "available"
@@ -52,6 +71,9 @@ export interface TeamHostWorkspaceView {
   readonly thread: (
     id: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
+  readonly tools: (id: ThreadId, expanded: boolean) => Atom.Atom<ThreadToolsReadState>;
+  readonly toolsTarget: (id: ThreadId) => Atom.Atom<ThreadToolsTargetResolution>;
+  readonly toolsSummary: (id: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
   readonly send:
     | ((
         thread: OrchestrationV2ThreadProjection["thread"],
@@ -138,45 +160,122 @@ export const sendTeamHostMessage = Effect.fn("teamHostWorkspace.sendMessage")(fu
   return outcome;
 });
 
-export const teamHostShell = subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeShell, {}).pipe(
+export interface TeamHostShellState {
+  readonly snapshot: OrchestrationV2ShellSnapshot | null;
+  readonly threadSequences: ReadonlyMap<ThreadId, number>;
+}
+
+const EMPTY_TEAM_HOST_THREAD_SEQUENCES: ReadonlyMap<ThreadId, number> = new Map();
+
+export const teamHostShellState = subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeShell, {}).pipe(
   Stream.scan(
-    (): OrchestrationV2ShellSnapshot | null => null,
-    (snapshot, item) =>
-      item.kind === "snapshot"
-        ? mergeShellSnapshotProjects(
-            snapshot,
-            item.snapshot,
-            item.resolvedRepositoryIdentityRoots === undefined
-              ? undefined
-              : { resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots },
-          )
-        : snapshot && "sequence" in item
-          ? applyShellStreamEvent(snapshot, item)
-          : snapshot,
+    (): TeamHostShellState => ({
+      snapshot: null,
+      threadSequences: EMPTY_TEAM_HOST_THREAD_SEQUENCES,
+    }),
+    (current, item) => {
+      if (item.kind === "snapshot") {
+        const authoritative = item.resolvedRepositoryIdentityRoots === undefined;
+        const snapshot = mergeShellSnapshotProjects(
+          current.snapshot,
+          item.snapshot,
+          authoritative
+            ? undefined
+            : { resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots },
+        );
+        return {
+          snapshot,
+          threadSequences: authoritative
+            ? shellThreadSequencesFromSnapshot(snapshot)
+            : current.threadSequences,
+        };
+      }
+      if (current.snapshot !== null && "sequence" in item) {
+        const snapshot = applyShellStreamEvent(current.snapshot, item);
+        const threadSequences = advanceShellThreadSequences(
+          current.threadSequences,
+          current.snapshot.snapshotSequence,
+          [item],
+        );
+        return snapshot === current.snapshot && threadSequences === current.threadSequences
+          ? current
+          : { snapshot, threadSequences };
+      }
+      return current;
+    },
   ),
+  Stream.changesWith(
+    (left, right) =>
+      left.snapshot === right.snapshot && left.threadSequences === right.threadSequences,
+  ),
+);
+
+export const teamHostShell = teamHostShellState.pipe(
+  Stream.map((state) => state.snapshot),
   Stream.changes,
 );
 
-export const teamHostThread = (threadId: ThreadId) =>
+interface TeamHostThreadState {
+  readonly projection: OrchestrationV2ThreadProjection | null;
+  readonly sequence: number;
+  readonly threadRowSequence: number;
+}
+
+export const teamHostThreadState = (threadId: ThreadId) =>
   subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThread, {
     threadId,
     acceptBoundedSnapshot: true,
     requestCompletionMarker: true,
   }).pipe(
     Stream.scan(
-      (): OrchestrationV2ThreadProjection | null => null,
-      (projection, item) => {
-        if (item.kind === "snapshot") return item.projection;
-        if (projection === null || item.kind === "unknown-event") return projection;
-        return item.kind === "synchronized"
-          ? applyEffectiveContextPolicyUpdate(projection, item.contextPolicyUpdate)
-          : applyOrchestrationV2ProjectionEvent(
-              projection,
-              item.event,
-              { partialTimeline: true },
-              item.effectiveContextPolicy,
-            );
+      (): TeamHostThreadState => ({ projection: null, sequence: 0, threadRowSequence: 0 }),
+      (current, item) => {
+        if (item.kind === "snapshot") {
+          return {
+            projection: item.projection,
+            sequence: Math.max(current.sequence, item.snapshotSequence),
+            threadRowSequence: Math.max(current.threadRowSequence, item.snapshotSequence),
+          };
+        }
+        if (item.kind === "event") {
+          const projection = applyOrchestrationV2ProjectionEvent(
+            current.projection,
+            item.event,
+            { partialTimeline: true },
+            item.effectiveContextPolicy,
+          );
+          const observedThreadRow =
+            current.projection !== null &&
+            item.event.threadId === current.projection.thread.id &&
+            isAppThreadRowEvent(item.event);
+          return {
+            projection,
+            sequence: Math.max(current.sequence, item.sequence),
+            threadRowSequence: observedThreadRow
+              ? Math.max(current.threadRowSequence, item.sequence)
+              : current.threadRowSequence,
+          };
+        }
+        if (item.kind === "unknown-event") {
+          return {
+            ...current,
+            sequence: Math.max(current.sequence, item.sequence),
+          };
+        }
+        if (current.projection === null) return current;
+        return {
+          ...current,
+          projection: applyEffectiveContextPolicyUpdate(
+            current.projection,
+            item.contextPolicyUpdate,
+          ),
+        };
       },
     ),
-    Stream.changes,
+    Stream.changesWith(
+      (left, right) =>
+        left.projection === right.projection &&
+        left.sequence === right.sequence &&
+        left.threadRowSequence === right.threadRowSequence,
+    ),
   );

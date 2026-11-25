@@ -30,14 +30,31 @@ export interface ThreadToolsReadKey extends ThreadToolsReadTarget {
   readonly requestGeneration: number;
 }
 
+export interface ThreadToolsOwnerAttribution {
+  readonly kind: "owning_thread";
+  readonly ownerThreadId: ThreadId;
+  readonly ownerTitle?: string;
+}
+
+export type ThreadToolsReadErrorReason = ThreadToolsReadError["reason"] | "permission_check_failed";
+
 export type ThreadToolsReadState =
-  | { readonly status: "collapsed" | "unsupported" | "forbidden" }
-  | { readonly status: "loading"; readonly previous?: ThreadToolsSnapshot }
-  | { readonly status: "ready" | "stale"; readonly snapshot: ThreadToolsSnapshot }
+  | { readonly status: "collapsed" | "unsupported" | "forbidden" | "unattributable" }
+  | {
+      readonly status: "loading";
+      readonly previous?: ThreadToolsSnapshot;
+      readonly attribution?: ThreadToolsOwnerAttribution;
+    }
+  | {
+      readonly status: "ready" | "stale";
+      readonly snapshot: ThreadToolsSnapshot;
+      readonly attribution?: ThreadToolsOwnerAttribution;
+    }
   | {
       readonly status: "error";
-      readonly reason: ThreadToolsReadError["reason"];
+      readonly reason: ThreadToolsReadErrorReason;
       readonly previous?: ThreadToolsSnapshot;
+      readonly attribution?: ThreadToolsOwnerAttribution;
     }
   | { readonly status: "linked"; readonly summary?: ToolkitPolicySummary };
 
@@ -45,6 +62,7 @@ export type ThreadToolsCopyKey =
   | "loading"
   | "unsupported"
   | "forbidden"
+  | "unattributable"
   | "read_only"
   | "linked_summary"
   | "linked_unknown"

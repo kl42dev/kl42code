@@ -12,6 +12,7 @@ import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   OrchestrationV2ThreadShell,
+  ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
@@ -227,6 +228,9 @@ export function childThreadInputsTitle(
 }
 
 const sameWireThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
+const sameOptionalToolkitPolicySummary = Schema.toEquivalence(
+  Schema.UndefinedOr(ToolkitPolicySummary),
+);
 
 // While a run streams, the server bumps the shell's timestamps, item counts and
 // latest message several times a second. Only the zero crossing of the counts
@@ -245,9 +249,15 @@ function sameApartFromStreaming(
   }
   const before = previous.source;
   const after = next.source;
+  const beforeSummary = (before as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  const afterSummary = (after as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
   return (
     before.itemCount > 0 === after.itemCount > 0 &&
     before.visibleItemCount > 0 === after.visibleItemCount > 0 &&
+    (beforeSummary === afterSummary ||
+      sameOptionalToolkitPolicySummary(beforeSummary, afterSummary)) &&
     sameWireThreadShell(
       {
         ...before,

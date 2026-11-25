@@ -16,6 +16,7 @@ import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { toastManager } from "../ui/toast";
 import { useLinkedAgentPanel, useWebAgentPanel } from "./agentPanel.logic";
+import { DirectAgentToolsSection, LinkedAgentToolsSection } from "./AgentToolsSection";
 import { UsageMeter } from "./UsageMeter";
 
 export interface AgentPanelProps {
@@ -124,6 +125,7 @@ export function AgentPanel({
           </Button>
         )
       }
+      toolsSection={<DirectAgentToolsSection threadRef={threadRef} />}
     />
   );
 }
@@ -132,7 +134,16 @@ export function LinkedAgentPanel({ target }: { readonly target: LinkedThreadTarg
   const resolve = useMessages();
   const panel = useLinkedAgentPanel(target);
   return (
-    <AgentPanelDetails panel={panel} connectionNote={linkedAgentPanelNote(target.label, resolve)} />
+    <AgentPanelDetails
+      panel={panel}
+      connectionNote={linkedAgentPanelNote(target.label, resolve)}
+      toolsSection={
+        <LinkedAgentToolsSection
+          key={`${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`}
+          target={target}
+        />
+      }
+    />
   );
 }
 
@@ -140,10 +151,12 @@ function AgentPanelDetails({
   panel,
   compactAction,
   connectionNote,
+  toolsSection,
 }: {
   readonly panel: AgentPanelData | null;
   readonly compactAction?: ReactNode;
   readonly connectionNote?: string;
+  readonly toolsSection?: ReactNode;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -203,6 +216,7 @@ function AgentPanelDetails({
           </p>
         ))}
       </AgentPanelSection>
+      {toolsSection}
     </ScrollArea>
   );
 }

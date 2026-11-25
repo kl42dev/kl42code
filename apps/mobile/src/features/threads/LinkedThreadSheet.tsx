@@ -315,7 +315,12 @@ export function LinkedThreadView(props: {
       navigation.dispatch(StackActions.replace("ConnectionsNew", { linked: target.environmentId }));
     }
   };
-  const agentPanel = showAgent ? <LinkedAgentInspector target={target} /> : null;
+  const agentPanel = showAgent ? (
+    <LinkedAgentInspector
+      key={`${target.viaEnvironmentId}:${target.environmentId}:${target.threadId}`}
+      target={target}
+    />
+  ) : null;
   return (
     <View collapsable={false} className={inInspector ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
       <ThreadInspectorHeader

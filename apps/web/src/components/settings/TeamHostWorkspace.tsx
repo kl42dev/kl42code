@@ -4,6 +4,7 @@ import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contrac
 import { useGT } from "gt-react";
 import { useId, useState } from "react";
 
+import { TeamHostAgentToolsSection } from "../chat/AgentToolsSection";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
 
@@ -100,27 +101,28 @@ function ThreadConversation({
   return (
     <div className="space-y-3">
       {projection ? (
-        <>
-          <h4 className="break-all text-sm font-medium">{projection.thread.title}</h4>
-          {projection.messages.length > 0 ? (
-            <ol className="max-h-96 space-y-3 overflow-auto">
-              {projection.messages.map((message) => (
-                <li key={message.id} className="space-y-1 rounded-lg border border-border p-2">
-                  <p className="text-xs text-muted-foreground">
-                    {message.role === "assistant"
-                      ? gt("Assistant")
-                      : message.role === "user"
-                        ? gt("User")
-                        : gt("System")}
-                  </p>
-                  <p className="text-sm wrap-anywhere whitespace-pre-wrap">{message.text}</p>
-                </li>
-              ))}
-            </ol>
-          ) : (
-            <p className="text-sm text-muted-foreground">{gt("No messages yet.")}</p>
-          )}
-        </>
+        <h4 className="break-all text-sm font-medium">{projection.thread.title}</h4>
+      ) : null}
+      {connected ? <TeamHostAgentToolsSection workspace={workspace} threadId={threadId} /> : null}
+      {projection ? (
+        projection.messages.length > 0 ? (
+          <ol className="max-h-96 space-y-3 overflow-auto">
+            {projection.messages.map((message) => (
+              <li key={message.id} className="space-y-1 rounded-lg border border-border p-2">
+                <p className="text-xs text-muted-foreground">
+                  {message.role === "assistant"
+                    ? gt("Assistant")
+                    : message.role === "user"
+                      ? gt("User")
+                      : gt("System")}
+                </p>
+                <p className="text-sm wrap-anywhere whitespace-pre-wrap">{message.text}</p>
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <p className="text-sm text-muted-foreground">{gt("No messages yet.")}</p>
+        )
       ) : connected ? (
         <p role="status" className="text-sm text-muted-foreground">
           {result._tag === "Failure"

@@ -1,3 +1,12 @@
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -8,6 +17,7 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
+import { useRightPanelStore } from "../rightPanelStore";
 import { makeThreadFixture } from "../test-fixtures";
 import type { Project, Thread } from "../types";
 import { CommandPalette } from "./CommandPalette";
@@ -317,5 +327,41 @@ describe("CommandPalette open intents", () => {
         },
       }),
     );
+  });
+
+  it("matches Open agent panel when searching tools on a thread route", async () => {
+    const environmentId = EnvironmentId.make("local");
+    const threadId = ThreadId.make("tools-palette-thread");
+    const thread = makeThreadFixture({ environmentId, id: threadId, title: "Palette tools test" });
+    setup({ threads: [thread], activeThread: thread });
+    useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
+    const rootRoute = createRootRoute({ component: Outlet });
+    const threadRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/$environmentId/$threadId",
+      component: () => <CommandPalette>{null}</CommandPalette>,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([threadRoute]),
+      history: createMemoryHistory({ initialEntries: [`/${environmentId}/${threadId}`] }),
+      disableGlobalCatchBoundary: true,
+    });
+    await router.load();
+    await using _screen = await render(<RouterProvider router={router} />, {
+      // Uses a typed /$environmentId/$threadId route so useThreadRouteTarget resolves params.
+      router: false,
+    });
+
+    openCommandPalette({ query: "tools" });
+    const openAgentOption = page.getByRole("option", { name: /Open agent panel/ });
+    await expect.element(openAgentOption).toBeVisible();
+    await openAgentOption.click();
+
+    await vi.waitFor(() => {
+      const panel =
+        useRightPanelStore.getState().byThreadKey[scopedThreadKey({ environmentId, threadId })];
+      expect(panel?.isOpen).toBe(true);
+      expect(panel?.surfaces.some((surface) => surface.kind === "agent")).toBe(true);
+    });
   });
 });

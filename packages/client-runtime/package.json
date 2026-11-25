@@ -519,6 +519,10 @@
       "types": "./src/state/threadVisits.ts",
       "default": "./src/state/threadVisits.ts"
     },
+    "./state/thread-tools": {
+      "types": "./src/state/threadTools.ts",
+      "default": "./src/state/threadTools.ts"
+    },
     "./state/thread-tools-fixtures": {
       "types": "./src/state/threadToolsFixtures.ts",
       "default": "./src/state/threadToolsFixtures.ts"

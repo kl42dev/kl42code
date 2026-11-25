@@ -302,6 +302,44 @@ export function applyEffectiveContextPolicyUpdate(
   return { ...projection, effectiveContextPolicy: update.effectiveContextPolicy };
 }
 
+/**
+ * Whether `event` carries a complete server-authored `OrchestrationV2AppThread` row
+ * (including any projected `toolkitPolicySummary`) rather than patching a single field
+ * or updating another entity.
+ */
+export function isAppThreadRowEvent(event: OrchestrationV2DomainEvent): boolean {
+  switch (event.type) {
+    case "thread.created":
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.deleted":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.snoozed":
+    case "thread.unsnoozed":
+    case "thread.auto-settle-set":
+    case "thread.pinned":
+    case "thread.unpinned":
+    case "thread.pin-reordered":
+    case "thread.active-reordered":
+    case "thread.metadata-updated":
+    case "thread.pull-request-synced":
+    case "thread.issue-synced":
+    case "thread.runtime-mode-updated":
+    case "thread.interaction-mode-updated":
+    case "thread.model-selection-updated":
+    case "thread.provider-switched":
+    case "thread.guest-share-updated":
+    case "thread.visited":
+    case "thread.tags-updated":
+    case "thread.active-prompts-updated":
+    case "thread.marked-unread":
+      return true;
+    default:
+      return false;
+  }
+}
+
 export function applyOrchestrationV2ProjectionEvent(
   projection: OrchestrationV2ThreadProjection | null,
   event: OrchestrationV2DomainEvent,

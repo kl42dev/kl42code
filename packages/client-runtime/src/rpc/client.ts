@@ -8,12 +8,17 @@ import {
 } from "../errors/translatable.ts";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
+  THREAD_TOOLS_READ_METHOD,
+  ThreadToolsReadError,
   clientRpcRequiredScopes,
   authScopeRequiredResponse,
   type AuthEnvironmentScope,
   type EnvironmentId,
   type ClientGuardedRpcTag,
+  type ThreadToolsReadInput,
+  type ThreadToolsSnapshot,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
@@ -27,6 +32,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { RpcClientError } from "effect/rpc";
 
+import type { PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -37,6 +43,7 @@ export class EnvironmentRpcUnavailableError extends Schema.TaggedError<Environme
     environmentId: Schema.String,
     message: Schema.String,
     i18nMessage: Schema.optionalKey(MarkedText),
+    reason: Schema.optionalKey(Schema.Literal("permission_check_failed")),
   },
 ) {}
 
@@ -195,17 +202,24 @@ export const getInitialServerConfig = Effect.fn("EnvironmentRpc.getInitialServer
   },
 );
 
+export function requiredRpcScopesForMethod(method: string, input: unknown) {
+  const scopes = clientRpcRequiredScopes(method, input);
+  return scopes.length > 0 || method !== THREAD_TOOLS_READ_METHOD
+    ? scopes
+    : [AuthOrchestrationReadScope];
+}
+
 /** Installed by the shared command boundary. A missing boundary denies protected writes. */
 export class RpcPermissionGuard extends Context.Reference<{
   readonly authorize: (
     environmentId: EnvironmentId,
     method: string,
     input: unknown,
-  ) => Effect.Effect<void, EnvironmentAuthorizationError>;
+  ) => Effect.Effect<void, EnvironmentAuthorizationError | EnvironmentRpcUnavailableError>;
 }>("@t3tools/client-runtime/rpc/RpcPermissionGuard", {
   defaultValue: () => ({
     authorize: (_environmentId, method, input) => {
-      const scope = clientRpcRequiredScopes(method, input)[0];
+      const scope = requiredRpcScopesForMethod(method, input)[0];
       return scope === undefined ? Effect.void : Effect.fail(scopeRequiredError(scope));
     },
   }),
@@ -215,7 +229,7 @@ const authorizeRequest = Effect.fn("EnvironmentRpc.authorize")(function* (
   method: string,
   input: unknown,
 ) {
-  const required = clientRpcRequiredScopes(method, input);
+  const required = requiredRpcScopesForMethod(method, input);
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   if (supervisor.target._tag === "TeamHostConnectionTarget") {
     const teamRequired =
@@ -293,7 +307,9 @@ export function runStreamInSession<TTag extends EnvironmentStreamCommandRpcTag>(
   input: EnvironmentRpcInput<TTag>,
 ): Stream.Stream<
   EnvironmentRpcStreamValue<TTag>,
-  EnvironmentRpcStreamFailure<TTag> | EnvironmentAuthorizationError,
+  | EnvironmentRpcStreamFailure<TTag>
+  | EnvironmentRpcUnavailableError
+  | EnvironmentAuthorizationError,
   EnvironmentSupervisor.EnvironmentSupervisor
 > {
   const method = session.client[tag] as (
@@ -606,3 +622,94 @@ export const runStream = <
   tag: TTag,
   input: EnvironmentRpcInput<TTag>,
 ) => runStreamGuarded(tag, input);
+
+type ThreadToolsRpcClient = {
+  readonly [THREAD_TOOLS_READ_METHOD]?: (
+    input: ThreadToolsReadInput,
+  ) => Effect.Effect<
+    ThreadToolsSnapshot,
+    ThreadToolsReadError | EnvironmentAuthorizationError | RpcClientError.RpcClientError
+  >;
+};
+
+const invokeThreadToolsReadInSession = Effect.fnUntraced(function* (
+  supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"],
+  session: RpcSession,
+  input: ThreadToolsReadInput,
+) {
+  const method = (session.client as unknown as ThreadToolsRpcClient)[THREAD_TOOLS_READ_METHOD];
+  if (typeof method !== "function") {
+    return yield* new ThreadToolsReadError({ threadId: input.threadId, reason: "unavailable" });
+  }
+  const observer = yield* EnvironmentRpcRequestObserver;
+  const completeObservation = yield* observer.observe({
+    environmentId: supervisor.target.environmentId,
+    environmentLabel: supervisor.target.label,
+    method: THREAD_TOOLS_READ_METHOD,
+  });
+  return yield* method(input).pipe(Effect.ensuring(completeObservation));
+});
+
+/**
+ * Calls `orchestration.readThreadTools` pinned to a specific captured session (and optional
+ * Team Host prepared lease), keeping raw RPC client access inside the shared RPC boundary.
+ */
+export const requestThreadToolsReadInSession = Effect.fn("EnvironmentRpc.readThreadTools")(
+  function* (
+    session: RpcSession,
+    input: ThreadToolsReadInput,
+    options?: { readonly prepared?: PreparedConnection },
+  ) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    yield* Effect.annotateCurrentSpan({
+      "environment.id": supervisor.target.environmentId,
+      "rpc.method": THREAD_TOOLS_READ_METHOD,
+    });
+    if (supervisor.target._tag === "TeamHostConnectionTarget" && options?.prepared !== undefined) {
+      const currentSessionOption = yield* SubscriptionRef.get(supervisor.session);
+      const currentPreparedOption = yield* SubscriptionRef.get(supervisor.prepared);
+      if (
+        Option.getOrUndefined(currentSessionOption) !== session ||
+        Option.getOrUndefined(currentPreparedOption) !== options.prepared
+      ) {
+        return yield* new EnvironmentRpcUnavailableError({
+          environmentId: supervisor.target.environmentId,
+          ...translatableMessage(
+            msg("{host} is not connected.", { host: supervisor.target.label }),
+          ),
+        });
+      }
+      const authorization = options.prepared.httpAuthorization;
+      const permissions =
+        authorization?._tag === "TeamHost" && (yield* Effect.isSuccess(authorization.valid))
+          ? authorization.permissions
+          : [];
+      if (!permissions.includes(AuthOrchestrationReadScope)) {
+        return yield* new EnvironmentAuthorizationError({
+          ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+          message: `This connection requires ${AuthOrchestrationReadScope}.`,
+        });
+      }
+    } else {
+      yield* authorizeRequest(THREAD_TOOLS_READ_METHOD, input);
+    }
+    return yield* invokeThreadToolsReadInSession(supervisor, session, input);
+  },
+);
+
+/**
+ * Calls `orchestration.readThreadTools` on the active session once Package B wires it into
+ * `WsRpcGroup`, keeping raw RPC client access inside the shared RPC boundary.
+ */
+export const requestThreadToolsRead = Effect.fn("EnvironmentRpc.readThreadTools")(function* (
+  input: ThreadToolsReadInput,
+) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  yield* Effect.annotateCurrentSpan({
+    "environment.id": supervisor.target.environmentId,
+    "rpc.method": THREAD_TOOLS_READ_METHOD,
+  });
+  yield* authorizeRequest(THREAD_TOOLS_READ_METHOD, input);
+  const session = yield* currentSession();
+  return yield* invokeThreadToolsReadInSession(supervisor, session, input);
+});

@@ -24,7 +24,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
-import { Atom } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -44,6 +44,7 @@ import { parseThreadKey, threadKey } from "./entities.ts";
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
+  isAppThreadRowEvent,
 } from "./orchestrationV2Projection.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
@@ -296,6 +297,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const initialSequence =
     retained?.sequence ??
     Option.match(cached, { onNone: () => 0, onSome: (snapshot) => snapshot.snapshotSequence });
+  const initialThreadRowSequence = retained
+    ? (retained.state.threadRowSequence ?? retained.sequence)
+    : initialSequence;
   const initialState: EnvironmentThreadState = retained
     ? cachedThreadState(retained.state)
     : {
@@ -307,11 +311,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           onSome: historyMetaFromCachedSnapshot,
         }),
         sequence: initialSequence,
+        threadRowSequence: initialThreadRowSequence,
       };
   const state = yield* SubscriptionRef.make(initialState);
   const canLoadHistory = Option.isSome(httpClient) && Option.isSome(historyController);
   const acceptsBoundedSocketSnapshots = yield* Ref.make(canLoadHistory);
   const lastSequence = yield* SubscriptionRef.make(initialSequence);
+  const lastThreadRowSequence = yield* Ref.make(initialThreadRowSequence);
   let committed: ThreadResumeSnapshot = {
     state: initialState,
     sequence: initialSequence,
@@ -469,6 +475,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   ) {
     const waiting = yield* Ref.get(awaitingCompletion);
     const sequence = yield* SubscriptionRef.get(lastSequence);
+    const threadRowSequence = yield* Ref.get(lastThreadRowSequence);
     // Atomic with concurrent history meta updates: never get-then-set the whole
     // state when only the projection changes. Bounded installs pass history so
     // projection + cursor persist together in one enqueue.
@@ -490,6 +497,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         error: previous.error,
         history,
         sequence,
+        threadRowSequence,
       };
     });
     // Active projections can update many times per second and retain large tool
@@ -522,6 +530,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       error: Option.none(),
       history: EMPTY_THREAD_HISTORY_META,
       sequence: yield* SubscriptionRef.get(lastSequence),
+      threadRowSequence: yield* Ref.get(lastThreadRowSequence),
     });
     yield* remember;
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
@@ -636,20 +645,37 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       return [{ _tag: "applied", projection: next, history: updated.history }, updated];
     };
 
+    const appliedThreadRowSequence = yield* Ref.get(lastThreadRowSequence);
+    let nextThreadRowSequence = appliedThreadRowSequence;
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
         let result: EventApplyResult = { _tag: "noop" };
+        let rowSequence = appliedThreadRowSequence;
         for (const item of fresh) {
           const [applied, next] = applyEvent(current, item);
           current = next;
-          if (applied._tag !== "noop") result = applied;
+          if (applied._tag !== "noop") {
+            result = applied;
+            if (isAppThreadRowEvent(item.event)) {
+              rowSequence = Math.max(rowSequence, item.sequence);
+            }
+          }
           if (applied._tag === "delete") break;
         }
+        nextThreadRowSequence = rowSequence;
         // A batch that changed nothing keeps its state object, so readers do not re-render.
-        return [result, result._tag === "noop" ? current : { ...current, sequence }];
+        return [
+          result,
+          result._tag === "noop"
+            ? current
+            : { ...current, sequence, threadRowSequence: rowSequence },
+        ];
       },
     );
+    if (nextThreadRowSequence !== appliedThreadRowSequence) {
+      yield* Ref.set(lastThreadRowSequence, nextThreadRowSequence);
+    }
 
     if (result._tag === "delete") {
       yield* setDeleted();
@@ -706,6 +732,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     if (item.kind === "snapshot") {
       yield* Ref.set(forceSnapshot, false);
       yield* SubscriptionRef.set(lastSequence, item.snapshotSequence);
+      yield* Ref.set(lastThreadRowSequence, item.snapshotSequence);
       const hasProgressiveHistory =
         item.historyCursor !== undefined ||
         item.hasMoreHistory !== undefined ||
@@ -1110,6 +1137,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               yield* applyLock.withPermits(1)(
                 Effect.gen(function* () {
                   yield* SubscriptionRef.set(lastSequence, httpResult.snapshot.snapshotSequence);
+                  yield* Ref.set(lastThreadRowSequence, httpResult.snapshot.snapshotSequence);
                   const history: ThreadHistoryMeta =
                     httpResult.history !== undefined
                       ? {
@@ -1241,6 +1269,65 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     E
   >,
 ) {
+  // Producer-pushed passive mirror keyed per registry so warm observers react to
+  // mount/update/delete/unmount without subscribing to or retaining `stateAtom`.
+  interface WarmThreadEntry {
+    owner: object | undefined;
+    state: EnvironmentThreadState | null;
+    readonly listeners: Set<(value: EnvironmentThreadState | null) => void>;
+  }
+  const warmEntriesByRegistry = new WeakMap<
+    AtomRegistry.AtomRegistry,
+    Map<string, WarmThreadEntry>
+  >();
+  const getWarmEntries = (registry: AtomRegistry.AtomRegistry) => {
+    let entries = warmEntriesByRegistry.get(registry);
+    if (entries === undefined) {
+      entries = new Map();
+      warmEntriesByRegistry.set(registry, entries);
+    }
+    return entries;
+  };
+  const getWarmEntry = (registry: AtomRegistry.AtomRegistry, key: string): WarmThreadEntry => {
+    const entries = getWarmEntries(registry);
+    let entry = entries.get(key);
+    if (entry === undefined) {
+      entry = { owner: undefined, state: null, listeners: new Set() };
+      entries.set(key, entry);
+    }
+    return entry;
+  };
+  const pruneWarmEntry = (
+    registry: AtomRegistry.AtomRegistry,
+    key: string,
+    entry: WarmThreadEntry,
+  ) => {
+    if (entry.owner === undefined && entry.state === null && entry.listeners.size === 0) {
+      warmEntriesByRegistry.get(registry)?.delete(key);
+    }
+  };
+  const publishWarmState = (
+    registry: AtomRegistry.AtomRegistry,
+    key: string,
+    owner: object,
+    nextState: EnvironmentThreadState,
+  ) => {
+    const entry = warmEntriesByRegistry.get(registry)?.get(key);
+    if (entry === undefined || entry.owner !== owner || entry.state === nextState) return;
+    entry.state = nextState;
+    for (const listener of Array.from(entry.listeners)) listener(nextState);
+  };
+  const clearWarmState = (registry: AtomRegistry.AtomRegistry, key: string, owner: object) => {
+    const entry = warmEntriesByRegistry.get(registry)?.get(key);
+    if (entry === undefined || entry.owner !== owner) return;
+    entry.owner = undefined;
+    if (entry.state !== null) {
+      entry.state = null;
+      for (const listener of Array.from(entry.listeners)) listener(null);
+    }
+    pruneWarmEntry(registry, key, entry);
+  };
+
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
@@ -1260,10 +1347,22 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          const registry = get.registry;
+          const warmOwner = {};
+          const entry = getWarmEntry(registry, key);
+          entry.owner = warmOwner;
+          get.addFinalizer(() => clearWarmState(registry, key, warmOwner));
           const live = threadStateChanges(environmentId, threadId, resume);
-          return resume.snapshot === undefined
-            ? live
-            : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+          const stream =
+            resume.snapshot === undefined
+              ? live
+              : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+          return stream.pipe(
+            Stream.tap((value) =>
+              Effect.sync(() => publishWarmState(registry, key, warmOwner, value)),
+            ),
+            Stream.ensuring(Effect.sync(() => clearWarmState(registry, key, warmOwner))),
+          );
         },
         {
           initialValue: EMPTY_ENVIRONMENT_THREAD_STATE,
@@ -1271,10 +1370,25 @@ export function createEnvironmentThreadStateAtoms<R, E>(
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state:${key}`));
   });
+  const warmFamily = Atom.family((key: string) =>
+    Atom.make((get): EnvironmentThreadState | null => {
+      const registry = get.registry;
+      const entry = getWarmEntry(registry, key);
+      const notify = (value: EnvironmentThreadState | null) => get.setSelf(value);
+      entry.listeners.add(notify);
+      get.addFinalizer(() => {
+        entry.listeners.delete(notify);
+        pruneWarmEntry(registry, key, entry);
+      });
+      return entry.state;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-warm-state:${key}`)),
+  );
 
   return {
     stateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
       family(threadKey({ environmentId, threadId })),
+    warmStateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
+      warmFamily(threadKey({ environmentId, threadId })),
   };
 }
 

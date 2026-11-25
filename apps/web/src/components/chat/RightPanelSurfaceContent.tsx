@@ -94,7 +94,9 @@ export function RightPanelSurfaceContent(props: {
   if (surface === null) return null;
   switch (surface.kind) {
     case "agent":
-      return visible ? <AgentPanel {...props.agent} threadRef={threadRef} /> : null;
+      return visible ? (
+        <AgentPanel key={scopedThreadKey(threadRef)} {...props.agent} threadRef={threadRef} />
+      ) : null;
     case "preview":
       return (
         <Suspense fallback={null}>

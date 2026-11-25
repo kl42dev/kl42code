@@ -1917,7 +1917,7 @@ function OpenCommandPaletteDialog(props: {
     actionItems.push({
       kind: "action",
       value: "action:open-agent-panel",
-      searchTerms: ["agent", "panel", "session", "context", "stats", "tokens", "cost"],
+      searchTerms: ["agent", "panel", "session", "context", "stats", "tokens", "cost", "tools"],
       title: gt("Open agent panel"),
       icon: <BotIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "rightPanel.openAgent",

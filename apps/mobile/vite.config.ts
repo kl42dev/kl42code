@@ -4,6 +4,8 @@ import { defineConfig, normalizePath } from "vite-plus";
 import "vite-plus/test/config";
 
 const reactTests = [
+  "src/features/threads/AgentInspector.test.tsx",
+  "src/features/threads/AgentToolsSection.test.tsx",
   "src/features/threads/ThreadGuestShareSheet.test.tsx",
   "src/features/threads/useSubmitAfterNativeImages.test.tsx",
   "src/features/threads/git/GitBranchesSheet.test.tsx",
@@ -41,6 +43,7 @@ const reactTests = [
   "src/features/settings/components/WsConnectTeams.test.tsx",
   "src/features/settings/components/SettingsDragHandle.test.tsx",
   "src/features/settings/components/TeamHostAdminPanel.test.tsx",
+  "src/features/settings/components/TeamHostWorkspace.test.tsx",
   "src/features/threads/ThreadMarkdownImage.test.tsx",
   "src/features/threads/ThreadActivePromptsSheet.test.tsx",
   "src/components/ui/FilePreviewSession.test.tsx",

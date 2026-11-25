@@ -1,5 +1,11 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import {
+  createDirectThreadToolsAtoms,
+  selectLinkedThreadToolsState,
+  selectThreadToolkitPolicySummary,
+  type ThreadToolsReadState,
+} from "@t3tools/client-runtime/state/thread-tools";
 import {
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
@@ -7,9 +13,28 @@ import {
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 
+import { connectionAtomRuntime } from "../../connection/runtime";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
+import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
+import { environmentShell } from "../../state/shell";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
+
+const EMPTY_LINKED_PROJECTION_ATOM = Atom.make(null).pipe(
+  Atom.withLabel("web-agent-tools:linked-collapsed"),
+);
+
+const webThreadTools = createDirectThreadToolsAtoms(connectionAtomRuntime, {
+  labelPrefix: "web-agent-tools",
+  serverConfigAtom: serverEnvironment.configValueAtom,
+  sessionStateAtom: environmentSession.sessionStateAtom,
+  shellStateValueAtom: environmentShell.stateValueAtom,
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+  threadDetails: environmentThreadDetails,
+});
 
 export function useLinkedAgentPanel({
   viaEnvironmentId,
@@ -49,4 +74,40 @@ export function useWebAgentPanelThreadCosts(
   const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
   const shell = useQuietThreadShell(threadRef);
   return selectAgentPanelThreadCosts(config, projection, shell);
+}
+
+export function useWebAgentTools(
+  threadRef: ScopedThreadRef,
+  expanded: boolean,
+): {
+  readonly state: ThreadToolsReadState;
+  readonly refresh: () => void;
+} {
+  const atom = webThreadTools.directAtom({
+    environmentId: threadRef.environmentId,
+    threadId: threadRef.threadId,
+    expanded,
+  });
+  const state = useAtomValue(atom);
+  const refresh = useAtomRefresh(atom);
+  return { state, refresh };
+}
+
+export function useLinkedAgentTools(
+  target: LinkedThreadTarget,
+  expanded: boolean,
+): ThreadToolsReadState {
+  const view = expanded
+    ? peerLinkEnvironment.lastThreadView({
+        environmentId: target.viaEnvironmentId,
+        input: { environmentId: target.environmentId, threadId: target.threadId },
+      })
+    : null;
+  const projection = useAtomValue(
+    view === null ? EMPTY_LINKED_PROJECTION_ATOM : quietLinkedAgentPanelProjectionAtom(view),
+  );
+  return selectLinkedThreadToolsState({
+    expanded,
+    summary: selectThreadToolkitPolicySummary(projection?.thread),
+  });
 }
