@@ -133,6 +133,8 @@ const SETTINGS_SEARCH_TERMS = {
     msg("browser access", { $context: "settings search keyword" }),
     "WSurf",
     msg("WSurf Micro Window", { $context: "settings search keyword" }),
+    msg("WSurf access", { $context: "settings search keyword" }),
+    "preview_evaluate",
     msg("auto-settle", { $context: "settings search keyword" }),
     msg("settle", { $context: "settings search keyword" }),
     msg("snooze", { $context: "settings search keyword" }),

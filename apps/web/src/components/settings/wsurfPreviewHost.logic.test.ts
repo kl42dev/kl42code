@@ -1,4 +1,4 @@
-import { DEFAULT_SERVER_SETTINGS, SecretProviderId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, EnvironmentId, SecretProviderId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -6,6 +6,7 @@ import {
   planWsurfSocketPathCommit,
   summarizeWsurfPreviewHostTargets,
   wsurfPairingTokenStatus,
+  wsurfTargetIdsKey,
 } from "./wsurfPreviewHost.logic";
 
 const REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
@@ -47,13 +48,23 @@ describe("wsurfPreviewHost.logic", () => {
     const first = {
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
-        wsurfPreviewHost: { enabled: true, socketPath: "", pairingToken: REDACTED },
+        wsurfPreviewHost: {
+          enabled: true,
+          socketPath: "",
+          pairingToken: REDACTED,
+          access: "control" as const,
+        },
       },
     };
     const second = {
       settings: {
         ...DEFAULT_SERVER_SETTINGS,
-        wsurfPreviewHost: { enabled: true, socketPath: "/tmp/b.sock", pairingToken: "" },
+        wsurfPreviewHost: {
+          enabled: true,
+          socketPath: "/tmp/b.sock",
+          pairingToken: "",
+          access: "developer" as const,
+        },
       },
     };
 
@@ -62,14 +73,24 @@ describe("wsurfPreviewHost.logic", () => {
     ).toEqual({
       enabledMixed: false,
       socketPathMixed: true,
+      accessMixed: true,
       pairingTokenMixed: true,
       anyTokenConfigured: true,
     });
     expect(summarizeWsurfPreviewHostTargets([second], second.settings.wsurfPreviewHost)).toEqual({
       enabledMixed: false,
       socketPathMixed: false,
+      accessMixed: false,
       pairingTokenMixed: false,
       anyTokenConfigured: false,
     });
+  });
+
+  it("keys destination environment sets independently of order and changes on membership change", () => {
+    const macA = { environmentId: EnvironmentId.make("mac-a") };
+    const macB = { environmentId: EnvironmentId.make("mac-b") };
+    expect(wsurfTargetIdsKey([macB, macA])).toBe(wsurfTargetIdsKey([macA, macB]));
+    expect(wsurfTargetIdsKey([macA])).not.toBe(wsurfTargetIdsKey([macB]));
+    expect(wsurfTargetIdsKey([macA])).not.toBe(wsurfTargetIdsKey([macA, macB]));
   });
 });

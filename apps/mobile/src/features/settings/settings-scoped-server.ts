@@ -1,6 +1,7 @@
 import {
   isManagedSettingPath,
   isNullableProjectSettingsOverride,
+  isSecretReference,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type EnvironmentId,
   type ProjectId,
@@ -12,6 +13,7 @@ import {
   clearProjectSettingsOverrides,
   resolveProjectSettings,
 } from "@t3tools/shared/projectSettings";
+import * as Equal from "effect/Equal";
 
 import { msg } from "gt-react-native";
 
@@ -137,4 +139,59 @@ export function planMobileScopedSettingsClear(
     environmentId,
     patch: { projectSettingsOverrides } as ServerSettingsPatch,
   }));
+}
+
+/** Stable key for the exact set of destination environments so secret drafts never outlive a switch. */
+export function mobileTargetEnvironmentIdsKey(
+  targets: readonly Pick<ScopedMobileSettingsTarget, "environment">[],
+): string {
+  return JSON.stringify(
+    [...new Set(targets.map((target) => target.environment.environmentId))].sort(),
+  );
+}
+
+export function summarizeMobileWsurfPreviewHost(
+  targets: readonly Pick<ScopedMobileSettingsTarget, "settings">[],
+) {
+  const reference = targets[0] ?? null;
+  const enabled =
+    reference === null
+      ? null
+      : targets.every(
+            (entry) =>
+              entry.settings.wsurfPreviewHost.enabled ===
+              reference.settings.wsurfPreviewHost.enabled,
+          )
+        ? reference.settings.wsurfPreviewHost.enabled
+        : null;
+  const access =
+    reference === null
+      ? null
+      : targets.every(
+            (entry) =>
+              entry.settings.wsurfPreviewHost.access === reference.settings.wsurfPreviewHost.access,
+          )
+        ? reference.settings.wsurfPreviewHost.access
+        : null;
+  const referenceToken = reference?.settings.wsurfPreviewHost.pairingToken ?? "";
+  const tokenConfigured =
+    reference !== null && (isSecretReference(referenceToken) || referenceToken.trim().length > 0);
+  const tokenProvider = isSecretReference(referenceToken) ? referenceToken.provider : undefined;
+  const hasAnyToken = targets.some((entry) => {
+    const token = entry.settings.wsurfPreviewHost.pairingToken;
+    return isSecretReference(token) || token.trim().length > 0;
+  });
+  const tokenMixed =
+    targets.length > 1 &&
+    targets.some(
+      (entry) => !Equal.equals(entry.settings.wsurfPreviewHost.pairingToken, referenceToken),
+    );
+  return {
+    enabled,
+    access,
+    tokenConfigured,
+    tokenProvider,
+    hasAnyToken,
+    tokenMixed,
+  };
 }

@@ -10,8 +10,10 @@ const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
 
 export function WsurfPairingTokenField(props: {
   readonly configured: boolean;
+  readonly provider?: string | undefined;
   readonly hasAnyToken: boolean;
   readonly mixed: boolean;
+  readonly managedReason?: string | undefined;
   readonly disabled: boolean;
   readonly onSave: (token: string) => void;
   readonly onClear: () => void;
@@ -20,6 +22,21 @@ export function WsurfPairingTokenField(props: {
   const [draft, setDraft] = useState("");
   const trimmed = draft.trim();
   const canSave = !props.disabled && trimmed.length > 0 && trimmed !== SECRET_REDACTED;
+  const baseSubtitle = props.mixed
+    ? gt("Mixed across selected environments. Set a token for all selected environments, or clear.")
+    : props.provider !== undefined
+      ? gt("Stored via secret provider {provider}. Enter a new value to replace it, or clear.", {
+          provider: props.provider,
+        })
+      : props.configured
+        ? gt("Stored on the server. Socket path can be customized from desktop or web.")
+        : gt(
+            "Paste the pairing token from WSurf. Socket path can be customized from desktop or web.",
+          );
+  const subtitle =
+    props.managedReason === undefined
+      ? baseSubtitle
+      : gt("{subtitle} {reason}", { subtitle: baseSubtitle, reason: props.managedReason });
 
   const submit = (raw: string) => {
     const next = raw.trim();
@@ -34,17 +51,7 @@ export function WsurfPairingTokenField(props: {
         <Text className="text-base font-t3-medium text-foreground">
           {gt("WSurf pairing token")}
         </Text>
-        <Text className="text-sm text-foreground-muted">
-          {props.mixed
-            ? gt(
-                "Mixed across selected environments. Set a token for all selected environments, or clear.",
-              )
-            : props.configured
-              ? gt("Stored on the server. Socket path can be customized from desktop or web.")
-              : gt(
-                  "Paste the pairing token from WSurf. Socket path can be customized from desktop or web.",
-                )}
-        </Text>
+        <Text className="text-sm text-foreground-muted">{subtitle}</Text>
       </View>
       <SecretTextInput
         accessibilityLabel={gt("WSurf pairing token")}

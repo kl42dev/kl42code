@@ -1154,7 +1154,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
     searchTerms: [
       msg(
-        "wsurf agent micro window preview browser host pairing token socket path take over hand back mac",
+        "wsurf agent micro window preview browser host pairing token socket path wsurf access control development developer preview_evaluate take over hand back mac",
       ),
     ],
   },

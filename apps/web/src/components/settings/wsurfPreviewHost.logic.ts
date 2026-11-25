@@ -27,7 +27,7 @@ export function wsurfPairingTokenStatus(value: SettingsSecretValue): WsurfPairin
 }
 
 /**
- * Only non-empty replacements commit; blank/whitespace blurs preserve a saved token,
+ * Only non-empty replacements commit; blank/whitespace input preserves a saved token,
  * and echoing the redaction marker is a no-op. Clearing uses the explicit Clear action.
  */
 export function planWsurfPairingTokenCommit(
@@ -48,6 +48,13 @@ export function planWsurfSocketPathCommit(
   return { socketPath: trimmed };
 }
 
+/** Stable key for the exact set of destination environments so drafts never outlive a target change. */
+export function wsurfTargetIdsKey(
+  targets: readonly Pick<ScopedSettingsTarget, "environmentId">[],
+): string {
+  return JSON.stringify([...new Set(targets.map((target) => target.environmentId))].toSorted());
+}
+
 export function summarizeWsurfPreviewHostTargets(
   targets: readonly Pick<ScopedSettingsTarget, "settings">[],
   current: WsurfPreviewHostSettings,
@@ -58,6 +65,9 @@ export function summarizeWsurfPreviewHostTargets(
   const socketPathMixed =
     targets.length > 1 &&
     targets.some((target) => target.settings.wsurfPreviewHost.socketPath !== current.socketPath);
+  const accessMixed =
+    targets.length > 1 &&
+    targets.some((target) => target.settings.wsurfPreviewHost.access !== current.access);
   const pairingTokenMixed =
     targets.length > 1 &&
     targets.some(
@@ -74,6 +84,7 @@ export function summarizeWsurfPreviewHostTargets(
   return {
     enabledMixed,
     socketPathMixed,
+    accessMixed,
     pairingTokenMixed,
     anyTokenConfigured,
   };

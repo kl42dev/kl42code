@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  SecretProviderId,
   type EnvironmentId,
   type ProjectId,
   type ServerSettings,
@@ -9,9 +10,11 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SettingsTarget } from "./settings-environment-filter";
 import {
   managedSettingReason,
+  mobileTargetEnvironmentIdsKey,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
   resolveMobileSettingsTargets,
+  summarizeMobileWsurfPreviewHost,
   uniformMobileSetting,
 } from "./settings-scoped-server";
 
@@ -186,5 +189,113 @@ describe("managed settings across environments", () => {
     );
     expect(managedSettingReason(targets, ["defaultAutoPull"])).toBeUndefined();
     expect(managedSettingReason(targets.slice(0, 1), ["storageCleanup"])).toBeUndefined();
+  });
+});
+
+describe("mobile WSurf preview host summary", () => {
+  const redacted = "\u2022\u2022\u2022\u2022\u2022\u2022";
+  const ref = (provider: string, reference: string) => ({
+    provider: SecretProviderId.make(provider),
+    reference,
+  });
+
+  it("distinguishes different secret references and mixed access tiers across environments", () => {
+    const first = resolveMobileSettingsTargets(
+      [
+        environment(firstId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: ref("personal", "op://vault/mac-a"),
+            access: "control",
+          },
+        }),
+        environment(secondId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: ref("personal", "op://vault/mac-b"),
+            access: "developer",
+          },
+        }),
+      ],
+      null,
+    );
+
+    expect(summarizeMobileWsurfPreviewHost(first)).toEqual({
+      enabled: true,
+      access: null,
+      tokenConfigured: true,
+      tokenProvider: "personal",
+      hasAnyToken: true,
+      tokenMixed: true,
+    });
+
+    const identicalRefs = resolveMobileSettingsTargets(
+      [
+        environment(firstId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: ref("personal", "op://vault/shared"),
+            access: "development",
+          },
+        }),
+        environment(secondId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: ref("personal", "op://vault/shared"),
+            access: "development",
+          },
+        }),
+      ],
+      null,
+    );
+
+    expect(summarizeMobileWsurfPreviewHost(identicalRefs)).toEqual({
+      enabled: true,
+      access: "development",
+      tokenConfigured: true,
+      tokenProvider: "personal",
+      hasAnyToken: true,
+      tokenMixed: false,
+    });
+
+    const literalAndRef = resolveMobileSettingsTargets(
+      [
+        environment(firstId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: redacted,
+            access: "control",
+          },
+        }),
+        environment(secondId, {
+          ...DEFAULT_SERVER_SETTINGS,
+          wsurfPreviewHost: {
+            enabled: true,
+            socketPath: "",
+            pairingToken: ref("personal", "op://vault/mac-b"),
+            access: "control",
+          },
+        }),
+      ],
+      null,
+    );
+
+    expect(summarizeMobileWsurfPreviewHost(literalAndRef).tokenMixed).toBe(true);
+    expect(mobileTargetEnvironmentIdsKey(first)).toBe(
+      mobileTargetEnvironmentIdsKey([...first].reverse()),
+    );
+    expect(mobileTargetEnvironmentIdsKey(first)).not.toBe(
+      mobileTargetEnvironmentIdsKey(first.slice(0, 1)),
+    );
   });
 });

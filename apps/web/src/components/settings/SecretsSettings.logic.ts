@@ -26,6 +26,7 @@ type SecretUseSettings = Pick<
   | "easDeviceHosts"
   | "simlockDeviceHosts"
   | "cloudSpeechCredentials"
+  | "wsurfPreviewHost"
 >;
 
 interface SecretProviderUse {
@@ -126,5 +127,14 @@ export function secretProviderUses(
           ]
         : [];
     }),
+    ...(isSecretReference(settings.wsurfPreviewHost.pairingToken) &&
+    settings.wsurfPreviewHost.pairingToken.provider === providerId
+      ? [
+          {
+            id: "wsurf-preview-host:pairingToken",
+            label: resolve(msg("WSurf Micro Window · Pairing token")),
+          },
+        ]
+      : []),
   ];
 }

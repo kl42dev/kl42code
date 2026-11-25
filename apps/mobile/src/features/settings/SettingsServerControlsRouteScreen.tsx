@@ -6,11 +6,13 @@ import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/sess
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { AppText as Text } from "../../components/ui/AppText";
 import {
+  DEFAULT_SERVER_SETTINGS,
   type ResponseStreamingMode,
   type ServerSettings,
   type ServerSettingsPatch,
   type ThreadEnvMode,
   type WorktreeSubmodules,
+  type WsurfPreviewHostAccess,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectScopedServerSettingKey,
 } from "@t3tools/contracts";
@@ -36,9 +38,11 @@ import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import { useSettingsWriter } from "./useSettingsWriter";
 import {
   managedSettingReason,
+  mobileTargetEnvironmentIdsKey,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
   resolveMobileSettingsTargets,
+  summarizeMobileWsurfPreviewHost,
   uniformMobileSetting,
   type ScopedMobileSettingsTarget,
 } from "./settings-scoped-server";
@@ -146,6 +150,28 @@ const STREAMING_CHOICES: ReadonlyArray<{
   },
 ];
 
+const WSURF_ACCESS_CHOICES: ReadonlyArray<{
+  readonly mode: WsurfPreviewHostAccess;
+  readonly label: string;
+  readonly description: string;
+}> = [
+  {
+    mode: "control",
+    label: msg("Control", { $context: "WSurf access tier" }),
+    description: msg("Pointer and keyboard."),
+  },
+  {
+    mode: "development",
+    label: msg("Development", { $context: "WSurf access tier" }),
+    description: msg("Also appearance and viewport tools."),
+  },
+  {
+    mode: "developer",
+    label: msg("Developer", { $context: "WSurf access tier" }),
+    description: msg("Also run JavaScript (preview_evaluate)."),
+  },
+];
+
 // Only servers with thread auto-settlement store these, so other targets get the rest of a patch.
 const AUTO_SETTLE_SETTING_KEYS: ReadonlySet<string> = new Set([
   "sidebarAutoSettleOnMerge",
@@ -171,9 +197,6 @@ function planServerSettingsWrites(
       : []),
   ];
 }
-
-const hasWsurfToken = (value: ServerSettings["wsurfPreviewHost"]["pairingToken"]) =>
-  typeof value === "string" ? value.trim().length > 0 : true;
 
 export function SettingsThreadsRouteScreen() {
   return <ServerSettingsDetail page="threads" />;
@@ -301,27 +324,19 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       !PROJECT_SCOPED_SERVER_SETTING_KEYS.includes(
         key as (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number],
       ));
-  const wsurfEnabled =
-    reference === null
-      ? null
-      : displayTargets.every(
-            (entry) =>
-              entry.settings.wsurfPreviewHost.enabled ===
-              reference.settings.wsurfPreviewHost.enabled,
-          )
-        ? reference.settings.wsurfPreviewHost.enabled
-        : null;
-  const wsurfHasAnyToken = displayTargets.some((entry) =>
-    hasWsurfToken(entry.settings.wsurfPreviewHost.pairingToken),
+  const wsurf = summarizeMobileWsurfPreviewHost(displayTargets);
+  const wsurfTargetKey = mobileTargetEnvironmentIdsKey(targets);
+  const showWsurfDetails =
+    !projectSelected &&
+    (wsurf.enabled !== false ||
+      wsurf.hasAnyToken ||
+      wsurf.access !== DEFAULT_SERVER_SETTINGS.wsurfPreviewHost.access);
+  const wsurfAccessFooter = managedSubtitle(
+    "wsurfPreviewHost.access",
+    gt(
+      "WSurf grants only what the pairing allows. An already open Agent Micro Window keeps the tier it was opened with until it is closed.",
+    ),
   );
-  const wsurfTokenConfigured =
-    reference !== null && hasWsurfToken(reference.settings.wsurfPreviewHost.pairingToken);
-  const wsurfTokenMixed =
-    displayTargets.length > 1 &&
-    displayTargets.some(
-      (entry) =>
-        hasWsurfToken(entry.settings.wsurfPreviewHost.pairingToken) !== wsurfTokenConfigured,
-    );
 
   return (
     <SettingsScreen title={m(PAGE_TITLES[props.page])} menus={[environmentMenu]}>
@@ -442,29 +457,55 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                       icon="desktopcomputer"
                       label={gt("WSurf Micro Window")}
                       subtitle={managedSubtitle(
-                        "wsurfPreviewHost",
+                        "wsurfPreviewHost.enabled",
                         projectSelected
                           ? gt("Environment-wide setting. Select All projects to change it.")
                           : gt(
-                              "Route agent browser tools to a WSurf Agent Micro Window on this Mac instead of T3 Code’s browser. Requires WSurf on the same machine, a pairing token, and Agent browser access enabled.",
+                              "Route agent browser tools to a WSurf Agent Micro Window on the server’s Mac instead of T3 Code’s browser. Requires WSurf on the same machine, a pairing token, and Agent browser access enabled.",
                             ),
                       )}
-                      value={wsurfEnabled}
-                      disabled={disabledFor("wsurfPreviewHost")}
+                      value={wsurf.enabled}
+                      disabled={disabledFor("wsurfPreviewHost.enabled")}
                       onValueChange={(value) => write({ wsurfPreviewHost: { enabled: value } })}
                     />
                   </View>
-                  {!projectSelected && (wsurfEnabled !== false || wsurfHasAnyToken) ? (
+                  {showWsurfDetails ? (
                     <WsurfPairingTokenField
-                      configured={wsurfTokenConfigured}
-                      hasAnyToken={wsurfHasAnyToken}
-                      mixed={wsurfTokenMixed}
-                      disabled={disabledFor("wsurfPreviewHost")}
+                      key={wsurfTargetKey}
+                      configured={wsurf.tokenConfigured}
+                      provider={wsurf.tokenProvider}
+                      hasAnyToken={wsurf.hasAnyToken}
+                      mixed={wsurf.tokenMixed}
+                      managedReason={managed("wsurfPreviewHost.pairingToken")}
+                      disabled={disabledFor("wsurfPreviewHost.pairingToken")}
                       onSave={(pairingToken) => write({ wsurfPreviewHost: { pairingToken } })}
                       onClear={() => write({ wsurfPreviewHost: { pairingToken: "" } })}
                     />
                   ) : null}
                 </SettingsSection>
+                {showWsurfDetails ? (
+                  <SettingsSection
+                    title={gt("WSurf access")}
+                    footer={wsurfAccessFooter}
+                    trailing={
+                      pendingWrites === 0 && wsurf.access === null ? (
+                        <MixedValuesLabel projectSelected={false} />
+                      ) : null
+                    }
+                  >
+                    {WSURF_ACCESS_CHOICES.map((choice, index) => (
+                      <SettingsChoiceRow
+                        key={choice.mode}
+                        label={m(choice.label)}
+                        description={m(choice.description)}
+                        selected={wsurf.access === choice.mode}
+                        separated={index > 0}
+                        disabled={disabledFor("wsurfPreviewHost.access")}
+                        onPress={() => write({ wsurfPreviewHost: { access: choice.mode } })}
+                      />
+                    ))}
+                  </SettingsSection>
+                ) : null}
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
                 {reference !== null &&
                 reference.environment.serverConfig?.environment.capabilities.activePromptsManage ===
