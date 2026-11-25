@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- hostname binds crash-safe child identity records to the local host.
+// @effect-diagnostics nodeBuiltinImport:off -- hostname binds identity records to the local host and lstat/O_NOFOLLOW/fstat enforce the private record ownership boundary.
+import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -226,6 +227,72 @@ function matchesRecordedChild(
   );
 }
 
+const MAX_IDENTITY_RECORD_BYTES = 16 * 1024;
+const identityUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+function hasErrnoCode(cause: unknown, code: string): boolean {
+  return cause instanceof Error && "code" in cause && cause.code === code;
+}
+
+function isValidPrivateRecordStat(stat: NodeFS.Stats): boolean {
+  if (!stat.isFile()) return false;
+  if (typeof process.geteuid === "function" && stat.uid !== process.geteuid()) return false;
+  if ((stat.mode & 0o777) !== 0o600) return false;
+  return true;
+}
+
+type ReadIdentityRecordResult =
+  | { readonly kind: "missing" }
+  | { readonly kind: "ok"; readonly text: string }
+  | { readonly kind: "corrupt"; readonly cause?: unknown };
+
+function readIdentityRecordFile(recordPath: string): ReadIdentityRecordResult {
+  let lstat: NodeFS.Stats;
+  try {
+    lstat = NodeFS.lstatSync(recordPath);
+  } catch (cause) {
+    if (hasErrnoCode(cause, "ENOENT")) return { kind: "missing" };
+    return { kind: "corrupt", cause };
+  }
+  if (!isValidPrivateRecordStat(lstat) || lstat.size > MAX_IDENTITY_RECORD_BYTES) {
+    return { kind: "corrupt" };
+  }
+  const openFlags =
+    NodeFS.constants.O_RDONLY |
+    (NodeFS.constants.O_NONBLOCK ?? 0) |
+    (NodeFS.constants.O_NOFOLLOW ?? 0);
+  let fd: number;
+  try {
+    fd = NodeFS.openSync(recordPath, openFlags);
+  } catch (cause) {
+    if (hasErrnoCode(cause, "ENOENT")) return { kind: "missing" };
+    return { kind: "corrupt", cause };
+  }
+  try {
+    const fstat = NodeFS.fstatSync(fd);
+    if (!isValidPrivateRecordStat(fstat) || fstat.size > MAX_IDENTITY_RECORD_BYTES) {
+      return { kind: "corrupt" };
+    }
+    const buf = Buffer.allocUnsafe(fstat.size);
+    let offset = 0;
+    while (offset < fstat.size) {
+      const n = NodeFS.readSync(fd, buf, offset, fstat.size - offset, null);
+      if (n <= 0) break;
+      offset += n;
+    }
+    if (offset !== fstat.size) {
+      return { kind: "corrupt" };
+    }
+    return { kind: "ok", text: identityUtf8Decoder.decode(buf) };
+  } catch (cause) {
+    return { kind: "corrupt", cause };
+  } finally {
+    try {
+      NodeFS.closeSync(fd);
+    } catch {}
+  }
+}
+
 export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recordChild")(
   function* (input: {
     readonly profileDir: string;
@@ -271,6 +338,13 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
       hostname: inspector.hostname,
     };
     const recordPath = path.join(input.profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+    const existingCheck = yield* Effect.sync(() => readIdentityRecordFile(recordPath));
+    if (existingCheck.kind === "corrupt") {
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "corrupt-record",
+        ...(existingCheck.cause === undefined ? {} : { cause: existingCheck.cause }),
+      });
+    }
     yield* writeFileStringAtomically({
       filePath: recordPath,
       contents: encodeChildRecord(record),
@@ -284,9 +358,9 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
     yield* fs.chmod(recordPath, 0o600).pipe(Effect.ignore);
 
     const removeIfMatching = Effect.gen(function* () {
-      const text = yield* fs.readFileString(recordPath).pipe(Effect.orElseSucceed(() => null));
-      if (text === null) return;
-      const decoded = decodeChildRecord(text);
+      const read = yield* Effect.sync(() => readIdentityRecordFile(recordPath));
+      if (read.kind !== "ok") return;
+      const decoded = decodeChildRecord(read.text);
       if (
         Result.isSuccess(decoded) &&
         decoded.success.pid === record.pid &&
@@ -321,21 +395,20 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
     const platform = yield* HostProcess.Platform;
     const recordPath = path.join(input.profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
 
-    const exists = yield* fs.exists(recordPath).pipe(Effect.orElseSucceed(() => false));
-    if (!exists) {
+    const read = yield* Effect.sync(() => readIdentityRecordFile(recordPath));
+    if (read.kind === "missing") {
       return { status: "none" };
     }
     if (input.inspector === undefined && platform !== "linux" && platform !== "darwin") {
       return yield* new ManagedGatewayChildRecoveryError({ reason: "unsupported-platform" });
     }
-    const text = yield* fs
-      .readFileString(recordPath)
-      .pipe(
-        Effect.mapError(
-          (cause) => new ManagedGatewayChildRecoveryError({ reason: "corrupt-record", cause }),
-        ),
-      );
-    const decoded = decodeChildRecord(text);
+    if (read.kind === "corrupt") {
+      return yield* new ManagedGatewayChildRecoveryError({
+        reason: "corrupt-record",
+        ...(read.cause === undefined ? {} : { cause: read.cause }),
+      });
+    }
+    const decoded = decodeChildRecord(read.text);
     if (Result.isFailure(decoded)) {
       return yield* new ManagedGatewayChildRecoveryError({ reason: "corrupt-record" });
     }

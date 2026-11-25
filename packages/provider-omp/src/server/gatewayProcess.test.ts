@@ -1513,6 +1513,7 @@ it.live(
             hostname: "test-host",
           }),
         );
+        yield* fs.chmod(recycledRecordPath, 0o600);
         const signaled: Array<number> = [];
         const recycledResult = yield* ensureManagedGatewayChildGone({
           profileDir: profileRecycled,
@@ -1559,6 +1560,7 @@ it.live(
             hostname: "test-host",
           }),
         );
+        yield* fs.chmod(recycledRecordPath, 0o600);
         const liveOwnerErr = yield* ensureManagedGatewayChildGone({
           profileDir: profileRecycled,
           inspector: {
@@ -1587,10 +1589,112 @@ it.live(
 
         // Corrupt PID record fails closed without signaling.
         yield* fs.writeFileString(recycledRecordPath, "{corrupt");
+        yield* fs.chmod(recycledRecordPath, 0o600);
         const corruptErr = yield* ensureManagedGatewayChildGone({
           profileDir: profileRecycled,
         }).pipe(Effect.flip);
         expect(corruptErr.reason).toBe("corrupt-record");
+
+        // Identity record file hardening (P3-2): symlink, dangling symlink, non-0600 mode, and
+        // non-regular files at managed-child.pid.json MUST fail closed with corrupt-record.
+        const validRecordTarget = path.join(dir, "symlink-target-record.json");
+        yield* fs.writeFileString(
+          validRecordTarget,
+          JSON.stringify({
+            version: 1,
+            profileId: "symlinked",
+            childGeneration: 1,
+            pid: 99999,
+            pgid: 99999,
+            startIdentity: "darwin:SYMLINK-TARGET",
+            ownerPid: 88888,
+            ownerStartIdentity: "darwin:DEAD-OWNER",
+            hostname: "test-host",
+          }),
+        );
+        yield* fs.chmod(validRecordTarget, 0o600);
+
+        const profileSymlink = path.join(dir, "profile-symlink");
+        yield* fs.makeDirectory(profileSymlink, { recursive: true, mode: 0o700 });
+        const symlinkRecordPath = path.join(
+          profileSymlink,
+          OMP_GATEWAY_PROTOCOL.childPidRecordFileName,
+        );
+        yield* fs.symlink(validRecordTarget, symlinkRecordPath);
+        const symlinkErr = yield* ensureManagedGatewayChildGone({
+          profileDir: profileSymlink,
+          inspector: {
+            hostname: "test-host",
+            currentOwnerPid: 77777,
+            observe: () => Effect.undefined,
+            signalGroup: (pgid) => {
+              signaled.push(pgid);
+              return true;
+            },
+            signalProcess: (pid) => {
+              signaled.push(pid);
+              return true;
+            },
+          },
+        }).pipe(Effect.flip);
+        expect(symlinkErr.reason).toBe("corrupt-record");
+        expect(signaled).toEqual([]);
+
+        const profileDangling = path.join(dir, "profile-dangling-symlink");
+        yield* fs.makeDirectory(profileDangling, { recursive: true, mode: 0o700 });
+        const danglingRecordPath = path.join(
+          profileDangling,
+          OMP_GATEWAY_PROTOCOL.childPidRecordFileName,
+        );
+        yield* fs.symlink(path.join(dir, "does-not-exist.json"), danglingRecordPath);
+        const danglingErr = yield* ensureManagedGatewayChildGone({
+          profileDir: profileDangling,
+        }).pipe(Effect.flip);
+        expect(danglingErr.reason).toBe("corrupt-record");
+
+        const profileLooseMode = path.join(dir, "profile-loose-mode");
+        yield* fs.makeDirectory(profileLooseMode, { recursive: true, mode: 0o700 });
+        const looseRecordPath = path.join(
+          profileLooseMode,
+          OMP_GATEWAY_PROTOCOL.childPidRecordFileName,
+        );
+        yield* fs.writeFileString(
+          looseRecordPath,
+          JSON.stringify({
+            version: 1,
+            profileId: "loose",
+            childGeneration: 1,
+            pid: 99999,
+            pgid: 99999,
+            startIdentity: "darwin:LOOSE-MODE",
+            ownerPid: 88888,
+            ownerStartIdentity: "darwin:DEAD-OWNER",
+            hostname: "test-host",
+          }),
+        );
+        yield* fs.chmod(looseRecordPath, 0o644);
+        const looseErr = yield* ensureManagedGatewayChildGone({
+          profileDir: profileLooseMode,
+          inspector: {
+            hostname: "test-host",
+            currentOwnerPid: 77777,
+            observe: () => Effect.undefined,
+            signalGroup: () => true,
+            signalProcess: () => true,
+          },
+        }).pipe(Effect.flip);
+        expect(looseErr.reason).toBe("corrupt-record");
+        expect(yield* fs.exists(looseRecordPath)).toBe(true);
+
+        const profileDirRecord = path.join(dir, "profile-dir-record");
+        yield* fs.makeDirectory(
+          path.join(profileDirRecord, OMP_GATEWAY_PROTOCOL.childPidRecordFileName),
+          { recursive: true, mode: 0o700 },
+        );
+        const dirRecordErr = yield* ensureManagedGatewayChildGone({
+          profileDir: profileDirRecord,
+        }).pipe(Effect.flip);
+        expect(dirRecordErr.reason).toBe("corrupt-record");
       }),
     ).pipe(Effect.provide(testLayer)),
 );

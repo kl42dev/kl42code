@@ -1311,6 +1311,7 @@ setInterval(() => {}, 60_000);
               hostname: inspector.hostname,
             }),
           );
+          yield* fs.chmod(recordPath, 0o600);
 
           // Opening an exchange on the restarted owner MUST confirm/terminate the exact orphan before replacing it.
           const reply = yield* Effect.scoped(
