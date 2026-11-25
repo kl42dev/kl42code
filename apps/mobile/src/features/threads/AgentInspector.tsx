@@ -13,8 +13,10 @@ import {
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools";
 import type {
+  CommandId,
   MessageId,
   ScopedThreadRef,
+  ThreadContextPolicy,
   ThreadToolsSnapshot,
   ToolkitPolicySummary,
 } from "@t3tools/contracts";
@@ -30,9 +32,16 @@ import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { useDirectThreadTools, useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
+import {
+  useDirectThreadTools,
+  useLinkedAgentPanel,
+  useMobileAgentPanel,
+  useMobileContextPolicyActions,
+  type SaveMobileContextPolicyResult,
+} from "./agentPanel.logic";
 import type { UseDirectThreadToolsPort } from "./agentTools.logic";
 import { AgentToolsSection } from "./AgentToolsSection";
+import { MobileContextPolicySection } from "./ContextPolicySection";
 
 function InspectorSection(props: {
   readonly title: string;
@@ -323,6 +332,10 @@ export function AgentInspector({
     compactTarget,
     compactDisabled || submitting,
   );
+  const contextPolicyActions = useMobileContextPolicyActions(
+    threadRef,
+    active && panel?.context.policy?.editable.canWriteAnyAction === true,
+  );
   const compact = async () => {
     if (compaction !== "enabled") return;
     setSubmitting(true);
@@ -339,6 +352,8 @@ export function AgentInspector({
       <AppBar title={gt("Agent")} />
       <AgentInspectorDetails
         panel={panel}
+        canEditContextPolicy={contextPolicyActions.canEdit}
+        onSaveContextPolicy={contextPolicyActions.savePolicy}
         compactAction={
           compaction === "hidden" ? null : (
             <Button
@@ -406,11 +421,18 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
 function AgentInspectorDetails({
   panel,
   compactAction,
+  canEditContextPolicy = false,
+  onSaveContextPolicy,
   connectionNote,
   toolsSection,
 }: {
   readonly panel: AgentPanel | null;
   readonly compactAction?: ReactNode;
+  readonly canEditContextPolicy?: boolean;
+  readonly onSaveContextPolicy?: (
+    contextPolicy: ThreadContextPolicy | null,
+    commandId: CommandId,
+  ) => Promise<SaveMobileContextPolicyResult>;
   readonly connectionNote?: string;
   readonly toolsSection?: ReactNode;
 }) {
@@ -457,6 +479,14 @@ function AgentInspectorDetails({
               </View>
             )}
             <InspectorRows rows={rows.contextRows} />
+            {panel !== null && panel.context.policy !== null && rows.contextPolicy !== null ? (
+              <MobileContextPolicySection
+                policy={panel.context.policy}
+                presented={rows.contextPolicy}
+                canEdit={canEditContextPolicy}
+                {...(onSaveContextPolicy === undefined ? {} : { onSave: onSaveContextPolicy })}
+              />
+            ) : null}
           </InspectorSection>
           <InspectorSection title={gt("Stats")}>
             <InspectorStats rows={rows.statsRows} />

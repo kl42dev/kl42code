@@ -23,23 +23,30 @@ import {
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import {
   AuthStandardClientScopes,
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   THREAD_TOOLS_READ_METHOD,
   ThreadId,
   type AuthSessionState,
+  type ContextPolicyCapability,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
   type ServerConfig,
+  type ThreadContextPolicy,
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -60,6 +67,10 @@ import {
 
 import { makeRawThreadShell } from "../../test-fixtures";
 import { isAgentInspectorReadActive, resolveDirectFixtureState } from "./agentTools.logic";
+
+class MockDispatchError extends Schema.TaggedError<MockDispatchError>()("MockDispatchError", {
+  message: Schema.String,
+}) {}
 
 interface MockPaneSheetProps {
   readonly isOpen: boolean;
@@ -125,6 +136,20 @@ const { mocks } = vi.hoisted(() => {
         Atom.Writable<AsyncResult.AsyncResult<AuthSessionState>>
       >(),
       lastPaneSheetProps: null as MockPaneSheetProps | null,
+      remoteRuntimeByEnv: new Map<EnvironmentId, { readonly serverConfig: ServerConfig | null }>(),
+      contextPolicyPermittedAtom: null as Atom.Writable<boolean> | null,
+      contextPolicyFalseAtom: null as Atom.Writable<boolean> | null,
+      contextPolicyPermissionCalls: [] as Array<EnvironmentId | null>,
+      dispatchedCommands: [] as Array<{
+        readonly environmentId: EnvironmentId;
+        readonly input: {
+          readonly type: string;
+          readonly commandId: CommandId;
+          readonly threadId: ThreadId;
+          readonly contextPolicy: ThreadContextPolicy | null;
+        };
+      }>,
+      dispatchCommandResult: null as (() => Effect.Effect<unknown, MockDispatchError>) | null,
     },
   };
 });
@@ -331,6 +356,70 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
+  TextInput: ({
+    value,
+    onChangeText,
+    editable,
+    accessibilityLabel,
+  }: {
+    value?: string;
+    onChangeText?: (next: string) => void;
+    editable?: boolean;
+    accessibilityLabel?: string;
+  }) => (
+    <input
+      aria-label={accessibilityLabel}
+      disabled={editable === false}
+      value={value ?? ""}
+      onChange={(event) => onChangeText?.(event.target.value)}
+    />
+  ),
+}));
+vi.mock("../../components/ui/SegmentedControl", () => ({
+  SegmentedControl: <Value extends string>({
+    options,
+    selected,
+    onSelect,
+  }: {
+    options: readonly { readonly value: Value; readonly label: string }[];
+    selected: Value;
+    onSelect: (value: Value) => void;
+  }) => (
+    <div>
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          aria-pressed={option.value === selected}
+          onClick={() => onSelect(option.value)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  ),
+}));
+vi.mock("../../components/ui/ThemedSwitch", () => ({
+  ThemedSwitch: ({
+    value,
+    onValueChange,
+    disabled,
+    accessibilityLabel,
+  }: {
+    value?: boolean;
+    onValueChange?: (next: boolean) => void;
+    disabled?: boolean;
+    accessibilityLabel?: string;
+  }) => (
+    <button
+      type="button"
+      role="switch"
+      aria-label={accessibilityLabel}
+      aria-checked={Boolean(value)}
+      disabled={disabled}
+      onClick={() => onValueChange?.(!value)}
+    />
+  ),
 }));
 vi.mock("../../components/ui/AppBar", () => ({
   AppBar: ({ title }: { title: string }) => <h1>{title}</h1>,
@@ -374,6 +463,15 @@ vi.mock("../../components/ui/ScreenScrollView", () => ({
 }));
 vi.mock("../../lib/clock", () => ({ useDeadlinePassed: () => false }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: async () => true }));
+vi.mock("../../lib/uuid", () => {
+  let nextId = 0;
+  return {
+    uuidv4: () => {
+      nextId += 1;
+      return `uuid-${nextId}`;
+    },
+  };
+});
 vi.mock("react-native-safe-area-context", () => ({
   SafeAreaInsetsContext: createContext({ top: 0, right: 0, bottom: 0, left: 0 }),
   useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
@@ -473,8 +571,47 @@ vi.mock("../../state/use-thread-detail", () => ({
     ref === null ? null : (mocks.detailStructures.get(threadRefKey(ref)) ?? null),
 }));
 vi.mock("../../state/use-remote-environment-registry", () => ({
-  useRemoteEnvironmentRuntime: () => null,
+  useRemoteEnvironmentRuntime: (environmentId: EnvironmentId) =>
+    mocks.remoteRuntimeByEnv.get(environmentId) ?? null,
   useSavedRemoteConnection: () => ({ environmentLabel: "Mac Studio" }),
+}));
+vi.mock("../../state/orchestration", () => ({
+  orchestrationEnvironment: {
+    v2: {
+      dispatchCommand: {
+        label: "mock-dispatch-command",
+        permissionAtom: (environmentId: EnvironmentId | null) => {
+          mocks.contextPolicyPermissionCalls.push(environmentId);
+          if (mocks.contextPolicyFalseAtom === null) {
+            mocks.contextPolicyFalseAtom = Atom.make(false);
+          }
+          if (mocks.contextPolicyPermittedAtom === null) {
+            mocks.contextPolicyPermittedAtom = Atom.make(false);
+          }
+          return environmentId === null
+            ? mocks.contextPolicyFalseAtom
+            : mocks.contextPolicyPermittedAtom;
+        },
+        run: (
+          _registry: unknown,
+          request: {
+            readonly environmentId: EnvironmentId;
+            readonly input: {
+              readonly type: string;
+              readonly commandId: CommandId;
+              readonly threadId: ThreadId;
+              readonly contextPolicy: ThreadContextPolicy | null;
+            };
+          },
+        ) => {
+          mocks.dispatchedCommands.push(request);
+          return mocks.dispatchCommandResult === null
+            ? Effect.succeed({ sequence: 1 })
+            : mocks.dispatchCommandResult();
+        },
+      },
+    },
+  },
 }));
 vi.mock("../../state/threads", () => {
   const warmDetails = createEnvironmentThreadDetailAtoms(getThreadStateAtom, {
@@ -662,6 +799,12 @@ function setupMocks() {
   mocks.serverConfigAtoms.clear();
   mocks.sessionStateAtoms.clear();
   mocks.lastPaneSheetProps = null;
+  mocks.remoteRuntimeByEnv.clear();
+  mocks.contextPolicyPermittedAtom = Atom.make(false);
+  mocks.contextPolicyFalseAtom = Atom.make(false);
+  mocks.contextPolicyPermissionCalls = [];
+  mocks.dispatchedCommands = [];
+  mocks.dispatchCommandResult = null;
 
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -1806,4 +1949,235 @@ it("reactively clears and restores warm-only native-child attribution on owner u
   expect(screen.registry.getNodes().has(warmOwnerAtom)).toBe(false);
   expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
+});
+
+it("edits mobile Context policy via stepper buttons and numeric input, reuses CommandId on retry, and keeps read-only/linked/old-server states honest", async () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("policy-env");
+  const threadId = ThreadId.make("thread-policy-mobile");
+  const threadRef = { environmentId, threadId };
+  const activePtId = ProviderThreadId.make("pt-policy");
+  const sessionId = ProviderSessionId.make("sess-policy");
+
+  const makePolicyServerConfig = (
+    threadPolicy: ContextPolicyCapability | undefined,
+    driver = "codex",
+  ) =>
+    ({
+      environment: {
+        id: environmentId,
+        label: "Mac Studio",
+        capabilities: { threadUsageTotals: true, threadContextPolicy: true },
+      },
+      providers: [
+        {
+          instanceId: sampleProviderInstanceId,
+          driver: ProviderDriverKind.make(driver),
+          displayName: driver === "claudeAgent" ? "Claude Code" : "Codex",
+          models: [],
+          auth: { status: "authenticated" },
+          capabilities: {
+            context: {
+              usageReporting: "live",
+              manualCompaction: true,
+              ...(threadPolicy === undefined
+                ? {}
+                : { autoCompaction: { mode: threadPolicy.mode, threadPolicy } }),
+            },
+          },
+        },
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        idleCompaction: "onReturn",
+      },
+    }) as unknown as ServerConfig;
+
+  const shell = makeThreadShell({
+    id: threadId,
+    activeProviderThreadId: activePtId,
+  });
+  const baseProjection: OrchestrationV2ThreadProjection = {
+    ...makeThreadProjection(shell),
+    effectiveContextPolicy: { key: { source: "baseline" } },
+    providerThreads: [
+      {
+        id: activePtId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: sampleProviderInstanceId,
+        providerSessionId: sessionId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "native-1",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: sampleTimestamp,
+        updatedAt: sampleTimestamp,
+        nativeMetadata: { modelSelection: sampleModelSelection },
+        contextUsage: { usedTokens: 60_000, maxTokens: 200_000 },
+      },
+    ],
+  };
+
+  screen.setEnvironmentThreads(environmentId, { threads: [shell] });
+  mocks.detailStructures.set(threadRefKey(threadRef), {
+    environmentId,
+    projection: baseProjection,
+  });
+  mocks.remoteRuntimeByEnv.set(environmentId, {
+    serverConfig: makePolicyServerConfig({
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+    }),
+  });
+  screen.registry.set(mocks.contextPolicyPermittedAtom!, true);
+
+  let failOnce = true;
+  mocks.dispatchCommandResult = () => {
+    if (failOnce) {
+      failOnce = false;
+      return Effect.fail(new MockDispatchError({ message: "Threshold rejected by server" }));
+    }
+    return Effect.succeed({ sequence: 2 });
+  };
+
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+    />,
+  );
+
+  // Collapsed by default: zero switch controls until Edit policy is opened.
+  expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+  const editButton = Array.from(screen.container.querySelectorAll("button")).find(
+    (btn) => btn.textContent === "Edit policy",
+  );
+  expect(editButton).toBeDefined();
+  act(() => editButton!.click());
+
+  // Custom threshold switch + exact required help text appears.
+  expect(screen.container.textContent).toContain(
+    "Turning this off returns to the provider's own automatic compaction. Compaction can still happen.",
+  );
+  const customSwitch = screen.container.querySelector('[role="switch"]') as HTMLButtonElement;
+  act(() => customSwitch.click());
+
+  // Step up once from 80% -> 81% via native mobile stepper button.
+  const increaseButton = screen.container.querySelector(
+    'button[aria-label="Increase main compaction threshold"]',
+  ) as HTMLButtonElement;
+  act(() => increaseButton.click());
+  const thresholdInput = screen.container.querySelector(
+    'input[aria-label="Compact at (% of window)"]',
+  ) as HTMLInputElement;
+  expect(thresholdInput.value).toBe("81");
+
+  // First Apply fails and surfaces inline error.
+  const applyButton = () =>
+    Array.from(screen.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Apply",
+    )!;
+  await act(async () => {
+    applyButton().click();
+    await Promise.resolve();
+  });
+  expect(screen.container.textContent).toContain("Threshold rejected by server");
+  expect(mocks.dispatchedCommands).toHaveLength(1);
+  const firstCommandId = mocks.dispatchedCommands[0]!.input.commandId;
+  expect(mocks.dispatchedCommands[0]!.input.contextPolicy).toEqual({
+    mode: "threshold",
+    at: { unit: "windowShare", basisPoints: 8_100 },
+  });
+
+  // Retry Apply reuses the exact same CommandId and closes the editor on success.
+  await act(async () => {
+    applyButton().click();
+    await Promise.resolve();
+  });
+  expect(mocks.dispatchedCommands).toHaveLength(2);
+  expect(mocks.dispatchedCommands[1]!.input.commandId).toBe(firstCommandId);
+  expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+
+  // Read-only viewer on parked Claude Off sees honest note and zero edit/bypass buttons.
+  act(() => screen.registry.set(mocks.contextPolicyPermittedAtom!, false));
+  mocks.remoteRuntimeByEnv.set(environmentId, {
+    serverConfig: makePolicyServerConfig(
+      { mode: "none", thresholds: 0, canDisableRoutine: false },
+      "claudeAgent",
+    ),
+  });
+  mocks.detailStructures.set(threadRefKey(threadRef), {
+    environmentId,
+    projection: {
+      ...baseProjection,
+      effectiveContextPolicy: {
+        key: { source: "project", projectId: sampleProjectId, revision: "rev-1" },
+        policy: { mode: "off" },
+      },
+    },
+  });
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+    />,
+  );
+  expect(screen.container.textContent).toContain("Saved, not applied");
+  expect(screen.container.textContent).toContain(
+    "Claude idle compaction is still active because Off is not applied on this session.",
+  );
+  expect(
+    Array.from(screen.container.querySelectorAll("button")).some(
+      (btn) => btn.textContent === "Edit policy" || btn.textContent === "Use provider defaults",
+    ),
+  ).toBe(false);
+
+  // LinkedAgentInspector shows honest status without touching direct environment or permission atoms.
+  mocks.directEnvironmentCalls = [];
+  mocks.contextPolicyPermissionCalls = [];
+  const linkedTarget = {
+    viaEnvironmentId: EnvironmentId.make("via-env"),
+    environmentId,
+    threadId,
+    label: "Mac Studio",
+    title: "Linked",
+  };
+  const linkedKey = `${linkedTarget.viaEnvironmentId}:${linkedTarget.environmentId}:${linkedTarget.threadId}`;
+  act(() => {
+    screen.registry.set(getLinkedViewAtom(linkedKey), {
+      environmentId,
+      thread: {
+        projection: {
+          ...baseProjection,
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-linked") },
+            policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_500 } },
+          },
+        },
+      },
+    } as unknown as LinkedThreadView);
+  });
+  screen.render(<LinkedAgentInspector target={linkedTarget} />);
+  expect(screen.container.textContent).toContain("Saved · Status unknown");
+  expect(mocks.directEnvironmentCalls).toEqual([]);
+  expect(mocks.contextPolicyPermissionCalls).toEqual([]);
 });

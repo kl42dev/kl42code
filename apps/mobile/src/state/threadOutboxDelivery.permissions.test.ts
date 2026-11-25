@@ -1,11 +1,16 @@
 import {
   AuthOrchestrationOperateScope,
   CommandId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   ThreadId,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import { attachmentUploadError } from "@t3tools/client-runtime/state/attachment-uploads";
 import * as Effect from "effect/Effect";
@@ -60,7 +65,9 @@ const state = vi.hoisted(() => ({
     shellThreadFamilies: false,
     providers: [{ instanceId: "codex", driver: "codex", models: [] }],
     environment: { capabilities: {} },
+    settings: undefined as ServerSettings | undefined,
   },
+  warmDetail: null as unknown as Atom.Writable<{ readonly projection: unknown } | null>,
 }));
 vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
 vi.mock("./session", async () => {
@@ -113,7 +120,17 @@ vi.mock("./threads", async () => {
       familyAtom: () => Atom.make(AsyncResult.success({})),
       refresh: vi.fn(),
     },
-    environmentThreadDetails: { stateAtom: () => Atom.make(null) },
+    environmentThreadDetails: {
+      stateAtom: () => Atom.make(null),
+      warmQuietThreadAtom: () => {
+        if (state.warmDetail === null) {
+          state.warmDetail = Atom.make<{ readonly projection: unknown } | null>(null).pipe(
+            Atom.keepAlive,
+          );
+        }
+        return state.warmDetail;
+      },
+    },
   };
 });
 vi.mock("./git", async () => ({
@@ -792,5 +809,125 @@ describe("queued delivery timing", () => {
     await deliveryAfter(() => appAtomRegistry.set(environments, connected));
     expect(state.start).toHaveBeenCalledTimes(2);
     expect(remaining()).toEqual([]);
+  });
+
+  it("rechecks stale offline compactBeforeSend against current idle compaction settings and applied context policy", async () => {
+    setOperateGrant("secondary", true);
+    const claude = ProviderInstanceId.make("claudeAgent");
+    const sessionId = ProviderSessionId.make("sess-1");
+    const activeThreadId = ProviderThreadId.make("pt-1");
+    const cmdId = CommandId.make("cmd-off");
+    const selection = { instanceId: claude, model: "claude-opus-4-6" };
+    const previousProviders = state.config.providers;
+    const previousThread = { ...state.thread };
+    state.cleanups.push(() => {
+      state.config.providers = previousProviders;
+      state.config.settings = undefined;
+      Object.assign(state.thread, previousThread);
+      appAtomRegistry.set(state.threadShells, [state.thread]);
+      if (state.warmDetail !== null) appAtomRegistry.set(state.warmDetail, null);
+    });
+    state.config.providers = [{ instanceId: claude, driver: "claudeAgent", models: [] }];
+    state.thread.modelSelection = selection;
+    appAtomRegistry.set(state.threadShells, [state.thread]);
+
+    const makeWarmProjection = (bindingStatus: "applied" | "parked") => ({
+      projection: {
+        thread: {
+          id: ThreadId.make("thread"),
+          activeProviderThreadId: activeThreadId,
+          modelSelection: selection,
+        },
+        effectiveContextPolicy: {
+          key: { source: "thread" as const, revision: cmdId },
+          policy: { mode: "off" as const },
+        },
+        providerThreads: [
+          {
+            id: activeThreadId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: claude,
+            providerSessionId: sessionId,
+            status: "idle" as const,
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              nativeId: "native-1",
+              strength: "strong" as const,
+            },
+            contextPolicyBinding: {
+              key: { source: "thread" as const, revision: cmdId },
+              basis: { modelSelection: selection, windowTokens: 200_000 },
+              attachment: {
+                providerSessionId: sessionId,
+                providerThreadId: activeThreadId,
+                nativeThreadId: "native-1",
+                generation: "gen-1",
+              },
+              result:
+                bindingStatus === "applied"
+                  ? { status: "applied" as const, target: { mode: "off" as const } }
+                  : { status: "parked" as const, reason: "unsupportedOff" as const },
+            },
+          },
+        ],
+      },
+    });
+
+    // 1. Confirmed applied Off suppresses stale queued /compact.
+    state.config.settings = { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "onReturn" };
+    if (state.warmDetail !== null)
+      appAtomRegistry.set(state.warmDetail, makeWarmProjection("applied"));
+    state.start.mockResolvedValue(AsyncResult.success({}));
+    await state.manager.enqueue(
+      message({
+        messageId: MessageId.make("m-applied"),
+        commandId: CommandId.make("c-applied"),
+        compactBeforeSend: true,
+        modelSelection: selection,
+      }),
+    );
+    await runDrain();
+    expect(state.start).toHaveBeenCalledTimes(1);
+    expect(
+      (state.start.mock.calls[0]![0] as { input: { message: { text: string } } }).input.message
+        .text,
+    ).not.toBe("/compact");
+
+    // 2. Parked (unapplied) Off keeps queued /compact active.
+    state.start.mockClear();
+    if (state.warmDetail !== null)
+      appAtomRegistry.set(state.warmDetail, makeWarmProjection("parked"));
+    await state.manager.enqueue(
+      message({
+        messageId: MessageId.make("m-parked"),
+        commandId: CommandId.make("c-parked"),
+        compactBeforeSend: true,
+        modelSelection: selection,
+      }),
+    );
+    await runDrain();
+    expect(state.start).toHaveBeenCalledTimes(2);
+    expect(
+      (state.start.mock.calls[0]![0] as { input: { message: { text: string } } }).input.message
+        .text,
+    ).toBe("/compact");
+
+    // 3. Idle compaction turned off in server settings skips stale queued /compact.
+    state.start.mockClear();
+    state.config.settings = { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "off" };
+    await state.manager.enqueue(
+      message({
+        messageId: MessageId.make("m-setting-off"),
+        commandId: CommandId.make("c-setting-off"),
+        compactBeforeSend: true,
+        modelSelection: selection,
+      }),
+    );
+    await runDrain();
+    expect(state.start).toHaveBeenCalledTimes(1);
+    expect(
+      (state.start.mock.calls[0]![0] as { input: { message: { text: string } } }).input.message
+        .text,
+    ).not.toBe("/compact");
   });
 });
