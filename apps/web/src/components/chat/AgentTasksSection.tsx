@@ -41,7 +41,11 @@ import { memo, useEffect, useId, useRef, useState, type RefObject } from "react"
 import { openLinkedThreadRead } from "../../lib/sideChatPane";
 import { isWorkspaceElementVisible } from "../../lib/workspaceFocus";
 import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
-import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../../state/environments";
+import {
+  useConnectedEnvironmentIds,
+  useEnvironment,
+  useEnvironmentIdentities,
+} from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import {
@@ -63,11 +67,13 @@ import { Button } from "../ui/button";
 import { AgentElapsed } from "./AgentElapsed";
 import {
   canShowRecentStopsControl,
+  presentLinkedRecentStopsHint,
   presentThreadTaskActionLabel,
   presentThreadTaskOutcome,
   presentThreadTaskReadOnlyReason,
   presentThreadTaskRow,
   presentThreadTasksSource,
+  presentThreadTasksStaleNotice,
   presentThreadTasksStopAll,
   presentThreadTaskStopSummary,
   presentThreadTaskStopTarget,
@@ -345,6 +351,16 @@ function RecentStopItem(props: {
   );
 }
 
+function LinkedRecentStopsHint({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const resolve = useMessages();
+  const directEnvironment = useEnvironment(environmentId);
+  const directAccess = useThreadTasksReadAccess(
+    directEnvironment?.connection.phase === "connected" ? environmentId : null,
+  );
+  const hint = presentLinkedRecentStopsHint(directAccess, resolve);
+  return hint === null ? null : <p className="text-muted-foreground">{hint}</p>;
+}
+
 function RecentStopsDisclosure(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -550,9 +566,7 @@ function RecentStopsDisclosure(props: {
         </div>
       )}
       {props.mode === "linked" ? (
-        <p className="text-muted-foreground">
-          {gt("Connect directly to inspect per-item stop details.")}
-        </p>
+        <LinkedRecentStopsHint environmentId={props.environmentId} />
       ) : props.canPageReceipts ? (
         <div className="flex flex-wrap items-center gap-2">
           {historyError ? (
@@ -1711,9 +1725,14 @@ function AgentTasksSectionBody(props: {
 
       {selected.stale ? (
         <p role="status" className="text-2xs text-muted-foreground">
-          {props.exhausted
-            ? gt("Showing last complete list; stop actions are paused.")
-            : gt("Showing last complete list while reconnecting; stop actions are paused.")}
+          {presentThreadTasksStaleNotice(
+            {
+              mode: props.state.mode,
+              actionsSupported: props.readAccess.actionsSupported,
+              exhausted: props.exhausted,
+            },
+            resolve,
+          )}
         </p>
       ) : null}
 

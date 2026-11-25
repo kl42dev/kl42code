@@ -567,7 +567,7 @@ export function presentThreadTaskRow(
             : resolve(msg("Running"));
       const parts: string[] = [];
       if (row.phase) parts.push(row.phase);
-      if (row.disposesNestedWork === true) {
+      if (row.disposesNestedWork === true && row.control.kind === "row") {
         parts.push(resolve(msg("Stopping this child also stops its nested work.")));
       }
       return {
@@ -856,6 +856,34 @@ export function canShowRecentStopsControl(input: {
     return false;
   }
   return receiptCount > 0 || canPageThreadTaskReceipts(state, readAccess);
+}
+
+export function presentLinkedRecentStopsHint(
+  directAccess: Pick<ThreadTasksReadAccess, "readable" | "actionsSupported">,
+  resolve: MessageResolver,
+): string | null {
+  return canPageThreadTaskReceipts(null, directAccess)
+    ? resolve(msg("Connect directly to inspect per-item stop details."))
+    : null;
+}
+
+export function presentThreadTasksStaleNotice(
+  input: {
+    readonly mode: "direct" | "linked" | "targeted";
+    readonly actionsSupported: boolean;
+    readonly exhausted: boolean;
+  },
+  resolve: MessageResolver,
+): string {
+  const actionsPaused = input.mode === "direct" && input.actionsSupported;
+  if (input.exhausted) {
+    return actionsPaused
+      ? resolve(msg("Showing last complete list; stop actions are paused."))
+      : resolve(msg("Showing last complete list."));
+  }
+  return actionsPaused
+    ? resolve(msg("Showing last complete list while reconnecting; stop actions are paused."))
+    : resolve(msg("Showing last complete list while reconnecting."));
 }
 
 export type ResolvedTaskThreadNavigation =

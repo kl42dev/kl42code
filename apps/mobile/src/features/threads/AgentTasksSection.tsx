@@ -74,6 +74,7 @@ import {
   threadTasksAvailabilityLabel,
   threadTaskSchedulePauseNote,
   threadTasksSourceLabel,
+  threadTasksStaleNotice,
   threadTasksStopAllPolicyNote,
 } from "./threadTasksPresentation";
 import { useTaskRowFocus } from "./use-task-row-focus";
@@ -721,9 +722,14 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
             type="monochrome"
           />
           <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
-            {exhausted
-              ? gt("Showing last complete list; actions are paused.")
-              : gt("Reconnecting… Actions are paused until Tasks refreshes.")}
+            {threadTasksStaleNotice(
+              {
+                mode: props.mode,
+                actionsSupported: readAccess.actionsSupported,
+                exhausted,
+              },
+              messages,
+            )}
           </Text>
         </View>
       ) : null}
@@ -909,8 +915,8 @@ function LinkedTasksConnectNotice(props: {
   return (
     <View className="gap-2 rounded-xl bg-subtle p-3">
       <Text className="text-xs text-foreground-muted">
-        {gt("Read-only view on {label}. Connect to stop or manage tasks.", {
-          label: props.environmentLabel,
+        {gt("Read-only view of work on {environment}.", {
+          environment: props.environmentLabel,
         })}
       </Text>
       {connection.state.phase === "unreachable" ? (
@@ -921,7 +927,9 @@ function LinkedTasksConnectNotice(props: {
         </Text>
       ) : null}
       <Button
-        label={gt("Connect to interact")}
+        label={gt("Connect to {environment} to manage work", {
+          environment: props.environmentLabel,
+        })}
         tone="secondary"
         loading={connection.state.phase === "connecting"}
         onPress={() => void handleConnect()}
@@ -1046,7 +1054,11 @@ function TaskRow(props: {
   const triggerLabel =
     row.kind === "schedule" ? threadTaskRowScheduleTriggerLabel(row.trigger, messages) : null;
   const disposesNote =
-    row.kind === "native" && row.disposesNestedWork === true
+    row.kind === "native" &&
+    row.disposesNestedWork === true &&
+    row.control.kind === "row" &&
+    selection !== null &&
+    canAct
       ? threadTaskNativeDisposesNestedWorkNote(messages)
       : null;
   const schedulePauseNote =

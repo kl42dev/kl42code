@@ -184,7 +184,9 @@ export function useSupportsThreadTaskReads(
   );
 }
 
-export function useThreadTasksReadAccess(environmentId: EnvironmentId): ThreadTasksReadAccess {
+export function useThreadTasksReadAccess(
+  environmentId: EnvironmentId | null,
+): ThreadTasksReadAccess {
   const override = useContext(ThreadTasksContext);
   const transport = override?.transport ?? threadTasksEnvironment;
   const hasMockState =
@@ -192,8 +194,13 @@ export function useThreadTasksReadAccess(environmentId: EnvironmentId): ThreadTa
     override?.getDirectState !== undefined ||
     override?.fetchStopPage !== undefined;
   const live = useAtomValue(
-    hasMockState ? EMPTY_READ_ACCESS_ATOM : transport.readAccessAtom(environmentId),
+    environmentId === null || hasMockState
+      ? EMPTY_READ_ACCESS_ATOM
+      : transport.readAccessAtom(environmentId),
   );
+  if (environmentId === null) {
+    return EMPTY_READ_ACCESS;
+  }
   if (override?.getReadAccess !== undefined) {
     return override.getReadAccess(environmentId);
   }
