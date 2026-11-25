@@ -2509,6 +2509,10 @@ describe("OpenCodeAdapterV2", () => {
         const nativeEvents = asyncEventStream();
         let promptId = "";
         let summarizeResponse: { data?: boolean; error?: unknown } = { data: false };
+        let summarizeHandler: (
+          input?: unknown,
+          options?: { readonly signal?: AbortSignal },
+        ) => Promise<{ data?: boolean; error?: unknown }> = async () => summarizeResponse;
         const harness = yield* makeOpenCodeRuntimeHarness(
           `policyless-v1-${policyMode}`,
           `root-pl-v1-${policyMode}`,
@@ -2533,11 +2537,13 @@ describe("OpenCodeAdapterV2", () => {
               get: async () => ({
                 data: { id: `root-pl-v1-${policyMode}`, time: { created: 1, updated: 1 } },
               }),
+              messages: async () => ({ data: [] }),
               promptAsync: async (input: { messageID: string }) => {
                 promptId = input.messageID;
                 return { data: true };
               },
-              summarize: async () => summarizeResponse,
+              summarize: (input?: unknown, options?: { readonly signal?: AbortSignal }) =>
+                summarizeHandler(input, options),
               abort: async () => ({ data: true }),
               children: async () => ({ data: [] }),
             },
@@ -2725,6 +2731,86 @@ describe("OpenCodeAdapterV2", () => {
         const turn2b = yield* collectTurn(fiber2b);
         assert.equal(turn2b.terminal.status, "completed");
         assert.equal(turn2b.compactions.length, 1);
+
+        // 2c. Stop while a policy-less manual compact summarize RPC honors AbortSignal still fails compactThread (strict base parity).
+        const summarizeAbortStarted = yield* Deferred.make<void>();
+        summarizeHandler = (_input, options) => {
+          Deferred.doneUnsafe(summarizeAbortStarted, Exit.void);
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => reject(new Error("aborted"));
+            if (options?.signal?.aborted) onAbort();
+            else options?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        };
+        turnNum += 1;
+        const collected2c = yield* harness.runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        const compact2cFiber = yield* harness.runtime.compactThread!({
+          appThread: {
+            id: harness.threadId,
+            projectId: ProjectId.make("project-opencode-policyless-v1"),
+            title: "policyless-v1",
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: harness.threadId,
+            },
+            forkedFrom: null,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            createdAt: harness.now,
+            updatedAt: harness.now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId: harness.threadId,
+          runId: RunId.make(`run-oc1-pl-${policyMode}-${turnNum}`),
+          runOrdinal: turnNum,
+          providerTurnOrdinal: turnNum,
+          attemptId: RunAttemptId.make(`attempt-oc1-pl-${policyMode}-${turnNum}`),
+          rootNodeId: NodeId.make(`node-oc1-pl-${policyMode}-${turnNum}`),
+          providerThread,
+          ...(parkedPolicy === undefined ? {} : { contextPolicy: parkedPolicy }),
+          contextPolicyAttachment: attachment,
+          message: {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            messageId: MessageId.make(`msg-oc1-pl-${policyMode}-${turnNum}`),
+            text: "/compact",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy: harness.policy,
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(summarizeAbortStarted);
+        const running2cTurnId = (yield* harness.runtime.readThreadSnapshot({
+          providerThread,
+        })).providerTurns.at(-1)?.id;
+        assert.isDefined(running2cTurnId);
+        yield* harness.runtime.interruptTurn({
+          providerThread,
+          providerTurnId: running2cTurnId!,
+        });
+        const compact2cExit = yield* Fiber.join(compact2cFiber).pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(compact2cExit));
+        const turn2c = yield* collectTurn(collected2c);
+        assert.equal(turn2c.terminal.status, "interrupted");
+        assert.isNull(turn2c.terminal.failure);
+        assert.deepEqual(turn2c.compactions, []);
+        summarizeHandler = async () => summarizeResponse;
 
         // 3. Delayed pre-compaction step resolved after session.compacted preserves 0cbb7ab0ba display usage (145,500).
         const fiber3 = yield* startAttached("delayed pre-compaction step");

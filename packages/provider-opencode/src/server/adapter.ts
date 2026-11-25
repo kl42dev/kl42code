@@ -4622,7 +4622,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                           state,
                           turn,
                           turn.interrupted ? "interrupted" : "failed",
-                          turn.interrupted
+                          turn.policyActive && turn.interrupted
                             ? undefined
                             : {
                                 failure: makeProviderFailure({ cause, class: "provider_error" }),
@@ -4632,7 +4632,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     ),
                   ),
                   Effect.catch((cause) =>
-                    turn.interrupted && admissionAbortController!.signal.aborted
+                    turn.policyActive &&
+                    turn.interrupted &&
+                    admissionAbortController!.signal.aborted
                       ? Effect.void
                       : Effect.fail(cause),
                   ),
