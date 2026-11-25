@@ -1262,9 +1262,15 @@ describe("selectAgentPanel", () => {
         kind: "parked",
         reason: "unsupportedThreshold",
       });
-      expect(
-        presentContextPolicy(divergent.context.policy!, "en", mFallback).divergenceNote,
-      ).toContain("current session is Work Codex");
+      const divergenceNote = presentContextPolicy(
+        divergent.context.policy!,
+        "en",
+        mFallback,
+      ).divergenceNote;
+      expect(divergenceNote).toBe(
+        `Target is ${divergent.context.policy!.target.providerName} (${divergent.context.policy!.target.modelName}); current session is Work Codex (gpt-5.4).`,
+      );
+      expect(divergenceNote).not.toContain("Saved changes apply");
 
       // Active native applied binding (100k) + replaced estimate (130k), selected target has no policy declaration:
       // observed estimate must be omitted from BOTH the rows and the meter.

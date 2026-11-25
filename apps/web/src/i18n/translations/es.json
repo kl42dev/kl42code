@@ -930,7 +930,7 @@
   "9057d22cfe4aa03b": "Cuando este entorno de ejecución la aplica, los cambios se aplican en la siguiente solicitud.",
   "20a8b1ee69d28ab5": "Cuando este entorno de ejecución la aplica, los cambios se aplican en la siguiente sesión nueva.",
   "963ea6e43399bfcd": "sesión actual",
-  "a96df820d93a804b": "El destino es {provider} ({model}); la sesión actual es {live}. Los cambios guardados se aplican al destino seleccionado.",
+  "20b4d504280ff690": "El destino es {provider} ({model}); la sesión actual es {live}.",
   "cbccbec10adac3a6": "Este proveedor ignora el punto separado de compactación en segundo plano.",
   "7027c4c20c1a09a8": "La compactación automática del propio proveedor aún puede ejecutarse antes.",
   "6ee050457eeb981b": "No se puede editar la política de contexto en este hilo.",

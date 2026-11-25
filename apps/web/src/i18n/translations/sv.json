@@ -930,7 +930,7 @@
   "9057d22cfe4aa03b": "När den här körmiljön tillämpar policyn gäller ändringar från nästa begäran.",
   "20a8b1ee69d28ab5": "När den här körmiljön tillämpar policyn gäller ändringar från nästa nya session.",
   "963ea6e43399bfcd": "aktuell session",
-  "a96df820d93a804b": "Målet är {provider} ({model}); aktuell session är {live}. Sparade ändringar gäller det valda målet.",
+  "20b4d504280ff690": "Målet är {provider} ({model}); aktuell session är {live}.",
   "cbccbec10adac3a6": "Den här leverantören ignorerar den separata punkten för bakgrundskomprimering.",
   "7027c4c20c1a09a8": "Leverantörens egen automatiska komprimering kan ändå köras tidigare.",
   "6ee050457eeb981b": "Kontextpolicyn kan inte redigeras i den här tråden.",

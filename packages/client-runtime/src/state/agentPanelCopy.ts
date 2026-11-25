@@ -413,14 +413,11 @@ export function presentContextPolicy(
         ? `${policy.target.liveProviderName} (${policy.target.liveModelName})`
         : (policy.target.liveProviderName ?? resolve(msg("current session")));
     divergenceNote = resolve(
-      msg(
-        "Target is {provider} ({model}); current session is {live}. Saved changes apply to the selected target.",
-        {
-          provider: policy.target.providerName,
-          model: policy.target.modelName,
-          live,
-        },
-      ),
+      msg("Target is {provider} ({model}); current session is {live}.", {
+        provider: policy.target.providerName,
+        model: policy.target.modelName,
+        live,
+      }),
     );
   }
 

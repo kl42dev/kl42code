@@ -930,7 +930,7 @@
   "9057d22cfe4aa03b": "Wenn diese Laufzeitumgebung es anwendet, gelten Änderungen ab der nächsten Anfrage.",
   "20a8b1ee69d28ab5": "Wenn diese Laufzeitumgebung es anwendet, gelten Änderungen ab der nächsten neuen Sitzung.",
   "963ea6e43399bfcd": "aktuelle Sitzung",
-  "a96df820d93a804b": "Ziel ist {provider} ({model}); aktuelle Sitzung ist {live}. Gespeicherte Änderungen gelten für das ausgewählte Ziel.",
+  "20b4d504280ff690": "Ziel ist {provider} ({model}); aktuelle Sitzung ist {live}.",
   "cbccbec10adac3a6": "Dieser Anbieter ignoriert den separaten Punkt für die Hintergrundkomprimierung.",
   "7027c4c20c1a09a8": "Die eigene automatische Komprimierung des Anbieters kann dennoch früher auslösen.",
   "6ee050457eeb981b": "Die Kontextrichtlinie kann in diesem Thread nicht bearbeitet werden.",
