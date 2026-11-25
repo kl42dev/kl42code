@@ -4,6 +4,8 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { decodeMsg, msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
+import { openAgentTasks } from "./chat/agentPanel.logic";
+import { useSupportsThreadTaskReads } from "../state/threadTasks";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -525,6 +527,10 @@ function OpenCommandPaletteDialog(props: {
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
   const { activeDraftThread, activeThread, defaultProjectRef } = useHandleNewThread();
   const paletteRouteTarget = useThreadRouteTarget();
+  const supportsTasks = useSupportsThreadTaskReads(
+    paletteRouteTarget?.kind === "server" ? paletteRouteTarget.threadRef.environmentId : null,
+    "threadTasksV1",
+  );
   const projects = useProjects();
   const referenceThreadRef =
     pathname === "/pull-requests"
@@ -1914,10 +1920,12 @@ function OpenCommandPaletteDialog(props: {
 
   if (paletteRouteTarget?.kind === "server") {
     const ref = paletteRouteTarget.threadRef;
+    const paletteOpener = getCommandPaletteOpenElement();
     actionItems.push({
       kind: "action",
       value: "action:open-agent-panel",
       searchTerms: [
+        ...(supportsTasks ? [gt("Tasks"), "tasks", "stop", "queue", "running", "schedules"] : []),
         "agent",
         "panel",
         "session",
@@ -1934,7 +1942,11 @@ function OpenCommandPaletteDialog(props: {
       icon: <BotIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "rightPanel.openAgent",
       run: async () => {
-        useRightPanelStore.getState().open(ref, "agent");
+        if (supportsTasks) {
+          openAgentTasks(ref, { opener: paletteOpener });
+        } else {
+          useRightPanelStore.getState().open(ref, "agent");
+        }
       },
     });
   }

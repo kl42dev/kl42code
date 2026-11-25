@@ -1,4 +1,7 @@
 import { RegistryContext } from "@effect/atom-react";
+import { threadTasksFixtures } from "@t3tools/client-runtime/state/thread-tasks-fixtures";
+import type { AgentTasksSectionProps } from "./AgentTasksSection";
+import type { RpcSession } from "@t3tools/client-runtime/rpc";
 import type { LinkedThreadView } from "@t3tools/client-runtime/linked-thread";
 import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/models";
 import {
@@ -26,6 +29,8 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
+  WS_METHODS,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -657,8 +662,23 @@ vi.mock("../../state/peerLinks", () => ({
       ),
   },
 }));
+vi.mock("expo-crypto", () => ({
+  randomUUID: () => "00000000-0000-4000-8000-000000000001",
+}));
+vi.mock("./AgentTasksSection", async () => {
+  const { useDirectThreadTasks, useLinkedThreadTasks } = await import("../../state/threadTasks");
+  return {
+    AgentTasksSection: (props: AgentTasksSectionProps) => {
+      const direct = useDirectThreadTasks(props.mode === "direct" ? props : null);
+      const linked = useLinkedThreadTasks(props.mode === "linked" ? props : null);
+      const state = props.mode === "direct" ? direct.state : linked.state;
+      return <div data-task-status={state.sync.kind}>{state.mode === props.mode && "Tasks"}</div>;
+    },
+  };
+});
 vi.mock("../../state/session", () => ({
   environmentSession: {
+    initialConfigValueAtom: getServerConfigAtom,
     sessionStateAtom: (environmentId: EnvironmentId) =>
       Atom.make((get) => {
         mocks.directEnvironmentCalls.push(environmentId);
@@ -1643,6 +1663,91 @@ it("keeps a removed collapsed Tools policy badge cleared across unrelated shell 
   });
   expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
 });
+
+it.each([
+  { mode: "direct", advertised: false, subscriptions: 0 },
+  { mode: "direct", advertised: true, subscriptions: 1 },
+  { mode: "linked", advertised: false, subscriptions: 0 },
+  { mode: "linked", advertised: true, subscriptions: 1 },
+] as const)(
+  "opens a $mode Inspector with $subscriptions Tasks subscriptions when advertised=$advertised",
+  async ({ mode, advertised, subscriptions }) => {
+    using screen = setupMocks();
+    const fixture = mode === "direct" ? threadTasksFixtures.local : threadTasksFixtures.linked;
+    const viaEnvironmentId = EnvironmentId.make("mobile-tasks-via");
+    const transportEnv = mode === "direct" ? fixture.owner.environmentId : viaEnvironmentId;
+    const config = {
+      environment: {
+        capabilities: {
+          threadTasksV1: mode === "direct" && advertised,
+          peerThreadTasksRelayV1: mode === "linked" && advertised,
+        },
+      },
+    } as ServerConfig;
+    const opened = Promise.withResolvers<void>();
+    const stream = () => {
+      opened.resolve();
+      return Stream.fromIterable(fixture.frames).pipe(Stream.concat(Stream.never));
+    };
+    const direct = vi.fn(stream);
+    const linked = vi.fn(stream);
+    const tools = vi.fn(() => Effect.die("Tools must remain collapsed"));
+    const extraConfig = vi.fn(() => Stream.never);
+    const applyAction = vi.fn(() => Effect.die("Unexpected action request"));
+    const receiptPage = vi.fn(() => Effect.die("Unexpected receipt request"));
+    const socket = {
+      initialConfig: Effect.succeed(config),
+      subscribeServerConfig: extraConfig,
+      client: {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: direct,
+        [WS_METHODS.peerLinksSubscribeThreadTasks]: linked,
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: applyAction,
+        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: receiptPage,
+        [THREAD_TOOLS_READ_METHOD]: tools,
+      },
+    } as unknown as RpcSession;
+    mocks.makeDirectSupervisor = () =>
+      Effect.gen(function* () {
+        return {
+          target: { environmentId: transportEnv, label: "Inspector fixture" },
+          session: yield* SubscriptionRef.make(Option.some(socket)),
+        } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+      });
+    screen.registry.set(getServerConfigAtom(transportEnv), config);
+    const target = { ...fixture.owner, viaEnvironmentId, label: "Studio", title: null };
+    screen.setEnvironmentThreads(fixture.owner.environmentId, {
+      threads: [makeThreadShell({ id: fixture.owner.threadId })],
+    });
+    screen.setLinkedProjection(target, undefined);
+
+    await act(async () => {
+      screen.render(
+        mode === "direct" ? (
+          <AgentInspector
+            threadRef={fixture.owner}
+            projectPath="/repo"
+            compactDisabled
+            onSendCommand={async () => null}
+          />
+        ) : (
+          <LinkedAgentInspector target={target} />
+        ),
+      );
+    });
+    if (advertised) {
+      await act(() => opened.promise);
+    }
+    expect(screen.container.textContent?.includes("Tasks")).toBe(advertised);
+    expect(direct).toHaveBeenCalledTimes(mode === "direct" ? subscriptions : 0);
+    expect(linked).toHaveBeenCalledTimes(mode === "linked" ? subscriptions : 0);
+    expect(applyAction).not.toHaveBeenCalled();
+    expect(receiptPage).not.toHaveBeenCalled();
+    expect(tools).not.toHaveBeenCalled();
+    expect(extraConfig).not.toHaveBeenCalled();
+    expect(mocks.dispatchedCommands).toHaveLength(0);
+    expect(screen.container.querySelector('button[aria-expanded="false"]')).not.toBeNull();
+  },
+);
 
 it("resolves mobile native-child Tools through the shared controller without opening a cold owner detail stream", async () => {
   using screen = setupMocks();

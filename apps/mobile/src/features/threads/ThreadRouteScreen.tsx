@@ -12,6 +12,7 @@ import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setu
 import { AppBar } from "../../components/ui/AppBar";
 import {
   StackActions,
+  useIsFocused,
   useNavigation,
   useRoute,
   type StaticScreenProps,
@@ -56,6 +57,7 @@ import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vc
 import { vcsEnvironment } from "../../state/vcs";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { LoadingScreen } from "../../components/LoadingScreen";
+import { useAppActive } from "../../lib/appState";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { isModelSelectionUnavailable } from "../../lib/modelOptions";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
@@ -133,6 +135,7 @@ import {
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
 import { AgentInspector } from "./AgentInspector";
+import { useFocusedThreadTasksOpener } from "../keyboard/hardwareKeyboardCommands";
 import { isAgentInspectorReadActive } from "./agentTools.logic";
 import { resumeThread } from "./resume-thread";
 import {
@@ -635,6 +638,17 @@ function ThreadRouteContent({
     setChosenInspectorMode("agent");
     showInspector();
   };
+  const routeFocused = useIsFocused();
+  useFocusedThreadTasksOpener(
+    !inspectorPresentation &&
+      routeFocused &&
+      routeEnvironmentRuntime?.serverConfig?.environment.capabilities.threadTasksV1 === true &&
+      selectedThread !== null &&
+      selectedThreadCreation === null
+      ? { environmentId: selectedThread.environmentId, threadId: selectedThread.id }
+      : null,
+    handleOpenAgentInspector,
+  );
   const handleOpenConnectionEditor = () => {
     void navigation.navigate("Connections");
   };
@@ -1100,6 +1114,7 @@ function ThreadRouteContent({
           hasInterruptibleRecovery={
             !awaitingBootstrapTurn && composer.hasInterruptibleManagedHostRecovery
           }
+          cancellingWorktreeSetup={awaitingBootstrapTurn}
           queuedRunEdit={composer.queuedRunEdit}
           composerDraftKey={composer.composerDraftKey}
           resolveDelivery={composer.resolveDelivery}
@@ -1128,6 +1143,9 @@ function ThreadRouteContent({
           onNativePasteText={composer.onNativePasteText}
           onRemoveDraftImage={composer.onRemoveDraftImage}
           serverConfig={serverConfig}
+          onOpenTasksInspector={
+            !inspectorPresentation && canOpenAgentInspector ? handleOpenAgentInspector : undefined
+          }
           onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
           onResumeQueue={composer.canResume ? handleResumeQueue : null}
           resumeBlockedReason={composer.resumeBlockedReason}
@@ -1156,6 +1174,7 @@ function ThreadRouteContent({
           environmentId={selectedThread.environmentId}
           threadId={selectedThread.id}
           routeThreadIdentity={routeThreadIdentity}
+          routeFocused={routeFocused}
           cwd={selectedThreadCwd}
           projectName={selectedThreadProject?.title ?? null}
           projectPath={selectedThreadProject?.workspaceRoot ?? null}
@@ -1176,6 +1195,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   environmentId,
   threadId,
   routeThreadIdentity,
+  routeFocused,
   cwd,
   projectName,
   projectPath,
@@ -1188,6 +1208,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly routeThreadIdentity: string | null;
+  readonly routeFocused: boolean;
   readonly cwd: string | null;
   readonly projectName: string | null;
   readonly projectPath: string | null;
@@ -1247,6 +1268,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   const renderAgent = () => (
     <AgentInspectorWhileVisible
       key={scopedThreadKey(environmentId, threadId)}
+      routeFocused={routeFocused}
       threadRef={scopeThreadRef(environmentId, threadId)}
       projectPath={projectPath}
       compactDisabled={compactDisabled}
@@ -1300,17 +1322,24 @@ function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspe
   return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
 }
 
-/** Keeps direct Tools reads scoped to the one active inspector surface across sheet and column layouts. */
-function AgentInspectorWhileVisible(props: Parameters<typeof AgentInspector>[0]) {
+/** Keeps inspector reads scoped to the active sheet or column. */
+function AgentInspectorWhileVisible({
+  routeFocused,
+  ...props
+}: Parameters<typeof AgentInspector>[0] & { readonly routeFocused: boolean }) {
   const { panes, fileInspector } = useWorkspacePaneState();
   const inSheet = use(InspectorSheetContext) !== null;
   const sheetOpen = use(InspectorSheetOpenContext);
-  const active = isAgentInspectorReadActive({
-    inSheet,
-    sheetOpen,
-    columnSupported: fileInspector.supported,
-    auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
-  });
+  const appActive = useAppActive();
+  const active =
+    routeFocused &&
+    appActive &&
+    isAgentInspectorReadActive({
+      inSheet,
+      sheetOpen,
+      columnSupported: fileInspector.supported,
+      auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
+    });
   if (!inSheet && !active) return null;
   return <AgentInspector {...props} active={active} />;
 }

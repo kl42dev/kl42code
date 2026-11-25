@@ -260,7 +260,7 @@ export function resolveSubagentStopTarget(
   if (subagent.workflow !== undefined) {
     return subagent.status === "running" &&
       subagent.origin === "provider_native" &&
-      subagent.driver === "claudeAgent" &&
+      (subagent.driver === "claudeAgent" || subagent.driver === "omlx") &&
       Boolean(subagent.nativeTaskRef?.nativeId)
       ? {
           kind: "workflow" as const,

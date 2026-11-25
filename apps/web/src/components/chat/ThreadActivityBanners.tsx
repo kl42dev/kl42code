@@ -237,6 +237,8 @@ export function backgroundWorkNowItem(
     readonly stopping: boolean;
     readonly onStop: () => Promise<void>;
     readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly onOpenTasks?: (() => void) | undefined;
+    readonly supportsThreadStop?: boolean | undefined;
   },
   resolve: MessageResolver = m,
 ): ThreadNowItem | null {
@@ -324,9 +326,16 @@ export function backgroundWorkNowItem(
           tasks={input.tasks}
           turnItems={input.turnItems}
           onOpenThread={onOpenThread}
+          onOpenTasks={input.onOpenTasks}
         />
         <InlineButton disabled={input.stopDisabled} onClick={() => void input.onStop()}>
-          {input.stopping ? <T>Stopping...</T> : <T context="verb, stops background work">Stop</T>}
+          {input.stopping ? (
+            <T>Stopping...</T>
+          ) : input.supportsThreadStop ? (
+            <T context="verb, stops active work on the thread">Stop thread</T>
+          ) : (
+            <T context="verb, stops background work">Stop</T>
+          )}
         </InlineButton>
       </>
     ),

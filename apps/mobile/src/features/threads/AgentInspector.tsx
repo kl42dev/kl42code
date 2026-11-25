@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { deadlineAfter } from "@t3tools/client-runtime/clock";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
@@ -32,6 +33,7 @@ import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { environmentSession } from "../../state/session";
 import {
   useDirectThreadTools,
   useLinkedAgentPanel,
@@ -40,6 +42,7 @@ import {
   type SaveMobileContextPolicyResult,
 } from "./agentPanel.logic";
 import type { UseDirectThreadToolsPort } from "./agentTools.logic";
+import { AgentTasksSection } from "./AgentTasksSection";
 import { AgentToolsSection } from "./AgentToolsSection";
 import { MobileContextPolicySection } from "./ContextPolicySection";
 
@@ -347,10 +350,21 @@ export function AgentInspector({
     setSubmitting(false);
   };
 
+  const config = useAtomValue(environmentSession.initialConfigValueAtom(threadRef.environmentId));
+  const tasks =
+    active && config?.environment.capabilities.threadTasksV1 === true ? (
+      <AgentTasksSection
+        mode="direct"
+        environmentId={threadRef.environmentId}
+        threadId={threadRef.threadId}
+      />
+    ) : null;
+
   return (
     <>
       <AppBar title={gt("Agent")} />
       <AgentInspectorDetails
+        tasks={tasks}
         panel={panel}
         canEditContextPolicy={contextPolicyActions.canEdit}
         onSaveContextPolicy={contextPolicyActions.savePolicy}
@@ -398,8 +412,20 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
     expanded: toolsExpanded,
     summary: toolkitPolicySummary,
   });
+  const config = useAtomValue(environmentSession.initialConfigValueAtom(target.viaEnvironmentId));
+  const tasks =
+    config?.environment.capabilities.peerThreadTasksRelayV1 === true ? (
+      <AgentTasksSection
+        mode="linked"
+        viaEnvironmentId={target.viaEnvironmentId}
+        environmentId={target.environmentId}
+        threadId={target.threadId}
+        environmentLabel={target.label}
+      />
+    ) : null;
   return (
     <AgentInspectorDetails
+      tasks={tasks}
       panel={panel}
       connectionNote={linkedAgentPanelNote(target.label, resolve)}
       toolsSection={
@@ -419,6 +445,7 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
 }
 
 function AgentInspectorDetails({
+  tasks,
   panel,
   compactAction,
   canEditContextPolicy = false,
@@ -426,6 +453,7 @@ function AgentInspectorDetails({
   connectionNote,
   toolsSection,
 }: {
+  readonly tasks?: ReactNode;
   readonly panel: AgentPanel | null;
   readonly compactAction?: ReactNode;
   readonly canEditContextPolicy?: boolean;
@@ -446,6 +474,7 @@ function AgentInspectorDetails({
       contentContainerClassName="px-4 pb-8"
       className="flex-1 bg-screen"
     >
+      {tasks}
       {rows === null ? (
         <Text className="py-4 text-sm text-foreground-muted">
           {gt("Agent details are unavailable.")}

@@ -1,24 +1,26 @@
-import * as Dialog from "../../components/ui/Dialog";
-import { threadEnvironment } from "../../state/threads";
-import { useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import { useAtomCommand } from "../../state/use-atom-command";
-import type {
-  EnvironmentId,
-  NodeId,
-  OrchestrationV2GetNativeChildWorkResult,
-  OrchestrationV2NativeChildWork,
-  ThreadId,
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type NodeId,
+  type OrchestrationV2GetNativeChildWorkResult,
+  type OrchestrationV2NativeChildWork,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react-native";
-import { ScrollView, View, TextInput } from "react-native";
+import { useState } from "react";
+import { ScrollView, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
+import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import { useEnvironmentScope } from "../../state/session";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
 
 const stepLabel = (type: string) => {
   const words = type.toLowerCase().replaceAll("_", " ");
@@ -43,7 +45,10 @@ export function NativeChildWorkSheet(props: {
       },
     }),
   );
+
   const children = query.data?.children;
+  const canSteerAny = children?.some((child) => child.canSteer) === true;
+  // getNativeChildWork carries no generation stamp, so exact Tasks Stop is never offered beside it.
   return (
     <Sheet title={gt("Subagent work")} onClose={props.onClose}>
       <ScrollView
@@ -73,13 +78,22 @@ export function NativeChildWorkSheet(props: {
         ) : (
           children.map((child) => <NativeChild key={child.conversationId} child={child} />)
         )}
-        {props.subagentId !== undefined && children?.some((child) => child.canSteer) ? (
+        {props.subagentId !== undefined && canSteerAny ? (
           <NativeChildSteering
-            key={`${props.threadId}:${props.subagentId}`}
+            key={`steer:${props.threadId}:${props.subagentId}`}
             environmentId={props.environmentId}
             threadId={props.threadId}
             subagentId={props.subagentId}
             onSent={query.refresh}
+          />
+        ) : null}
+        {props.subagentId !== undefined && canSteerAny ? (
+          <NativeChildStopControl
+            key={`stop:${props.threadId}:${props.subagentId}`}
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            subagentId={props.subagentId}
+            onRefreshTranscript={query.refresh}
           />
         ) : null}
         <View className="flex-row justify-end">
@@ -142,20 +156,20 @@ function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) 
 }
 
 function NativeChildSteering(props: {
-  environmentId: EnvironmentId;
-  threadId: ThreadId;
-  subagentId: NodeId;
-  onSent: () => void;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly subagentId: NodeId;
+  readonly onSent: () => void;
 }) {
   const gt = useGT();
   const allowed = useAtomValue(
     orchestrationEnvironment.steerNativeChild.permissionAtom(props.environmentId),
   );
   const steer = useAtomCommand(orchestrationEnvironment.steerNativeChild);
-  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
+
   const send = async () => {
     if (!allowed || sending || !message.trim()) return;
     setSending(true);
@@ -163,23 +177,16 @@ function NativeChildSteering(props: {
     const result = await steer({
       environmentId: props.environmentId,
       input: { threadId: props.threadId, subagentId: props.subagentId, message: message.trim() },
-    }).finally(() => setSending(false));
+    });
+    setSending(false);
     if (result._tag === "Success") {
       setMessage("");
       props.onSent();
-    } else if (result._tag === "Failure") setError(gt("Could not send the message."));
+    } else if (result._tag === "Failure") {
+      setError(gt("Could not send the message."));
+    }
   };
-  const stop = async () => {
-    if (!allowed || sending) return;
-    setSending(true);
-    setError(null);
-    const result = await interrupt({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, subagentId: props.subagentId },
-    }).finally(() => setSending(false));
-    if (result._tag === "Failure") setError(gt("Could not stop the subagent."));
-    else props.onSent();
-  };
+
   return (
     <View className="gap-2">
       {error ? (
@@ -203,20 +210,67 @@ function NativeChildSteering(props: {
         disabled={!allowed || sending || !message.trim()}
         onPress={() => void send()}
       />
-      <Button
-        label={gt("Stop subagent")}
-        tone="danger"
-        disabled={!allowed || sending}
-        onPress={() =>
-          Dialog.confirm({
-            title: gt("Stop subagent?"),
-            message: gt("Stop this subagent?"),
-            confirmText: gt("Stop"),
-            destructive: true,
-            onConfirm: () => void stop(),
-          })
-        }
-      />
+    </View>
+  );
+}
+
+function NativeChildStopControl(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly subagentId: NodeId;
+  readonly onRefreshTranscript: () => void;
+}) {
+  const gt = useGT();
+  // Checks orchestration operate scope independently of steerNativeChild.
+  const canInterruptLegacy = useEnvironmentScope(
+    props.environmentId,
+    AuthOrchestrationOperateScope,
+  );
+  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useAccessibilityAnnouncement(error);
+
+  if (!canInterruptLegacy && error === null) {
+    return null;
+  }
+
+  const stop = async () => {
+    if (!canInterruptLegacy || stopping) return;
+    setStopping(true);
+    setError(null);
+    const result = await interrupt({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, subagentId: props.subagentId },
+    });
+    setStopping(false);
+    if (result._tag === "Failure") {
+      setError(gt("Could not stop the subagent."));
+    } else {
+      props.onRefreshTranscript();
+    }
+  };
+
+  return (
+    <View className="gap-2">
+      {error !== null ? (
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="text-sm text-danger-foreground"
+        >
+          {error}
+        </Text>
+      ) : null}
+      {canInterruptLegacy ? (
+        <Button
+          label={stopping ? gt("Stopping…") : gt("Stop subagent")}
+          tone="danger"
+          disabled={stopping}
+          onPress={() => void stop()}
+        />
+      ) : null}
     </View>
   );
 }

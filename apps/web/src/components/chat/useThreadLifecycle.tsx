@@ -23,9 +23,14 @@ import {
   type EnvironmentId,
   type ScopedThreadRef,
   type ThreadId,
+  type ThreadTaskGeneration,
   ProviderInteractionMode,
   RuntimeMode,
 } from "@t3tools/contracts";
+import {
+  receiptNeedsTargetDetail,
+  resolveExactForceStopTaskAction,
+} from "@t3tools/client-runtime/state/thread-tasks";
 import {
   effectiveSnoozed,
   snoozeWakeLabel,
@@ -74,7 +79,15 @@ import {
   goalNowItem,
   runStopNowItem,
 } from "./ThreadActivityBanners";
+import { presentThreadTaskStopSummary } from "./agentTasks.logic";
 import { useForceStopThread } from "./useForceStopThread";
+import {
+  useDispatchThreadTaskAction,
+  useIsThreadTaskActionPending,
+  useResolveThreadTaskReceiptOutcome,
+  useTargetedThreadTasks,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
 import { useAtomValue } from "@effect/atom-react";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import { Atom } from "effect/reactivity";
@@ -143,6 +156,10 @@ interface ThreadLifecycleInput {
   }) => Promise<AtomCommandResult<void, unknown>>;
   /** The turn carried this Build/Plan pick, so the composer can follow the thread's mode again. */
   readonly releaseSentInteractionMode: (interactionMode: ProviderInteractionMode) => void;
+  /** Opens the Agent panel's Tasks section when supported on this thread. */
+  readonly onOpenTasks?: (() => void) | undefined;
+  /** Same-observation attempt generation proved by the unresponsive banner; absent until WP1b/WP2b. */
+  readonly forceStopProvenGeneration?: ThreadTaskGeneration | null | undefined;
 }
 
 /**
@@ -188,6 +205,8 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     scrollToEnd,
     persistThreadSettingsForNextTurn,
     releaseSentInteractionMode,
+    onOpenTasks,
+    forceStopProvenGeneration,
   } = input;
   const gt = useGT();
   const messages = useMessages();
@@ -619,20 +638,97 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
         )
       : null;
 
+  const supportsThreadTasks = serverConfig?.environment.capabilities.threadTasksV1 === true;
+  const supportsThreadTaskActions =
+    serverConfig?.environment.capabilities.threadTaskActionsV1 === true;
+  const supportsThreadStop = serverConfig?.environment.capabilities.threadStop === true;
   const forceStop = useForceStopThread(environmentId);
   const anyRunStop = useAtomValue(
     threadDetailRef ? environmentThreadDetails.runStopAtom(threadDetailRef) : NO_RUN_STOP_ATOM,
   );
   // A background Stop matters only while that work is still pending.
   const runStop = anyRunStop?.background && activeBackgroundTasks.length === 0 ? null : anyRunStop;
+  const unresponsiveRunId = runStop?.state === "unresponsive" ? (runStop.runId ?? null) : null;
+  // Exact Force stop requires same-observation attempt generation proof from the unresponsive banner.
+  const useExactForceStop = supportsThreadTaskActions && forceStopProvenGeneration != null;
+  const exactForceStopEnabled =
+    activeThread !== undefined && useExactForceStop && unresponsiveRunId !== null;
+  // Mounts a narrow targeted subscription only while the unresponsive-run banner is visible with generation proof.
+  const forceStopTasksState = useTargetedThreadTasks({
+    environmentId,
+    threadId: activeThread?.id ?? null,
+    targets: unresponsiveRunId !== null ? [{ kind: "run", runId: unresponsiveRunId }] : [],
+    enabled: exactForceStopEnabled,
+  });
+  const exactForce = exactForceStopEnabled
+    ? resolveExactForceStopTaskAction(forceStopTasksState, {
+        environmentId,
+        threadId: activeThread.id,
+        runId: unresponsiveRunId,
+        provenGeneration: forceStopProvenGeneration,
+      })
+    : null;
+  const exactForceSelection = exactForce?.selection ?? null;
+  const exactForcePermitted = useThreadTaskActionPermission(environmentId, exactForceSelection);
+  const exactForcePending = useIsThreadTaskActionPending(
+    environmentId,
+    activeThread?.id ?? null,
+    exactForceSelection,
+  );
+  const dispatchTaskAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
+  const runExactForceStop = async () => {
+    if (!activeThread || exactForceSelection === null) return;
+    const capturedSelection = exactForceSelection;
+    const result = await dispatchTaskAction({
+      environmentId,
+      threadId: activeThread.id,
+      selection: capturedSelection,
+      expectedAccessKey: exactForce?.expectedAccessKey ?? null,
+      ...(exactForce?.row.sourceKey === undefined ? {} : { sourceKey: exactForce.row.sourceKey }),
+    });
+    if (result.kind === "skipped" || result.kind === "discarded") return;
+    if (result.kind === "ambiguous" || result.kind === "error") {
+      toastManager.add({
+        type: "error",
+        title: m(msg("Could not force stop the agent")),
+        description: result.errorMessage,
+      });
+      return;
+    }
+    if (receiptNeedsTargetDetail(result.receipt)) {
+      const summary = presentThreadTaskStopSummary(result.receipt, messages);
+      const resolved = await resolveReceiptOutcome({
+        environmentId,
+        threadId: activeThread.id,
+        receipt: result.receipt,
+        row: exactForce?.row ?? null,
+        selection: capturedSelection,
+        expectedAccessKey: result.authorityKey,
+        resolve: messages,
+      });
+      if (resolved.kind === "discarded") return;
+      toastManager.add({
+        type: "info",
+        title: summary.title,
+        description: resolved.kind === "outcome" ? resolved.outcome.text : summary.counts,
+      });
+    }
+  };
   const runStopNow =
     activeThread && runStop !== null
       ? runStopNowItem({
           threadId: activeThread.id,
           stop: runStop,
-          canForceStop: forceStop.canForceStop,
-          forceStopping: forceStop.stoppingThreadId === activeThread.id,
-          onForceStop: () => void forceStop.forceStopThread(activeThread.id, runStop.runId),
+          canForceStop: useExactForceStop
+            ? exactForceSelection !== null && exactForcePermitted
+            : forceStop.canForceStop && runStop.runId !== undefined,
+          forceStopping: useExactForceStop
+            ? exactForcePending
+            : forceStop.stoppingThreadId === activeThread.id,
+          onForceStop: useExactForceStop
+            ? () => void runExactForceStop()
+            : () => void forceStop.forceStopThread(activeThread.id, runStop.runId),
         })
       : null;
   const backgroundWorkNow = activeThread
@@ -647,6 +743,8 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
           stopping: isStoppingBackgroundWork,
           onStop: handleStopBackgroundWorkStable,
           onOpenThread: onOpenRelatedThreadStable,
+          onOpenTasks: supportsThreadTasks ? onOpenTasks : undefined,
+          supportsThreadStop,
         },
         messages,
       )

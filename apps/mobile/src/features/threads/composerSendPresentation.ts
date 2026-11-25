@@ -117,3 +117,16 @@ export function resolveMobileComposerActions(input: {
     resumeBlockedReason: showResumeAction && !input.hasResumeHandler ? blockedReason : null,
   };
 }
+
+export function resolveComposerStopAccessibilityLabel(
+  input: {
+    readonly cancellingWorktreeSetup: boolean;
+    readonly supportsThreadStop: boolean;
+  },
+  resolve: MessageResolver = m,
+): string {
+  if (input.cancellingWorktreeSetup) {
+    return resolve(msg("Cancel worktree setup"));
+  }
+  return input.supportsThreadStop ? resolve(msg("Stop thread")) : resolve(msg("Stop agent"));
+}

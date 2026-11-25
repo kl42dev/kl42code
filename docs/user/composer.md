@@ -347,10 +347,14 @@ Claude instances can also compact idle threads for you. See
 
 ## Inspect a thread's agent
 
-On web and desktop, choose **Agent** from the right panel's add menu or search for **Open agent
-panel** (or **context policy**, **tools**) in the command palette. You can assign a shortcut in
+On web and desktop, pick **Agent** from the right panel's add menu or search for **Open agent
+panel**, **context policy**, or **tools** in the command palette. Where the server supports Tasks,
+you can also choose **Tasks** in the thread header or search for **Tasks**. Assign a shortcut in
 **Settings → Keybindings**. On mobile, choose **Open agent panel** from the thread header. The
 inspector opens beside the conversation on wide screens and in a sheet on narrower screens.
+
+When available, **Tasks** appears at the top of the panel. It lists the thread’s work and shows
+recent stop summaries when available. Use the existing thread controls to stop work.
 
 **Session** shows the environment, provider account, model, and native session ID. **Context**
 shows the window, compaction policy, and last compaction when the provider reports them. **Compact

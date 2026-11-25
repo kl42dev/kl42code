@@ -3,7 +3,7 @@ import { managedThreadRecovery } from "@t3tools/client-runtime/state/thread-exec
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { EyeIcon, InfoIcon, PlugIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { type LinkedThreadSurface, linkedThreadTitle } from "../../linkedThreadSurface";
@@ -97,6 +97,7 @@ export function LinkedThread(props: {
   const { view, error, retry } = useLinkedThreadView(panelRef, surface, props.visible);
   const [turnItemSource] = useState(() => linkedThreadItemSource(surface));
   const [showAgent, setShowAgent] = useState(false);
+  const agentToggleRef = useRef<HTMLButtonElement>(null);
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
   const connection = useConnectLinkedEnvironment(panelRef, surface);
@@ -194,7 +195,26 @@ export function LinkedThread(props: {
           error: view.history.failed ? gt("Could not load earlier turns. Try again.") : null,
           onLoadEarlier: view.loadEarlier,
         };
-  const agentPanel = showAgent ? <LinkedAgentPanel target={surface} /> : null;
+  const connectStable = useStableCallback(() => {
+    void connect();
+  });
+  const toggleAgentPanel = () => {
+    setShowAgent((open) => {
+      if (open) {
+        queueMicrotask(() => agentToggleRef.current?.focus({ preventScroll: true }));
+      }
+      return !open;
+    });
+  };
+  const agentPanel = showAgent ? (
+    <LinkedAgentPanel
+      target={surface}
+      panelRef={panelRef}
+      visible={props.visible}
+      onConnect={connectStable}
+      focusOnMount
+    />
+  ) : null;
   const linkedThreadFooter = (
     <>
       {failure === null ? null : (
@@ -218,12 +238,13 @@ export function LinkedThread(props: {
         action={
           <div className="flex shrink-0 items-center gap-1">
             <Button
+              ref={agentToggleRef}
               type="button"
               size="icon-sm"
               variant="outline"
               aria-pressed={showAgent}
               aria-label={showAgent ? gt("Close agent panel") : gt("Open agent panel")}
-              onClick={() => setShowAgent((open) => !open)}
+              onClick={toggleAgentPanel}
             >
               <InfoIcon aria-hidden />
             </Button>

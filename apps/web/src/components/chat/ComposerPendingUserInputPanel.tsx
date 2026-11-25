@@ -202,6 +202,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
 
   return (
     <Collapsible
+      data-pending-user-input-request-id={prompt.requestId}
       dir={promptDirection}
       open={!isCollapsed}
       onOpenChange={(open) => {
