@@ -49,6 +49,7 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
+  OrchestrationV2RunAttempt,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellSnapshot,
@@ -99,6 +100,9 @@ import {
   NodeId,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId as ProviderSessionIdSchema,
+  ProviderThreadId as ProviderThreadIdSchema,
+  ProviderTurnId as ProviderTurnIdSchema,
 } from "@t3tools/contracts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import {
@@ -242,6 +246,203 @@ export type ProjectionThreadPullRequests = Pick<
   OrchestrationV2AppThread,
   "id" | "projectId" | "lineage" | "settledOverride" | "settledAt" | "pullRequests"
 >;
+
+export type ProjectionDelegatedChildActivityKind =
+  | "queue"
+  | "foreground"
+  | "draining"
+  | "background"
+  | "pendingRequest"
+  | "completionWake"
+  | "watch"
+  | "delegation";
+
+export interface ProjectionThreadProviderLiveness {
+  readonly threadId: ThreadId;
+  readonly ownerKey: string;
+  readonly source: "provider_thread" | "provider_turn";
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly providerTurnId: ProviderTurnId | null;
+  readonly runId: RunId | null;
+  readonly providerSessionId: ProviderSessionId | null;
+  readonly pending: boolean;
+  readonly unknown: boolean;
+  readonly updatedAt: DateTime.Utc;
+}
+
+export interface ProjectionPendingStartEffect {
+  readonly effectId: string;
+  readonly runId: RunId | null;
+}
+
+export interface ProjectionLocalChildActivity {
+  readonly threadId: ThreadId;
+  readonly title: string | null;
+  readonly deleted: boolean;
+  readonly active: boolean;
+  readonly activity: ReadonlyArray<ProjectionDelegatedChildActivityKind>;
+  readonly runStatusByDelegatedTaskId: ReadonlyMap<string, OrchestrationV2Run["status"]>;
+  readonly referencedProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+}
+
+export interface ProjectionQueuedMessageSummary {
+  readonly id: MessageId;
+  readonly text: string | null;
+  readonly createdBy: OrchestrationV2ConversationMessage["createdBy"] | null;
+  readonly creationSource: OrchestrationV2ConversationMessage["creationSource"] | null;
+  readonly hasDelegatedCompletion: boolean;
+  readonly hasNotification: boolean;
+  readonly hasScheduledTask: boolean;
+}
+
+export interface ProjectionThreadActiveWorkOptions {
+  readonly includeRuns?: boolean;
+  readonly includeTurnItems?: boolean;
+  readonly includeRequests?: boolean;
+  readonly includeSubagents?: boolean;
+  readonly includeQueuedMessages?: boolean;
+  readonly includeProviderDetails?: boolean;
+  readonly includeChildren?: boolean;
+}
+
+export interface ProjectionActiveWorkWatch {
+  readonly host: string;
+  readonly repository: string;
+  readonly number: number;
+  readonly startedAt: string;
+  readonly title: string | null;
+}
+
+export interface ProjectionActiveWorkRun {
+  readonly id: RunId;
+  readonly ordinal: number;
+  readonly status: OrchestrationV2Run["status"];
+  readonly activeAttemptId: RunAttemptId | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly userMessageId: MessageId;
+  readonly requestedAt: DateTime.Utc;
+  readonly startedAt: DateTime.Utc | null;
+  readonly queuePosition: number | null;
+  readonly queueHeld: boolean;
+  readonly restartContinuationOfRunId: RunId | undefined;
+  readonly delegatedCompletion: OrchestrationV2Run["delegatedCompletion"];
+}
+
+export interface ProjectionActiveWorkAttempt {
+  readonly id: RunAttemptId;
+  readonly runId: RunId;
+  readonly reason: OrchestrationV2RunAttempt["reason"];
+  readonly status: OrchestrationV2RunAttempt["status"];
+  readonly providerTurnId: ProviderTurnId | null;
+}
+
+export interface ProjectionActiveWorkProviderThread {
+  readonly id: ProviderThreadId;
+  readonly appThreadId: ThreadId | null;
+  readonly driver: OrchestrationV2ProviderThread["driver"];
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly providerSessionId: ProviderSessionId | null;
+  readonly nativeThreadRef: OrchestrationV2ProviderThread["nativeThreadRef"];
+  readonly pendingBackgroundTasks: OrchestrationV2ProviderThread["pendingBackgroundTasks"];
+}
+
+export interface ProjectionActiveWorkProviderTurn {
+  readonly id: ProviderTurnId;
+  readonly runAttemptId: RunAttemptId | null;
+  readonly status: OrchestrationV2ProviderTurn["status"];
+}
+
+export interface ProjectionActiveWorkTurnItem {
+  readonly id: TurnItemId;
+  readonly type:
+    | "command_execution"
+    | "dynamic_tool"
+    | "file_change"
+    | "file_search"
+    | "web_search"
+    | "compaction"
+    | "subagent"
+    | "link_request"
+    | "secret_request";
+  readonly status: "pending" | "running" | "waiting";
+  readonly runId: RunId | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly providerTurnId: ProviderTurnId | null;
+  readonly title: string | null;
+  readonly startedAt: DateTime.Utc | null;
+  readonly subagentId: NodeId | null;
+  readonly origin: "app_owned" | "provider_native" | null;
+  readonly nativeItemRef: {
+    readonly nativeId: string;
+    readonly strength: "strong" | "weak";
+  } | null;
+  readonly monitor: boolean;
+  readonly toolName: string | null;
+  readonly isPersistentDynamicTool: boolean;
+}
+
+export interface ProjectionActiveWorkRuntimeRequest {
+  readonly id: RuntimeRequestId;
+  readonly kind: OrchestrationV2RuntimeRequest["kind"];
+  readonly providerTurnId: ProviderTurnId | null;
+  readonly createdAt: DateTime.Utc;
+}
+
+export interface ProjectionActiveWorkSubagent {
+  readonly id: NodeId;
+  readonly origin: OrchestrationV2Subagent["origin"];
+  readonly status: OrchestrationV2Subagent["status"];
+  readonly runId: RunId | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly childThreadId: ThreadId | null;
+  readonly driver: OrchestrationV2Subagent["driver"];
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly title: string | null;
+  readonly startedAt: DateTime.Utc | null;
+  readonly completionDelivery: {
+    readonly state: NonNullable<OrchestrationV2Subagent["completionDelivery"]>["state"];
+    readonly observedByRunId: RunId | null;
+  } | null;
+  readonly nativeTaskId: string | null;
+  readonly workflowName: string | null;
+  readonly workflowActivePhaseTitle: string | null;
+  readonly remoteChild: OrchestrationV2Subagent["remoteChild"];
+}
+
+export interface ProjectionThreadActiveWork {
+  readonly watches: ReadonlyArray<ProjectionActiveWorkWatch>;
+  readonly runs: ReadonlyArray<ProjectionActiveWorkRun>;
+  readonly unresponsiveRunIds: ReadonlySet<RunId>;
+  readonly attempts: ReadonlyArray<ProjectionActiveWorkAttempt>;
+  readonly pendingStartEffects: ReadonlyArray<ProjectionPendingStartEffect>;
+  readonly providerThreads: ReadonlyArray<ProjectionActiveWorkProviderThread>;
+  readonly referencedProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+  readonly providerSessionIds: ReadonlyArray<ProviderSessionId>;
+  readonly boundProviderSessionIds: ReadonlySet<ProviderSessionId>;
+  readonly providerTurns: ReadonlyArray<ProjectionActiveWorkProviderTurn>;
+  readonly turnItems: ReadonlyArray<ProjectionActiveWorkTurnItem>;
+  readonly runtimeRequests: ReadonlyArray<ProjectionActiveWorkRuntimeRequest>;
+  readonly subagents: ReadonlyArray<ProjectionActiveWorkSubagent>;
+  readonly queuedMessages: ReadonlyArray<ProjectionQueuedMessageSummary>;
+  readonly providerLiveness: ReadonlyArray<ProjectionThreadProviderLiveness>;
+  readonly localChildren: ReadonlyMap<ThreadId, ProjectionLocalChildActivity>;
+}
+
+export type ProjectionDelegatedChildStatus =
+  | {
+      readonly threadId: ThreadId;
+      readonly status: "active";
+      readonly activity: ReadonlyArray<ProjectionDelegatedChildActivityKind>;
+    }
+  | {
+      readonly threadId: ThreadId;
+      readonly status: "idle" | "provenance_mismatch" | "not_found";
+    };
+
+export interface ProjectionDelegatedChildStatusCut {
+  readonly statuses: ReadonlyArray<ProjectionDelegatedChildStatus>;
+  readonly referencedProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+}
 
 export type ProjectionSettlementCandidate = Pick<
   OrchestrationV2ThreadShell,
@@ -795,6 +996,45 @@ export interface ProjectionStoreV2Shape {
   readonly getRuntimeRecoveryProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionRuntimeRecoveryState, ProjectionStoreV2Error>;
+  /** Indexed single-transaction active-work read for ThreadTasksService. */
+  readonly getThreadActiveWork: (
+    threadId: ThreadId,
+    options?: ProjectionThreadActiveWorkOptions,
+  ) => Effect.Effect<ProjectionThreadActiveWork, ProjectionStoreV2Error>;
+  /** Receiver-side bounded child status lookup using the delegated-from partial expression index. */
+  readonly getDelegatedChildActiveStatus: (input: {
+    readonly parentEnvironmentId: EnvironmentId;
+    readonly parentThreadId: ThreadId;
+    readonly childThreadIds: ReadonlyArray<ThreadId>;
+    readonly callerSessionId: string;
+  }) => Effect.Effect<ProjectionDelegatedChildStatusCut, ProjectionStoreV2Error>;
+  readonly setProviderLiveness: (input: {
+    readonly threadId: ThreadId;
+    readonly ownerKey: string;
+    readonly source: "provider_thread" | "provider_turn";
+    readonly providerThreadId: ProviderThreadId | null;
+    readonly providerTurnId: ProviderTurnId | null;
+    readonly runId: RunId | null;
+    readonly providerSessionId: ProviderSessionId | null;
+    readonly pending: boolean;
+    readonly updatedAt: DateTime.Utc;
+    readonly ownerGuard?: {
+      readonly providerThreadId: ProviderThreadId;
+      readonly runId: RunId;
+      readonly activeAttemptId: RunAttemptId;
+      readonly expectedLastRunOrdinal: number;
+      readonly enforceProviderThreadOwner?: boolean;
+    };
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly clearProviderLiveness: (input: {
+    readonly threadId: ThreadId;
+    readonly runId?: RunId;
+    readonly providerThreadId?: ProviderThreadId;
+  }) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly markProviderLivenessUnknownForProcessLoss: Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionStoreV2Error
+  >;
   readonly getPendingNativeUserInputs: (
     threadId: ThreadId,
     providerTurnId: ProviderTurnId,
@@ -983,6 +1223,11 @@ export class ProviderBatchProjectionState extends Context.Reference<
 >("t3/orchestration-v2/ProjectionStore/ProviderBatchProjectionState", {
   defaultValue: () => undefined,
 }) {}
+
+export const ProjectionOwnerThreadIds = Context.Reference<Array<ThreadId> | undefined>(
+  "t3/orchestration-v2/ProjectionStore/ProjectionOwnerThreadIds",
+  { defaultValue: () => undefined },
+);
 
 // Runs per projected event or once per batch; the projection or batch commit span traces it.
 export const writeThreadTouches = Effect.fnUntraced(function* (
@@ -2756,6 +3001,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 deleted_at = excluded.deleted_at,
                 payload_json = excluded.payload_json
             `;
+              if (event.type === "thread.deleted") {
+                yield* sql`
+                  DELETE FROM orchestration_v2_thread_provider_liveness
+                  WHERE thread_id = ${event.payload.id}
+                `;
+              }
               break;
             }
             case "run.created":
@@ -2804,6 +3055,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   ),
                 )}
             `;
+              if (event.payload.status === "rolled_back") {
+                yield* sql`
+                  DELETE FROM orchestration_v2_thread_provider_liveness
+                  WHERE thread_id = ${event.payload.threadId}
+                    AND run_id = ${event.payload.id}
+                `;
+              }
               break;
             }
             case "run.background-work-cancelled": {
@@ -2878,6 +3136,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "node.updated": {
+              const ownershipThreadIds = yield* ProjectionOwnerThreadIds;
+              if (ownershipThreadIds !== undefined) {
+                const [prior] = yield* sql<{ readonly thread_id: ThreadId }>`
+                  SELECT thread_id FROM orchestration_v2_projection_nodes
+                  WHERE node_id = ${event.payload.id}
+                `;
+                if (prior?.thread_id !== event.payload.threadId) {
+                  if (prior !== undefined) ownershipThreadIds.push(prior.thread_id);
+                  ownershipThreadIds.push(event.payload.threadId);
+                }
+              }
               const payloadJson = yield* encodeNodePayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
@@ -3067,21 +3336,47 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "provider-thread.updated": {
-              const existingRows = (event.payload.pendingBackgroundTasks ?? []).some(
+              const ownershipThreadIds = yield* ProjectionOwnerThreadIds;
+              const needsPriorPayload = (event.payload.pendingBackgroundTasks ?? []).some(
                 (task) => task.runId === undefined,
-              )
-                ? yield* sql<PayloadRow>`
-                    SELECT payload_json
-                    FROM orchestration_v2_projection_provider_threads
-                    WHERE provider_thread_id = ${event.payload.id}
-                    LIMIT 1
-                  `
-                : [];
-              const existing = existingRows[0];
+              );
+              const [existing] =
+                ownershipThreadIds !== undefined || needsPriorPayload
+                  ? yield* sql<{
+                      readonly app_thread_id: ThreadId | null;
+                      readonly prior_node_thread_id: ThreadId | null;
+                      readonly node_thread_id: ThreadId | null;
+                      readonly payload_json: string | null;
+                    }>`
+                      SELECT
+                        prior.thread_id AS app_thread_id,
+                        prior_node.thread_id AS prior_node_thread_id,
+                        owner_node.thread_id AS node_thread_id,
+                        CASE WHEN ${needsPriorPayload} THEN prior.payload_json END AS payload_json
+                      FROM (SELECT 1)
+                      LEFT JOIN orchestration_v2_projection_provider_threads AS prior
+                        ON prior.provider_thread_id = ${event.payload.id}
+                      LEFT JOIN orchestration_v2_projection_nodes AS prior_node
+                        ON prior_node.node_id = prior.owner_node_id
+                      LEFT JOIN orchestration_v2_projection_nodes AS owner_node
+                        ON owner_node.node_id = ${event.payload.ownerNodeId}
+                    `
+                  : [];
+              if (ownershipThreadIds !== undefined && existing !== undefined) {
+                if (existing.app_thread_id !== null) {
+                  ownershipThreadIds.push(existing.app_thread_id);
+                }
+                if (existing.prior_node_thread_id !== null) {
+                  ownershipThreadIds.push(existing.prior_node_thread_id);
+                }
+                if (existing.node_thread_id !== null) {
+                  ownershipThreadIds.push(existing.node_thread_id);
+                }
+              }
               const payloadJson = yield* encodeProviderThreadPayload(
                 attributePendingBackgroundTasks(
                   event.payload,
-                  existing === undefined
+                  existing?.payload_json == null
                     ? undefined
                     : yield* decodeProviderThreadPayload(existing.payload_json),
                   event.runId,
@@ -6948,6 +7243,1665 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const ACTIVE_WORK_TURN_ITEM_TYPES = [
+      "command_execution",
+      "dynamic_tool",
+      "file_change",
+      "file_search",
+      "web_search",
+      "compaction",
+      "subagent",
+      "link_request",
+      "secret_request",
+    ] as const;
+
+    const parseJsonFragment = <T>(raw: string | null): T | undefined => {
+      if (raw === null || raw.length === 0) return undefined;
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return undefined;
+      }
+    };
+    const parseIsoUtc = (raw: string | null): DateTime.Utc | null =>
+      raw === null ? null : Option.getOrNull(DateTime.make(raw));
+    const parseIsoUtcOrEpoch = (raw: string | null): DateTime.Utc =>
+      parseIsoUtc(raw) ?? DateTime.makeUnsafe("1970-01-01T00:00:00.000Z");
+
+    const decodeLivenessRow = (row: {
+      readonly thread_id: string;
+      readonly owner_key: string;
+      readonly source: string;
+      readonly provider_thread_id: string | null;
+      readonly provider_turn_id: string | null;
+      readonly run_id: string | null;
+      readonly provider_session_id: string | null;
+      readonly pending: number;
+      readonly unknown: number;
+      readonly updated_at: string;
+    }): ProjectionThreadProviderLiveness => ({
+      threadId: ThreadId.make(row.thread_id),
+      ownerKey: row.owner_key,
+      source: row.source === "provider_turn" ? "provider_turn" : "provider_thread",
+      providerThreadId:
+        row.provider_thread_id === null
+          ? null
+          : ProviderThreadIdSchema.make(row.provider_thread_id),
+      providerTurnId:
+        row.provider_turn_id === null ? null : ProviderTurnIdSchema.make(row.provider_turn_id),
+      runId: row.run_id === null ? null : RunId.make(row.run_id),
+      providerSessionId:
+        row.provider_session_id === null
+          ? null
+          : ProviderSessionIdSchema.make(row.provider_session_id),
+      pending: row.pending === 1,
+      unknown: row.unknown === 1,
+      updatedAt: Option.getOrElse(DateTime.make(row.updated_at), () =>
+        DateTime.makeUnsafe("1970-01-01T00:00:00.000Z"),
+      ),
+    });
+
+    const readPendingStartEffects = (threadId: ThreadId) =>
+      sql<{ readonly effect_id: string; readonly run_id: string | null }>`
+        SELECT
+          effect_id,
+          CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.runId')
+            ELSE NULL END AS run_id
+        FROM orchestration_v2_effect_outbox
+        WHERE thread_id = ${threadId}
+          AND status = 'pending'
+          AND attempt_count = 0
+          AND effect_type = 'provider-turn.start'
+        ORDER BY created_at ASC, effect_id ASC
+      `.pipe(
+        Effect.map((rows): ReadonlyArray<ProjectionPendingStartEffect> =>
+          rows.map((row) => ({
+            effectId: row.effect_id,
+            runId:
+              typeof row.run_id === "string" && row.run_id.length > 0
+                ? RunId.make(row.run_id)
+                : null,
+          })),
+        ),
+      );
+
+    const activeWorkRunKeys = (threadFilter: Statement.Fragment) => sql`
+      SELECT thread_id, run_id FROM orchestration_v2_projection_runs
+        INDEXED BY orchestration_v2_projection_runs_thread_active_idx
+      WHERE thread_id ${threadFilter}
+        AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+      UNION
+      SELECT thread_id, run_id FROM orchestration_v2_projection_runs
+        INDEXED BY orchestration_v2_projection_runs_open_completion_idx
+      WHERE thread_id ${threadFilter}
+        AND status != 'rolled_back'
+        AND json_valid(payload_json)
+        AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
+      UNION
+      SELECT item.thread_id, item.run_id FROM orchestration_v2_projection_turn_items AS item
+      WHERE item.thread_id ${threadFilter}
+        AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
+        AND item.status IN ('pending', 'running', 'waiting')
+        AND item.run_id IS NOT NULL
+      UNION
+      SELECT subagent.thread_id, subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
+        INDEXED BY orchestration_v2_projection_subagents_active_idx
+      WHERE subagent.thread_id ${threadFilter}
+        AND subagent.status IN ('pending', 'running', 'waiting')
+        AND subagent.run_id IS NOT NULL
+      UNION
+      SELECT subagent.thread_id, subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
+        INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
+      WHERE subagent.thread_id ${threadFilter}
+        AND subagent.completion_delivery_state IN ('pending', 'claimed')
+        AND subagent.run_id IS NOT NULL
+      UNION
+      SELECT subagent.thread_id, subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
+        INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
+      WHERE subagent.thread_id ${threadFilter}
+        AND subagent.origin = 'app_owned'
+        AND (
+          subagent.child_thread_id IS NOT NULL
+          OR (json_valid(subagent.payload_json)
+            AND json_extract(subagent.payload_json, '$.remoteChild.threadId') IS NOT NULL)
+        )
+        AND subagent.run_id IS NOT NULL
+        AND json_valid(subagent.payload_json)
+        AND json_type(subagent.payload_json, '$.remoteChild.stoppedThere') = 'false'
+    `;
+
+    type ProviderReferenceRow = {
+      readonly thread_id: string;
+      readonly provider_thread_id: string | null;
+    };
+    const explicitProviderKeys = (
+      runs: ReadonlyArray<ProviderReferenceRow>,
+      items: ReadonlyArray<ProviderReferenceRow>,
+      subagents: ReadonlyArray<ProviderReferenceRow & { readonly origin: string }>,
+      liveness: ReadonlyArray<ProviderReferenceRow>,
+    ) =>
+      [runs, items, subagents.filter((row) => row.origin === "provider_native"), liveness].flatMap(
+        (rows) =>
+          rows.flatMap(({ thread_id, provider_thread_id }) =>
+            provider_thread_id ? [[thread_id, provider_thread_id] as const] : [],
+          ),
+      );
+
+    const activeWorkProviderKeys = (
+      threadFilter: Statement.Fragment,
+      explicitKeys: ReadonlyArray<readonly [string, string]>,
+    ) => sql`
+      SELECT thread_id, provider_thread_id
+      FROM orchestration_v2_projection_provider_threads
+        INDEXED BY orchestration_v2_projection_provider_threads_thread_active_idx
+      WHERE thread_id ${threadFilter}
+        AND thread_id IS NOT NULL
+        AND (
+          status = 'active'
+          OR (json_valid(payload_json) AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
+        )
+      UNION
+      SELECT thread_id, provider_thread_id
+      FROM orchestration_v2_projection_owner_node_provider_threads
+      WHERE thread_id ${threadFilter}
+      ${
+        explicitKeys.length === 0
+          ? sql``
+          : sql`UNION
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+      FROM json_each(${JSON.stringify(explicitKeys)})`
+      }
+    `;
+
+    // Evaluates a batch of child threads' live work categories in a constant number of indexed queries.
+    const inspectChildThreadsActivity = Effect.fnUntraced(function* (
+      children: ReadonlyArray<{
+        readonly threadId: ThreadId;
+        readonly title: string | null;
+        readonly hasWatch: boolean;
+      }>,
+    ) {
+      const results = new Map<ThreadId, ProjectionLocalChildActivity>();
+      if (children.length === 0) return results;
+      const childIdsJson = encodeIdList(children.map((child) => child.threadId));
+
+      const threadFilter = sql`IN (SELECT value FROM json_each(${childIdsJson}))`;
+      const [runRows, openItemRows, livenessRows, requestRows, subagentRows] = yield* Effect.all([
+        sql<{
+          readonly thread_id: string;
+          readonly status: string;
+          readonly is_open_completion: number;
+          readonly provider_thread_id: string | null;
+          readonly delegated_task_id: string | null;
+        }>`
+            SELECT
+              key.thread_id,
+              run.status,
+              CASE WHEN json_valid(run.payload_json) AND
+                json_extract(run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+                THEN 1 ELSE 0 END AS is_open_completion,
+              run.provider_thread_id,
+              CASE WHEN json_valid(run.payload_json)
+                THEN json_extract(run.payload_json, '$.delegatedTaskId')
+                ELSE NULL END AS delegated_task_id
+            FROM (${activeWorkRunKeys(threadFilter)}) AS key
+            CROSS JOIN orchestration_v2_projection_runs AS run ON run.run_id = key.run_id
+            WHERE run.status != 'rolled_back'
+            ORDER BY
+              CASE WHEN run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                THEN run.ordinal END ASC NULLS LAST,
+              run.run_id ASC
+          `,
+        sql<{
+          readonly thread_id: string;
+          readonly type: string;
+          readonly provider_thread_id: string | null;
+        }>`
+            SELECT DISTINCT
+              item.thread_id,
+              item.type,
+              item.provider_thread_id
+            FROM orchestration_v2_projection_turn_items AS item
+            WHERE item.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
+              AND item.status IN ('pending', 'running', 'waiting')
+              AND (
+                item.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = item.run_id AND r.status = 'rolled_back'
+                )
+              )
+          `,
+        sql<{
+          readonly thread_id: string;
+          readonly provider_thread_id: string | null;
+        }>`
+            SELECT DISTINCT liveness.thread_id, liveness.provider_thread_id
+            FROM orchestration_v2_thread_provider_liveness AS liveness
+            WHERE liveness.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND (liveness.pending = 1 OR liveness.unknown = 1)
+              AND (
+                liveness.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = liveness.run_id AND r.status = 'rolled_back'
+                )
+              )
+          `,
+        sql<{ readonly thread_id: string }>`
+            SELECT DISTINCT thread_id
+            FROM orchestration_v2_projection_runtime_requests
+            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND status IN ('pending', 'waiting')
+          `,
+        sql<{
+          readonly thread_id: string;
+          readonly is_active: number;
+          readonly is_delivery_open: number;
+          readonly origin: string;
+          readonly provider_thread_id: string | null;
+        }>`
+            SELECT DISTINCT
+              s.thread_id,
+              1 AS is_active,
+              0 AS is_delivery_open,
+              s.origin,
+              s.provider_thread_id
+            FROM orchestration_v2_projection_subagents AS s
+              INDEXED BY orchestration_v2_projection_subagents_active_idx
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.status IN ('pending', 'running', 'waiting')
+              AND (
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
+              )
+            UNION ALL
+            SELECT DISTINCT s.thread_id, 0 AS is_active, 1 AS is_delivery_open, s.origin, s.provider_thread_id
+            FROM orchestration_v2_projection_subagents AS s
+              INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.completion_delivery_state IN ('pending', 'claimed')
+              AND (
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
+              )
+            UNION ALL
+            SELECT DISTINCT s.thread_id, 1 AS is_active, 0 AS is_delivery_open, s.origin, NULL AS provider_thread_id
+            FROM orchestration_v2_projection_subagents AS s
+              INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.origin = 'app_owned'
+              AND (
+                s.child_thread_id IS NOT NULL
+                OR (json_valid(s.payload_json) AND json_extract(s.payload_json, '$.remoteChild.threadId') IS NOT NULL)
+              )
+              AND (
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
+              )
+              AND json_valid(s.payload_json)
+              AND json_type(s.payload_json, '$.remoteChild.stoppedThere') = 'false'
+          `,
+      ]);
+
+      const providerRows = yield* sql<{
+        readonly thread_id: string;
+        readonly provider_thread_id: string;
+        readonly has_roster: number;
+      }>`
+        SELECT
+          key.thread_id,
+          key.provider_thread_id,
+          CASE WHEN json_valid(provider.payload_json)
+            AND json_array_length(provider.payload_json, '$.pendingBackgroundTasks') > 0
+            THEN 1 ELSE 0 END AS has_roster
+        FROM (${activeWorkProviderKeys(
+          threadFilter,
+          explicitProviderKeys(runRows, openItemRows, subagentRows, livenessRows),
+        )}) AS key
+        LEFT JOIN orchestration_v2_projection_provider_threads AS provider
+          ON provider.provider_thread_id = key.provider_thread_id
+      `;
+      const referencesByThread = new Map<string, Array<ProviderThreadId>>();
+      const rosterThreads = new Set<string>();
+      for (const row of providerRows) {
+        const id = ProviderThreadIdSchema.make(row.provider_thread_id);
+        const references = referencesByThread.get(row.thread_id);
+        if (references === undefined) referencesByThread.set(row.thread_id, [id]);
+        else references.push(id);
+        if (row.has_roster === 1) rosterThreads.add(row.thread_id);
+      }
+
+      const runsByThread = new Map<
+        string,
+        {
+          queue: boolean;
+          foreground: boolean;
+          draining: boolean;
+          openCompletion: boolean;
+          byTask: Map<string, OrchestrationV2Run["status"]>;
+        }
+      >();
+      for (const row of runRows) {
+        const active =
+          row.status === "queued" ||
+          row.status === "preparing" ||
+          row.status === "starting" ||
+          row.status === "running" ||
+          row.status === "waiting";
+        if (!active && row.is_open_completion !== 1) continue;
+        let flags = runsByThread.get(row.thread_id);
+        if (flags === undefined) {
+          flags = {
+            queue: false,
+            foreground: false,
+            draining: false,
+            openCompletion: false,
+            byTask: new Map(),
+          };
+          runsByThread.set(row.thread_id, flags);
+        }
+        if (row.delegated_task_id !== null && !flags.byTask.has(row.delegated_task_id)) {
+          flags.byTask.set(row.delegated_task_id, row.status as OrchestrationV2Run["status"]);
+        }
+        if (row.is_open_completion === 1) flags.openCompletion = true;
+        if (row.status === "queued") {
+          flags.queue = true;
+        } else if (
+          row.status === "preparing" ||
+          row.status === "starting" ||
+          row.status === "running"
+        ) {
+          flags.foreground = true;
+        } else if (row.status === "waiting") {
+          flags.draining = true;
+        }
+      }
+
+      const bgItemThreads = new Set<string>();
+      const reqItemThreads = new Set<string>();
+      for (const row of openItemRows) {
+        if (row.type === "link_request" || row.type === "secret_request") {
+          reqItemThreads.add(row.thread_id);
+        } else {
+          bgItemThreads.add(row.thread_id);
+        }
+      }
+
+      const livenessThreads = new Set(livenessRows.map((row) => row.thread_id));
+      const requestThreads = new Set(requestRows.map((row) => row.thread_id));
+      const activeSubagentThreads = new Set<string>();
+      const deliveryOpenSubagentThreads = new Set<string>();
+      for (const row of subagentRows) {
+        if (row.is_active === 1) activeSubagentThreads.add(row.thread_id);
+        if (row.is_delivery_open === 1) deliveryOpenSubagentThreads.add(row.thread_id);
+      }
+
+      for (const child of children) {
+        const childId = child.threadId;
+        const runFlags = runsByThread.get(childId);
+        const activity: Array<ProjectionDelegatedChildActivityKind> = [];
+        if (runFlags?.queue === true) activity.push("queue");
+        if (runFlags?.foreground === true) activity.push("foreground");
+        if (runFlags?.draining === true) activity.push("draining");
+        if (
+          rosterThreads.has(childId) ||
+          livenessThreads.has(childId) ||
+          bgItemThreads.has(childId)
+        ) {
+          activity.push("background");
+        }
+        if (requestThreads.has(childId) || reqItemThreads.has(childId)) {
+          activity.push("pendingRequest");
+        }
+        if (runFlags?.openCompletion === true || deliveryOpenSubagentThreads.has(childId)) {
+          activity.push("completionWake");
+        }
+        if (child.hasWatch) {
+          activity.push("watch");
+        }
+        if (activeSubagentThreads.has(childId)) {
+          activity.push("delegation");
+        }
+        results.set(childId, {
+          threadId: childId,
+          title: child.title,
+          deleted: false,
+          active: activity.length > 0,
+          activity,
+          runStatusByDelegatedTaskId: runFlags?.byTask ?? new Map(),
+          referencedProviderThreadIds: referencesByThread.get(childId) ?? [],
+        });
+      }
+      return results;
+    });
+
+    const getThreadActiveWork: ProjectionStoreV2Shape["getThreadActiveWork"] = Effect.fn(
+      "ProjectionStore.getThreadActiveWork",
+    )(function* (threadId, options) {
+      const includeRuns = options?.includeRuns ?? true;
+      const includeTurnItems = options?.includeTurnItems ?? true;
+      const includeRequests = options?.includeRequests ?? true;
+      const includeSubagents = options?.includeSubagents ?? true;
+      const includeQueuedMessages = options?.includeQueuedMessages ?? true;
+      const includeProviderDetails = options?.includeProviderDetails ?? true;
+      const includeChildren = options?.includeChildren ?? true;
+
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const threadRows = yield* sql<{
+              readonly thread_id: string;
+              readonly watches_json: string | null;
+            }>`
+              SELECT
+                thread_id,
+                CASE WHEN json_valid(payload_json)
+                  AND json_type(payload_json, '$.pullRequests') = 'array'
+                  THEN (
+                    SELECT json_group_array(
+                      json_object(
+                        'host', json_extract(value, '$.host'),
+                        'repository', json_extract(value, '$.repository'),
+                        'number', json_extract(value, '$.number'),
+                        'startedAt', json_extract(value, '$.watch.startedAt'),
+                        'title', json_extract(value, '$.snapshot.title')
+                      )
+                    )
+                    FROM json_each(payload_json, '$.pullRequests')
+                    WHERE COALESCE(json_extract(value, '$.source'), '') != 'stack-dismissed'
+                      AND json_type(value, '$.watch') IS NOT NULL
+                  )
+                  ELSE NULL END AS watches_json
+              FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${threadId} AND deleted_at IS NULL
+              LIMIT 1
+            `;
+            if (threadRows[0] === undefined) {
+              return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+            }
+            const parsedWatches = parseJsonFragment<
+              ReadonlyArray<{
+                readonly host?: unknown;
+                readonly repository?: unknown;
+                readonly number?: unknown;
+                readonly startedAt?: unknown;
+                readonly title?: unknown;
+              }>
+            >(threadRows[0].watches_json);
+            const watches: Array<ProjectionActiveWorkWatch> = [];
+            if (Array.isArray(parsedWatches)) {
+              for (const entry of parsedWatches) {
+                if (
+                  typeof entry.host === "string" &&
+                  typeof entry.repository === "string" &&
+                  typeof entry.number === "number" &&
+                  typeof entry.startedAt === "string"
+                ) {
+                  watches.push({
+                    host: entry.host,
+                    repository: entry.repository,
+                    number: entry.number,
+                    startedAt: entry.startedAt,
+                    title: typeof entry.title === "string" ? entry.title : null,
+                  });
+                }
+              }
+            }
+
+            const [
+              runRows,
+              pendingStartEffects,
+              turnItemRows,
+              runtimeRequestRows,
+              subagentRows,
+              livenessRows,
+            ] = yield* Effect.all([
+              !includeRuns
+                ? Effect.succeed(
+                    [] as ReadonlyArray<{
+                      readonly thread_id: string;
+                      readonly run_id: string;
+                      readonly ordinal: number;
+                      readonly status: string;
+                      readonly provider_thread_id: string | null;
+                      readonly requested_at: string;
+                      readonly active_attempt_id: string | null;
+                      readonly user_message_id: string | null;
+                      readonly started_at: string | null;
+                      readonly queue_position: number | null;
+                      readonly queue_held: number;
+                      readonly restart_continuation_of_run_id: string | null;
+                      readonly delegated_completion_json: string | null;
+                    }>,
+                  )
+                : sql<{
+                    readonly thread_id: string;
+                    readonly run_id: string;
+                    readonly ordinal: number;
+                    readonly status: string;
+                    readonly provider_thread_id: string | null;
+                    readonly requested_at: string;
+                    readonly active_attempt_id: string | null;
+                    readonly user_message_id: string | null;
+                    readonly started_at: string | null;
+                    readonly queue_position: number | null;
+                    readonly queue_held: number;
+                    readonly restart_continuation_of_run_id: string | null;
+                    readonly delegated_completion_json: string | null;
+                  }>`
+                    SELECT
+                      ${threadId} AS thread_id,
+                      run.run_id,
+                      run.ordinal,
+                      run.status,
+                      run.provider_thread_id,
+                      run.requested_at,
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.activeAttemptId')
+                        ELSE NULL END AS active_attempt_id,
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.userMessageId')
+                        ELSE NULL END AS user_message_id,
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.startedAt')
+                        ELSE NULL END AS started_at,
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.queuePosition')
+                        ELSE NULL END AS queue_position,
+                      CASE WHEN json_valid(run.payload_json)
+                        AND json_type(run.payload_json, '$.queueHeld') = 'true'
+                        THEN 1 ELSE 0 END AS queue_held,
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.restartContinuationOfRunId')
+                        ELSE NULL END AS restart_continuation_of_run_id,
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.delegatedCompletion')
+                        ELSE NULL END AS delegated_completion_json
+                    FROM orchestration_v2_projection_runs AS run
+                    WHERE run.status != 'rolled_back'
+                      AND run.run_id IN (
+                        SELECT run_id FROM (${activeWorkRunKeys(sql`= ${threadId}`)})
+                      )
+                    ORDER BY run.ordinal ASC
+                  `,
+              includeRuns
+                ? readPendingStartEffects(threadId)
+                : Effect.succeed([] as ReadonlyArray<ProjectionPendingStartEffect>),
+              !includeTurnItems
+                ? Effect.succeed(
+                    [] as ReadonlyArray<{
+                      readonly thread_id: string;
+                      readonly turn_item_id: string;
+                      readonly type: string;
+                      readonly status: string;
+                      readonly run_id: string | null;
+                      readonly provider_thread_id: string | null;
+                      readonly provider_turn_id: string | null;
+                      readonly title: string | null;
+                      readonly started_at: string | null;
+                      readonly subagent_id: string | null;
+                      readonly origin: string | null;
+                      readonly native_item_id: string | null;
+                      readonly native_item_strength: string | null;
+                      readonly is_monitor: number;
+                      readonly tool_name: string | null;
+                      readonly is_persistent_dynamic_tool: number;
+                    }>,
+                  )
+                : sql<{
+                    readonly thread_id: string;
+                    readonly turn_item_id: string;
+                    readonly type: string;
+                    readonly status: string;
+                    readonly run_id: string | null;
+                    readonly provider_thread_id: string | null;
+                    readonly provider_turn_id: string | null;
+                    readonly title: string | null;
+                    readonly started_at: string | null;
+                    readonly subagent_id: string | null;
+                    readonly origin: string | null;
+                    readonly native_item_id: string | null;
+                    readonly native_item_strength: string | null;
+                    readonly is_monitor: number;
+                    readonly tool_name: string | null;
+                    readonly is_persistent_dynamic_tool: number;
+                  }>`
+                    SELECT
+                      ${threadId} AS thread_id,
+                      item.turn_item_id,
+                      item.type,
+                      item.status,
+                      item.run_id,
+                      item.provider_thread_id,
+                      item.provider_turn_id,
+                      CASE WHEN json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.title')
+                        ELSE NULL END AS title,
+                      CASE WHEN json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.startedAt')
+                        ELSE NULL END AS started_at,
+                      CASE WHEN json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.subagentId')
+                        ELSE NULL END AS subagent_id,
+                      CASE WHEN json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.origin')
+                        ELSE NULL END AS origin,
+                      CASE WHEN json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.nativeItemRef.nativeId')
+                        ELSE NULL END AS native_item_id,
+                      CASE WHEN json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.nativeItemRef.strength')
+                        ELSE NULL END AS native_item_strength,
+                      CASE WHEN item.type = 'command_execution'
+                        AND json_valid(item.payload_json)
+                        AND json_type(item.payload_json, '$.monitor') = 'true'
+                        THEN 1 ELSE 0 END AS is_monitor,
+                      CASE WHEN item.type = 'dynamic_tool'
+                        AND json_valid(item.payload_json)
+                        THEN json_extract(item.payload_json, '$.toolName')
+                        ELSE NULL END AS tool_name,
+                      CASE WHEN item.type = 'dynamic_tool'
+                        AND json_valid(item.payload_json)
+                        AND json_type(item.payload_json, '$.input') = 'object'
+                        AND (
+                          json_type(item.payload_json, '$.input.persistent') = 'true'
+                          OR json_type(item.payload_json, '$.input.monitor') = 'true'
+                        )
+                        THEN 1 ELSE 0 END AS is_persistent_dynamic_tool
+                    FROM orchestration_v2_projection_turn_items AS item
+                    WHERE item.thread_id = ${threadId}
+                      AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
+                      AND item.status IN ('pending', 'running', 'waiting')
+                      AND (
+                        item.run_id IS NULL
+                        OR NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs AS r
+                          WHERE r.run_id = item.run_id AND r.status = 'rolled_back'
+                        )
+                      )
+                    ORDER BY item.ordinal ASC, item.turn_item_id ASC
+                  `,
+              !includeRequests
+                ? Effect.succeed(
+                    [] as ReadonlyArray<{
+                      readonly runtime_request_id: string;
+                      readonly kind: string;
+                      readonly provider_turn_id: string | null;
+                      readonly created_at: string;
+                    }>,
+                  )
+                : sql<{
+                    readonly runtime_request_id: string;
+                    readonly kind: string;
+                    readonly provider_turn_id: string | null;
+                    readonly created_at: string;
+                  }>`
+                    SELECT runtime_request_id, kind, provider_turn_id, created_at
+                    FROM orchestration_v2_projection_runtime_requests
+                    WHERE thread_id = ${threadId}
+                      AND status IN ('pending', 'waiting')
+                    ORDER BY created_at ASC, runtime_request_id ASC
+                  `,
+              !includeSubagents
+                ? Effect.succeed(
+                    [] as ReadonlyArray<{
+                      readonly thread_id: string;
+                      readonly subagent_id: string;
+                      readonly origin: string;
+                      readonly status: string;
+                      readonly run_id: string | null;
+                      readonly provider_thread_id: string | null;
+                      readonly child_thread_id: string | null;
+                      readonly started_at: string | null;
+                      readonly completion_delivery_state: string | null;
+                      readonly driver: string;
+                      readonly provider_instance_id: string;
+                      readonly title: string | null;
+                      readonly completion_delivery_observed_by_run_id: string | null;
+                      readonly native_task_id: string | null;
+                      readonly workflow_name: string | null;
+                      readonly workflow_active_phase_title: string | null;
+                      readonly remote_child_json: string | null;
+                    }>,
+                  )
+                : sql<{
+                    readonly thread_id: string;
+                    readonly subagent_id: string;
+                    readonly origin: string;
+                    readonly status: string;
+                    readonly run_id: string | null;
+                    readonly provider_thread_id: string | null;
+                    readonly child_thread_id: string | null;
+                    readonly started_at: string | null;
+                    readonly completion_delivery_state: string | null;
+                    readonly driver: string;
+                    readonly provider_instance_id: string;
+                    readonly title: string | null;
+                    readonly completion_delivery_observed_by_run_id: string | null;
+                    readonly native_task_id: string | null;
+                    readonly workflow_name: string | null;
+                    readonly workflow_active_phase_title: string | null;
+                    readonly remote_child_json: string | null;
+                  }>`
+                    SELECT
+                      ${threadId} AS thread_id,
+                      s.subagent_id,
+                      s.origin,
+                      s.status,
+                      s.run_id,
+                      s.provider_thread_id,
+                      s.child_thread_id,
+                      s.started_at,
+                      s.completion_delivery_state,
+                      COALESCE(
+                        CASE WHEN json_valid(s.payload_json)
+                          THEN json_extract(s.payload_json, '$.driver')
+                          ELSE NULL END,
+                        s.provider
+                      ) AS driver,
+                      COALESCE(
+                        CASE WHEN json_valid(s.payload_json)
+                          THEN json_extract(s.payload_json, '$.providerInstanceId')
+                          ELSE NULL END,
+                        s.provider
+                      ) AS provider_instance_id,
+                      CASE WHEN json_valid(s.payload_json)
+                        THEN json_extract(s.payload_json, '$.title')
+                        ELSE NULL END AS title,
+                      CASE WHEN json_valid(s.payload_json)
+                        THEN json_extract(s.payload_json, '$.completionDelivery.observedByRunId')
+                        ELSE NULL END AS completion_delivery_observed_by_run_id,
+                      CASE WHEN json_valid(s.payload_json)
+                        THEN json_extract(s.payload_json, '$.nativeTaskRef.nativeId')
+                        ELSE NULL END AS native_task_id,
+                      CASE WHEN json_valid(s.payload_json)
+                        THEN json_extract(s.payload_json, '$.workflow.name')
+                        ELSE NULL END AS workflow_name,
+                      CASE WHEN json_valid(s.payload_json)
+                        THEN json_extract(s.payload_json, '$.workflow.phases[#-1].title')
+                        ELSE NULL END AS workflow_active_phase_title,
+                      CASE WHEN json_valid(s.payload_json)
+                        THEN json_extract(s.payload_json, '$.remoteChild')
+                        ELSE NULL END AS remote_child_json
+                    FROM orchestration_v2_projection_subagents AS s
+                    WHERE s.subagent_id IN (
+                      SELECT subagent_id FROM orchestration_v2_projection_subagents
+                        INDEXED BY orchestration_v2_projection_subagents_active_idx
+                      WHERE thread_id = ${threadId}
+                        AND status IN ('pending', 'running', 'waiting')
+                      UNION
+                      SELECT subagent_id FROM orchestration_v2_projection_subagents
+                        INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
+                      WHERE thread_id = ${threadId}
+                        AND completion_delivery_state IN ('pending', 'claimed')
+                      UNION
+                      SELECT subagent_id FROM orchestration_v2_projection_subagents
+                        INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
+                      WHERE thread_id = ${threadId}
+                        AND origin = 'app_owned'
+                        AND (
+                          child_thread_id IS NOT NULL
+                          OR (json_valid(payload_json)
+                            AND json_extract(payload_json, '$.remoteChild.threadId') IS NOT NULL)
+                        )
+                    )
+                      AND (
+                        s.run_id IS NULL
+                        OR NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs AS r
+                          WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                        )
+                      )
+                    ORDER BY COALESCE(s.started_at, ''), s.subagent_id ASC
+                  `,
+              !includeProviderDetails
+                ? Effect.succeed(
+                    [] as ReadonlyArray<{
+                      readonly thread_id: string;
+                      readonly owner_key: string;
+                      readonly source: string;
+                      readonly provider_thread_id: string | null;
+                      readonly provider_turn_id: string | null;
+                      readonly run_id: string | null;
+                      readonly provider_session_id: string | null;
+                      readonly pending: number;
+                      readonly unknown: number;
+                      readonly updated_at: string;
+                    }>,
+                  )
+                : sql<{
+                    readonly thread_id: string;
+                    readonly owner_key: string;
+                    readonly source: string;
+                    readonly provider_thread_id: string | null;
+                    readonly provider_turn_id: string | null;
+                    readonly run_id: string | null;
+                    readonly provider_session_id: string | null;
+                    readonly pending: number;
+                    readonly unknown: number;
+                    readonly updated_at: string;
+                  }>`
+                    SELECT
+                      liveness.thread_id, liveness.owner_key, liveness.source,
+                      liveness.provider_thread_id, liveness.provider_turn_id,
+                      liveness.run_id, liveness.provider_session_id,
+                      liveness.pending, liveness.unknown, liveness.updated_at
+                    FROM orchestration_v2_thread_provider_liveness AS liveness
+                    WHERE liveness.thread_id = ${threadId}
+                      AND (liveness.pending = 1 OR liveness.unknown = 1)
+                      AND (
+                        liveness.run_id IS NULL
+                        OR NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs AS r
+                          WHERE r.run_id = liveness.run_id AND r.status = 'rolled_back'
+                        )
+                      )
+                    ORDER BY liveness.owner_key ASC
+                  `,
+            ]);
+
+            const runs: Array<ProjectionActiveWorkRun> = runRows.map((row) => ({
+              id: RunId.make(row.run_id),
+              ordinal: row.ordinal,
+              status: row.status as OrchestrationV2Run["status"],
+              activeAttemptId:
+                row.active_attempt_id === null ? null : (row.active_attempt_id as RunAttemptId),
+              providerThreadId:
+                row.provider_thread_id === null
+                  ? null
+                  : ProviderThreadIdSchema.make(row.provider_thread_id),
+              userMessageId: MessageId.make(row.user_message_id ?? ""),
+              requestedAt: parseIsoUtcOrEpoch(row.requested_at),
+              startedAt: parseIsoUtc(row.started_at),
+              queuePosition: typeof row.queue_position === "number" ? row.queue_position : null,
+              queueHeld: row.queue_held === 1,
+              restartContinuationOfRunId:
+                row.restart_continuation_of_run_id === null
+                  ? undefined
+                  : RunId.make(row.restart_continuation_of_run_id),
+              delegatedCompletion: parseJsonFragment<OrchestrationV2Run["delegatedCompletion"]>(
+                row.delegated_completion_json,
+              ),
+            }));
+
+            const turnItems: Array<ProjectionActiveWorkTurnItem> = turnItemRows.map((row) => ({
+              id: TurnItemId.make(row.turn_item_id),
+              type: row.type as ProjectionActiveWorkTurnItem["type"],
+              status: row.status as ProjectionActiveWorkTurnItem["status"],
+              runId: row.run_id === null ? null : RunId.make(row.run_id),
+              providerThreadId:
+                row.provider_thread_id === null
+                  ? null
+                  : ProviderThreadIdSchema.make(row.provider_thread_id),
+              providerTurnId:
+                row.provider_turn_id === null
+                  ? null
+                  : ProviderTurnIdSchema.make(row.provider_turn_id),
+              title: row.title,
+              startedAt: parseIsoUtc(row.started_at),
+              subagentId: row.subagent_id === null ? null : NodeId.make(row.subagent_id),
+              origin:
+                row.origin === "app_owned" || row.origin === "provider_native" ? row.origin : null,
+              nativeItemRef:
+                row.native_item_id !== null &&
+                (row.native_item_strength === "strong" || row.native_item_strength === "weak")
+                  ? {
+                      nativeId: row.native_item_id,
+                      strength: row.native_item_strength,
+                    }
+                  : null,
+              monitor: row.is_monitor === 1,
+              toolName: row.tool_name,
+              isPersistentDynamicTool: row.is_persistent_dynamic_tool === 1,
+            }));
+
+            const runtimeRequests: Array<ProjectionActiveWorkRuntimeRequest> =
+              runtimeRequestRows.map((row) => ({
+                id: RuntimeRequestId.make(row.runtime_request_id),
+                kind: row.kind as OrchestrationV2RuntimeRequest["kind"],
+                providerTurnId:
+                  row.provider_turn_id === null
+                    ? null
+                    : ProviderTurnIdSchema.make(row.provider_turn_id),
+                createdAt: parseIsoUtcOrEpoch(row.created_at),
+              }));
+
+            const subagents: Array<ProjectionActiveWorkSubagent> = subagentRows.map((row) => ({
+              id: NodeId.make(row.subagent_id),
+              origin: row.origin as OrchestrationV2Subagent["origin"],
+              status: row.status as OrchestrationV2Subagent["status"],
+              runId: row.run_id === null ? null : RunId.make(row.run_id),
+              providerThreadId:
+                row.provider_thread_id === null
+                  ? null
+                  : ProviderThreadIdSchema.make(row.provider_thread_id),
+              childThreadId:
+                row.child_thread_id === null ? null : ThreadId.make(row.child_thread_id),
+              driver: row.driver as OrchestrationV2Subagent["driver"],
+              providerInstanceId: ProviderInstanceId.make(row.provider_instance_id),
+              title: row.title,
+              startedAt: parseIsoUtc(row.started_at),
+              completionDelivery:
+                row.completion_delivery_state === null
+                  ? null
+                  : {
+                      state: row.completion_delivery_state as NonNullable<
+                        OrchestrationV2Subagent["completionDelivery"]
+                      >["state"],
+                      observedByRunId:
+                        row.completion_delivery_observed_by_run_id === null
+                          ? null
+                          : RunId.make(row.completion_delivery_observed_by_run_id),
+                    },
+              nativeTaskId: row.native_task_id,
+              workflowName: row.workflow_name,
+              workflowActivePhaseTitle: row.workflow_active_phase_title,
+              remoteChild: parseJsonFragment<OrchestrationV2Subagent["remoteChild"]>(
+                row.remote_child_json,
+              ),
+            }));
+
+            const providerLiveness = livenessRows.map(decodeLivenessRow);
+
+            const activeNonQueuedRunIds = runs
+              .filter(
+                (run) =>
+                  run.status === "preparing" ||
+                  run.status === "starting" ||
+                  run.status === "running" ||
+                  run.status === "waiting",
+              )
+              .map((run) => run.id);
+
+            const explicitKeys = explicitProviderKeys(
+              runRows,
+              turnItemRows,
+              subagentRows,
+              livenessRows,
+            );
+
+            const [unresponsiveRows, providerThreadRows] = yield* Effect.all([
+              (!includeTurnItems && !includeRuns) || activeNonQueuedRunIds.length === 0
+                ? Effect.succeed([] as ReadonlyArray<{ readonly run_id: string }>)
+                : sql<{ readonly run_id: string }>`
+                    SELECT DISTINCT run_id
+                    FROM orchestration_v2_projection_turn_items
+                      INDEXED BY orchestration_v2_projection_turn_items_interrupt_request_idx
+                    WHERE type = 'run_interrupt_request'
+                      AND run_id IS NOT NULL
+                      AND run_id IN (SELECT value FROM json_each(${encodeIdList(activeNonQueuedRunIds)}))
+                      AND json_valid(payload_json)
+                      AND json_type(payload_json, '$.unresponsiveAt') IS NOT NULL
+                  `,
+              !includeProviderDetails
+                ? Effect.succeed(
+                    [] as ReadonlyArray<{
+                      readonly provider_thread_id: string;
+                      readonly present: number;
+                      readonly thread_id: string | null;
+                      readonly provider_session_id: string | null;
+                      readonly driver: string;
+                      readonly provider_instance_id: string;
+                      readonly native_thread_ref_json: string | null;
+                      readonly pending_background_tasks_json: string | null;
+                    }>,
+                  )
+                : sql<{
+                    readonly provider_thread_id: string;
+                    readonly present: number;
+                    readonly thread_id: string | null;
+                    readonly provider_session_id: string | null;
+                    readonly driver: string;
+                    readonly provider_instance_id: string;
+                    readonly native_thread_ref_json: string | null;
+                    readonly pending_background_tasks_json: string | null;
+                  }>`
+                    SELECT
+                      key.provider_thread_id,
+                      provider_thread.provider_thread_id IS NOT NULL AS present,
+                      provider_thread.thread_id,
+                      provider_thread.provider_session_id,
+                      COALESCE(
+                        CASE WHEN json_valid(provider_thread.payload_json)
+                          THEN json_extract(provider_thread.payload_json, '$.driver')
+                          ELSE NULL END,
+                        provider_thread.provider
+                      ) AS driver,
+                      COALESCE(
+                        CASE WHEN json_valid(provider_thread.payload_json)
+                          THEN json_extract(provider_thread.payload_json, '$.providerInstanceId')
+                          ELSE NULL END,
+                        provider_thread.provider
+                      ) AS provider_instance_id,
+                      CASE WHEN json_valid(provider_thread.payload_json)
+                        THEN json_extract(provider_thread.payload_json, '$.nativeThreadRef')
+                        ELSE NULL END AS native_thread_ref_json,
+                      CASE WHEN json_valid(provider_thread.payload_json)
+                        THEN json_extract(provider_thread.payload_json, '$.pendingBackgroundTasks')
+                        ELSE NULL END AS pending_background_tasks_json
+                    FROM (${activeWorkProviderKeys(sql`= ${threadId}`, explicitKeys)}) AS key
+                    LEFT JOIN orchestration_v2_projection_provider_threads AS provider_thread
+                      ON provider_thread.provider_thread_id = key.provider_thread_id
+                    ORDER BY COALESCE(provider_thread.first_run_ordinal, 0), key.provider_thread_id ASC
+                  `,
+            ]);
+
+            const unresponsiveRunIds = new Set(
+              unresponsiveRows.map((row) => RunId.make(row.run_id)),
+            );
+            const providerThreads: Array<ProjectionActiveWorkProviderThread> = providerThreadRows
+              .filter((row) => row.present === 1)
+              .map((row) => ({
+                id: ProviderThreadIdSchema.make(row.provider_thread_id),
+                appThreadId: row.thread_id === null ? null : ThreadId.make(row.thread_id),
+                driver: row.driver as OrchestrationV2ProviderThread["driver"],
+                providerInstanceId: ProviderInstanceId.make(row.provider_instance_id),
+                providerSessionId:
+                  row.provider_session_id === null
+                    ? null
+                    : ProviderSessionIdSchema.make(row.provider_session_id),
+                nativeThreadRef:
+                  parseJsonFragment<OrchestrationV2ProviderThread["nativeThreadRef"]>(
+                    row.native_thread_ref_json,
+                  ) ?? null,
+                pendingBackgroundTasks: parseJsonFragment<
+                  OrchestrationV2ProviderThread["pendingBackgroundTasks"]
+                >(row.pending_background_tasks_json),
+              }));
+
+            const runIds = runs.map((run) => run.id);
+            const queuedMessageIds = includeQueuedMessages
+              ? runs.filter((run) => run.status === "queued").map((run) => run.userMessageId)
+              : [];
+            const localChildIds = includeChildren
+              ? [
+                  ...new Set(
+                    subagents.flatMap((subagent) =>
+                      subagent.origin === "app_owned" && subagent.childThreadId !== null
+                        ? [subagent.childThreadId]
+                        : [],
+                    ),
+                  ),
+                ]
+              : [];
+
+            const [attemptRows, providerTurnRows, bindingRows, queuedMsgRows, childRows] =
+              yield* Effect.all([
+                runIds.length === 0
+                  ? Effect.succeed(
+                      [] as ReadonlyArray<{
+                        readonly attempt_id: string;
+                        readonly run_id: string;
+                        readonly status: string;
+                        readonly provider_turn_id: string | null;
+                        readonly reason: string | null;
+                      }>,
+                    )
+                  : sql<{
+                      readonly attempt_id: string;
+                      readonly run_id: string;
+                      readonly status: string;
+                      readonly provider_turn_id: string | null;
+                      readonly reason: string | null;
+                    }>`
+                      SELECT
+                        attempt_id,
+                        run_id,
+                        status,
+                        provider_turn_id,
+                        CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.reason')
+                          ELSE NULL END AS reason
+                      FROM orchestration_v2_projection_run_attempts
+                      WHERE thread_id = ${threadId}
+                        AND run_id IN (SELECT value FROM json_each(${encodeIdList(runIds)}))
+                      ORDER BY run_id ASC, attempt_ordinal ASC
+                    `,
+                !includeProviderDetails
+                  ? Effect.succeed(
+                      [] as ReadonlyArray<{
+                        readonly provider_turn_id: string;
+                        readonly run_attempt_id: string | null;
+                        readonly status: string;
+                      }>,
+                    )
+                  : sql<{
+                      readonly provider_turn_id: string;
+                      readonly run_attempt_id: string | null;
+                      readonly status: string;
+                    }>`
+                      SELECT provider_turn_id, run_attempt_id, status
+                      FROM orchestration_v2_projection_provider_turns
+                      WHERE provider_turn_id IN (
+                        SELECT provider_turn_id FROM orchestration_v2_projection_provider_turns
+                          INDEXED BY orchestration_v2_projection_provider_turns_thread_active_idx
+                        WHERE thread_id = ${threadId}
+                          AND status IN ('pending', 'starting', 'running', 'waiting')
+                        ${
+                          runIds.length === 0
+                            ? sql``
+                            : sql`UNION
+                        SELECT provider_turn_id FROM orchestration_v2_projection_run_attempts
+                        WHERE thread_id = ${threadId}
+                          AND run_id IN (SELECT value FROM json_each(${encodeIdList(runIds)}))
+                          AND provider_turn_id IS NOT NULL`
+                        }
+                      )
+                      ORDER BY provider_thread_id ASC, ordinal ASC
+                    `,
+                !includeProviderDetails
+                  ? Effect.succeed([] as ReadonlyArray<{ readonly provider_session_id: string }>)
+                  : sql<{ readonly provider_session_id: string }>`
+                      SELECT provider_session_id
+                      FROM orchestration_v2_projection_provider_session_bindings
+                      WHERE thread_id = ${threadId}
+                    `,
+                queuedMessageIds.length === 0
+                  ? Effect.succeed(
+                      [] as ReadonlyArray<{
+                        readonly message_id: string;
+                        readonly text_preview: string | null;
+                        readonly created_by: string | null;
+                        readonly creation_source: string | null;
+                        readonly has_delegated_completion: number;
+                        readonly has_notification: number;
+                        readonly has_scheduled_task: number;
+                      }>,
+                    )
+                  : sql<{
+                      readonly message_id: string;
+                      readonly text_preview: string | null;
+                      readonly created_by: string | null;
+                      readonly creation_source: string | null;
+                      readonly has_delegated_completion: number;
+                      readonly has_notification: number;
+                      readonly has_scheduled_task: number;
+                    }>`
+                      SELECT
+                        message_id,
+                        CASE WHEN json_valid(payload_json)
+                          THEN substr(json_extract(payload_json, '$.text'), 1, 256)
+                          ELSE NULL END AS text_preview,
+                        CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.createdBy')
+                          ELSE NULL END AS created_by,
+                        CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.creationSource')
+                          ELSE NULL END AS creation_source,
+                        CASE WHEN json_valid(payload_json)
+                          AND json_type(payload_json, '$.delegatedCompletion') IS NOT NULL
+                          THEN 1 ELSE 0 END AS has_delegated_completion,
+                        CASE WHEN json_valid(payload_json)
+                          AND json_type(payload_json, '$.notification') IS NOT NULL
+                          THEN 1 ELSE 0 END AS has_notification,
+                        CASE WHEN json_valid(payload_json)
+                          AND json_type(payload_json, '$.scheduledTaskId') IS NOT NULL
+                          THEN 1 ELSE 0 END AS has_scheduled_task
+                      FROM orchestration_v2_projection_messages
+                      WHERE thread_id = ${threadId}
+                        AND message_id IN (SELECT value FROM json_each(${encodeIdList(queuedMessageIds)}))
+                    `,
+                localChildIds.length === 0
+                  ? Effect.succeed(
+                      [] as ReadonlyArray<{
+                        readonly thread_id: string;
+                        readonly title: string;
+                        readonly deleted_at: string | null;
+                        readonly has_watch: number;
+                      }>,
+                    )
+                  : sql<{
+                      readonly thread_id: string;
+                      readonly title: string;
+                      readonly deleted_at: string | null;
+                      readonly has_watch: number;
+                    }>`
+                      SELECT
+                        thread_id,
+                        title,
+                        deleted_at,
+                        CASE WHEN json_valid(payload_json)
+                          AND json_type(payload_json, '$.pullRequests') = 'array'
+                          AND EXISTS (
+                            SELECT 1 FROM json_each(payload_json, '$.pullRequests')
+                            WHERE COALESCE(json_extract(value, '$.source'), '') != 'stack-dismissed'
+                              AND json_type(value, '$.watch') IS NOT NULL
+                          )
+                          THEN 1 ELSE 0 END AS has_watch
+                      FROM orchestration_v2_projection_threads
+                      WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(localChildIds)}))
+                    `,
+              ]);
+
+            const localChildren = new Map<ThreadId, ProjectionLocalChildActivity>();
+            const liveLocalChildren: Array<{
+              readonly threadId: ThreadId;
+              readonly title: string | null;
+              readonly hasWatch: boolean;
+            }> = [];
+            const childRowById = new Map(childRows.map((row) => [row.thread_id, row]));
+            for (const childId of localChildIds) {
+              const row = childRowById.get(childId);
+              if (row === undefined || row.deleted_at !== null) {
+                localChildren.set(childId, {
+                  threadId: childId,
+                  title: null,
+                  deleted: true,
+                  active: false,
+                  activity: [],
+                  runStatusByDelegatedTaskId: new Map(),
+                  referencedProviderThreadIds: [],
+                });
+                continue;
+              }
+              liveLocalChildren.push({
+                threadId: childId,
+                title: row.title,
+                hasWatch: row.has_watch === 1,
+              });
+            }
+            const batchedLocal = yield* inspectChildThreadsActivity(liveLocalChildren);
+            for (const [childId, activity] of batchedLocal) {
+              localChildren.set(childId, activity);
+            }
+
+            const queuedMessages: Array<ProjectionQueuedMessageSummary> = queuedMsgRows.map(
+              (row) => ({
+                id: MessageId.make(row.message_id),
+                text: row.text_preview,
+                createdBy:
+                  row.created_by === "user" ||
+                  row.created_by === "agent" ||
+                  row.created_by === "system"
+                    ? row.created_by
+                    : null,
+                creationSource: row.creation_source as
+                  | OrchestrationV2ConversationMessage["creationSource"]
+                  | null,
+                hasDelegatedCompletion: row.has_delegated_completion === 1,
+                hasNotification: row.has_notification === 1,
+                hasScheduledTask: row.has_scheduled_task === 1,
+              }),
+            );
+
+            const boundProviderSessionIds = new Set(
+              bindingRows.map((row) => ProviderSessionIdSchema.make(row.provider_session_id)),
+            );
+            const providerSessionIds = [
+              ...new Set([
+                ...boundProviderSessionIds,
+                ...providerThreads.flatMap((pt) =>
+                  pt.providerSessionId === null ? [] : [pt.providerSessionId],
+                ),
+                ...providerLiveness.flatMap((row) =>
+                  row.providerSessionId === null ? [] : [row.providerSessionId],
+                ),
+              ]),
+            ];
+
+            return {
+              watches,
+              runs,
+              unresponsiveRunIds,
+              attempts: attemptRows.map((row) => ({
+                id: row.attempt_id as RunAttemptId,
+                runId: RunId.make(row.run_id),
+                reason: (row.reason ?? "initial") as OrchestrationV2RunAttempt["reason"],
+                status: row.status as OrchestrationV2RunAttempt["status"],
+                providerTurnId:
+                  row.provider_turn_id === null
+                    ? null
+                    : ProviderTurnIdSchema.make(row.provider_turn_id),
+              })),
+              pendingStartEffects,
+              providerThreads,
+              referencedProviderThreadIds: includeProviderDetails
+                ? providerThreadRows.map((row) =>
+                    ProviderThreadIdSchema.make(row.provider_thread_id),
+                  )
+                : [...new Set(explicitKeys.map(([, id]) => ProviderThreadIdSchema.make(id)))],
+              providerSessionIds,
+              boundProviderSessionIds,
+              providerTurns: providerTurnRows.map((row) => ({
+                id: ProviderTurnIdSchema.make(row.provider_turn_id),
+                runAttemptId:
+                  row.run_attempt_id === null ? null : (row.run_attempt_id as RunAttemptId),
+                status: row.status as OrchestrationV2ProviderTurn["status"],
+              })),
+              turnItems,
+              runtimeRequests,
+              subagents,
+              queuedMessages,
+              providerLiveness,
+              localChildren,
+            } satisfies ProjectionThreadActiveWork;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            isProjectionStoreThreadNotFoundError(cause) || isProjectionStoreReadError(cause)
+              ? cause
+              : new ProjectionStoreReadError({ threadId, cause }),
+          ),
+        );
+    });
+
+    const getDelegatedChildActiveStatus: ProjectionStoreV2Shape["getDelegatedChildActiveStatus"] =
+      Effect.fn("ProjectionStore.getDelegatedChildActiveStatus")(function* (input) {
+        if (input.childThreadIds.length === 0) {
+          return { statuses: [], referencedProviderThreadIds: [] };
+        }
+        const requested = new Set<string>(input.childThreadIds);
+        return yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              // Predicate matches migration 118's 3-column partial expression index verbatim.
+              const matchedRows = yield* sql<{
+                readonly thread_id: string;
+                readonly link_origin_session_id: string | null;
+                readonly has_watch: number;
+              }>`
+                SELECT
+                  thread_id,
+                  json_extract(payload_json, '$.linkOrigin.sessionId') AS link_origin_session_id,
+                  CASE WHEN json_type(payload_json, '$.pullRequests') = 'array'
+                    AND EXISTS (
+                      SELECT 1 FROM json_each(payload_json, '$.pullRequests')
+                      WHERE COALESCE(json_extract(value, '$.source'), '') != 'stack-dismissed'
+                        AND json_type(value, '$.watch') IS NOT NULL
+                    )
+                    THEN 1 ELSE 0 END AS has_watch
+                FROM orchestration_v2_projection_threads
+                  INDEXED BY orchestration_v2_projection_threads_delegated_from_idx
+                WHERE deleted_at IS NULL
+                  AND json_valid(payload_json)
+                  AND json_extract(payload_json, '$.delegatedFrom.threadId') IS NOT NULL
+                  AND json_extract(payload_json, '$.delegatedFrom.environmentId') = ${input.parentEnvironmentId}
+                  AND json_extract(payload_json, '$.delegatedFrom.threadId') = ${input.parentThreadId}
+                  AND thread_id IN (SELECT value FROM json_each(${encodeIdList(input.childThreadIds)}))
+              `;
+              const matchedById = new Map<
+                string,
+                { readonly linkOriginSessionId: string | null; readonly hasWatch: boolean }
+              >();
+              for (const row of matchedRows) {
+                if (!requested.has(row.thread_id)) continue;
+                matchedById.set(row.thread_id, {
+                  linkOriginSessionId: row.link_origin_session_id,
+                  hasWatch: row.has_watch === 1,
+                });
+              }
+              const verifiedChildren: Array<{
+                readonly threadId: ThreadId;
+                readonly title: string | null;
+                readonly hasWatch: boolean;
+              }> = [];
+              for (const childId of input.childThreadIds) {
+                const matched = matchedById.get(childId);
+                if (matched === undefined) continue;
+                if (matched.linkOriginSessionId !== input.callerSessionId) continue;
+                verifiedChildren.push({
+                  threadId: childId,
+                  title: null,
+                  hasWatch: matched.hasWatch,
+                });
+              }
+              const summaries = yield* inspectChildThreadsActivity(verifiedChildren);
+              const statuses: Array<ProjectionDelegatedChildStatus> = [];
+              const referencedPtSet = new Set<ProviderThreadId>();
+              for (const childId of input.childThreadIds) {
+                const matched = matchedById.get(childId);
+                if (matched === undefined) {
+                  statuses.push({ threadId: childId, status: "not_found" });
+                  continue;
+                }
+                if (matched.linkOriginSessionId !== input.callerSessionId) {
+                  statuses.push({ threadId: childId, status: "provenance_mismatch" });
+                  continue;
+                }
+                const summary = summaries.get(childId);
+                if (summary !== undefined) {
+                  for (const ptId of summary.referencedProviderThreadIds) {
+                    referencedPtSet.add(ptId);
+                  }
+                }
+                if (summary !== undefined && summary.active) {
+                  statuses.push({
+                    threadId: childId,
+                    status: "active",
+                    activity: summary.activity,
+                  });
+                } else {
+                  statuses.push({ threadId: childId, status: "idle" });
+                }
+              }
+              return {
+                statuses,
+                referencedProviderThreadIds: [...referencedPtSet],
+              } satisfies ProjectionDelegatedChildStatusCut;
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              isProjectionStoreReadError(cause)
+                ? cause
+                : new ProjectionStoreReadError({ threadId: input.parentThreadId, cause }),
+            ),
+          );
+      });
+
+    const setProviderLiveness: ProjectionStoreV2Shape["setProviderLiveness"] = Effect.fn(
+      "ProjectionStore.setProviderLiveness",
+    )(function* (input) {
+      const updatedAt = DateTime.formatIso(input.updatedAt);
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            // Check run and provider-thread ownership inside the same transaction.
+            const guard = input.ownerGuard;
+            if (guard !== undefined) {
+              const runRows = yield* sql<{
+                readonly status: string;
+                readonly active_attempt_id: string | null;
+              }>`
+                SELECT
+                  status,
+                  json_extract(payload_json, '$.activeAttemptId') AS active_attempt_id
+                FROM orchestration_v2_projection_runs
+                WHERE run_id = ${guard.runId}
+                  AND thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              const runRow = runRows[0];
+              if (
+                runRow === undefined ||
+                runRow.status === "rolled_back" ||
+                runRow.active_attempt_id !== guard.activeAttemptId
+              ) {
+                return false;
+              }
+              if (guard.enforceProviderThreadOwner === true) {
+                const ptRows = yield* sql<{ readonly last_run_ordinal: number | null }>`
+                  SELECT last_run_ordinal
+                  FROM orchestration_v2_projection_provider_threads
+                  WHERE provider_thread_id = ${guard.providerThreadId}
+                  LIMIT 1
+                `;
+                const ptRow = ptRows[0];
+                if (
+                  ptRow !== undefined &&
+                  ptRow.last_run_ordinal !== null &&
+                  ptRow.last_run_ordinal !== guard.expectedLastRunOrdinal
+                ) {
+                  return false;
+                }
+              }
+            } else if (input.runId !== null) {
+              const runRows = yield* sql<{ readonly status: string }>`
+                SELECT status
+                FROM orchestration_v2_projection_runs
+                WHERE run_id = ${input.runId}
+                  AND thread_id = ${input.threadId}
+                LIMIT 1
+              `;
+              if (runRows[0]?.status === "rolled_back") {
+                return false;
+              }
+            }
+
+            const existingRows = yield* sql<{
+              readonly pending: number;
+              readonly unknown: number;
+              readonly source: string;
+              readonly provider_thread_id: string | null;
+              readonly provider_turn_id: string | null;
+              readonly run_id: string | null;
+              readonly provider_session_id: string | null;
+            }>`
+              SELECT pending, unknown, source, provider_thread_id, provider_turn_id, run_id, provider_session_id
+              FROM orchestration_v2_thread_provider_liveness
+              WHERE thread_id = ${input.threadId}
+                AND owner_key = ${input.ownerKey}
+              LIMIT 1
+            `;
+            const existing = existingRows[0];
+
+            // An older run can never overwrite or clear a newer run's liveness row.
+            if (
+              existing !== undefined &&
+              existing.run_id !== null &&
+              input.runId !== null &&
+              existing.run_id !== input.runId
+            ) {
+              const ordRows = yield* sql<{ readonly run_id: string; readonly ordinal: number }>`
+                SELECT run_id, ordinal
+                FROM orchestration_v2_projection_runs
+                WHERE thread_id = ${input.threadId}
+                  AND run_id IN (${existing.run_id}, ${input.runId})
+              `;
+              const existingOrd = ordRows.find((r) => r.run_id === existing.run_id)?.ordinal;
+              const incomingOrd = ordRows.find((r) => r.run_id === input.runId)?.ordinal;
+              if (
+                existingOrd !== undefined &&
+                incomingOrd !== undefined &&
+                incomingOrd < existingOrd
+              ) {
+                return false;
+              }
+            }
+
+            if (input.pending) {
+              if (
+                existing !== undefined &&
+                existing.pending === 1 &&
+                existing.unknown === 0 &&
+                existing.source === input.source &&
+                existing.provider_thread_id === input.providerThreadId &&
+                existing.provider_turn_id === input.providerTurnId &&
+                existing.run_id === input.runId &&
+                existing.provider_session_id === input.providerSessionId
+              ) {
+                return false;
+              }
+              yield* sql`
+                INSERT INTO orchestration_v2_thread_provider_liveness (
+                  thread_id, owner_key, source, provider_thread_id, provider_turn_id,
+                  run_id, provider_session_id, pending, unknown, updated_at
+                )
+                VALUES (
+                  ${input.threadId}, ${input.ownerKey}, ${input.source},
+                  ${input.providerThreadId}, ${input.providerTurnId},
+                  ${input.runId}, ${input.providerSessionId}, 1, 0, ${updatedAt}
+                )
+                ON CONFLICT(thread_id, owner_key)
+                DO UPDATE SET
+                  source = excluded.source,
+                  provider_thread_id = excluded.provider_thread_id,
+                  provider_turn_id = excluded.provider_turn_id,
+                  run_id = excluded.run_id,
+                  provider_session_id = excluded.provider_session_id,
+                  pending = 1,
+                  unknown = 0,
+                  updated_at = excluded.updated_at
+              `;
+              return true;
+            }
+
+            if (existing === undefined) {
+              return false;
+            }
+            yield* sql`
+              DELETE FROM orchestration_v2_thread_provider_liveness
+              WHERE thread_id = ${input.threadId} AND owner_key = ${input.ownerKey}
+            `;
+            return true;
+          }),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectionStoreApplyEventError({ eventType: "provider.liveness", cause }),
+          ),
+        );
+    });
+
+    const clearProviderLiveness: ProjectionStoreV2Shape["clearProviderLiveness"] = Effect.fn(
+      "ProjectionStore.clearProviderLiveness",
+    )(function* (input) {
+      return yield* (
+        input.runId !== undefined
+          ? sql<{ readonly owner_key: string }>`
+              DELETE FROM orchestration_v2_thread_provider_liveness
+              WHERE thread_id = ${input.threadId} AND run_id = ${input.runId}
+              RETURNING owner_key
+            `
+          : input.providerThreadId !== undefined
+            ? sql<{ readonly owner_key: string }>`
+                DELETE FROM orchestration_v2_thread_provider_liveness
+                WHERE thread_id = ${input.threadId} AND provider_thread_id = ${input.providerThreadId}
+                RETURNING owner_key
+              `
+            : sql<{ readonly owner_key: string }>`
+                DELETE FROM orchestration_v2_thread_provider_liveness
+                WHERE thread_id = ${input.threadId}
+                RETURNING owner_key
+              `
+      ).pipe(
+        Effect.map((rows) => rows.length > 0),
+        Effect.mapError(
+          (cause) => new ProjectionStoreApplyEventError({ eventType: "provider.liveness", cause }),
+        ),
+      );
+    });
+
+    const markProviderLivenessUnknownForProcessLoss: ProjectionStoreV2Shape["markProviderLivenessUnknownForProcessLoss"] =
+      Effect.gen(function* () {
+        const updatedAt = DateTime.formatIso(yield* DateTime.now);
+        const rows = yield* sql<{ readonly thread_id: string }>`
+          UPDATE orchestration_v2_thread_provider_liveness
+          SET pending = 0, unknown = 1, updated_at = ${updatedAt}
+          WHERE pending = 1
+          RETURNING thread_id
+        `;
+        return [...new Set(rows.map((row) => ThreadId.make(row.thread_id)))];
+      }).pipe(
+        Effect.mapError(
+          (cause) => new ProjectionStoreApplyEventError({ eventType: "provider.liveness", cause }),
+        ),
+      );
+
     const getRunMessage: ProjectionStoreV2Shape["getRunMessage"] = (threadId, runId) =>
       sql
         .withTransaction(
@@ -10376,6 +12330,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
+      getThreadActiveWork: readOnReader(getThreadActiveWork),
+      getDelegatedChildActiveStatus: readOnReader(getDelegatedChildActiveStatus),
+      setProviderLiveness,
+      clearProviderLiveness,
+      markProviderLivenessUnknownForProcessLoss,
       getRunningTurnContext: readOnReader(getRunningTurnContext),
       getThreadProviderContext: readOnReader(getThreadProviderContext),
       getRuntimeResponseContext: readOnReader(getRuntimeResponseContext),

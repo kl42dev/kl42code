@@ -34,6 +34,7 @@ import {
   ProviderInstanceId,
   type ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   resolveContextPolicy,
   RunAttemptId,
   RunId,
@@ -2305,6 +2306,48 @@ it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy 
       // The stopped run 1 never reports its end.
       yield* TestClock.adjust("2 seconds");
       assert.isFalse(yield* manager.isLive(providerSessionId));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+  }),
+);
+
+it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-peek-idle");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const opened = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+
+      // Repeated peeks at 400 ms and 800 ms must not extend the original 1_000 ms deadline.
+      yield* TestClock.adjust("400 millis");
+      const firstPeek = yield* manager.peek(providerSessionId);
+      assert.isTrue(Option.isSome(firstPeek));
+      assert.strictEqual(
+        Option.getOrUndefined(firstPeek)?.providerSessionId,
+        opened.providerSessionId,
+      );
+
+      yield* TestClock.adjust("400 millis");
+      assert.isTrue(Option.isSome(yield* manager.peek(providerSessionId)));
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+
+      yield* TestClock.adjust("250 millis");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+      assert.isTrue(Option.isNone(yield* manager.peek(providerSessionId)));
     }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
   }),
 );
@@ -9858,5 +9901,190 @@ it.effect(
         assert.equal(finalProjection.thread.activeProviderThreadId, secondProviderThread.id);
         assert.equal(secondAfter?.nativeThreadRef?.nativeId, secondNativeId);
       }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 persists a session-scoped late policyMeasurement without any run subscriber",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-late-measurement",
+        });
+        const threadId = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-late-measurement",
+          projectId,
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const nativeThreadId = "native-thread-late";
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId, providerSessionId }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const generation = runtime.contextPolicyGeneration!;
+        const makeMeasurement = (gen: string, sampleOrdinal: number) => ({
+          boundary: {
+            runId: RunId.make("run:late-measurement:1"),
+            attemptId: RunAttemptId.make("attempt:late-measurement:1"),
+            providerTurnId: ProviderTurnId.make("provider-turn:late-measurement:1"),
+          },
+          attachment: {
+            providerSessionId,
+            providerThreadId: providerThread.id,
+            nativeThreadId,
+            generation: gen,
+          },
+          basis: { modelSelection, windowTokens: 200_000 },
+          quality: "lowerBound" as const,
+          source: "session" as const,
+          nativeHeadId: "native-turn-1",
+          sampleOrdinal,
+        });
+
+        const adapterEvents = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+        assert.isDefined(adapterEvents);
+
+        // 1. Without sessionScoped, an idle provider_thread.updated with unchanged native identity
+        //    has no subscriber and is not persisted.
+        const afterSeqBefore = yield* eventSink.latestSequence({ threadId });
+        yield* Queue.offer(adapterEvents!, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread: {
+            ...providerThread,
+            contextUsage: {
+              usedTokens: 88_000,
+              maxTokens: 200_000,
+              policyMeasurement: makeMeasurement(generation, 1),
+            },
+          },
+        });
+
+        // 2. With sessionScoped: true, a stale generation is stripped while a live generation persists
+        //    directly into EventSink and ProjectionStore with zero active run subscribers.
+        const persistedFiber = yield* eventSink
+          .stream({ threadId, afterSequence: afterSeqBefore })
+          .pipe(
+            Stream.filter((stored) => stored.event.type === "provider-thread.updated"),
+            Stream.take(2),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+        yield* Queue.offerAll(adapterEvents!, [
+          {
+            type: "provider_thread.updated",
+            driver: CODEX_DRIVER,
+            sessionScoped: true,
+            providerThread: {
+              ...providerThread,
+              contextUsage: {
+                usedTokens: 90_000,
+                maxTokens: 200_000,
+                policyMeasurement: makeMeasurement("stale-generation", 2),
+              },
+            },
+          },
+          {
+            type: "provider_thread.updated",
+            driver: CODEX_DRIVER,
+            sessionScoped: true,
+            providerThread: {
+              ...providerThread,
+              contextUsage: {
+                usedTokens: 95_000,
+                maxTokens: 200_000,
+                policyMeasurement: makeMeasurement(generation, 3),
+              },
+            },
+          },
+        ]);
+        const persisted = Array.from(yield* Fiber.join(persistedFiber));
+        assert.lengthOf(persisted, 2);
+        const [staleEvent, liveEvent] = persisted;
+        assert(staleEvent?.event.type === "provider-thread.updated");
+        assert(liveEvent?.event.type === "provider-thread.updated");
+        assert.equal(staleEvent.event.payload.contextUsage?.usedTokens, 90_000);
+        assert.isUndefined(staleEvent.event.payload.contextUsage?.policyMeasurement);
+        assert.equal(liveEvent.event.payload.contextUsage?.usedTokens, 95_000);
+        assert.equal(liveEvent.event.payload.contextUsage?.policyMeasurement?.sampleOrdinal, 3);
+
+        const projection = yield* projectionStore.getThreadProjection(threadId);
+        const storedThread = projection.providerThreads.find((t) => t.id === providerThread.id);
+        assert.equal(storedThread?.contextUsage?.usedTokens, 95_000);
+        assert.deepEqual(
+          storedThread?.contextUsage?.policyMeasurement,
+          makeMeasurement(generation, 3),
+        );
+
+        // 3. With sessionScoped: true, clearing policyMeasurement also persists durably with zero subscribers.
+        const afterSeqBeforeClear = yield* eventSink.latestSequence({ threadId });
+        const clearFiber = yield* eventSink
+          .stream({ threadId, afterSequence: afterSeqBeforeClear })
+          .pipe(
+            Stream.filter((stored) => stored.event.type === "provider-thread.updated"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+        yield* Queue.offer(adapterEvents!, {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          sessionScoped: true,
+          providerThread: {
+            ...providerThread,
+            contextUsage: {
+              usedTokens: 95_000,
+              maxTokens: 200_000,
+            },
+          },
+        });
+        const clearedEvents = Array.from(yield* Fiber.join(clearFiber));
+        assert.lengthOf(clearedEvents, 1);
+        const [clearEvent] = clearedEvents;
+        assert(clearEvent?.event.type === "provider-thread.updated");
+        assert.equal(clearEvent.event.payload.contextUsage?.usedTokens, 95_000);
+        assert.isUndefined(clearEvent.event.payload.contextUsage?.policyMeasurement);
+
+        const projectionAfterClear = yield* projectionStore.getThreadProjection(threadId);
+        const storedAfterClear = projectionAfterClear.providerThreads.find(
+          (t) => t.id === providerThread.id,
+        );
+        assert.equal(storedAfterClear?.contextUsage?.usedTokens, 95_000);
+        assert.isUndefined(storedAfterClear?.contextUsage?.policyMeasurement);
+      });
+      yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

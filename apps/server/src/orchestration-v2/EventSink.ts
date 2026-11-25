@@ -30,6 +30,8 @@ import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -87,7 +89,7 @@ export interface ProviderHostQueueResume {
 }
 
 interface ProviderBatchPublication {
-  readonly publish: Array<Effect.Effect<void>>;
+  readonly publish: Array<CommitPublication>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   /** The projection high-water mark, recorded once before the batch commits. */
   projectedSequence: number | undefined;
@@ -103,8 +105,195 @@ export function runAfterPiDurableCommit(sink: EventSinkV2Shape, work: Effect.Eff
     inUnit ? sink.afterPiDurableCommit(work) : work,
   );
 }
+
+export interface TasksInvalidationInterest {
+  readonly threadIds: ReadonlyArray<ThreadId>;
+  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
+}
+
+export interface TasksInvalidationReaderRegistration {
+  /** Monotonic router position advanced on every committed Tasks-relevant publication. */
+  readonly position: () => number;
+  /** Replace interest and report whether newly watched IDs raced a publication. */
+  readonly setInterest: (
+    interest: TasksInvalidationInterest,
+    readPosition: number,
+  ) => Effect.Effect<boolean>;
+  /** Wait for a coalesced dirty signal (one slot per registration). */
+  readonly takeDirty: Effect.Effect<void>;
+  readonly markDirty: Effect.Effect<void>;
+  readonly markDirtyAfterCommit: Effect.Effect<void>;
+  /** Clear any pending dirty signal and report whether one was waiting. */
+  readonly clearDirty: Effect.Effect<boolean>;
+}
+
+interface CommitPublication {
+  readonly orchestration: Effect.Effect<void>;
+  readonly events?: ReadonlyArray<OrchestrationV2StoredEvent>;
+  readonly threadIds?: ReadonlyArray<ThreadId>;
+  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
+}
+
+const EMPTY_PUBLICATION: CommitPublication = { orchestration: Effect.void };
+
+/** Static, content-free classification of turn-item types that can affect a Tasks cut. */
+function isTasksRelevantTurnItemType(type: OrchestrationV2TurnItem["type"]): boolean {
+  switch (type) {
+    case "command_execution":
+    case "dynamic_tool":
+    case "file_change":
+    case "file_search":
+    case "web_search":
+    case "compaction":
+    case "subagent":
+    case "link_request":
+    case "secret_request":
+    case "run_interrupt_request":
+      return true;
+    case "assistant_message":
+    case "reasoning":
+    case "user_message":
+    case "error":
+    case "notification":
+    case "proposed_plan":
+    case "todo_list":
+    case "user_input_request":
+    case "approval_request":
+    case "checkpoint":
+    case "run_interrupt_result":
+    case "system_notice":
+    case "handoff":
+    case "fork":
+    case "thread_created":
+      return false;
+    default: {
+      const _exhaustive: never = type;
+      return _exhaustive;
+    }
+  }
+}
+
+/**
+ * Static, content-free classification of domain events for Tasks routing.
+ * Uses event IDs and the projection write's ownership metadata; readers compare cuts.
+ */
+function collectTasksInvalidationTargets(publications: ReadonlyArray<CommitPublication>) {
+  const threadIds = new Set<ThreadId>();
+  const providerThreadIds = new Set<ProviderThreadId>();
+  for (const publication of publications) {
+    const { events, threadIds: owners, providerThreadIds: providers } = publication;
+    if (owners !== undefined) for (const id of owners) threadIds.add(id);
+    if (providers !== undefined) for (const id of providers) providerThreadIds.add(id);
+    if (events === undefined) continue;
+    for (const stored of events) {
+      const event = stored.event;
+      switch (event.type) {
+        case "thread.created":
+        case "thread.archived":
+        case "thread.unarchived":
+        case "thread.deleted":
+        case "thread.metadata-updated":
+        case "thread.pull-request-synced":
+        case "thread.pull-request-link-updated":
+        case "thread.provider-switched":
+        case "run.background-work-cancelled":
+        case "provider-session.attached":
+        case "provider-session.updated":
+        case "provider-session.detached":
+        case "runtime-request.updated":
+          threadIds.add(event.threadId);
+          break;
+        case "run.created":
+        case "run.updated":
+          threadIds.add(event.threadId);
+          if (event.payload.providerThreadId !== null) {
+            providerThreadIds.add(event.payload.providerThreadId);
+          }
+          break;
+        case "run-attempt.created":
+        case "run-attempt.updated":
+          threadIds.add(event.threadId);
+          providerThreadIds.add(event.payload.providerThreadId);
+          break;
+        case "subagent.updated":
+          threadIds.add(event.threadId);
+          if (event.payload.childThreadId !== null) {
+            threadIds.add(event.payload.childThreadId);
+          }
+          if (event.payload.providerThreadId !== null) {
+            providerThreadIds.add(event.payload.providerThreadId);
+          }
+          break;
+        case "provider-thread.updated":
+          threadIds.add(event.threadId);
+          if (event.payload.appThreadId !== null) {
+            threadIds.add(event.payload.appThreadId);
+          }
+          providerThreadIds.add(event.payload.id);
+          break;
+        case "node.updated":
+          // Only inserts and moves contribute ownership metadata.
+          break;
+        case "provider-turn.updated":
+          threadIds.add(event.threadId);
+          providerThreadIds.add(event.payload.providerThreadId);
+          break;
+        case "message.updated":
+          if (event.payload.role === "user") {
+            threadIds.add(event.threadId);
+          }
+          break;
+        case "turn-item.updated":
+          if (isTasksRelevantTurnItemType(event.payload.type)) {
+            threadIds.add(event.threadId);
+            if (event.payload.providerThreadId != null) {
+              providerThreadIds.add(event.payload.providerThreadId);
+            }
+          }
+          break;
+        case "thread.settled":
+        case "thread.unsettled":
+        case "thread.snoozed":
+        case "thread.unsnoozed":
+        case "thread.pinned":
+        case "thread.unpinned":
+        case "thread.pin-reordered":
+        case "thread.active-reordered":
+        case "thread.auto-settle-set":
+        case "thread.tags-updated":
+        case "thread.active-prompts-updated":
+        case "thread.visited":
+        case "thread.visit-recorded":
+        case "thread.marked-unread":
+        case "thread.issue-synced":
+        case "thread.runtime-mode-updated":
+        case "thread.interaction-mode-updated":
+        case "thread.model-selection-updated":
+        case "thread.guest-share-updated":
+        case "run.output-submitted":
+        case "plan.updated":
+        case "checkpoint-scope.created":
+        case "checkpoint.captured":
+        case "checkpoint.rollback-requested":
+        case "context-handoff.updated":
+        case "context-transfer.created":
+        case "context-transfer.updated":
+          break;
+        default: {
+          const _exhaustive: never = event;
+          return _exhaustive;
+        }
+      }
+    }
+  }
+  return { threadIds, providerThreadIds };
+}
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
+  { defaultValue: () => undefined },
+);
+const OwnedTransaction = Context.Reference<SqlClient.TransactionConnection.Service | undefined>(
+  "t3/orchestration-v2/EventSink/OwnedTransaction",
   { defaultValue: () => undefined },
 );
 // Projecting `provider-thread.updated` also rewrites its app thread's row.
@@ -487,6 +676,17 @@ export interface EventSinkV2Shape {
   readonly readByCommandId: (input: {
     readonly commandId: CommandId;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
+  /** Scoped Tasks/child-status reader registration; holds this reader's own interest set and 1-slot dirty queue. */
+  readonly openTasksInvalidationReader: (
+    interest: TasksInvalidationInterest,
+  ) => Effect.Effect<TasksInvalidationReaderRegistration, never, Scope.Scope>;
+  readonly notifyTasksInvalidated: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<void>;
+  readonly writeProviderLiveness: (
+    input: Parameters<ProjectionStore.ProjectionStoreV2Shape["setProviderLiveness"]>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly clearProviderLiveness: (
+    input: Parameters<ProjectionStore.ProjectionStoreV2Shape["clearProviderLiveness"]>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
 }
 
 export class EventSinkV2 extends Context.Service<EventSinkV2, EventSinkV2Shape>()(
@@ -527,6 +727,160 @@ const layerBase: Layer.Layer<
     );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const piDurableQueueRechecks = yield* PubSub.unbounded<ThreadId>();
+
+    interface TasksReaderEntry {
+      threadIds: Set<ThreadId>;
+      providerThreadIds: Set<ProviderThreadId>;
+      readonly dirty: Queue.Queue<void>;
+      closed: boolean;
+    }
+    let tasksRouterPosition = 0;
+    const readersByThreadId = new Map<ThreadId, Set<TasksReaderEntry>>();
+    const readersByProviderThreadId = new Map<ProviderThreadId, Set<TasksReaderEntry>>();
+
+    const addReaderKey = <K>(
+      map: Map<K, Set<TasksReaderEntry>>,
+      key: K,
+      entry: TasksReaderEntry,
+    ) => {
+      let set = map.get(key);
+      if (set === undefined) {
+        set = new Set();
+        map.set(key, set);
+      }
+      set.add(entry);
+    };
+    const removeReaderKey = <K>(
+      map: Map<K, Set<TasksReaderEntry>>,
+      key: K,
+      entry: TasksReaderEntry,
+    ) => {
+      const set = map.get(key);
+      if (set === undefined) return;
+      set.delete(entry);
+      if (set.size === 0) map.delete(key);
+    };
+
+    const openTasksInvalidationReader: EventSinkV2Shape["openTasksInvalidationReader"] =
+      Effect.fnUntraced(function* (initial) {
+        const dirty = yield* Queue.dropping<void>(1);
+        const entry: TasksReaderEntry = {
+          threadIds: new Set(initial.threadIds),
+          providerThreadIds: new Set(initial.providerThreadIds ?? []),
+          dirty,
+          closed: false,
+        };
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            for (const tid of entry.threadIds) addReaderKey(readersByThreadId, tid, entry);
+            for (const ptId of entry.providerThreadIds) {
+              addReaderKey(readersByProviderThreadId, ptId, entry);
+            }
+          }),
+          () =>
+            Effect.sync(() => {
+              entry.closed = true;
+              for (const tid of entry.threadIds) removeReaderKey(readersByThreadId, tid, entry);
+              for (const ptId of entry.providerThreadIds) {
+                removeReaderKey(readersByProviderThreadId, ptId, entry);
+              }
+              entry.threadIds.clear();
+              entry.providerThreadIds.clear();
+            }).pipe(Effect.andThen(Queue.shutdown(dirty))),
+        );
+
+        const markDirty = Queue.offer(dirty, undefined).pipe(Effect.asVoid);
+        const setInterest = (next: TasksInvalidationInterest, readPosition: number) =>
+          Effect.sync(() => {
+            if (entry.closed) return false;
+            let acquired = false;
+            const nextThreads = new Set(next.threadIds);
+            const nextProviders = new Set(next.providerThreadIds ?? []);
+            for (const prev of entry.threadIds) {
+              if (!nextThreads.has(prev)) removeReaderKey(readersByThreadId, prev, entry);
+            }
+            for (const tid of nextThreads) {
+              if (!entry.threadIds.has(tid)) {
+                addReaderKey(readersByThreadId, tid, entry);
+                acquired = true;
+              }
+            }
+            for (const prev of entry.providerThreadIds) {
+              if (!nextProviders.has(prev)) {
+                removeReaderKey(readersByProviderThreadId, prev, entry);
+              }
+            }
+            for (const ptId of nextProviders) {
+              if (!entry.providerThreadIds.has(ptId)) {
+                addReaderKey(readersByProviderThreadId, ptId, entry);
+                acquired = true;
+              }
+            }
+            entry.threadIds = nextThreads;
+            entry.providerThreadIds = nextProviders;
+            return acquired && tasksRouterPosition > readPosition;
+          }).pipe(Effect.tap((raced) => (raced ? markDirty : Effect.void)));
+
+        return {
+          position: () => tasksRouterPosition,
+          setInterest,
+          takeDirty: Queue.take(dirty),
+          markDirty,
+          markDirtyAfterCommit: publishLane.withPermit(markDirty),
+          clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
+        } satisfies TasksInvalidationReaderRegistration;
+      });
+
+    // Check for readers at publication, including registrations made while the transaction was open.
+    const routeTasksInvalidations = (publications: ReadonlyArray<CommitPublication>) =>
+      Effect.suspend(() => {
+        if (readersByThreadId.size === 0 && readersByProviderThreadId.size === 0) {
+          return Effect.void;
+        }
+        const targets = collectTasksInvalidationTargets(publications);
+        if (targets.threadIds.size === 0 && targets.providerThreadIds.size === 0) {
+          return Effect.void;
+        }
+        tasksRouterPosition += 1;
+        const signalled = new Set<TasksReaderEntry>();
+        for (const threadId of targets.threadIds) {
+          const readers = readersByThreadId.get(threadId);
+          if (readers === undefined) continue;
+          for (const reader of readers) {
+            if (!reader.closed) signalled.add(reader);
+          }
+        }
+        for (const providerThreadId of targets.providerThreadIds) {
+          const readers = readersByProviderThreadId.get(providerThreadId);
+          if (readers === undefined) continue;
+          for (const reader of readers) {
+            if (!reader.closed) signalled.add(reader);
+          }
+        }
+        if (signalled.size === 0) return Effect.void;
+        return Effect.forEach(signalled, (reader) => Queue.offer(reader.dirty, undefined), {
+          discard: true,
+        });
+      });
+
+    const publishCommit = (publications: ReadonlyArray<CommitPublication>) =>
+      Effect.forEach(publications, (publication) => publication.orchestration, {
+        discard: true,
+      }).pipe(Effect.andThen(routeTasksInvalidations(publications)));
+
+    const notifyTasksInvalidated = Effect.fn("EventSink.notifyTasksInvalidated")(function* (
+      threadIds: ReadonlyArray<ThreadId>,
+    ) {
+      if (threadIds.length === 0) return;
+      yield* requireOwnedTransaction;
+      const publication = { orchestration: Effect.void, threadIds };
+      const batch = yield* CurrentProviderBatch;
+      if (batch !== undefined) {
+        batch.publish.push(publication);
+        return;
+      }
+      yield* publishLane.withPermit(publishCommit([publication])).pipe(Effect.uninterruptible);
+    });
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
@@ -549,19 +903,48 @@ const layerBase: Layer.Layer<
         .pipe(Effect.map((thread) => thread.lineage.relationshipToParent === "subagent")),
     );
     // Recorded before publication, so an interrupted publish cannot lose a committed outcome.
-    const publishStoredEvents = (
+    // Must stay pure in-memory (no SQL queries) because callers hold `publishLane`.
+    const storedEventPublication = (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
-    ) =>
-      runOutcomes
-        .record(outcomes)
-        .pipe(
-          Effect.andThen(eventStore.publishCommitted(events)),
-          Effect.andThen(publishLiveEvents(events)),
-        );
+      threadIds: ReadonlyArray<ThreadId>,
+      before: Effect.Effect<void> = Effect.void,
+      after: Effect.Effect<void> = Effect.void,
+    ): CommitPublication => ({
+      events,
+      threadIds,
+      orchestration: before.pipe(
+        Effect.andThen(runOutcomes.record(outcomes)),
+        Effect.andThen(eventStore.publishCommitted(events)),
+        Effect.andThen(publishLiveEvents(events)),
+        Effect.andThen(after),
+      ),
+    });
+
+    const livenessPublication = (
+      threadId: ThreadId,
+      providerThreadId: ProviderThreadId | null | undefined,
+    ): CommitPublication => ({
+      orchestration: Effect.void,
+      threadIds: [threadId],
+      ...(providerThreadId == null ? {} : { providerThreadIds: [providerThreadId] }),
+    });
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    const currentTransaction = Effect.serviceOption(sql.transactionService).pipe(
+      Effect.map(Option.getOrUndefined),
+    );
+    const inOwnedTransaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.flatMap(currentTransaction, (transaction) =>
+        Effect.provideService(effect, OwnedTransaction, transaction),
+      );
+    const requireOwnedTransaction = Effect.gen(function* () {
+      const transaction = yield* currentTransaction;
+      if (transaction !== (yield* OwnedTransaction)) {
+        return yield* Effect.die(new Error("Use EventSink.withProviderBatch for atomic writes."));
+      }
+    });
     const commitThenPublishNow = <A, E, R>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
@@ -824,34 +1207,36 @@ const layerBase: Layer.Layer<
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       commandId?: CommandId,
     ) {
+      const ownershipThreadIds: Array<ThreadId> = [];
       const append = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
         eventStore.append({ ...(commandId === undefined ? {} : { commandId }), events });
       const projectFirst = (event: OrchestrationV2DomainEvent) =>
         event.type === "provider-turn.updated" &&
         (isTerminalProviderTurn(event.payload) || event.payload.cost !== undefined);
-      let storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
-      if (events.some(projectFirst)) {
-        const stored: Array<OrchestrationV2StoredEvent> = [];
-        for (const event of events) {
-          if (event.type === "provider-turn.updated" && projectFirst(event)) {
-            // Cost and totals come from the projection of this write.
-            const { usageTotals: _incomingTotals, ...turnEvent } = event;
-            const update = yield* projectionStore.apply(event);
-            stored.push(...(yield* append([{ ...turnEvent, ...update }])));
-          } else {
-            const items = yield* append([event]);
-            stored.push(...items);
-            for (const item of items) yield* projectionStore.apply(item.event);
+      const storedEvents = yield* Effect.gen(function* () {
+        if (events.some(projectFirst)) {
+          const stored: Array<OrchestrationV2StoredEvent> = [];
+          for (const event of events) {
+            if (event.type === "provider-turn.updated" && projectFirst(event)) {
+              // Cost and totals come from the projection of this write.
+              const { usageTotals: _incomingTotals, ...turnEvent } = event;
+              const update = yield* projectionStore.apply(event);
+              stored.push(...(yield* append([{ ...turnEvent, ...update }])));
+            } else {
+              const items = yield* append([event]);
+              stored.push(...items);
+              for (const item of items) yield* projectionStore.apply(item.event);
+            }
           }
+          return stored;
         }
-        storedEvents = stored;
-      } else {
-        storedEvents = yield* append(events);
-        yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
+        const stored = yield* append(events);
+        yield* Effect.forEach(stored, (item) => projectionStore.apply(item.event), {
           concurrency: 1,
           discard: true,
         });
-      }
+        return stored;
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionOwnerThreadIds, ownershipThreadIds));
       const sequence = storedEvents.at(-1)?.sequence;
       if (sequence !== undefined) {
         const batch = yield* CurrentProviderBatch;
@@ -872,7 +1257,11 @@ const layerBase: Layer.Layer<
         }
       }
       // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
-      return { storedEvents, outcomes: yield* runOutcomes.prepare(storedEvents) };
+      return {
+        storedEvents,
+        outcomes: yield* runOutcomes.prepare(storedEvents),
+        ownershipThreadIds,
+      };
     });
 
     // The enclosing write or commit span already traces this per-event projection merge.
@@ -923,7 +1312,13 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
+            if (owners.length > 0) {
+              return {
+                committed: [],
+                outcomes: [],
+                ownershipThreadIds: [],
+              };
+            }
           }
           // Checkpoint capture can finish after a cohort writer reads its parent run.
           // Merge in this transaction so the event log and projection keep that completion.
@@ -947,20 +1342,31 @@ const layerBase: Layer.Layer<
               ),
             ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           }
-          const { storedEvents: committed, outcomes } = yield* appendProjectedEvents(
-            normalized,
-            input.commandId,
-          );
+          const {
+            storedEvents: committed,
+            outcomes,
+            ownershipThreadIds,
+          } = yield* appendProjectedEvents(normalized, input.commandId);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes };
+          return { committed, outcomes, ownershipThreadIds };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes }) =>
-          Effect.gen(function* () {
-            if (input.effects.length > 0) {
-              yield* effectOutbox.notifyAvailable(input.effects.length);
-            }
-            yield* publishStoredEvents(committed, outcomes);
-          }),
+        ({ committed, outcomes, ownershipThreadIds }) =>
+          storedEventPublication(
+            committed,
+            outcomes,
+            ownershipThreadIds,
+            Effect.gen(function* () {
+              if (input.effects.length > 0) {
+                yield* effectOutbox.notifyAvailable(input.effects.length);
+                const startThreads = input.effects
+                  .filter((effect) => effect.request.type === "provider-turn.start")
+                  .map((effect) => effect.threadId);
+                if (startThreads.length > 0) {
+                  yield* effectOutbox.notifyPendingStartChanged(startThreads);
+                }
+              }
+            }),
+          ),
       );
       return committed;
     });
@@ -1063,7 +1469,7 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const { storedEvents, outcomes } = yield* appendProjectedEvents(
+            const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
               normalized,
               input.commandId,
             );
@@ -1088,18 +1494,37 @@ const layerBase: Layer.Layer<
                 })),
               ];
             }
-            return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
+            return {
+              committed: true as const,
+              storedEvents,
+              outcomes,
+              ownershipThreadIds,
+              cancelledEffectIds,
+            };
           }),
           (result) =>
-            Effect.gen(function* () {
-              if (!result.committed) return;
-              if (result.cancelledEffectIds.length > 0)
-                yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
-              if (input.effects !== undefined && input.effects.length > 0) {
-                yield* effectOutbox.notifyAvailable(input.effects.length);
-              }
-              yield* publishStoredEvents(result.storedEvents, result.outcomes);
-            }),
+            result.committed
+              ? storedEventPublication(
+                  result.storedEvents,
+                  result.outcomes,
+                  result.ownershipThreadIds,
+                  Effect.gen(function* () {
+                    if (result.cancelledEffectIds.length > 0) {
+                      yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
+                      yield* effectOutbox.notifyPendingStartChanged([input.threadId]);
+                    }
+                    if (input.effects !== undefined && input.effects.length > 0) {
+                      yield* effectOutbox.notifyAvailable(input.effects.length);
+                      const startThreads = input.effects
+                        .filter((effect) => effect.request.type === "provider-turn.start")
+                        .map((effect) => effect.threadId);
+                      if (startThreads.length > 0) {
+                        yield* effectOutbox.notifyPendingStartChanged(startThreads);
+                      }
+                    }
+                  }),
+                )
+              : EMPTY_PUBLICATION,
         );
       },
     );
@@ -1150,16 +1575,20 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
-          return { committed: true as const, storedEvents, outcomes };
+          return { committed: true as const, storedEvents, outcomes, ownershipThreadIds };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes)
-            : Effect.void,
+            ? storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+              )
+            : EMPTY_PUBLICATION,
       );
     });
 
@@ -1181,13 +1610,18 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(normalized);
-          return { committed: true as const, storedEvents, outcomes };
+          const { storedEvents, outcomes, ownershipThreadIds } =
+            yield* appendProjectedEvents(normalized);
+          return { committed: true as const, storedEvents, outcomes, ownershipThreadIds };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes)
-            : Effect.void,
+            ? storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+              )
+            : EMPTY_PUBLICATION,
       );
 
     const writeIfProviderThreadUnchangedEffect = Effect.fn(
@@ -1257,6 +1691,11 @@ const layerBase: Layer.Layer<
         "orchestration_v2.thread_id": input.threadId,
         "orchestration_v2.provider_thread_id": input.attachment.providerThreadId,
       });
+      const emptyAppend = {
+        storedEvents: [],
+        outcomes: [],
+        ownershipThreadIds: [],
+      };
       const throughEpoch = input.throughEpoch ?? 0;
       const result = yield* commitThenPublish(
         [input.threadId],
@@ -1265,17 +1704,11 @@ const layerBase: Layer.Layer<
             input.attachment.providerThreadId,
           );
           if (state === undefined) {
-            return {
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              outcomes: [] as ReadonlyArray<RunOutcome>,
-            };
+            return emptyAppend;
           }
           const { thread: stored, watermark: storedWatermark } = state;
           if (stored.appThreadId !== null && stored.appThreadId !== input.threadId) {
-            return {
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              outcomes: [] as ReadonlyArray<RunOutcome>,
-            };
+            return emptyAppend;
           }
           const binding = stored.contextPolicyBinding;
           const hasMatchingBinding =
@@ -1285,10 +1718,7 @@ const layerBase: Layer.Layer<
             (hasMatchingBinding && !bindingNeedsClear) ||
             (binding !== undefined && !hasMatchingBinding)
           ) {
-            return {
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              outcomes: [] as ReadonlyArray<RunOutcome>,
-            };
+            return emptyAppend;
           }
           const currentEpoch = storedEpochForAttachment(binding, storedWatermark, input.attachment);
           const watermarkMatches =
@@ -1299,17 +1729,11 @@ const layerBase: Layer.Layer<
             (stored.nativeThreadRef === null ||
               stored.nativeThreadRef.nativeId === input.attachment.nativeThreadId);
           if (!bindingNeedsClear && !watermarkMatches && !rowMatchesAttachment) {
-            return {
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              outcomes: [] as ReadonlyArray<RunOutcome>,
-            };
+            return emptyAppend;
           }
           const nextEpoch = Math.max(currentEpoch ?? 0, throughEpoch + 1);
           if (!bindingNeedsClear && currentEpoch !== undefined && currentEpoch >= nextEpoch) {
-            return {
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-              outcomes: [] as ReadonlyArray<RunOutcome>,
-            };
+            return emptyAppend;
           }
           const { contextPolicyBinding: _cleared, ...clearedThread } = stored;
           const event: OrchestrationV2DomainEvent = {
@@ -1328,8 +1752,10 @@ const layerBase: Layer.Layer<
           };
           return yield* appendProjectedEvents([event]);
         }),
-        ({ storedEvents, outcomes }) =>
-          storedEvents.length === 0 ? Effect.void : publishStoredEvents(storedEvents, outcomes),
+        ({ storedEvents, outcomes, ownershipThreadIds }) =>
+          storedEvents.length === 0
+            ? EMPTY_PUBLICATION
+            : storedEventPublication(storedEvents, outcomes, ownershipThreadIds),
       );
       return result.storedEvents;
     });
@@ -1445,7 +1871,7 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, ownershipThreadIds } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
@@ -1565,30 +1991,56 @@ const layerBase: Layer.Layer<
             receipt,
             storedEvents,
             outcomes,
+            ownershipThreadIds,
             committed: true as const,
             cancelledEffectIds: cancelled,
             localHandoffs,
             recheck,
           };
         }),
-        (result) =>
-          Effect.gen(function* () {
+        (result) => {
+          const notifyOutbox = Effect.gen(function* () {
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
+            const pendingStartThreads: ThreadId[] = [];
+            if (result.committed) {
+              for (const effect of input.effects) {
+                if (effect.request.type === "provider-turn.start") {
+                  pendingStartThreads.push(effect.threadId);
+                }
+              }
+              if (
+                result.cancelledEffectIds.length > 0 &&
+                input.cancelUnsettledEffects?.effectTypes.includes("provider-turn.start") === true
+              ) {
+                pendingStartThreads.push(input.threadId);
+              }
+              if (pendingStartThreads.length > 0) {
+                yield* effectOutbox.notifyPendingStartChanged(pendingStartThreads);
+              }
+            }
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            if (result.committed) {
-              yield* publishStoredEvents(result.storedEvents, result.outcomes);
-              if (result.recheck !== undefined)
-                yield* PubSub.publish(piDurableQueueRechecks, result.recheck);
-              for (const local of result.localHandoffs) {
-                if (local === undefined) continue;
-                yield* effectOutbox.signalPiDurableSettlement(local.effectId);
-                if (local.recheck !== undefined)
-                  yield* PubSub.publish(piDurableQueueRechecks, local.recheck);
-              }
-            }
-          }),
+          });
+          return result.committed
+            ? storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+                notifyOutbox,
+                Effect.gen(function* () {
+                  if (result.recheck !== undefined)
+                    yield* PubSub.publish(piDurableQueueRechecks, result.recheck);
+                  for (const local of result.localHandoffs) {
+                    if (local === undefined) continue;
+                    yield* effectOutbox.signalPiDurableSettlement(local.effectId);
+                    if (local.recheck !== undefined)
+                      yield* PubSub.publish(piDurableQueueRechecks, local.recheck);
+                  }
+                }),
+              )
+            : { orchestration: notifyOutbox };
+        },
       );
       return {
         receipt: result.receipt,
@@ -1693,14 +2145,10 @@ const layerBase: Layer.Layer<
             cancelledEffectIds.push(start.effectId);
           }
 
-          let storedEvents: ReadonlyArray<OrchestrationV2StoredEvent> = [];
-          let outcomes: ReadonlyArray<RunOutcome> = [];
-          if (input.events.length > 0) {
-            const normalized = yield* normalizeEvents(input.events);
-            const appended = yield* appendProjectedEvents(normalized, input.commandId);
-            storedEvents = appended.storedEvents;
-            outcomes = appended.outcomes;
-          }
+          const appended =
+            input.events.length === 0
+              ? { storedEvents: [], outcomes: [], ownershipThreadIds: [] }
+              : yield* appendProjectedEvents(yield* normalizeEvents(input.events), input.commandId);
 
           const receipt = yield* input.writeReceipt.pipe(
             Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
@@ -1709,23 +2157,28 @@ const layerBase: Layer.Layer<
           return {
             status: "committed" as const,
             receipt,
-            storedEvents,
-            outcomes,
+            ...appended,
             cancelledEffectIds,
           };
         }),
-        (result) =>
-          Effect.gen(function* () {
-            if (result.cancelledEffectIds.length > 0) {
-              yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
-            }
-            if (result.storedEvents.length > 0) {
-              yield* publishStoredEvents(result.storedEvents, result.outcomes);
-            }
-            if (input.afterCommit !== undefined) {
-              yield* input.afterCommit(result.receipt);
-            }
-          }),
+        (result) => {
+          const cancellations =
+            result.cancelledEffectIds.length === 0
+              ? Effect.void
+              : effectOutbox
+                  .signalCancellations(result.cancelledEffectIds)
+                  .pipe(Effect.andThen(effectOutbox.notifyPendingStartChanged([input.threadId])));
+          const receiptCommitted = input.afterCommit?.(result.receipt) ?? Effect.void;
+          return result.storedEvents.length === 0
+            ? { orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)) }
+            : storedEventPublication(
+                result.storedEvents,
+                result.outcomes,
+                result.ownershipThreadIds,
+                cancellations,
+                receiptCommitted,
+              );
+        },
       ).pipe(
         Effect.map((result): CommitThreadTaskStopResult<Receipt> => ({
           status: "committed",
@@ -1806,7 +2259,11 @@ const layerBase: Layer.Layer<
             return { receipt, event };
           }),
           (result) =>
-            result.event === undefined ? Effect.void : eventStore.publishCommitted([result.event]),
+            result.event === undefined
+              ? EMPTY_PUBLICATION
+              : {
+                  orchestration: eventStore.publishCommitted([result.event]),
+                },
         );
         return { receipt: result.receipt, committed: result.event !== undefined };
       },
@@ -1918,14 +2375,13 @@ const layerBase: Layer.Layer<
     const commitThenPublish = <A, E, R>(
       threadIds: ReadonlyArray<ThreadId>,
       transaction: Effect.Effect<A, E, R>,
-      publish: (committed: A) => Effect.Effect<void>,
+      publish: (committed: A) => CommitPublication,
     ) =>
-      Effect.flatMap(CurrentProviderBatch, (batch) =>
+      Effect.flatMap(Effect.andThen(requireOwnedTransaction, CurrentProviderBatch), (batch) =>
         batch === undefined
-          ? Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
-              Option.isSome(existing)
-                ? commitThenPublishNow(transaction, publish)
-                : coordinator.barrier(commitThenPublishNow(transaction, publish), threadIds),
+          ? coordinator.barrier(
+              commitThenPublishNow(transaction, (committed) => publishCommit([publish(committed)])),
+              threadIds,
             )
           : transaction.pipe(
               Effect.tap((committed) =>
@@ -1939,6 +2395,7 @@ const layerBase: Layer.Layer<
     const withProviderBatch: EventSinkV2Shape["withProviderBatch"] = Effect.fn(
       "orchestrationV2.EventSink.providerBatch",
     )(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
+      yield* requireOwnedTransaction;
       if ((yield* CurrentProviderBatch) !== undefined) return yield* effect;
       const batch: ProviderBatchPublication = {
         publish: [],
@@ -1952,7 +2409,7 @@ const layerBase: Layer.Layer<
           started = true;
         }).pipe(
           Effect.andThen(
-            effect.pipe(
+            inOwnedTransaction(effect).pipe(
               Effect.provideService(CurrentProviderBatch, batch),
               Effect.provideService(ProjectionStore.ProviderBatchProjectionState, batch.projection),
               Effect.tap(() =>
@@ -1967,7 +2424,7 @@ const layerBase: Layer.Layer<
             ),
           ),
         ),
-        () => Effect.forEach(batch.publish, (publish) => publish, { discard: true }),
+        () => publishCommit(batch.publish),
       ).pipe(
         // Normalization mutates run-local state, so only retry before its transaction body starts.
         Effect.retry({
@@ -2099,9 +2556,11 @@ const layerBase: Layer.Layer<
             }
             if (settled) {
               const batch = yield* CurrentProviderBatch;
-              batch?.publish.push(
-                effectOutbox.signalPiDurableSettlement(input.proof.identity.deliveryId),
-              );
+              batch?.publish.push({
+                orchestration: effectOutbox.signalPiDurableSettlement(
+                  input.proof.identity.deliveryId,
+                ),
+              });
               if (
                 input.handoff !== undefined ||
                 (input.proof.kind === "admission" &&
@@ -2112,9 +2571,11 @@ const layerBase: Layer.Layer<
                   input.proof.identity.deliveryId,
                 ).pipe(Effect.mapError(writerError));
                 if (threadId !== undefined) {
-                  batch?.publish.push(
-                    PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
-                  );
+                  batch?.publish.push({
+                    orchestration: PubSub.publish(piDurableQueueRechecks, threadId).pipe(
+                      Effect.asVoid,
+                    ),
+                  });
                 }
               }
             }
@@ -2187,14 +2648,16 @@ const layerBase: Layer.Layer<
     const publishProtectedSteerProgress = Effect.fn("EventSink.publishProtectedSteerProgress")(
       function* (effectId: string, settled: boolean, terminal: boolean) {
         const batch = yield* CurrentProviderBatch;
-        if (settled) batch?.publish.push(effectOutbox.signalPiDurableSettlement(effectId));
+        if (settled) {
+          batch?.publish.push({ orchestration: effectOutbox.signalPiDurableSettlement(effectId) });
+        }
         if (terminal) {
-          if (!settled) batch?.publish.push(effectOutbox.notifyAvailable());
+          if (!settled) batch?.publish.push({ orchestration: effectOutbox.notifyAvailable() });
           const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId);
           if (threadId !== undefined) {
-            batch?.publish.push(
-              PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
-            );
+            batch?.publish.push({
+              orchestration: PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+            });
           }
         }
       },
@@ -2295,7 +2758,7 @@ const layerBase: Layer.Layer<
         const eventCount = batch?.eventCount ?? 0;
         const projectedSequence = batch?.projectedSequence;
         const threadTouches = new Map(batch?.projection.threadTouches);
-        return yield* sql.withTransaction(work).pipe(
+        return yield* sql.withTransaction(inOwnedTransaction(work)).pipe(
           Effect.onError(() =>
             Effect.sync(() => {
               if (batch !== undefined) {
@@ -2353,7 +2816,7 @@ const layerBase: Layer.Layer<
       afterPiDurableCommit: Effect.fn("EventSink.afterPiDurableCommit")(function* (effect) {
         const batch = yield* CurrentProviderBatch;
         if (batch === undefined || !(yield* InPiDurableUnit)) return yield* effect;
-        batch.publish.push(effect);
+        batch.publish.push({ orchestration: effect });
       }),
       releasePiDurableDelivery: (input) =>
         commitThenPublishNow(
@@ -2592,6 +3055,26 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
+      openTasksInvalidationReader,
+      notifyTasksInvalidated,
+      writeProviderLiveness: (input) =>
+        commitThenPublish(
+          [input.threadId],
+          projectionStore.setProviderLiveness(input),
+          (written) =>
+            written
+              ? livenessPublication(input.threadId, input.providerThreadId)
+              : EMPTY_PUBLICATION,
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      clearProviderLiveness: (input) =>
+        commitThenPublish(
+          [input.threadId],
+          projectionStore.clearProviderLiveness(input),
+          (written) =>
+            written
+              ? livenessPublication(input.threadId, input.providerThreadId)
+              : EMPTY_PUBLICATION,
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
     } satisfies EventSinkV2Shape);
   }),
 );

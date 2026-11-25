@@ -9,6 +9,7 @@ import * as Predicate from "effect/Predicate";
 import {
   isRuntimeModeAbove,
   type ChatAttachment,
+  type ContextPolicyCapability,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -209,10 +210,23 @@ const PiProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+const PI_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
 export const piStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
   PiProviderCapabilitiesV2,
   {
-    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    context: {
+      usageReporting: "live",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", threadPolicy: PI_THREAD_CONTEXT_POLICY },
+    },
     usage: {
       tokens: {
         input: false,
@@ -1086,6 +1100,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             Effect.onInterrupt(() => connection.terminate),
           ),
       );
+
+      const stripPolicyMeasurement = (
+        usage: OrchestrationV2ProviderThread["contextUsage"],
+      ): OrchestrationV2ProviderThread["contextUsage"] => {
+        if (usage == null || usage.policyMeasurement === undefined) return usage;
+        const { policyMeasurement: _measurement, ...displayUsage } = usage;
+        return displayUsage;
+      };
 
       const tokenUsageFromStats = (
         stats: unknown,
@@ -2279,11 +2301,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
+        // Pi session stats carry no prompt, leaf, or effective-model key; keep readings display-only.
         const tokenUsage = readUsage
           ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
+        const clearedThreadUsage =
+          state.providerThread.contextUsage?.policyMeasurement !== undefined
+            ? stripPolicyMeasurement(state.providerThread.contextUsage)
+            : undefined;
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2307,6 +2334,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           state,
           {
             status: "idle",
+            ...(clearedThreadUsage === undefined ? {} : { contextUsage: clearedThreadUsage }),
             ...(treeRefs === null
               ? {}
               : {
@@ -2383,8 +2411,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         if (sessionFile === undefined || sessionFile === previousFile) return;
         if (previousFile != null) state.supersededSessionFiles.add(previousFile);
         state.supersededSessionFiles.delete(sessionFile);
+        const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
         state.providerThread = {
           ...state.providerThread,
+          ...(clearedUsage === state.providerThread.contextUsage
+            ? {}
+            : { contextUsage: clearedUsage }),
           nativeThreadRef: providerRef(sessionFile),
         };
         lastNativeThreadId = sessionFile;
@@ -3357,6 +3389,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             return yield* protocolError("Pi did not create a distinct session file");
           }
           const createdAt = yield* DateTime.now;
+          const existingClearedUsage = stripPolicyMeasurement(existing?.contextUsage);
           const providerThread: OrchestrationV2ProviderThread =
             existing !== undefined
               ? {
@@ -3366,7 +3399,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   nativeThreadRef: providerRef(nativeId),
                   ...(needsNewSession
                     ? { nativeConversationHeadRef: null, contextUsage: null }
-                    : {}),
+                    : existingClearedUsage === existing.contextUsage
+                      ? {}
+                      : { contextUsage: existingClearedUsage }),
                   status: "idle",
                   updatedAt: createdAt,
                 }
@@ -3739,8 +3774,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   return yield* protocolError("Pi native wake belongs to a different app thread");
                 }
                 pendingWake = null;
+                const clearedContextUsage = stripPolicyMeasurement(
+                  turnInput.providerThread.contextUsage,
+                );
                 state.providerThread = {
                   ...turnInput.providerThread,
+                  ...(clearedContextUsage === turnInput.providerThread.contextUsage
+                    ? {}
+                    : { contextUsage: clearedContextUsage }),
                   nativeThreadRef: state.providerThread.nativeThreadRef,
                 };
                 state.activeTurn = activeTurn;
@@ -4089,8 +4130,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ];
               },
             );
+            const displayContextUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
             return {
-              providerThread: state.providerThread,
+              providerThread:
+                displayContextUsage === state.providerThread.contextUsage
+                  ? state.providerThread
+                  : { ...state.providerThread, contextUsage: displayContextUsage },
               providerTurns: [],
               messages,
               runtimeRequests: [],
@@ -4147,6 +4192,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             if (boundary.type === "nothing") {
               if (approvalSession !== null)
                 approvalSession = { ...approvalSession, grants: new Map() };
+              const displayUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
+              if (displayUsage !== state.providerThread.contextUsage) {
+                state.providerThread = { ...state.providerThread, contextUsage: displayUsage };
+              }
               return piThreadSnapshot(state.providerThread);
             }
             const forkEntryId = yield* piForkEntry(
@@ -4235,6 +4284,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                       yield* updateProviderThread(state, {
                         nativeThreadRef: providerRef(forkSessionFile),
                         nativeConversationHeadRef: leafId === null ? null : providerRef(leafId),
+                        ...(state.providerThread.contextUsage === undefined
+                          ? {}
+                          : { contextUsage: null }),
                       });
                       rollbackBarrier = null;
                       return piThreadSnapshot(state.providerThread);

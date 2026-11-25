@@ -64,7 +64,11 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectHttp from "../project/http.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as TeamHostHttp from "./teamHostHttp.ts";
-import { teamHostLifecycle, teamHostServerConfig } from "./TeamHostView.ts";
+import {
+  redactTeamHostCapabilityUrls,
+  teamHostLifecycle,
+  teamHostServerConfig,
+} from "./TeamHostView.ts";
 import { EnvironmentSigningKey } from "./environmentKeys.ts";
 import {
   layerTeamHostAuthFixture,
@@ -1474,3 +1478,162 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
     );
   },
 );
+
+it("propagates Team Host profile into config and welcome/ready lifecycle capabilities", () => {
+  const baseEnv = {
+    environmentId: EnvironmentId.make("env:team-host-profile"),
+    label: "Team Host",
+    serverVersion: "0.0.0-test",
+    platform: { os: "linux" as const, arch: "x64" as const },
+    capabilities: {
+      repositoryIdentity: true as const,
+      threadTasksV1: true as const,
+      peerThreadTasksRelayV1: true as const,
+      linkThreadTasksReadV1: true as const,
+    },
+  };
+  const envWithActions = {
+    ...baseEnv,
+    capabilities: {
+      ...baseEnv.capabilities,
+      threadTaskActionsV1: true as const,
+      remoteComposerStopReadV1: true as const,
+    },
+  };
+  const auth = {
+    policy: "loopback" as const,
+    bootstrapMethods: [],
+    sessionMethods: ["dpop-access-token" as const],
+    sessionCookieName: "t3_session",
+  } as never;
+
+  // WP1b descriptor (no action flags on host): neither profile advertises action flags.
+  const wp1bViewer = teamHostServerConfig({
+    environment: baseEnv,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "viewer",
+  });
+  const wp1bOperator = teamHostServerConfig({
+    environment: baseEnv,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "trusted-operator",
+  });
+  assert.isTrue(wp1bViewer.environment.capabilities.threadTasksV1);
+  assert.isUndefined(wp1bViewer.environment.capabilities.threadTaskActionsV1);
+  assert.isUndefined(wp1bViewer.environment.capabilities.remoteComposerStopReadV1);
+  assert.isTrue(wp1bOperator.environment.capabilities.threadTasksV1);
+  assert.isUndefined(wp1bOperator.environment.capabilities.threadTaskActionsV1);
+  assert.isUndefined(wp1bOperator.environment.capabilities.remoteComposerStopReadV1);
+
+  // Addendum P3-3: once action flags exist on host, only trusted-operator receives them across config, welcome, and ready.
+  const viewerConfig = teamHostServerConfig({
+    environment: envWithActions,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "viewer",
+  });
+  const operatorConfig = teamHostServerConfig({
+    environment: envWithActions,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "trusted-operator",
+  });
+  assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
+  assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
+  assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
+  assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
+  assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
+
+  for (const event of [
+    {
+      version: 1 as const,
+      sequence: 1,
+      type: "welcome" as const,
+      payload: { environment: envWithActions, cwd: "/host", projectName: "demo" },
+    },
+    {
+      version: 1 as const,
+      sequence: 2,
+      type: "ready" as const,
+      payload: { environment: envWithActions, at: "2026-11-24T00:00:00.000Z" },
+    },
+  ]) {
+    const viewerEv = teamHostLifecycle(event, "viewer");
+    const operatorEv = teamHostLifecycle(event, "trusted-operator");
+    if (viewerEv.type === "welcome" || viewerEv.type === "ready") {
+      assert.isTrue(viewerEv.payload.environment.capabilities.threadTasksV1);
+      assert.isUndefined(viewerEv.payload.environment.capabilities.threadTaskActionsV1);
+      assert.isUndefined(viewerEv.payload.environment.capabilities.remoteComposerStopReadV1);
+    }
+    if (operatorEv.type === "welcome" || operatorEv.type === "ready") {
+      assert.isTrue(operatorEv.payload.environment.capabilities.threadTasksV1);
+      assert.isTrue(operatorEv.payload.environment.capabilities.threadTaskActionsV1);
+      assert.isTrue(operatorEv.payload.environment.capabilities.remoteComposerStopReadV1);
+    }
+  }
+});
+
+it("redacts full and 256-char boundary-clipped synthetic capability URLs", () => {
+  const longClaims = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      kind: "project-favicon",
+      workspaceRoot: `/synthetic/example/workspace/${"p".repeat(240)}`,
+      relativePath: "favicon.ico",
+      expiresAt: 0,
+    }),
+  ).toString("base64url");
+  const claimPrefix = longClaims.slice(0, 24);
+
+  const cases = [
+    {
+      label: "asset full",
+      input: `/api/assets/${longClaims}.synthetic-signature/favicon.ico`,
+      expected: "/api/assets/redacted/favicon.ico",
+    },
+    {
+      label: "asset clipped before delimiter (256 chars)",
+      input: `/api/assets/${longClaims}.synthetic-signature/favicon.ico`.slice(0, 256),
+      expected: "/api/assets/redacted",
+    },
+    {
+      label: "asset clipped right on delimiter",
+      input: `/api/assets/${longClaims}.`,
+      expected: "/api/assets/redacted.",
+    },
+    {
+      label: "attachment upload full",
+      input: `upload https://env.test/api/attachments/upload/${longClaims}.synthetic-sig now`,
+      expected: "upload https://env.test/api/attachments/upload/redacted now",
+    },
+    {
+      label: "attachment upload clipped before delimiter (256 chars)",
+      input: `upload /api/attachments/upload/${longClaims}.synthetic-sig`.slice(0, 256),
+      expected: "upload /api/attachments/upload/redacted",
+    },
+    {
+      label: "guest full",
+      input: `share https://env.test/guest#${longClaims}.synthetic-sig please`,
+      expected: "share https://env.test/guest#redacted please",
+    },
+    {
+      label: "guest clipped before delimiter (256 chars)",
+      input: `share /guest#${longClaims}.synthetic-sig`.slice(0, 256),
+      expected: "share /guest#redacted",
+    },
+  ];
+
+  for (const testCase of cases) {
+    const redacted = redactTeamHostCapabilityUrls(testCase.input);
+    assert.strictEqual(redacted, testCase.expected, testCase.label);
+    assert.isFalse(redacted.includes(claimPrefix), `${testCase.label} must not leak claims prefix`);
+    assert.strictEqual(
+      redactTeamHostCapabilityUrls(redacted),
+      redacted,
+      `${testCase.label} redaction must be idempotent`,
+    );
+  }
+});

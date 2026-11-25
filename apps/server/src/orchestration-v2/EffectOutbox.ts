@@ -24,11 +24,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 
 import { forkParked } from "../serverActivation.ts";
 import * as PiDurableDeliveryStore from "./PiDurableDeliveryStore.ts";
@@ -231,6 +233,9 @@ const isEffectOutboxError = Schema.is(EffectOutboxError);
 export interface EffectOutboxV2Shape {
   readonly awaitAvailable: Effect.Effect<void>;
   readonly notifyAvailable: (count?: number) => Effect.Effect<void>;
+  /** Post-commit invalidations for a thread's unclaimed initial `provider-turn.start` set. */
+  readonly pendingStartChanges: Stream.Stream<ThreadId>;
+  readonly notifyPendingStartChanged: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<void>;
   /** Persist rows only. Notify workers after the surrounding transaction commits. */
   readonly enqueue: (
     effects: ReadonlyArray<PendingOrchestrationEffectV2>,
@@ -350,6 +355,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const available = yield* Queue.dropping<void>(64);
+    const pendingStartPubSub = yield* PubSub.unbounded<ThreadId>();
+    const notifyPendingStartChanged = (threadIds: ReadonlyArray<ThreadId>) =>
+      threadIds.length === 0
+        ? Effect.void
+        : Effect.forEach(
+            new Set(threadIds),
+            (threadId) => PubSub.publish(pendingStartPubSub, threadId),
+            {
+              discard: true,
+            },
+          );
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
     const signalSettled = (effectIds: ReadonlyArray<string>) =>
@@ -643,6 +659,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         ),
       awaitAvailable: Queue.take(available),
       notifyAvailable,
+      pendingStartChanges: Stream.fromPubSub(pendingStartPubSub),
+      notifyPendingStartChanged,
       listByCommandId: (commandId) =>
         sql<EffectRow>`
           SELECT *
@@ -759,14 +777,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         const reconcile = Effect.fn("EffectOutbox.reconcileAfterProcessLossRows")(function* (
           includeProtected: boolean,
         ) {
-          const cancelledRows = yield* sql<{ readonly effect_id: string }>`
+          const cancelledRows = yield* sql<{
+            readonly thread_id: string;
+            readonly effect_type: string;
+            readonly attempt_count: number;
+          }>`
             UPDATE orchestration_v2_effect_outbox
             SET status = 'cancelled', lease_owner = NULL, completed_at = ${now}, updated_at = ${now},
               last_error = 'Cancelled because the server process ended before the effect completed.'
             WHERE status IN ('pending', 'running')
               AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
               AND NOT ${hasProtectedDelivery}
-            RETURNING effect_id
+            RETURNING thread_id, effect_type, attempt_count
           `;
           const requeuedRows = yield* sql<{ readonly effect_id: string }>`
             UPDATE orchestration_v2_effect_outbox
@@ -776,7 +798,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND (effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)} OR (${includeProtected ? sql`1 = 1` : sql`1 = 0`} AND ${hasProtectedDelivery}))
             RETURNING effect_id
           `;
-          return { requeued: requeuedRows.length, cancelled: cancelledRows.length };
+          return {
+            requeued: requeuedRows.length,
+            cancelled: cancelledRows.length,
+            affectedStartThreads: cancelledRows
+              .filter((row) => row.effect_type === "provider-turn.start" && row.attempt_count === 0)
+              .map((row) => ThreadId.make(row.thread_id)),
+          };
         });
         const protectedRows = yield* sql`
           SELECT 1 FROM orchestration_v2_pi_durable_deliveries AS delivery
@@ -799,7 +827,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           }),
         );
       }).pipe(
+        Effect.tap(({ affectedStartThreads }) => notifyPendingStartChanged(affectedStartThreads)),
         Effect.tap(({ requeued }) => (requeued === 0 ? Effect.void : notifyAvailable(requeued))),
+        Effect.map(({ requeued, cancelled }) => ({ requeued, cancelled })),
         Effect.mapError(
           (cause) => new EffectOutboxError({ operation: "reconcile-process-loss", cause }),
         ),
@@ -862,6 +892,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             const rows = yield* claimStatement.pipe(Effect.withTracerEnabled(false));
             const row = rows[0];
             if (row === undefined) return Option.none();
+            // Publish as soon as an unclaimed initial start leaves the pending set, even if decode fails.
+            if (row.effect_type === "provider-turn.start" && row.attempt_count === 1) {
+              yield* PubSub.publish(pendingStartPubSub, ThreadId.make(row.thread_id));
+            }
             const decoded = yield* Effect.result(rowToEffect(row));
             if (Result.isSuccess(decoded)) {
               cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());

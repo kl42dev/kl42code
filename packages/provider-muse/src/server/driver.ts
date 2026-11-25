@@ -72,6 +72,8 @@ export const MuseDriver: ProviderDriver<
   configSchema: MuseSettings,
   defaultConfig: () => decodeMuseSettings({}),
   getStaticCapabilities: () => museStaticCapabilities,
+  // Muse session context usage is display-only; automatic policy requires exact retained-window provenance.
+  assessNativeThreadContextPolicy: () => undefined,
   create: Effect.fn("MuseDriver.create")(function* ({
     instanceId,
     displayName,

@@ -199,6 +199,7 @@ import {
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
+import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
@@ -1529,6 +1530,7 @@ export const layerWsRpc = (
       const teamHost = currentSession.teamHost;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const threadTasks = yield* ThreadTasksService.ThreadTasksService;
       const threadInstructions = yield* ThreadInstructions.ThreadInstructions;
       const threadTools = yield* ThreadToolsService.ThreadToolsService;
       const threadContextFiles = yield* ThreadContextFiles.ThreadContextFiles;
@@ -2510,8 +2512,22 @@ export const layerWsRpc = (
               Effect.andThen(subscribeOrchestrationV2Thread(input, teamHost !== undefined)),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: () =>
-          Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const environmentId = yield* serverEnvironment.getEnvironmentId;
+              return threadTasks.subscribe({
+                owner: { environmentId, threadId: input.threadId },
+                authority: {
+                  audience: teamHost === undefined ? "ordinary" : teamHost.profile,
+                  sessionId: currentSessionId,
+                  principal: currentSession.subject,
+                  scopes: currentSession.scopes,
+                },
+                ...(input.targets === undefined ? {} : { targets: input.targets }),
+              });
+            }),
+          ),
         [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -2974,8 +2990,8 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
           peerLinks.unlink(environmentId).pipe(Effect.map((removed) => ({ removed }))),
         [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
-        [WS_METHODS.peerLinksSubscribeThreadTasks]: () =>
-          Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
+        [WS_METHODS.peerLinksSubscribeThreadTasks]: (input) =>
+          peerThreadRelay.subscribeTasks(input),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerThreadRelay.historyPage(input)),
@@ -4033,6 +4049,7 @@ export const layer = Layer.unwrap(
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
+    const threadTasks = yield* ThreadTasksService.ThreadTasksService;
     const activePrompts = yield* ActivePrompts.ActivePrompts;
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
     const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
@@ -4131,8 +4148,9 @@ export const layer = Layer.unwrap(
                 teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
               ),
               Layer.provide(
-                Layer.merge(
+                Layer.mergeAll(
                   Layer.succeed(ThreadToolsService.ThreadToolsService, threadTools),
+                  Layer.succeed(ThreadTasksService.ThreadTasksService, threadTasks),
                   Option.match(threadTaskStopOpt, {
                     onNone: () => Layer.empty,
                     onSome: (service) => Layer.succeed(ThreadTaskStopService, service),

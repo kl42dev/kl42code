@@ -26,6 +26,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
@@ -252,6 +253,11 @@ export interface ThreadTaskStopStoreShape {
   readonly awaitAvailable: Effect.Effect<void>;
   readonly notifyAvailable: Effect.Effect<void>;
   readonly changes: Stream.Stream<ThreadTaskStopChangeEvent>;
+  readonly subscribeChanges: Effect.Effect<
+    Stream.Stream<ThreadTaskStopChangeEvent>,
+    never,
+    Scope.Scope
+  >;
 }
 
 const MAX_PAGE_ENTRIES = 20;
@@ -1811,6 +1817,9 @@ export class ThreadTaskStopStore extends Context.Service<
           notifyAvailable,
 
           changes: Stream.fromPubSub(changesPubSub),
+          subscribeChanges: PubSub.subscribe(changesPubSub).pipe(
+            Effect.map((subscription) => Stream.fromSubscription(subscription)),
+          ),
         };
 
         return service;

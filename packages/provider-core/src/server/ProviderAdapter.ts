@@ -1168,6 +1168,11 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly runId: RunId;
     readonly attemptId: RunAttemptId | null;
   }) => Effect.Effect<boolean, ProviderAdapterV2Error>;
+  /** Passive in-memory ownership check matching `readSubagentWork` without provider I/O. */
+  readonly canReadSubagentWork?: (input: {
+    readonly providerThread: Pick<OrchestrationV2ProviderThread, "id" | "nativeThreadRef">;
+    readonly nativeTaskId: string;
+  }) => boolean;
   readonly readSubagentWork?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly nativeTaskId: string;

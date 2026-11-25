@@ -261,4 +261,101 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
         );
       }),
   );
+
+  it.effect(
+    "declares T3 thread context policy statically while runtime assessment withholds automatic support",
+    () =>
+      Effect.gen(function* () {
+        const capabilities = PiDriver.getStaticCapabilities?.(PiDriver.defaultConfig());
+        const declared = capabilities?.context?.autoCompaction?.threadPolicy;
+        assert.isTrue(capabilities?.context?.manualCompaction);
+        assert.deepEqual(capabilities?.context?.autoCompaction, {
+          mode: "native",
+          threadPolicy: {
+            mode: "t3",
+            thresholds: 1,
+            canDisableRoutine: false,
+            scope: "thread",
+            applies: "turnBoundary",
+            nativeMayCompactEarlier: true,
+          },
+        });
+        assert.isDefined(declared);
+        assert.isTrue(declared !== undefined && declared.mode === "t3");
+        if (declared === undefined || declared.mode === "none") return;
+        assert.isDefined(PiDriver.assessNativeThreadContextPolicy);
+
+        const { spawner } = yield* makePiSpawner();
+        const instance = yield* create().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const ready = yield* instance.snapshot.refresh;
+        // Pi session stats have no prompt/leaf/effective-model proof, so runtime assessment stays closed.
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({ snapshot: ready, declaration: declared }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, version: "1.4.0" },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, version: "1.0.0-rc.1" },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, version: "0.84.3" },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, version: "2.0.0" },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, status: "warning" },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, auth: { status: "unknown" } },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: {
+              ...ready,
+              compatibilityAdvisory: {
+                status: "broken",
+                message: "Broken Pi release",
+                recommendedVersion: null,
+                recommendedRange: null,
+              },
+            },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, status: "error" },
+            declaration: declared,
+          }),
+        );
+        assert.isUndefined(
+          PiDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...ready, version: "unparseable" },
+            declaration: declared,
+          }),
+        );
+      }),
+  );
 });

@@ -161,6 +161,11 @@ function layerProjectionStore(
       getTurnStartContext: () => Effect.die("unused"),
       getTurnStartHistory: () => Effect.die("unused"),
       getRuntimeRecoveryProjection: () => Effect.die("unused getRuntimeRecoveryProjection"),
+      getThreadActiveWork: () => Effect.die("unused getThreadActiveWork"),
+      getDelegatedChildActiveStatus: () => Effect.die("unused getDelegatedChildActiveStatus"),
+      setProviderLiveness: () => Effect.succeed(false),
+      clearProviderLiveness: () => Effect.succeed(false),
+      markProviderLivenessUnknownForProcessLoss: Effect.succeed([]),
       getPlan: () => Effect.die("unused"),
       hasUnpairedRunInterruptRequest: () => Effect.die("unused interrupt read"),
       hasRunInterruptRequest: () => Effect.die("unused stop read"),
@@ -215,13 +220,15 @@ function layerSessions(
   return Layer.succeed(
     ProviderSessionManager.ProviderSessionManagerV2,
     ProviderSessionManager.ProviderSessionManagerV2.of({
-      peek: () => Effect.succeedNone,
       peekThreadToolsAttachment: () => Effect.undefined,
       readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
       shutdown: Effect.void,
       open: () => Effect.die("unused open"),
       get: (providerSessionId) =>
         Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
+      peek: (providerSessionId) =>
+        Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
+      sessionChanges: Stream.empty,
       isLive: (providerSessionId) => Effect.succeed(providerSessionId === liveSessionId),
       close: () => Effect.void,
       closeInstance: () => Effect.void,
