@@ -82,6 +82,14 @@ export const PreviewAutomationLoadError = Schema.Struct({
 });
 export type PreviewAutomationLoadError = typeof PreviewAutomationLoadError.Type;
 
+export const PreviewAutomationHostCapabilities = Schema.Struct({
+  pointer: Schema.Boolean,
+  backgroundPointer: Schema.Boolean,
+  vaultLoginPrompt: Schema.Boolean,
+  engines: Schema.Array(Schema.String),
+});
+export type PreviewAutomationHostCapabilities = typeof PreviewAutomationHostCapabilities.Type;
+
 export const PreviewAutomationStatus = Schema.Struct({
   available: Schema.Boolean,
   visible: Schema.Boolean.annotate({ description: VISIBLE_DESCRIPTION }),
@@ -138,6 +146,10 @@ export const PreviewAutomationStatus = Schema.Struct({
   ),
   profiles: Schema.optional(Schema.Array(PreviewAutomationProfile)),
   defaultProfileId: Schema.optional(BrowserProfileId),
+  /** Set when the tab runs outside T3's own browsers, such as a WSurf Agent Micro Window. */
+  backend: Schema.optional(Schema.Literal("wsurf-micro")),
+  mcpAllowed: Schema.optional(Schema.Boolean),
+  capabilities: Schema.optional(PreviewAutomationHostCapabilities),
 });
 export type PreviewAutomationStatus = typeof PreviewAutomationStatus.Type;
 
@@ -704,6 +716,7 @@ const PreviewAutomationScopeErrorFields = {
 };
 
 export const SERVER_BROWSER_AUTOMATION_CLIENT_ID = "server-browser";
+export const WSURF_MICRO_AUTOMATION_CLIENT_ID = "wsurf-micro";
 
 const PreviewAutomationRequestErrorFields = {
   ...PreviewAutomationScopeErrorFields,

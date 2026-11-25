@@ -11,6 +11,7 @@ import {
   SimlockDeviceHostConfig,
   TextGeneratorConfig,
   UsageLimitSourceConfig,
+  WsurfPreviewHostSettings,
   isSecretReference,
   secretSettingsFields,
 } from "@t3tools/contracts";
@@ -51,6 +52,7 @@ const providerSecretFields = new Map([
 const usageLimitSecretFields = secretSettingsFields(UsageLimitSourceConfig);
 const textGeneratorSecretFields = secretSettingsFields(TextGeneratorConfig);
 const voiceSecretFields = secretSettingsFields(CloudSpeechCredentials);
+const wsurfPreviewHostSecretFields = secretSettingsFields(WsurfPreviewHostSettings);
 const easDeviceHostSecretFields = secretSettingsFields(EasDeviceHostConfig);
 const simlockDeviceHostSecretFields = secretSettingsFields(SimlockDeviceHostConfig);
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
@@ -256,6 +258,11 @@ function mapSecretFieldGroups(
       voiceSecretFields,
       (provider) => `voice-cloud-${provider}`,
     ) as ServerSettings["cloudSpeechCredentials"],
+    wsurfPreviewHost: mapFields(
+      settings.wsurfPreviewHost,
+      wsurfPreviewHostSecretFields,
+      (field) => `wsurf-preview-host-${field}`,
+    ) as ServerSettings["wsurfPreviewHost"],
     providerInstances,
     sourceControlHosts,
     usageLimitSources,

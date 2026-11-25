@@ -707,6 +707,69 @@ it.effect("prefers the live tab owner for new sessions without moving existing l
   }),
 );
 
+it.effect(
+  "sends every request to the selected host, without falling back, except another host's tab",
+  () =>
+    Effect.gen(function* () {
+      const broker = yield* makeBroker;
+      const connections = new Map<string, string>();
+      const respondAs = Effect.fn(function* (
+        clientId: string,
+        options: PreviewAutomationBroker.PreviewAutomationConnectOptions,
+        host: Partial<PreviewAutomationHost> = {},
+      ) {
+        const requests = requestsFrom(
+          yield* broker.connect(makeHost({ clientId, ...host }), options),
+          (connectionId) => connections.set(clientId, connectionId),
+        );
+        yield* Stream.runForEach(requests, (request) =>
+          broker.respond({
+            clientId,
+            connectionId: request.connectionId,
+            requestId: request.requestId,
+            ok: true,
+            result: clientId,
+          }),
+        ).pipe(Effect.forkScoped);
+      });
+      yield* respondAs("server", { preferred: true });
+      yield* Effect.yieldNow;
+      // A lease on the server browser does not keep the thread there once a host is selected.
+      expect(yield* broker.invoke<string>({ scope, operation: "status", input: {} })).toBe(
+        "server",
+      );
+      yield* broker.focusHost({
+        clientId: "server",
+        environmentId: scope.environmentId,
+        connectionId: connections.get("server")!,
+        focused: true,
+        liveTabs: [{ threadId: scope.thread.threadId, tabId: PreviewTabId.make("server-tab") }],
+      });
+      yield* respondAs(
+        "selected",
+        { preferred: true, selected: true },
+        { supportedOperations: ["status", "open", "click"] },
+      );
+      yield* Effect.yieldNow;
+
+      expect(yield* broker.invoke<string>({ scope, operation: "status", input: {} })).toBe(
+        "selected",
+      );
+      expect(
+        yield* broker.invoke<string>({
+          scope,
+          tabId: PreviewTabId.make("server-tab"),
+          operation: "click",
+          input: {},
+        }),
+      ).toBe("server");
+      const unsupported = yield* broker
+        .invoke<string>({ scope, operation: "recordingStart", input: {} })
+        .pipe(Effect.flip);
+      expect(unsupported).toBeInstanceOf(PreviewAutomationNoAvailableHostError);
+    }),
+);
+
 it.effect("routes resize to a capable host instead of a newer legacy connection", () =>
   Effect.gen(function* () {
     const broker = yield* makeBroker;

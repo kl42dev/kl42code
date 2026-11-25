@@ -5,6 +5,7 @@ import {
   PreviewAutomationControlReason,
   PreviewAutomationExecutionError,
   SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+  WSURF_MICRO_AUTOMATION_CLIENT_ID,
   PreviewAutomationInvalidSelectorError,
   PreviewAutomationMalformedResponseError,
   PreviewAutomationNoAvailableHostError,
@@ -57,7 +58,18 @@ export interface PreviewAutomationInvokeInput {
 
 export interface PreviewAutomationConnectOptions {
   readonly preferred?: boolean;
+  /**
+   * The user chose this host: it takes every request in its environment, even for threads pinned
+   * elsewhere, except a tab another host owns by explicit tabId. It never falls back to another host.
+   */
+  readonly selected?: boolean;
 }
+
+/** Hosts inside this server: a slow request must not evict them, and their error text is ours. */
+const IN_PROCESS_CLIENT_IDS: ReadonlySet<string> = new Set([
+  SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+  WSURF_MICRO_AUTOMATION_CLIENT_ID,
+]);
 
 export class PreviewAutomationBroker extends Context.Service<
   PreviewAutomationBroker,
@@ -83,6 +95,7 @@ interface ClientConnection {
   readonly supportedOperations: ReadonlySet<PreviewAutomationOperation>;
   readonly focused: boolean;
   readonly preferred: boolean;
+  readonly selected: boolean;
   readonly liveTabs: NonNullable<PreviewAutomationHostFocus["liveTabs"]>;
   readonly focusOrder: number;
   readonly queue: Queue.Queue<PreviewAutomationStreamEvent, Cause.Done>;
@@ -270,7 +283,7 @@ const classifyResponseError = (
       return new PreviewAutomationTimeoutError({
         ...context,
         ...remoteDiagnostics,
-        ...(context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID && remoteReason !== undefined
+        ...(IN_PROCESS_CLIENT_IDS.has(context.clientId) && remoteReason !== undefined
           ? { reason: remoteReason.slice(0, MAX_REASON_CHARS) }
           : {}),
         ...(remoteTimeoutMs === undefined
@@ -355,7 +368,7 @@ const classifyResponseError = (
       return new PreviewAutomationExecutionError({
         ...context,
         ...remoteDiagnostics,
-        ...(context.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID
+        ...(IN_PROCESS_CLIENT_IDS.has(context.clientId)
           ? { reason: error.message.slice(0, MAX_REASON_CHARS) }
           : {}),
       });
@@ -424,6 +437,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       supportedOperations: new Set(host.supportedOperations ?? PREVIEW_AUTOMATION_V1_OPERATIONS),
       focused: false,
       preferred: options?.preferred ?? false,
+      selected: options?.selected ?? false,
       liveTabs: [],
       focusOrder: 0,
       queue,
@@ -543,8 +557,23 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             (!visibleOnly || tab.visible === true) &&
             (input.tabId === undefined || tab.tabId === input.tabId),
         );
-      const connection =
-        hasLiveAssignment && supportsOperation(assignedConnection, input.operation)
+      const selected = Array.from(current.clients.values()).find(
+        (host) => host.selected && host.environmentId === input.scope.environmentId,
+      );
+      const explicitTabOwner =
+        selected && input.tabId !== undefined
+          ? Array.from(current.clients.values()).find(
+              (host) =>
+                host !== selected &&
+                host.environmentId === input.scope.environmentId &&
+                supportsOperation(host, input.operation) &&
+                ownsTargetTab(host),
+            )
+          : undefined;
+      const connection = selected
+        ? (explicitTabOwner ??
+          (supportsOperation(selected, input.operation) ? selected : undefined))
+        : hasLiveAssignment && supportsOperation(assignedConnection, input.operation)
           ? assignedConnection
           : hasLiveAssignment
             ? undefined
@@ -666,11 +695,8 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         // The enclosing operation owns the span for this inline handler.
         onNone: Effect.fnUntraced(function* () {
           // Never replay possibly applied actions; slow metadata reads must not evict the host.
-          // The in-process server browser is shared by every thread and cannot hang its stream.
-          if (
-            input.updateCurrentTab !== false &&
-            connection.clientId !== SERVER_BROWSER_AUTOMATION_CLIENT_ID
-          ) {
+          // In-process hosts are shared by every thread and cannot hang their stream.
+          if (input.updateCurrentTab !== false && !IN_PROCESS_CLIENT_IDS.has(connection.clientId)) {
             yield* disconnect(connection.clientId, connection.queue, true);
           }
           return yield* new PreviewAutomationTimeoutError(requestContext);
