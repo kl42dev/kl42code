@@ -4039,17 +4039,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 admissionAbortController!,
                 turnInput.message.text,
               ).pipe(
-                Effect.tap(() =>
-                  turnInput.resume === true
-                    ? Effect.void
-                    : emitProviderEvent(
-                        ProviderAdapter.userInputAccepted(
-                          turnInput,
-                          turn.providerTurnId,
-                          sessionId,
-                        ),
-                      ),
-                ),
                 Effect.tapError((cause) =>
                   admissionAbortController!.signal.aborted
                     ? Effect.void

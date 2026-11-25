@@ -472,7 +472,13 @@ function runRealAdapterHistory<
     });
     expect(history?.complete).toBe(true);
     expect(history?.omittedBeforeWindow).toBe(0);
-    return { projection, providerThread, nativeThreadId, history: history?.messages };
+    return {
+      projection,
+      providerThread,
+      nativeThreadId,
+      history: history?.messages,
+      events: result.domainEvents,
+    };
   }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped);
 }
 
@@ -668,6 +674,7 @@ describe("real-adapter rescue history ingestion", () => {
       expectedRoles: ["user", "assistant"],
       expectedUserTexts: [SIMPLE_PROMPT],
       expectedAssistantSnippets: ["fixture simple ok"],
+      expectedCompletedUserWrites: 1,
     },
     {
       label: "OpenCode v2 subagent (weak ref, excludes child/tools)",
@@ -737,7 +744,17 @@ describe("real-adapter rescue history ingestion", () => {
     },
   ])("reads accepted root user and assistant turns from $label", (testCase) =>
     Effect.gen(function* () {
-      const { history } = yield* testCase.run();
+      const { history, events } = yield* testCase.run();
+      if (testCase.expectedCompletedUserWrites !== undefined) {
+        expect(
+          events.filter(
+            (event) =>
+              event.type === "turn-item.updated" &&
+              event.payload.type === "user_message" &&
+              event.payload.status === "completed",
+          ),
+        ).toHaveLength(testCase.expectedCompletedUserWrites);
+      }
       expect(history?.map((message) => message.role)).toEqual(testCase.expectedRoles);
       expect(
         history?.filter((message) => message.role === "user").map((message) => message.text),

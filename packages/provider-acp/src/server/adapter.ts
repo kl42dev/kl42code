@@ -9208,7 +9208,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               | undefined;
             readonly promptParts: Effect.Success<ReturnType<typeof resolvePromptParts>> | null;
             readonly compactSession: AcpAdapterV2Flavor["compactSession"];
-            readonly rootPrompt?: true;
           },
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
@@ -9242,15 +9241,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     result.stopReason !== "refusal" &&
                     result.stopReason !== "error"
                   ) {
-                    if (settle.rootPrompt && !superseded() && !context.finalized) {
-                      yield* emitProviderEvent(
-                        ProviderAdapter.userInputAccepted(
-                          context.input,
-                          context.providerTurnId,
-                          context.nativeThreadId,
-                        ),
-                      );
-                    }
                     const promptParts = settle.promptParts;
                     yield* Ref.update(promptInstructionStates, (current) => {
                       if (promptParts?.instructionState === undefined) return current;
@@ -9843,13 +9833,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         stopReason: "end_turn",
                       } satisfies EffectAcpSchema.PromptResponse),
                     ),
-              {
-                generation: promptGeneration,
-                checkPromptOutcome,
-                promptParts,
-                compactSession,
-                rootPrompt: true,
-              },
+              { generation: promptGeneration, checkPromptOutcome, promptParts, compactSession },
             ).pipe(Effect.forkIn(sessionScope));
           },
           (effect, turnInput) =>

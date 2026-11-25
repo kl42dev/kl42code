@@ -158,11 +158,6 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
 
 export function projectTurnItemForWire(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
-    case "user_message": {
-      if (item.nativeInputReceipt === undefined) return item;
-      const { nativeInputReceipt: _receipt, ...projected } = item;
-      return projected;
-    }
     case "checkpoint":
       return capCheckpointFiles(item);
     case "handoff": {
@@ -294,7 +289,6 @@ export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): Orchest
           : {}),
       };
     case "handoff":
-    case "user_message":
       return projectTurnItemForWire(item);
     default:
       return item;

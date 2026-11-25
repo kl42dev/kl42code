@@ -4838,14 +4838,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             ? {}
             : { skills: skills.map((id) => ({ id: Skill.ID.make(id) })) }),
         })
-        .pipe(
-          Effect.tap(() =>
-            turnInput.resume === true
-              ? Effect.void
-              : emit(ProviderAdapter.userInputAccepted(turnInput, turn.providerTurn.id, sessionId)),
-          ),
-          Effect.asVoid,
-        );
+        .pipe(Effect.asVoid);
     });
 
     const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {

@@ -230,16 +230,6 @@ export const ProviderAdapterV2Event = Schema.Union([
     messageId: MessageId,
     status: Schema.Literals(["pending", "completed", "cancelled"]),
   }),
-  Schema.Struct({
-    type: Schema.Literal("user_input.accepted"),
-    driver: ProviderDriverKind,
-    threadId: ThreadId,
-    runId: RunId,
-    messageId: MessageId,
-    providerThreadId: ProviderThreadId,
-    providerTurnId: ProviderTurnId,
-    nativeThreadId: Schema.String,
-  }),
   // Start before the root terminal; clear only after the final covered projection.
   // Consumer lifetime cannot depend on a producer probe that runs ahead of its queue.
   Schema.Struct({
@@ -746,23 +736,6 @@ export interface ProviderAdapterV2SteerInput {
   readonly modelSelection?: ModelSelection;
   /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */
   readonly appContext?: ProviderAdapterV2TurnInput["appContext"];
-}
-
-export function userInputAccepted(
-  input: Pick<ProviderAdapterV2TurnInput, "threadId" | "runId" | "providerThread" | "message">,
-  providerTurnId: ProviderTurnId,
-  nativeThreadId: string,
-): Extract<ProviderAdapterV2Event, { type: "user_input.accepted" }> {
-  return {
-    type: "user_input.accepted",
-    driver: input.providerThread.driver,
-    threadId: input.threadId,
-    runId: input.runId,
-    messageId: input.message.messageId,
-    providerThreadId: input.providerThread.id,
-    providerTurnId,
-    nativeThreadId,
-  };
 }
 
 export interface ProviderAdapterV2InterruptInput {
