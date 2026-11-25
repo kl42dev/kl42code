@@ -102,6 +102,8 @@ export const CursorDriver: ProviderDriver<
   configSchema: CursorSettings,
   defaultConfig: (): CursorSettings => decodeCursorSettings({}),
   getStaticCapabilities: () => cursorStaticCapabilities,
+  // Cursor loadLatest checkpoint occupancy lacks verified ref/run provenance; keep readings display-only.
+  assessNativeThreadContextPolicy: () => undefined,
   usage: {
     kind: "scan",
     provider: "cursor",
@@ -362,7 +364,10 @@ export const CursorDriver: ProviderDriver<
       ),
       managedSkillRoots: () =>
         cursorManagedSkillRoots(processEnv).pipe(Effect.provideService(Path.Path, path)),
-      orchestrationAdapter,
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        threadContextPolicy: Effect.undefined,
+      },
       textGeneration,
     } satisfies ProviderInstance;
   }),

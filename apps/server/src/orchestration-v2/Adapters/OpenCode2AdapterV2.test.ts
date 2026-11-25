@@ -10,6 +10,8 @@ import {
   ChatFileAttachment,
   ChatImageAttachment,
   CheckpointId,
+  CommandId,
+  type ContextPolicySnapshot,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -562,6 +564,338 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         settled?.type === "provider_turn.updated" ? settled.providerTurn.tokenUsage : "missing",
       );
     }),
+  );
+
+  it.effect.each(["absent", "unsupportedThreshold", "pendingUnknownWindow"] as const)(
+    "keeps OpenCode 2.x display-only step usage and baseline compaction when contextPolicy is %s",
+    (policyMode) =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter:display-only"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2-display-only",
+        };
+        const policySnapshot: ContextPolicySnapshot | undefined =
+          policyMode === "absent"
+            ? undefined
+            : policyMode === "unsupportedThreshold"
+              ? {
+                  key: { source: "thread", revision: CommandId.make("cmd-oc2-unsupported") },
+                  policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                  basis: { modelSelection: bigPickle },
+                  resolution: { status: "parked", reason: "unsupportedThreshold" },
+                }
+              : {
+                  key: { source: "thread", revision: CommandId.make("cmd-oc2-pending") },
+                  policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                  basis: { modelSelection: bigPickle },
+                  resolution: { status: "pending", reason: "unknownWindow" },
+                };
+        const compactAccepted = replyData("session.compact", {
+          id: PROMPT_ID,
+          sessionID: SESSION,
+          time: { created: 1790656601420 },
+          type: "compaction",
+          payload: {},
+          delivery: "steer",
+        });
+        const { runtime, thread: initialThread } = yield* resumed([
+          // Turn 1: ordinary step-ended measurement stays display-only
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_pl_1",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 1,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_pl_1",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 39_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 2: manual compact completes on execution.succeeded without session.compaction.ended (0cbb7ab0ba parity)
+          out("session.compact", { sessionID: SESSION, id: "<any>" }),
+          compactAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 3: compaction.ended without compaction.started does not synthesize a compaction row (0cbb7ab0ba parity)
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.compaction.ended", {
+            sessionID: SESSION,
+            reason: "auto",
+            text: "Compacted",
+            recent: "",
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 4: busy running wake does not reject manual compact before dispatch (0cbb7ab0ba parity)
+          event("session.execution.started", { sessionID: SESSION }),
+          out("session.compact", { sessionID: SESSION, id: "<any>" }),
+          compactAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 5: duplicate step-end with two matching starts preserves baseline step billing without policyMeasurement
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_dup_5",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 3,
+          }),
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_dup_5",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 4,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_dup_5",
+            finish: "stop",
+            cost: 0.01,
+            tokens: { input: 30_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_dup_5",
+            finish: "stop",
+            cost: 0.02,
+            tokens: { input: 31_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+
+        let currentThread = initialThread;
+        const runTurn = Effect.fnUntraced(function* (ordinal: number, compact = false) {
+          const collected = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          const input = {
+            ...turnInput(currentThread),
+            runId: RunId.make(`run:oc2-display-${policyMode}-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt:oc2-display-${policyMode}-${ordinal}`),
+            rootNodeId: NodeId.make(`node:oc2-display-${policyMode}-${ordinal}`),
+            ...(policySnapshot === undefined ? {} : { contextPolicy: policySnapshot }),
+            contextPolicyAttachment: { ...attachment, providerThreadId: currentThread.id },
+          };
+          if (compact) {
+            yield* runtime.compactThread!(input);
+          } else {
+            yield* runtime.startTurn(input);
+          }
+          const events = Array.from(yield* Fiber.join(collected));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          currentThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return {
+            providerTurn: lastTurn.providerTurn,
+            providerThread: lastThread.providerThread,
+            terminal,
+            compactions,
+          };
+        });
+
+        const turn1 = yield* runTurn(1);
+        assert.equal(turn1.terminal.status, "completed");
+        assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 40_000);
+        assert.equal(turn1.providerTurn.tokenUsage?.maxTokens, 160_000);
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn1.providerThread.contextUsage);
+
+        const turn2 = yield* runTurn(2, true);
+        assert.equal(turn2.terminal.status, "completed");
+        assert.deepEqual(turn2.compactions, []);
+
+        const turn3 = yield* runTurn(3);
+        assert.equal(turn3.terminal.status, "completed");
+        assert.deepEqual(turn3.compactions, []);
+
+        yield* runtime.events.pipe(
+          Stream.filter(
+            (e) => e.type === "provider_thread.updated" && e.pendingBackgroundWork === true,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        const turn4 = yield* runTurn(4, true);
+        assert.equal(turn4.terminal.status, "completed");
+
+        const turn5 = yield* runTurn(5);
+        assert.equal(turn5.terminal.status, "completed");
+        assert.equal(turn5.providerTurn.tokenUsage?.usedTokens, 31_500);
+        assert.equal(turn5.providerTurn.turnTokenUsage?.inputTokens, 61_000);
+        assert.isUndefined(turn5.providerTurn.tokenUsage?.policyMeasurement);
+      }),
+  );
+
+  it.effect(
+    "retires OpenCode 2.x policy evidence across passive snapshots, same-session rollback, and metadata updates",
+    () =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter:p2-2"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2-p2-2",
+        };
+        const gate = makeProviderReplayGate(["after-rollback"]);
+        const turnPrompt = `msg_t3_turn_${SESSION}:attempt:oc2-p2-2-1`;
+        const { runtime, thread: initialThread } = yield* resumed(
+          [
+            // Turn 1: settle a display-only reading
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.step.started", {
+              sessionID: SESSION,
+              assistantMessageID: "msg_p2_2_asst",
+              agent: "build",
+              model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+              started: 1,
+            }),
+            event("session.step.ended", {
+              sessionID: SESSION,
+              assistantMessageID: "msg_p2_2_asst",
+              finish: "stop",
+              cost: 0,
+              tokens: { input: 98_000, output: 2_000, reasoning: 0, cache: { read: 0, write: 0 } },
+            }),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            // Passive readThreadSnapshot
+            out("message.list", "<any>"),
+            reply("message.list", {
+              data: [{ id: turnPrompt, time: { created: 1 }, text: "hello", type: "user" }],
+              cursor: {},
+            }),
+            // Same-session rollback to thread_start
+            out("message.list", "<any>"),
+            reply("message.list", {
+              data: [{ id: turnPrompt, time: { created: 1 }, text: "hello", type: "user" }],
+              cursor: {},
+            }),
+            out("session.revert.stage", {
+              sessionID: SESSION,
+              messageID: turnPrompt,
+              files: false,
+            }),
+            replyData("session.revert.stage", { messageID: turnPrompt, files: [] }),
+            out("session.revert.commit", { sessionID: SESSION }),
+            reply("session.revert.commit", null),
+            out("message.list", "<any>"),
+            reply("message.list", { data: [], cursor: {} }),
+            // Post-rollback model selection metadata event must not republish cached policyMeasurement
+            event(
+              "session.model.selected",
+              {
+                sessionID: SESSION,
+                model: { id: "different-model", providerID: "opencode", variant: "default" },
+              },
+              "after-rollback",
+            ),
+          ],
+          { replayGate: gate },
+        );
+
+        const collected = yield* runtime.events.pipe(
+          Stream.takeUntil((e) => e.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn({
+          ...turnInput(initialThread),
+          runId: RunId.make("run:oc2-p2-2-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt:oc2-p2-2-1"),
+          rootNodeId: NodeId.make("node:oc2-p2-2-1"),
+          contextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-oc2-p2-2") },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 90_000 } },
+            basis: { modelSelection: bigPickle },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          } satisfies ContextPolicySnapshot,
+          contextPolicyAttachment: { ...attachment, providerThreadId: initialThread.id },
+        });
+        const turnEvents = Array.from(yield* Fiber.join(collected));
+        const settledThread = turnEvents.findLast((e) => e.type === "provider_thread.updated");
+        const settledTurn = turnEvents.findLast(
+          (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+        );
+        assert(settledThread?.type === "provider_thread.updated");
+        assert(settledTurn?.type === "provider_turn.updated");
+        assert.isUndefined(settledThread.providerThread.contextUsage?.policyMeasurement);
+
+        const staleThread = {
+          ...settledThread.providerThread,
+          contextUsage: {
+            usedTokens: 100_000,
+            maxTokens: 160_000,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            policyMeasurement: {
+              boundary: {
+                runId: RunId.make("run:oc2-p2-2-prior"),
+                attemptId: RunAttemptId.make("attempt:oc2-p2-2-prior"),
+                providerTurnId: settledTurn.providerTurn.id,
+              },
+              attachment: { ...attachment, providerThreadId: initialThread.id },
+              basis: { modelSelection: bigPickle, windowTokens: 160_000 },
+              quality: "exact" as const,
+              source: "modelStep" as const,
+              sampleOrdinal: 1,
+            },
+          },
+        };
+
+        // 1. Passive readThreadSnapshot strips caller-supplied policyMeasurement while preserving display usage.
+        const snap = yield* runtime.readThreadSnapshot({
+          providerThread: staleThread,
+        });
+        assert.equal(snap.providerThread.contextUsage?.usedTokens, 100_000);
+        assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Same-session rollback returns a sanitized snapshot and leaves cached thread state without policyMeasurement.
+        const rolledBack = yield* runtime.rollbackThread({
+          providerThread: staleThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint:oc2-p2-2"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [settledTurn.providerTurn],
+        });
+        assert.equal(rolledBack.providerThread.contextUsage?.usedTokens, 100_000);
+        assert.isUndefined(rolledBack.providerThread.contextUsage?.policyMeasurement);
+
+        const modelEventFiber = yield* runtime.events.pipe(
+          Stream.filter((e) => e.type === "provider_thread.updated"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        gate.release("after-rollback");
+        const modelEvents = Array.from(yield* Fiber.join(modelEventFiber));
+        assert(modelEvents[0]?.type === "provider_thread.updated");
+        assert.isUndefined(modelEvents[0].providerThread.contextUsage?.policyMeasurement);
+      }),
   );
 
   it.effect("never sends a saved variant the catalog model does not list", () =>
@@ -7010,6 +7344,102 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       assert.deepEqual(
         snapshot.providerTurns.map((turn) => turn.id),
         [first!.id],
+      );
+    }),
+  );
+
+  it.effect("does not rewrite the cached thread head across a policy-less rollback", () =>
+    Effect.gen(function* () {
+      const kept = `msg_t3_turn_${SESSION}:attempt:opencode2-adapter`;
+      const dropped = `msg_t3_turn_${SESSION}:attempt:opencode2-adapter:2`;
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        out("message.list", "<any>"),
+        reply("message.list", {
+          data: [
+            { id: dropped, time: { created: 2 }, text: "second", type: "user" },
+            { id: kept, time: { created: 1 }, text: "first", type: "user" },
+          ],
+          cursor: {},
+        }),
+        out("session.revert.stage", { sessionID: SESSION, messageID: dropped, files: false }),
+        replyData("session.revert.stage", { messageID: dropped, files: [] }),
+        out("session.revert.commit", { sessionID: SESSION }),
+        reply("session.revert.commit", null),
+        out("message.list", "<any>"),
+        reply("message.list", {
+          data: [{ id: kept, time: { created: 1 }, text: "first", type: "user" }],
+          cursor: {},
+        }),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const turns: Array<OrchestrationV2ProviderTurn> = [];
+      const heads: Array<string> = [];
+      let phase = "before";
+      let terminals = 0;
+      const firstEnded = yield* Deferred.make<void>();
+      const bothEnded = yield* Deferred.make<void>();
+      const thirdSettled = yield* Deferred.make<void>();
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.gen(function* () {
+            if (event.type === "provider_thread.updated") {
+              heads.push(
+                `${phase}:${event.providerThread.status}:${event.providerThread.nativeConversationHeadRef?.nativeId ?? "null"}`,
+              );
+            }
+            if (event.type === "provider_turn.updated" && event.providerTurn.status !== "running") {
+              turns.push(event.providerTurn);
+            }
+            if (event.type === "turn.terminal") {
+              terminals += 1;
+              if (terminals === 1) yield* Deferred.succeed(firstEnded, undefined);
+              if (terminals === 2) yield* Deferred.succeed(bothEnded, undefined);
+              if (terminals === 3) yield* Deferred.succeed(thirdSettled, undefined);
+            }
+          }),
+        ),
+        Stream.runDrain,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      yield* Deferred.await(firstEnded);
+      yield* runtime.startTurn(secondTurn(thread));
+      yield* Deferred.await(bothEnded);
+      const [first, second] = turns;
+      const snapshot = yield* runtime.rollbackThread({
+        providerThread: thread,
+        target: {
+          type: "provider_turn",
+          checkpointId: CheckpointId.make("checkpoint:first"),
+          appRunOrdinal: 1,
+          providerTurn: first!,
+        },
+        providerThreadTurns: [first!, second!],
+      });
+      assert.equal(snapshot.providerThread.nativeConversationHeadRef?.nativeId, kept);
+      phase = "after-rollback";
+      yield* runtime.startTurn({
+        ...turnInput(snapshot.providerThread),
+        runId: RunId.make("run:opencode2-adapter:3"),
+        runOrdinal: 3,
+        providerTurnOrdinal: 2,
+        attemptId: RunAttemptId.make("attempt:opencode2-adapter:3"),
+      });
+      yield* Deferred.await(thirdSettled);
+      assert.deepEqual(
+        heads.filter((entry) => entry.startsWith("after-rollback:")),
+        ["after-rollback:active:null", "after-rollback:idle:null"],
       );
     }),
   );

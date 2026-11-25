@@ -407,4 +407,97 @@ it.layer(layerTest)("CursorDriver", (it) => {
       });
     }),
   );
+
+  it.effect(
+    "withholds Cursor runtime thread context policy while preserving static declaration and manual compaction",
+    () =>
+      Effect.gen(function* () {
+        const capabilities = CursorDriver.getStaticCapabilities?.(CursorDriver.defaultConfig());
+        const expected = {
+          mode: "t3",
+          thresholds: 1,
+          canDisableRoutine: false,
+          scope: "thread",
+          applies: "turnBoundary",
+          nativeMayCompactEarlier: true,
+        } as const;
+        expect(capabilities?.context?.manualCompaction).toBe(true);
+        expect(capabilities?.context?.autoCompaction).toEqual({
+          mode: "native",
+          threadPolicy: expected,
+        });
+        expect(CursorDriver.assessNativeThreadContextPolicy).toBeDefined();
+
+        let failCatalog = false;
+        const client = HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json(
+                failCatalog
+                  ? { error: { message: "Cursor is unreachable" } }
+                  : request.url.endsWith("/v1/me")
+                    ? { apiKeyName: "T3 Code", createdAt: "2026-01-01T00:00:00.000Z" }
+                    : { items: [{ id: "auto", displayName: "Auto" }] },
+                { status: failCatalog ? 503 : 200 },
+              ),
+            ),
+          ),
+        );
+        const instance = yield* CursorDriver.create({
+          instanceId: ProviderInstanceId.make("cursor-policy-readiness"),
+          displayName: "Cursor",
+          enabled: true,
+          environment: [{ name: "CURSOR_API_KEY", value: "policy-key", sensitive: true }],
+          config: CursorDriver.defaultConfig(),
+        }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+
+        const pendingSnapshot = yield* instance.snapshot.getSnapshot;
+        expect(pendingSnapshot.version).toBeNull();
+        expect(pendingSnapshot.status).toBe("warning");
+        expect(
+          CursorDriver.assessNativeThreadContextPolicy?.({
+            snapshot: pendingSnapshot,
+            declaration: expected,
+          }),
+        ).toBeUndefined();
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toBeUndefined();
+
+        // Even when ready and authenticated, Cursor checkpoint bytes lack run provenance so policy stays closed.
+        const readySnapshot = yield* instance.snapshot.refresh;
+        expect(readySnapshot.version).toBeNull();
+        expect(readySnapshot.status).toBe("ready");
+        expect(
+          CursorDriver.assessNativeThreadContextPolicy?.({
+            snapshot: readySnapshot,
+            declaration: expected,
+          }),
+        ).toBeUndefined();
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toBeUndefined();
+
+        failCatalog = true;
+        const errorSnapshot = yield* instance.snapshot.refresh;
+        expect(errorSnapshot.status).toBe("error");
+        expect(
+          CursorDriver.assessNativeThreadContextPolicy?.({
+            snapshot: errorSnapshot,
+            declaration: expected,
+          }),
+        ).toBeUndefined();
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toBeUndefined();
+
+        expect(
+          CursorDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...readySnapshot, installed: false },
+            declaration: expected,
+          }),
+        ).toBeUndefined();
+        expect(
+          CursorDriver.assessNativeThreadContextPolicy?.({
+            snapshot: { ...readySnapshot, enabled: false },
+            declaration: expected,
+          }),
+        ).toBeUndefined();
+      }),
+  );
 });

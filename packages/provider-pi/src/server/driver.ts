@@ -90,6 +90,8 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
   configSchema: PiSettings,
   defaultConfig: (): PiSettings => decodePiSettings({}),
   getStaticCapabilities: () => piStaticCapabilities,
+  // Pi session stats carry no prompt, leaf, or effective-model key; keep readings display-only.
+  assessNativeThreadContextPolicy: () => undefined,
   create: Effect.fn("PiDriver.create")(function* ({
     instanceId,
     displayName,

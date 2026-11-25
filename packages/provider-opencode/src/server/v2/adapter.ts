@@ -791,6 +791,16 @@ const boundaryAfter = (
 
 const isProviderAdapterError = Schema.is(ProviderAdapter.ProviderAdapterV2Error);
 
+function stripPolicyMeasurement(
+  contextUsage: OrchestrationV2ProviderThread["contextUsage"],
+): OrchestrationV2ProviderThread["contextUsage"] {
+  if (contextUsage?.policyMeasurement === undefined) {
+    return contextUsage;
+  }
+  const { policyMeasurement: _discarded, ...displayUsage } = contextUsage;
+  return displayUsage;
+}
+
 // A saved or inherited variant the catalog model does not list makes OpenCode reject the turn.
 const modelRef = (
   selection: ProviderAdapter.ProviderAdapterV2TurnInput["modelSelection"],
@@ -2452,6 +2462,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.missedEvents || turn.openStepsByMessage.size > 0
           ? undefined
           : providerReportedTurnCost(turn.costUsd);
+      // OpenCode 2.x step events carry no parent prompt ID, so step usage remains display-only.
       yield* emitProviderTurn(state, turn, {
         ...turn.providerTurn,
         status: terminal.status,
@@ -4211,9 +4222,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       directory: string,
     ) => {
       providerThread = withReportedModel(providerThread, native.model);
+      // OpenCode 1.x and 2.x share the opencode driver, so a thread stamped by a qualified 1.x runtime could be resumed by 2.x.
+      const clearedRegisteredUsage = stripPolicyMeasurement(providerThread.contextUsage);
+      const sanitizedProviderThread =
+        clearedRegisteredUsage === providerThread.contextUsage
+          ? providerThread
+          : { ...providerThread, contextUsage: clearedRegisteredUsage };
       const existing = threads.get(native.id);
       if (existing !== undefined) {
-        existing.providerThread = providerThread;
+        existing.providerThread = sanitizedProviderThread;
         existing.model = native.model;
         existing.directory = directory;
         existing.agent = native.agent ?? existing.agent;
@@ -4221,7 +4238,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         existing.rules = native.permissions;
         return existing;
       }
-      const state = newThreadState(native.id, providerThread, directory, undefined);
+      const state = newThreadState(native.id, sanitizedProviderThread, directory, undefined);
       state.model = native.model;
       state.agent = native.agent ?? state.agent;
       state.title = native.title;
@@ -4388,9 +4405,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       });
       const lastUser = history.findLast((message) => message.type === "user")?.id;
       const state = threads.get(sessionId);
+      // OpenCode 1.x and 2.x share the opencode driver, so a thread stamped by a qualified 1.x runtime could be snapshotted by 2.x.
+      const displayContextUsage = stripPolicyMeasurement(providerThread.contextUsage);
       return {
         providerThread: {
           ...providerThread,
+          ...(displayContextUsage === providerThread.contextUsage
+            ? {}
+            : { contextUsage: displayContextUsage }),
           providerSessionId: input.providerSessionId,
           nativeConversationHeadRef: lastUser === undefined ? null : ref(lastUser, "weak"),
           status: "idle" as const,

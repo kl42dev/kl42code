@@ -503,6 +503,76 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({}))),
   );
 
+  it.effect.each([
+    ["ready", true, true, true],
+    ["warning", true, true, false],
+    ["error", true, true, false],
+    ["ready", false, true, false],
+    ["ready", true, false, false],
+  ] as const)(
+    "assesses a versionless bundled-SDK thread policy (%s, installed=%s, enabled=%s -> %s)",
+    ([status, installed, enabled, qualified]) =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("versionless-policy-fixture");
+        const driverKind = ProviderDriverKind.make("versionless-policy-fixture");
+        const declared: ContextPolicyCapability = {
+          mode: "t3",
+          scope: "thread",
+          applies: "turnBoundary",
+          thresholds: 1,
+          canDisableRoutine: false,
+          nativeMayCompactEarlier: true,
+        };
+        const raw = {
+          instanceId,
+          driver: driverKind,
+          enabled,
+          installed,
+          version: null,
+          status,
+          auth: { status: status === "ready" ? ("authenticated" as const) : ("unknown" as const) },
+          models: [],
+          checkedAt: DateTime.formatIso(TEST_EPOCH),
+        } as const;
+        const read = Effect.succeed(raw);
+        const driver: AnyProviderDriver = {
+          driverKind,
+          metadata: { displayName: "Versionless SDK fixture" },
+          configSchema: Schema.Unknown,
+          defaultConfig: () => ({}),
+          getStaticCapabilities: () => ({
+            context: {
+              manualCompaction: true,
+              autoCompaction: { mode: "native", threadPolicy: declared },
+            },
+          }),
+          assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+            snapshot.enabled && snapshot.installed && snapshot.status === "ready"
+              ? declaration
+              : undefined,
+          create: () =>
+            Effect.succeed({
+              instanceId,
+              enabled,
+              snapshot: { getSnapshot: read, refresh: read, streamChanges: Stream.make(raw) },
+              snapshotForCwd: () => read,
+              orchestrationAdapter: { instanceId, driver: driverKind },
+            } as unknown as ProviderInstance),
+        };
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap: { [instanceId]: { driver: driverKind, enabled } },
+        });
+        const instance = (yield* registry.getInstance(instanceId))!;
+        const expectedPolicy = qualified ? declared : undefined;
+        expect(
+          (yield* instance.snapshot.getSnapshot).capabilities?.context?.autoCompaction
+            ?.threadPolicy,
+        ).toEqual(expectedPolicy);
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toEqual(expectedPolicy);
+      }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({}))),
+  );
+
   it.effect.each(BUILT_IN_DRIVERS.map((driver) => [driver.driverKind, driver] as const))(
     "matches %s adapter policy before a session",
     ([kind, driver]) =>
