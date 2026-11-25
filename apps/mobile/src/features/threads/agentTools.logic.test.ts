@@ -364,7 +364,7 @@ describe("agentTools.logic", () => {
         auxiliaryPaneVisible: true,
       }),
     ).toBe(false);
-    // Column active only when visible.
+    // Column active only when the column is supported and visible; collapsing to narrow stops reads.
     expect(
       isAgentInspectorReadActive({
         inSheet: false,
@@ -378,6 +378,31 @@ describe("agentTools.logic", () => {
         inSheet: false,
         sheetOpen: false,
         columnSupported: true,
+        auxiliaryPaneVisible: false,
+      }),
+    ).toBe(false);
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: false,
+        sheetOpen: false,
+        columnSupported: false,
+        auxiliaryPaneVisible: false,
+      }),
+    ).toBe(false);
+    // Even if auxiliaryPaneVisible lags behind a collapse, an unsupported column never reads.
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: false,
+        sheetOpen: false,
+        columnSupported: false,
+        auxiliaryPaneVisible: true,
+      }),
+    ).toBe(false);
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: false,
+        sheetOpen: true,
+        columnSupported: false,
         auxiliaryPaneVisible: false,
       }),
     ).toBe(false);

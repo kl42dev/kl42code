@@ -296,7 +296,9 @@ export function isAgentInspectorReadActive(input: {
   readonly columnSupported: boolean;
   readonly auxiliaryPaneVisible: boolean;
 }): boolean {
-  return input.inSheet ? input.sheetOpen && !input.columnSupported : input.auxiliaryPaneVisible;
+  return input.inSheet
+    ? input.sheetOpen && !input.columnSupported
+    : input.columnSupported && input.auxiliaryPaneVisible;
 }
 
 export function resolveDirectFixtureState(

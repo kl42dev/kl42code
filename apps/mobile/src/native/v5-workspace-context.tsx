@@ -52,4 +52,6 @@ export const NativePrimaryColumnContext = createContext<{
 export const NativeWorkspaceInspectorContext = createContext<{
   readonly content: InspectorContent | undefined;
   readonly visible: boolean;
-}>({ content: undefined, visible: false });
+  readonly columnSupported: boolean;
+  readonly sheetOpen: boolean;
+}>({ content: undefined, visible: false, columnSupported: false, sheetOpen: false });

@@ -95,7 +95,11 @@ import { PaneContext } from "../../components/ui/Pane";
 import { WORKSPACE_PANE_TIMING } from "./workspace-pane-animation";
 import { WorkspaceInspectorPane } from "./workspace-inspector-pane";
 import { WorkspaceInspectorSheet } from "./workspace-inspector-sheet";
-import type { InspectorContent } from "./inspector-panes";
+import {
+  nextInspectorSheetRoute,
+  resolveInspectorSheetOpen,
+  type InspectorContent,
+} from "./inspector-panes";
 import {
   WorkspaceContentWidthContext,
   WorkspaceSettledContentWidthContext,
@@ -213,6 +217,7 @@ function useStableActions(actions: Required<AdaptiveWorkspaceActions>): Adaptive
       latest.current.registerWorkspaceInspector(content, routeKey, revealKey),
     setPrimarySidebarSearchQuery: (query) => latest.current.setPrimarySidebarSearchQuery(query),
     showInspector: () => latest.current.showInspector(),
+    closeInspector: () => latest.current.closeInspector(),
     toggleAuxiliaryPane: () => latest.current.toggleAuxiliaryPane(),
     togglePrimarySidebar: () => latest.current.togglePrimarySidebar(),
     revealPrimarySidebar: () => latest.current.revealPrimarySidebar(),
@@ -399,14 +404,24 @@ function AdaptiveWorkspaceLayoutContent(
     readonly routeKey: string | undefined;
   } | null>(null);
   // Without a column the inspector is a sheet, opened only on request for the route on top, and
-  // shown again when that route returns to the top.
+  // shown again when that route returns to the top. Once a column is supported, clear the sheet
+  // route so folding back from the column closes consistently instead of reopening a stale sheet.
   const [inspectorSheetRoute, setInspectorSheetRoute] = useState<string | null>(null);
-  const inspectorSheetOpen =
-    !fileInspector.supported &&
-    !workspacePage &&
-    inspectorSheetRoute !== null &&
-    workspaceInspector?.active === true &&
-    workspaceInspector.routeKey === inspectorSheetRoute;
+  const activeInspectorSheetRoute = nextInspectorSheetRoute({
+    currentRoute: inspectorSheetRoute,
+    columnSupported: fileInspector.supported,
+  });
+  if (activeInspectorSheetRoute !== inspectorSheetRoute) {
+    setInspectorSheetRoute(activeInspectorSheetRoute);
+  }
+  const inspectorSheetOpen = resolveInspectorSheetOpen({
+    columnSupported: fileInspector.supported,
+    workspacePage,
+    sheetRoute: activeInspectorSheetRoute,
+    inspectorActive: workspaceInspector?.active === true,
+    inspectorRouteKey: workspaceInspector?.routeKey,
+    content: workspaceInspector?.content,
+  });
   const inspectorActive = workspaceInspector?.active ?? false;
   const panes = useMemo(
     () =>
@@ -948,6 +963,7 @@ function AdaptiveWorkspaceLayoutContent(
     registerWorkspaceInspector,
     setPrimarySidebarSearchQuery,
     showInspector,
+    closeInspector: dismissInspectorSheet,
     toggleAuxiliaryPane,
     togglePrimarySidebar,
     revealPrimarySidebar,
@@ -990,9 +1006,12 @@ function AdaptiveWorkspaceLayoutContent(
           <WorkspacePaneStateContext value={paneState}>
             <NativeWorkspaceInspectorContext
               value={{
-                // Without a column the sheet shows it; the hidden native column must not mount it too.
-                content: fileInspector.supported ? workspaceInspector?.content : undefined,
+                // Without a column the sheet shows it; WorkspaceColumns keeps the column unmounted
+                // except during the brief post-collapse hide settle when no sheet is open.
+                content: workspaceInspector?.content,
                 visible: inspectorColumnTargetWidth > 0,
+                columnSupported: fileInspector.supported,
+                sheetOpen: inspectorSheetOpen,
               }}
             >
               {props.children}

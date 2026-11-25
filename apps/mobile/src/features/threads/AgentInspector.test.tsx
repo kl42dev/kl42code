@@ -690,6 +690,12 @@ vi.mock("../../state/session", () => ({
 import { environmentSessionGenerationAtom } from "@t3tools/client-runtime/state/runtime";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import {
+  nextInspectorSheetRoute,
+  resolveInspectorSheetOpen,
+  resolveNativeColumnInspector,
+  type InspectorContent,
+} from "../layout/inspector-panes";
+import {
   InspectorSheetContext,
   InspectorSheetOpenContext,
   WorkspaceInspectorSheet,
@@ -2585,4 +2591,259 @@ it("saves explicit providerDefaults bypass on mobile when toggling Custom thresh
   );
   expect(mocks.announcements.some((line) => line.includes("Applied"))).toBe(true);
   expect(document.activeElement).toBe(focusBefore);
+});
+
+it("never presents an empty sheet when folding from the wide Agent column and keeps reads gated to one visible surface across fold, widen, blur, and background", () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("fold-env");
+  const threadId = ThreadId.make("fold-thread");
+  const threadRef = { environmentId, threadId };
+  screen.setEnvironmentThreads(environmentId, {
+    threads: [makeThreadShell({ id: threadId })],
+  });
+  const config = {
+    environment: {
+      environmentId,
+      label: "Studio",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "0.1.0",
+      capabilities: {
+        threadTasksV1: true,
+        threadToolsReadV1: true,
+      },
+    },
+    auth: { policy: "desktop-managed-local" },
+    cwd: "/repo",
+    keybindingsConfigPath: "/repo/keybindings.json",
+    keybindings: [],
+    issues: [],
+    providers: [],
+    availableEditors: [],
+    settings: DEFAULT_SERVER_SETTINGS,
+  } as unknown as ServerConfig;
+  const socket = {
+    initialConfig: Effect.succeed(config),
+    subscribeServerConfig: vi.fn(() => Stream.never),
+    client: {
+      [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: vi.fn(() =>
+        Stream.fromIterable(threadTasksFixtures.idle.frames).pipe(Stream.concat(Stream.never)),
+      ),
+    },
+  } as unknown as RpcSession;
+  mocks.makeDirectSupervisor = () =>
+    Effect.gen(function* () {
+      return {
+        target: { environmentId, label: "Studio" },
+        session: yield* SubscriptionRef.make(Option.some(socket)),
+      } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"];
+    });
+  screen.registry.set(getServerConfigAtom(environmentId), config);
+  const fixturePort = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+  const onClose = vi.fn();
+
+  function SurfaceBoundAgent(props: {
+    readonly columnSupported: boolean;
+    readonly auxiliaryPaneVisible: boolean;
+    readonly routeFocused: boolean;
+    readonly appActive: boolean;
+  }) {
+    const inSheet = use(InspectorSheetContext) !== null;
+    const sheetOpen = use(InspectorSheetOpenContext);
+    const active =
+      props.routeFocused &&
+      props.appActive &&
+      isAgentInspectorReadActive({
+        inSheet,
+        sheetOpen,
+        columnSupported: props.columnSupported,
+        auxiliaryPaneVisible: props.auxiliaryPaneVisible,
+      });
+    return (
+      <AgentInspector
+        threadRef={threadRef}
+        projectPath="/repo"
+        compactDisabled={false}
+        onSendCommand={async () => null}
+        active={active}
+        directToolsPort={fixturePort.port}
+      />
+    );
+  }
+
+  let sheetRoute: string | null = null;
+  const renderWorkspace = (input: {
+    readonly columnSupported: boolean;
+    readonly auxiliaryPaneVisible: boolean;
+    readonly collapsed: boolean;
+    readonly awaitingCollapseHide: boolean;
+    readonly routeFocused?: boolean;
+    readonly appActive?: boolean;
+  }) => {
+    const routeFocused = input.routeFocused ?? true;
+    const appActive = input.appActive ?? true;
+    sheetRoute = nextInspectorSheetRoute({
+      currentRoute: sheetRoute,
+      columnSupported: input.columnSupported,
+    });
+    const content: InspectorContent = {
+      active: "agent",
+      panes: [
+        {
+          key: "agent",
+          render: () => (
+            <SurfaceBoundAgent
+              columnSupported={input.columnSupported}
+              auxiliaryPaneVisible={input.auxiliaryPaneVisible}
+              routeFocused={routeFocused}
+              appActive={appActive}
+            />
+          ),
+        },
+      ],
+    };
+    const sheetOpen = resolveInspectorSheetOpen({
+      columnSupported: input.columnSupported,
+      workspacePage: false,
+      sheetRoute,
+      inspectorActive: routeFocused,
+      inspectorRouteKey: "Thread-1",
+      content,
+    });
+    const column = resolveNativeColumnInspector({
+      tabActive: true,
+      columnSupported: input.columnSupported,
+      visible: input.auxiliaryPaneVisible,
+      collapsed: input.collapsed,
+      sheetOpen,
+      awaitingCollapseHide: input.awaitingCollapseHide,
+      content,
+    });
+    const activeColumnPane = column.content?.panes.find(
+      (pane) => pane.key === column.content?.active,
+    );
+    screen.render(
+      <div>
+        <div data-testid="native-column" data-visible={String(column.visible)}>
+          {activeColumnPane?.render() ?? null}
+        </div>
+        <WorkspaceInspectorSheet open={sheetOpen} onClose={onClose} content={content} />
+      </div>,
+    );
+  };
+
+  // 1. Open Agent in the wide side column and expand Tools: column renders Agent + 1 active Tasks reader + expanded Tools read.
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: false,
+    awaitingCollapseHide: false,
+  });
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
+  const toolsButton = screen.container.querySelector(
+    'button[aria-label="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(toolsButton).not.toBeNull();
+  act(() => toolsButton!.click());
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+
+  // 2. Route blur or app inactive while column is open stops Tasks & Tools reads immediately without blanking the Agent header/body.
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: false,
+    awaitingCollapseHide: false,
+    appActive: false,
+  });
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
+  expect(screen.container.textContent).toContain("Session");
+
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: false,
+    awaitingCollapseHide: false,
+    routeFocused: false,
+  });
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
+
+  // Restore active column before folding.
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: false,
+    awaitingCollapseHide: false,
+  });
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+
+  // 3. Fold from wide column to narrow: no PaneSheet opens, column showInspector flips false,
+  //    Tasks unmounts and Tools stops immediately while keeping Agent chrome (never blank) until hide settles.
+  renderWorkspace({
+    columnSupported: false,
+    auxiliaryPaneVisible: false,
+    collapsed: true,
+    awaitingCollapseHide: true,
+  });
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(
+    screen.container.querySelector('[data-testid="native-column"]')?.getAttribute("data-visible"),
+  ).toBe("false");
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
+
+  // Collapse hide finishes: column unmounts cleanly, no sheet at all, zero reads.
+  renderWorkspace({
+    columnSupported: false,
+    auxiliaryPaneVisible: false,
+    collapsed: true,
+    awaitingCollapseHide: false,
+  });
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(screen.container.querySelector('[data-testid="native-column"]')?.textContent).toBe("");
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+
+  // 4. Reverse direction & re-fold: open Agent while folded -> widen to column -> fold back.
+  sheetRoute = "Thread-1";
+  renderWorkspace({
+    columnSupported: false,
+    auxiliaryPaneVisible: false,
+    collapsed: true,
+    awaitingCollapseHide: false,
+  });
+  expect(
+    screen.container.querySelector('[data-testid="pane-sheet"]')?.getAttribute("data-open"),
+  ).toBe("true");
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+
+  // Widen to column: sheet stops reads and dismisses, column takes over with exactly 1 active Tasks reader.
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: false,
+    awaitingCollapseHide: false,
+  });
+  expect(
+    screen.container.querySelector('[data-testid="pane-sheet"]')?.getAttribute("data-open"),
+  ).toBe("false");
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  act(() => mocks.lastPaneSheetProps!.onDismiss!());
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+
+  // Fold back again: stale sheetRoute was cleared on widen, so NO sheet opens on fold.
+  renderWorkspace({
+    columnSupported: false,
+    auxiliaryPaneVisible: false,
+    collapsed: true,
+    awaitingCollapseHide: false,
+  });
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
 });
