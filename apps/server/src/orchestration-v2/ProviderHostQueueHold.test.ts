@@ -1579,92 +1579,123 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect("holds the older ordinary run when a durable recheck sees failure first", () =>
-  Effect.gen(function* () {
-    const failedEvent = yield* Deferred.make<void>();
-    const releaseRunUpdate = yield* Deferred.make<void>();
-    const fixture = ProviderReplayHarness.layerWithRegistry(
-      { name: "durable-queue-recheck-first" },
-      layerRegistry,
-      {
-        runEffectWorker: false,
-        wrapEventSink: (sink) => ({
-          ...sink,
-          stream: (input) =>
-            sink
-              .stream(input)
-              .pipe(
-                Stream.tap(({ event }) =>
-                  input?.eventType === "run.updated" &&
-                  event.type === "run.updated" &&
-                  event.payload.status === "failed"
-                    ? Deferred.succeed(failedEvent, undefined).pipe(
-                        Effect.andThen(Deferred.await(releaseRunUpdate)),
-                      )
-                    : Effect.void,
+it.effect.each(["recheck-first", "run-update-first"] as const)(
+  "holds the older ordinary run and starts the linked follow-up on turn-limit failure (%s)",
+  (order) =>
+    Effect.gen(function* () {
+      const blocked = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const fixture = ProviderReplayHarness.layerWithRegistry(
+        { name: `durable-queue-${order}` },
+        layerRegistry,
+        {
+          runEffectWorker: false,
+          wrapEventSink: (sink) =>
+            order === "recheck-first"
+              ? {
+                  ...sink,
+                  stream: (input) =>
+                    sink
+                      .stream(input)
+                      .pipe(
+                        Stream.tap(({ event }) =>
+                          input?.eventType === "run.updated" &&
+                          event.type === "run.updated" &&
+                          event.payload.status === "failed"
+                            ? Deferred.succeed(blocked, undefined).pipe(
+                                Effect.andThen(Deferred.await(release)),
+                              )
+                            : Effect.void,
+                        ),
+                      ),
+                }
+              : {
+                  ...sink,
+                  piDurableQueueRechecks: sink.piDurableQueueRechecks.pipe(
+                    Stream.tap(() =>
+                      Deferred.succeed(blocked, undefined).pipe(
+                        Effect.andThen(Deferred.await(release)),
+                      ),
+                    ),
+                  ),
+                },
+        },
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        yield* orchestrator.dispatch(create(stoppedThread));
+        const original = message(stoppedThread, `ordering-source-${order}`);
+        yield* orchestrator.dispatch(original);
+        const parent = yield* runFor(original);
+        const { finish } = yield* useFixtureReceipt(
+          parent,
+          yield* claimStart(parent.id),
+          null,
+          true,
+          "failed",
+          "turn_limit",
+        );
+        const older = {
+          ...message(stoppedThread, `ordering-older-ordinary-${order}`),
+          dispatchMode: { type: "queue_after_active" },
+        } as const;
+        yield* orchestrator.dispatch(older);
+        const steer = {
+          ...message(stoppedThread, `ordering-linked-${order}`),
+          dispatchMode: { type: "steer_active", targetRunId: parent.id },
+        } as const;
+        yield* orchestrator.dispatch(steer);
+        const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+        const reserved = (yield* sink.getPiDurableProtectedSteer(claim.id))!;
+        const owner = reserved.source.owner!;
+        assert.isTrue(
+          yield* sink.authorizePiDurableProtectedSteer(
+            { effectId: claim.id, attemptCount: claim.attemptCount, workerId },
+            owner,
+          ),
+        );
+        const delivery = (yield* sink.getPiDurableDelivery(claim.id))!;
+        assert.isTrue(
+          yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
+            version: 1,
+            kind: "steer-seal",
+            reason: "idle",
+            revision: 1,
+            binding: delivery.binding,
+            identity: reserved.request.identity,
+            fingerprint: delivery.envelope!.fingerprint,
+            linkedStartKey: piDurableLinkedStartKey(claim.id),
+          }),
+        );
+        const linked = yield* runFor(steer);
+        const startedByRunUpdate =
+          order === "run-update-first"
+            ? yield* orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.id === linked.id &&
+                    event.payload.status === "starting",
                 ),
-              ),
-        }),
-      },
-    );
-    yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sink = yield* EventSinkV2;
-      const outbox = yield* EffectOutbox.EffectOutboxV2;
-      yield* orchestrator.dispatch(create(stoppedThread));
-      const original = message(stoppedThread, "recheck-before-run-update");
-      yield* orchestrator.dispatch(original);
-      const parent = yield* runFor(original);
-      const { finish } = yield* useFixtureReceipt(
-        parent,
-        yield* claimStart(parent.id),
-        null,
-        true,
-        "failed",
-        "turn_limit",
-      );
-      const older = {
-        ...message(stoppedThread, "recheck-older-ordinary"),
-        dispatchMode: { type: "queue_after_active" },
-      } as const;
-      yield* orchestrator.dispatch(older);
-      const steer = {
-        ...message(stoppedThread, "recheck-linked"),
-        dispatchMode: { type: "steer_active", targetRunId: parent.id },
-      } as const;
-      yield* orchestrator.dispatch(steer);
-      const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
-      const reserved = (yield* sink.getPiDurableProtectedSteer(claim.id))!;
-      const owner = reserved.source.owner!;
-      assert.isTrue(
-        yield* sink.authorizePiDurableProtectedSteer(
-          { effectId: claim.id, attemptCount: claim.attemptCount, workerId },
-          owner,
-        ),
-      );
-      const delivery = (yield* sink.getPiDurableDelivery(claim.id))!;
-      assert.isTrue(
-        yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
-          version: 1,
-          kind: "steer-seal",
-          reason: "idle",
-          revision: 1,
-          binding: delivery.binding,
-          identity: reserved.request.identity,
-          fingerprint: delivery.envelope!.fingerprint,
-          linkedStartKey: piDurableLinkedStartKey(claim.id),
-        }),
-      );
-      assert.equal(yield* finish, "committed");
-      yield* Deferred.await(failedEvent);
-      yield* orchestrator.resumeQueuedRuns;
-      assert.include(yield* runFor(older), { status: "queued", queueHeld: true });
-      assert.equal((yield* runFor(steer)).status, "starting");
-    }).pipe(
-      Effect.provide(fixture),
-      Effect.ensuring(Deferred.succeed(releaseRunUpdate, undefined)),
-    );
-  }),
+                Stream.runHead,
+                Effect.forkScoped({ startImmediately: true }),
+              )
+            : undefined;
+        assert.equal(yield* finish, "committed");
+        yield* Deferred.await(blocked);
+        if (order === "recheck-first") {
+          yield* orchestrator.resumeQueuedRuns;
+        } else {
+          assert.isTrue(Option.isSome(yield* Fiber.join(startedByRunUpdate!)));
+        }
+        assert.isFalse(yield* Deferred.isDone(release));
+        assert.include(yield* runFor(older), { status: "queued", queueHeld: true });
+        assert.equal((yield* runFor(steer)).status, "starting");
+        yield* Deferred.succeed(release, undefined);
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)), Effect.provide(fixture));
+    }),
 );
 
 it.effect.each([true, false])(
