@@ -7,7 +7,7 @@ import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
-import { workspaceAreaProps } from "../lib/workspaceFocus";
+import { isWorkspaceElementVisible, workspaceAreaProps } from "../lib/workspaceFocus";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
@@ -1474,28 +1474,30 @@ export default function ChatView(props: ChatViewProps) {
   const [focusedPendingRequest, setFocusedPendingRequest] = useState<{
     readonly threadKey: string;
     readonly requestId: RuntimeRequestId;
-    readonly kind?: "approval" | "question" | "link" | undefined;
-    readonly sequence: number;
+    readonly kind: "approval" | "question" | "link" | undefined;
+    readonly token: symbol;
+    readonly delivered?: true;
   } | null>(null);
-  const [handledPendingRequestFocusSeq, setHandledPendingRequestFocusSeq] = useState(0);
   const activeFocusedPendingRequest =
-    focusedPendingRequest !== null && focusedPendingRequest.threadKey === routeThreadKey
-      ? focusedPendingRequest
-      : null;
+    focusedPendingRequest?.threadKey === routeThreadKey ? focusedPendingRequest : null;
   const focusPendingRequest = (
     requestId: RuntimeRequestId,
     kind?: "approval" | "question" | "link",
   ) => {
-    setFocusedPendingRequest((current) => ({
-      threadKey: routeThreadKey,
-      requestId,
-      kind,
-      sequence: (current?.sequence ?? 0) + 1,
-    }));
+    if (!embedded && activeThreadRef !== null) {
+      const panel = useRightPanelStore.getState();
+      panel.setMaximized(activeThreadRef, false);
+      if (prefersPlanSidebarSheet) panel.close(activeThreadRef);
+    }
+    setFocusedPendingRequest({ threadKey: routeThreadKey, requestId, kind, token: Symbol() });
   };
   const focusPendingRequestStable = useStableCallback(focusPendingRequest);
-  const markPendingRequestFocusHandled = useStableCallback((sequence: number) => {
-    setHandledPendingRequestFocusSeq((current) => (sequence > current ? sequence : current));
+  const markPendingRequestFocusHandled = useStableCallback((token: symbol) => {
+    setFocusedPendingRequest((current) =>
+      current?.token === token && current.delivered !== true
+        ? { ...current, delivered: true }
+        : current,
+    );
   });
   const {
     pendingApprovals,
@@ -3463,84 +3465,119 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommand: runSideChatShellCommandStable,
   };
 
+  const focusRequestStatus =
+    activeFocusedPendingRequest === null
+      ? undefined
+      : serverProjection?.runtimeRequests.find(
+          (request) => request.id === activeFocusedPendingRequest.requestId,
+        )?.status;
+  const focusRequestEnded =
+    focusedPendingRequest !== null &&
+    (activeFocusedPendingRequest === null ||
+      (focusRequestStatus !== undefined && focusRequestStatus !== "pending"));
+  if (focusRequestEnded) {
+    setFocusedPendingRequest(null);
+  }
   const pendingFocusRequest =
+    !focusRequestEnded &&
     activeThread &&
-    activeFocusedPendingRequest !== null &&
-    activeFocusedPendingRequest.sequence > handledPendingRequestFocusSeq
+    !rightPanelMaximized &&
+    !(prefersPlanSidebarSheet && rightPanelPresent) &&
+    activeFocusedPendingRequest?.delivered !== true
       ? activeFocusedPendingRequest
       : null;
   const pendingFocusTargetKind = (() => {
     if (pendingFocusRequest === null) return null;
-    if (pendingFocusRequest.kind === "question") return "question" as const;
-    if (pendingFocusRequest.kind === "approval") return "approval" as const;
+    if (pendingFocusRequest.kind !== undefined) return pendingFocusRequest.kind;
     if (pendingUserInputs.some((q) => q.requestId === pendingFocusRequest.requestId)) {
       return "question" as const;
     }
     if (pendingApprovals.some((a) => a.requestId === pendingFocusRequest.requestId)) {
       return "approval" as const;
     }
-    return "other" as const;
+    return "link" as const;
   })();
   const focusedApprovalRequest =
-    pendingFocusRequest !== null && pendingFocusTargetKind === "approval"
-      ? { requestId: pendingFocusRequest.requestId, sequence: pendingFocusRequest.sequence }
+    pendingFocusRequest !== null &&
+    pendingFocusTargetKind === "approval" &&
+    pendingApprovals.some((approval) => approval.requestId === pendingFocusRequest.requestId)
+      ? { requestId: pendingFocusRequest.requestId, token: pendingFocusRequest.token }
       : null;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the specific pending question in this pane for its active step after React commits its promoted state
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- waits for the promoted question's actionable control inside this pane and consumes the request only after focus lands
   useEffect(() => {
     if (pendingFocusRequest === null || pendingFocusTargetKind === "approval") return;
     const chatColumn = chatColumnRef.current;
     if (chatColumn === null) return;
-    if (pendingFocusTargetKind === "question") {
-      const escapedId = CSS.escape(pendingFocusRequest.requestId);
-      const questionElement = chatColumn.querySelector<HTMLElement>(
-        `[data-pending-user-input-request-id="${escapedId}"]`,
-      );
-      if (questionElement === null) {
-        if (pendingUserInputs.some((q) => q.requestId === pendingFocusRequest.requestId)) {
-          return;
-        }
-        markPendingRequestFocusHandled(pendingFocusRequest.sequence);
-        scheduleComposerFocusStable();
-        return;
-      }
-      questionElement.scrollIntoView({ block: "nearest" });
-      const matchedQuestion =
-        activePendingUserInput?.requestId === pendingFocusRequest.requestId
-          ? activePendingUserInput
-          : (pendingUserInputs.find((q) => q.requestId === pendingFocusRequest.requestId) ?? null);
-      const draftKey = userInputDraftKey(environmentId, activeThreadId, matchedQuestion?.requestId);
-      const questionIndex = draftKey
-        ? (usePendingUserInputQuestionIndex.getState()[draftKey] ?? 0)
-        : 0;
-      const draftAnswers = draftKey ? (usePendingUserInputAnswers.getState()[draftKey] ?? {}) : {};
-      const currentStep = matchedQuestion
-        ? derivePendingUserInputProgress(matchedQuestion.questions, draftAnswers, questionIndex)
-            .activeQuestion
-        : null;
-      if (currentStep?.allowCustomAnswer === false) {
-        const collapsedToggle = questionElement.querySelector<HTMLElement>(
-          'button[data-pending-user-input-toggle="collapsed"]:not([disabled])',
+    const { requestId, token } = pendingFocusRequest;
+    const tryFocus = () => {
+      const question =
+        pendingFocusTargetKind === "question"
+          ? pendingUserInputs.find((input) => input.requestId === requestId)
+          : undefined;
+      if (pendingFocusTargetKind === "question" && question === undefined) return false;
+      if (question !== undefined) {
+        const panel = chatColumn.querySelector<HTMLElement>(
+          `[data-pending-user-input-request-id="${CSS.escape(requestId)}"]`,
         );
-        const optionControl =
-          collapsedToggle ??
-          questionElement.querySelector<HTMLElement>(
-            "button:not([disabled]):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss])",
-          );
-        if (optionControl !== null) {
-          optionControl.focus({ preventScroll: true });
-          markPendingRequestFocusHandled(pendingFocusRequest.sequence);
-          return;
+        if (panel === null) return false;
+        const draftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
+        const questionIndex = draftKey
+          ? (usePendingUserInputQuestionIndex.getState()[draftKey] ?? 0)
+          : 0;
+        const draftAnswers = draftKey
+          ? (usePendingUserInputAnswers.getState()[draftKey] ?? {})
+          : {};
+        const currentStep = derivePendingUserInputProgress(
+          question.questions,
+          draftAnswers,
+          questionIndex,
+        ).activeQuestion;
+        if (currentStep?.allowCustomAnswer === false) {
+          const action =
+            panel.querySelector<HTMLElement>(
+              'button[data-pending-user-input-toggle="collapsed"]:not(:disabled)',
+            ) ??
+            panel.querySelector<HTMLElement>(
+              "button:not(:disabled):not([aria-disabled='true']):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss])",
+            );
+          if (action === null || !isWorkspaceElementVisible(action)) return false;
+          action.scrollIntoView({ block: "nearest" });
+          action.focus({ preventScroll: true });
+          return action.ownerDocument.activeElement === action;
         }
       }
+      const editor = chatColumn.querySelector<HTMLElement>(
+        '[data-composer-delivery-key] [contenteditable="true"]:not([aria-disabled="true"])',
+      );
+      if (editor === null || !isWorkspaceElementVisible(editor)) return false;
       focusComposerStable();
-      markPendingRequestFocusHandled(pendingFocusRequest.sequence);
+      return editor.ownerDocument.activeElement === editor;
+    };
+    if (tryFocus()) {
+      markPendingRequestFocusHandled(token);
       return;
     }
-    markPendingRequestFocusHandled(pendingFocusRequest.sequence);
-    scheduleComposerFocusStable();
+    const observer = new MutationObserver(() => {
+      if (!tryFocus()) return;
+      observer.disconnect();
+      markPendingRequestFocusHandled(token);
+    });
+    observer.observe(chatColumn, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        "disabled",
+        "aria-disabled",
+        "aria-hidden",
+        "hidden",
+        "inert",
+        "contenteditable",
+      ],
+    });
+    return () => observer.disconnect();
   }, [
-    activePendingUserInput,
     activeThreadId,
     environmentId,
     focusComposerStable,
@@ -3548,7 +3585,6 @@ export default function ChatView(props: ChatViewProps) {
     pendingFocusRequest,
     pendingFocusTargetKind,
     pendingUserInputs,
-    scheduleComposerFocusStable,
   ]);
 
   if (!activeThread) {

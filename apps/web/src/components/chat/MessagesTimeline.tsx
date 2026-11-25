@@ -100,6 +100,7 @@ import { WorktreeSetupCard } from "./WorktreeSetupCard";
 import { useOpenPrLink } from "~/lib/openPullRequestLink";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { cn } from "~/lib/utils";
+import { isWorkspaceElementVisible } from "~/lib/workspaceFocus";
 import { type TimestampFormat } from "@t3tools/contracts/settings";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
@@ -229,9 +230,9 @@ interface MessagesTimelineProps {
   onRespondToApproval?: TimelineRowSharedState["onRespondToApproval"];
   focusedApprovalRequest?: {
     readonly requestId: string;
-    readonly sequence: number;
+    readonly token: symbol;
   } | null;
-  onFocusedApprovalHandled?: ((sequence: number) => void) | undefined;
+  onFocusedApprovalHandled?: ((token: symbol) => void) | undefined;
   citationRequest?: AssistantCitationRequest | null;
   citationHistory?: CitedHistory;
   onCiteAssistantText?: (
@@ -1371,20 +1372,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls via timeline index navigation and focuses an approval row inside this pane once LegendList mounts it
   useEffect(() => {
     if (focusedApprovalRequest === null || timelineViewportElement === null) return;
-    const { requestId, sequence } = focusedApprovalRequest;
+    const { requestId, token } = focusedApprovalRequest;
     const escapedId = CSS.escape(requestId);
     const tryFocusApproval = (): boolean => {
-      const approvalElement = timelineViewportElement.querySelector<HTMLElement>(
-        `[data-pending-request-id="${escapedId}"]`,
+      const target = timelineViewportElement.querySelector<HTMLElement>(
+        `[data-pending-request-id="${escapedId}"] [data-approval-response-control]:not(:disabled):not([aria-disabled="true"])`,
       );
-      if (approvalElement === null) return false;
-      approvalElement.scrollIntoView({ block: "nearest" });
-      const targetControl =
-        approvalElement.querySelector<HTMLElement>("button:not([disabled])") ??
-        approvalElement.querySelector<HTMLElement>("[tabindex='0']") ??
-        approvalElement;
-      targetControl.focus({ preventScroll: true });
-      onFocusedApprovalHandled?.(sequence);
+      if (target === null || !isWorkspaceElementVisible(target)) return false;
+      target.scrollIntoView({ block: "nearest" });
+      target.focus({ preventScroll: true });
+      if (target.ownerDocument.activeElement !== target) return false;
+      onFocusedApprovalHandled?.(token);
       return true;
     };
     if (focusedApprovalRowIndex >= 0) {
@@ -1398,7 +1396,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const observer = new MutationObserver(() => {
       if (tryFocusApproval()) observer.disconnect();
     });
-    observer.observe(timelineViewportElement, { childList: true, subtree: true });
+    observer.observe(timelineViewportElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled", "aria-disabled", "aria-hidden", "hidden", "inert"],
+    });
     return () => observer.disconnect();
   }, [
     focusedApprovalRequest,

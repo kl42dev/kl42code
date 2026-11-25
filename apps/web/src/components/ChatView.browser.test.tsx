@@ -1805,6 +1805,7 @@ it("scopes Respond focus to the active pane, focuses the current question step c
     createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
   );
   await router.load();
+  // AppRoot supplies the router for the full workspace layout.
   await using screen = await render(<AppRoot router={router} />, { router: false });
 
   // Wait for initial mount & step 2 of the question before refreshing the session for Tasks capabilities.
@@ -1835,10 +1836,15 @@ it("scopes Respond focus to the active pane, focuses the current question step c
   });
   await expect.element(screen.getByText("Two-step question row")).toBeVisible();
 
-  // 1. Click Respond on the question: MUST focus step 2's option button ("Confirm step 2"), NEVER the other pane's decoy button!
+  const chatColumn = document.querySelector<HTMLElement>("[data-chat-column]")!;
+  const panelThread = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  await act(() => useRightPanelStore.getState().setMaximized(panelThread, true));
+  expect(chatColumn.inert).toBe(true);
+
   const respondButtons = screen.getByRole("button", { name: "Respond", exact: true });
   await respondButtons.nth(0).click();
   await vi.waitFor(() => {
+    expect(chatColumn.inert).toBe(false);
     const active = document.activeElement;
     expect(active).not.toBeNull();
     expect(active?.textContent).not.toBe("Other pane approval");
@@ -1849,14 +1855,15 @@ it("scopes Respond focus to the active pane, focuses the current question step c
   });
 
   // 2. Verify the early approval row is genuinely off-window before clicking Respond.
-  const chatColumn = document.querySelector("[data-chat-column]");
-  expect(chatColumn).not.toBeNull();
-  expect(chatColumn!.querySelector(`[data-pending-request-id="${approvalRequest.id}"]`)).toBeNull();
+  expect(chatColumn.querySelector(`[data-pending-request-id="${approvalRequest.id}"]`)).toBeNull();
 
   // Click Respond on the off-window approval: MUST mount/scroll the approval row and focus its enabled approval button (NOT <code>, NOT composer!).
+  await act(() => useRightPanelStore.getState().setMaximized(panelThread, true));
+  expect(chatColumn.inert).toBe(true);
   await respondButtons.nth(1).click();
   await vi.waitFor(() => {
-    const approvalEl = chatColumn!.querySelector(
+    expect(chatColumn.inert).toBe(false);
+    const approvalEl = chatColumn.querySelector(
       `[data-pending-request-id="${approvalRequest.id}"]`,
     );
     expect(approvalEl).not.toBeNull();
@@ -1865,4 +1872,32 @@ it("scopes Respond focus to the active pane, focuses the current question step c
     expect(approvalEl!.contains(active)).toBe(true);
     expect(active?.tagName).toBe("BUTTON");
   });
+
+  // Hold the actual response controls disabled so the request waits for an actionable mount.
+  const approvalSelector = `[data-pending-request-id="${approvalRequest.id}"]`;
+  const approvalViewport = chatColumn.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  for (const control of approvalViewport.querySelectorAll<HTMLButtonElement>(
+    `${approvalSelector} [data-approval-response-control]`,
+  )) {
+    control.disabled = true;
+  }
+  await respondButtons.nth(1).click();
+  expect(document.activeElement).toBe(respondButtons.nth(1).element());
+
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "runtime-request.updated",
+      payload: { ...approvalRequest, status: "resolved", decision: "accept" },
+    }),
+  );
+  await vi.waitFor(() => expect(approvalViewport.querySelector(approvalSelector)).toBeNull());
+  const laterMount = document.createElement("div");
+  laterMount.dataset.pendingRequestId = approvalRequest.id;
+  const laterResponse = document.createElement("button");
+  laterResponse.dataset.approvalResponseControl = "";
+  laterResponse.textContent = "A later control";
+  laterMount.append(laterResponse);
+  using _laterMount = { [Symbol.dispose]: () => laterMount.remove() };
+  await act(() => approvalViewport.append(laterMount));
+  expect(document.activeElement).toBe(respondButtons.nth(1).element());
 });
