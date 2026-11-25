@@ -850,9 +850,6 @@ export interface ProjectionStoreV2Shape {
     readonly childThreadIds: ReadonlyArray<ThreadId>;
     readonly callerSessionId: string;
   }) => Effect.Effect<ReadonlyArray<ProjectionDelegatedChildStatus>, ProjectionStoreV2Error>;
-  readonly getParentThreadIdsForChild: (
-    childThreadId: ThreadId,
-  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly setProviderLiveness: (input: {
     readonly threadId: ThreadId;
     readonly ownerKey: string;
@@ -7805,20 +7802,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           );
       });
 
-    const getParentThreadIdsForChild: ProjectionStoreV2Shape["getParentThreadIdsForChild"] =
-      Effect.fnUntraced(function* (childThreadId) {
-        return yield* sql<{ readonly thread_id: string }>`
-          SELECT DISTINCT thread_id
-          FROM orchestration_v2_projection_subagents
-          WHERE child_thread_id = ${childThreadId}
-        `.pipe(
-          Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
-          Effect.mapError(
-            (cause) => new ProjectionStoreReadError({ threadId: childThreadId, cause }),
-          ),
-        );
-      });
-
     const setProviderLiveness: ProjectionStoreV2Shape["setProviderLiveness"] = Effect.fn(
       "ProjectionStore.setProviderLiveness",
     )(function* (input) {
@@ -7881,10 +7864,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             const existingRows = yield* sql<{
               readonly pending: number;
               readonly unknown: number;
+              readonly source: string;
+              readonly provider_thread_id: string | null;
+              readonly provider_turn_id: string | null;
               readonly run_id: string | null;
               readonly provider_session_id: string | null;
             }>`
-              SELECT pending, unknown, run_id, provider_session_id
+              SELECT pending, unknown, source, provider_thread_id, provider_turn_id, run_id, provider_session_id
               FROM orchestration_v2_thread_provider_liveness
               WHERE thread_id = ${input.threadId}
                 AND owner_key = ${input.ownerKey}
@@ -7921,6 +7907,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 existing !== undefined &&
                 existing.pending === 1 &&
                 existing.unknown === 0 &&
+                existing.source === input.source &&
+                existing.provider_thread_id === input.providerThreadId &&
+                existing.provider_turn_id === input.providerTurnId &&
                 existing.run_id === input.runId &&
                 existing.provider_session_id === input.providerSessionId
               ) {
@@ -7947,7 +7936,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   unknown = 0,
                   updated_at = excluded.updated_at
               `;
-              return existing === undefined || existing.pending !== 1 || existing.unknown !== 0;
+              return true;
             }
 
             if (existing === undefined) {
@@ -11300,7 +11289,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRuntimeRecoveryProjection: readOnReader(getRuntimeRecoveryProjection),
       getThreadActiveWork: readOnReader(getThreadActiveWork),
       getDelegatedChildActiveStatus: readOnReader(getDelegatedChildActiveStatus),
-      getParentThreadIdsForChild: readOnReader(getParentThreadIdsForChild),
       setProviderLiveness,
       clearProviderLiveness,
       markProviderLivenessUnknownForProcessLoss,

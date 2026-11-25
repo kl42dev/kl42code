@@ -1,9 +1,6 @@
 import {
   CommandId,
-  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
-  type OrchestrationV2RuntimeRequest,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Subagent,
@@ -24,8 +21,8 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
@@ -80,255 +77,191 @@ export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
-  readonly stagedTasksSemanticKeys: Map<string, string>;
   /** The projection high-water mark, recorded once before the batch commits. */
   projectedSequence: number | undefined;
   eventCount: number;
 }
 
-export type TasksSemanticKeyEntry = readonly [recordKey: string, fingerprint: string];
+export interface TasksInvalidationInterest {
+  readonly threadIds: ReadonlyArray<ThreadId>;
+  readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
+}
 
 export interface TasksInvalidationReaderRegistration {
-  readonly stream: Stream.Stream<ThreadId>;
-  readonly setWatchedChildren: (childThreadIds: ReadonlyArray<ThreadId>) => Effect.Effect<void>;
-  readonly seedSemanticKeys: (entries: ReadonlyArray<TasksSemanticKeyEntry>) => Effect.Effect<void>;
+  /** Monotonic router position advanced on every committed Tasks-relevant publication. */
+  readonly position: () => number;
+  /** Replace this reader's interest set wholesale; dropped on registration close. */
+  readonly setInterest: (interest: TasksInvalidationInterest) => Effect.Effect<void>;
+  /** Wait for a coalesced dirty signal (one slot per registration). */
+  readonly takeDirty: Effect.Effect<void>;
+  /** Clear any pending dirty signal and report whether one was waiting. */
+  readonly clearDirty: Effect.Effect<boolean>;
 }
 
-function isPersistentDynamicToolInput(input: unknown): boolean {
-  return (
-    Predicate.isObject(input) &&
-    (Reflect.get(input, "persistent") === true || Reflect.get(input, "monitor") === true)
-  );
+interface TasksInvalidationTargets {
+  readonly threadIds: ReadonlyArray<ThreadId>;
+  readonly providerThreadIds: ReadonlyArray<ProviderThreadId>;
 }
 
-export function tasksRunSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2Run,
-): TasksSemanticKeyEntry {
-  return [
-    `run:${threadId}:${p.id}`,
-    JSON.stringify([
-      p.status,
-      p.queuePosition ?? null,
-      p.queueHeld ?? false,
-      p.activeAttemptId,
-      p.providerThreadId,
-      p.startedAt !== null,
-      p.restartContinuationOfRunId ?? null,
-      p.delegatedTaskId ?? null,
-      p.delegatedCompletion?.disposition ?? null,
-      p.delegatedCompletion?.nextGeneration ?? null,
-      p.delegatedCompletion?.delivery?.messageId ?? null,
-    ]),
-  ];
-}
-
-export function tasksRunAttemptSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2RunAttempt,
-): TasksSemanticKeyEntry {
-  return [
-    `attempt:${threadId}:${p.id}`,
-    JSON.stringify([
-      p.status,
-      p.reason,
-      p.providerThreadId,
-      p.providerTurnId,
-      p.nativeThreadId ?? null,
-    ]),
-  ];
-}
-
-export function tasksTurnItemSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2TurnItem,
-): TasksSemanticKeyEntry | null {
-  if (
-    p.type === "assistant_message" ||
-    p.type === "reasoning" ||
-    p.type === "user_message" ||
-    p.type === "error" ||
-    p.type === "notification" ||
-    p.type === "run_interrupt_result"
-  ) {
-    return null;
-  }
-  if (p.type === "run_interrupt_request") {
-    return [
-      `item:${threadId}:${p.id}`,
-      JSON.stringify([p.status, p.unresponsiveAt ?? null, p.runId]),
-    ];
-  }
-  return [
-    `item:${threadId}:${p.id}`,
-    JSON.stringify([
-      p.type,
-      p.status,
-      p.title ?? null,
-      p.runId,
-      p.providerThreadId,
-      p.providerTurnId,
-      p.startedAt ?? null,
-      p.nativeItemRef?.nativeId ?? null,
-      p.nativeItemRef?.strength ?? null,
-      "subagentId" in p ? (p.subagentId ?? null) : null,
-      "origin" in p ? (p.origin ?? null) : null,
-      "monitor" in p ? (p.monitor ?? false) : false,
-      "toolName" in p ? (p.toolName ?? null) : null,
-      p.type === "dynamic_tool" ? isPersistentDynamicToolInput(p.input) : false,
-    ]),
-  ];
-}
-
-export function tasksRuntimeRequestSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2RuntimeRequest,
-): TasksSemanticKeyEntry {
-  return [
-    `request:${threadId}:${p.id}`,
-    JSON.stringify([p.status, p.kind, p.nodeId, p.providerTurnId]),
-  ];
-}
-
-export function tasksProviderThreadSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2ProviderThread,
-): TasksSemanticKeyEntry {
-  const roster = (p.pendingBackgroundTasks ?? []).map((task) => [
-    task.taskId,
-    task.kind,
-    task.awaited ?? false,
-    task.itemId ?? null,
-    task.runId ?? null,
-    task.nativeItemId ?? null,
-    task.description ?? null,
-    task.command ?? null,
-  ]);
-  return [
-    `pt:${threadId}:${p.id}`,
-    JSON.stringify([
-      p.status,
-      p.providerSessionId,
-      p.ownerNodeId,
-      p.appThreadId,
-      p.nativeThreadRef?.nativeId ?? null,
-      roster,
-    ]),
-  ];
-}
-
-export function tasksProviderTurnSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2ProviderTurn,
-): TasksSemanticKeyEntry {
-  return [
-    `pturn:${threadId}:${p.id}`,
-    JSON.stringify([
-      p.status,
-      p.runAttemptId,
-      p.providerThreadId,
-      p.nativeTurnRef?.nativeId ?? null,
-    ]),
-  ];
-}
-
-export function tasksSubagentSemanticKey(
-  threadId: ThreadId,
-  p: OrchestrationV2Subagent,
-): TasksSemanticKeyEntry {
-  const activePhase = p.workflow?.phases.at(-1)?.title ?? null;
-  return [
-    `sub:${threadId}:${p.id}`,
-    JSON.stringify([
-      p.status,
-      p.title ?? null,
-      p.origin,
-      p.runId,
-      p.providerThreadId,
-      p.childThreadId,
-      p.startedAt ?? null,
-      p.nativeTaskRef?.nativeId ?? null,
-      p.workflow?.name ?? null,
-      activePhase,
-      p.remoteChild?.environmentId ?? null,
-      p.remoteChild?.threadId ?? null,
-      p.remoteChild?.runId ?? null,
-      p.remoteChild?.stoppedThere ?? null,
-      p.remoteChild?.stopCount ?? null,
-      p.completionDelivery?.state ?? null,
-      p.completionDelivery?.observedByRunId ?? null,
-    ]),
-  ];
-}
-
-function computeTasksSemanticUpdate(event: OrchestrationV2DomainEvent): {
-  readonly relevant: boolean;
-  readonly transition?: TasksSemanticKeyEntry;
-} {
-  switch (event.type) {
-    case "run.created":
-    case "run.updated":
-      return { relevant: true, transition: tasksRunSemanticKey(event.threadId, event.payload) };
-    case "run-attempt.updated":
-      return {
-        relevant: true,
-        transition: tasksRunAttemptSemanticKey(event.threadId, event.payload),
-      };
-    case "turn-item.updated": {
-      const transition = tasksTurnItemSemanticKey(event.threadId, event.payload);
-      return transition === null ? { relevant: false } : { relevant: true, transition };
-    }
-    case "runtime-request.updated":
-      return {
-        relevant: true,
-        transition: tasksRuntimeRequestSemanticKey(event.threadId, event.payload),
-      };
-    case "provider-thread.updated":
-      return {
-        relevant: true,
-        transition: tasksProviderThreadSemanticKey(event.threadId, event.payload),
-      };
-    case "provider-session.attached":
-    case "provider-session.updated":
-    case "provider-session.detached":
-      return { relevant: true };
-    case "provider-turn.updated":
-      return {
-        relevant: true,
-        transition: tasksProviderTurnSemanticKey(event.threadId, event.payload),
-      };
-    case "subagent.updated":
-      return {
-        relevant: true,
-        transition: tasksSubagentSemanticKey(event.threadId, event.payload),
-      };
-    case "message.updated":
-      return { relevant: event.payload.role === "user" };
-    case "thread.pull-request-synced":
-    case "thread.pull-request-link-updated":
-    case "thread.deleted":
-    case "thread.archived":
-    case "thread.unarchived":
-    case "thread.provider-switched":
-      return { relevant: true };
-    default:
-      return { relevant: false };
-  }
-}
-
-interface PreparedTasksInvalidations {
-  readonly affectedThreads: ReadonlyArray<ThreadId>;
-  readonly keyTransitions: ReadonlyArray<TasksSemanticKeyEntry>;
-  readonly newChildLinks: ReadonlyArray<
-    readonly [childThreadId: ThreadId, parentThreadId: ThreadId]
-  >;
-}
-
-const EMPTY_PREPARED_TASKS_INVALIDATIONS: PreparedTasksInvalidations = {
-  affectedThreads: [],
-  keyTransitions: [],
-  newChildLinks: [],
+const EMPTY_TASKS_INVALIDATION_TARGETS: TasksInvalidationTargets = {
+  threadIds: [],
+  providerThreadIds: [],
 };
+
+/** Static, content-free classification of turn-item types that can affect a Tasks cut. */
+function isTasksRelevantTurnItemType(type: OrchestrationV2TurnItem["type"]): boolean {
+  switch (type) {
+    case "command_execution":
+    case "dynamic_tool":
+    case "file_change":
+    case "file_search":
+    case "web_search":
+    case "image_generation":
+    case "compaction":
+    case "subagent":
+    case "link_request":
+    case "secret_request":
+    case "run_interrupt_request":
+      return true;
+    case "assistant_message":
+    case "reasoning":
+    case "user_message":
+    case "error":
+    case "notification":
+    case "proposed_plan":
+    case "todo_list":
+    case "user_input_request":
+    case "approval_request":
+    case "checkpoint":
+    case "run_interrupt_result":
+    case "system_notice":
+    case "handoff":
+    case "fork":
+    case "thread_created":
+      return false;
+    default: {
+      const _exhaustive: never = type;
+      return _exhaustive;
+    }
+  }
+}
+
+/**
+ * Static, content-free classification of domain events for Tasks routing.
+ * Collects only the thread and provider-owner IDs the events name; readers compare cuts.
+ */
+function collectTasksInvalidationTargets(
+  events: ReadonlyArray<OrchestrationV2StoredEvent>,
+): TasksInvalidationTargets {
+  if (events.length === 0) return EMPTY_TASKS_INVALIDATION_TARGETS;
+  const threadIds = new Set<ThreadId>();
+  const providerThreadIds = new Set<ProviderThreadId>();
+  for (const stored of events) {
+    const event = stored.event;
+    switch (event.type) {
+      case "thread.created":
+      case "thread.archived":
+      case "thread.unarchived":
+      case "thread.deleted":
+      case "thread.metadata-updated":
+      case "thread.pull-request-synced":
+      case "thread.pull-request-link-updated":
+      case "thread.provider-switched":
+      case "run.background-work-cancelled":
+      case "provider-session.attached":
+      case "provider-session.updated":
+      case "provider-session.detached":
+      case "runtime-request.updated":
+        threadIds.add(event.threadId);
+        break;
+      case "run.created":
+      case "run.updated":
+        threadIds.add(event.threadId);
+        if (event.payload.providerThreadId !== null) {
+          providerThreadIds.add(event.payload.providerThreadId);
+        }
+        break;
+      case "run-attempt.created":
+      case "run-attempt.updated":
+        threadIds.add(event.threadId);
+        providerThreadIds.add(event.payload.providerThreadId);
+        break;
+      case "subagent.updated":
+        threadIds.add(event.threadId);
+        if (event.payload.childThreadId !== null) {
+          threadIds.add(event.payload.childThreadId);
+        }
+        if (event.payload.providerThreadId !== null) {
+          providerThreadIds.add(event.payload.providerThreadId);
+        }
+        break;
+      case "provider-thread.updated":
+        threadIds.add(event.threadId);
+        if (event.payload.appThreadId !== null) {
+          threadIds.add(event.payload.appThreadId);
+        }
+        providerThreadIds.add(event.payload.id);
+        break;
+      case "provider-turn.updated":
+        threadIds.add(event.threadId);
+        providerThreadIds.add(event.payload.providerThreadId);
+        break;
+      case "message.updated":
+        if (event.payload.role === "user") {
+          threadIds.add(event.threadId);
+        }
+        break;
+      case "turn-item.updated":
+        if (isTasksRelevantTurnItemType(event.payload.type)) {
+          threadIds.add(event.threadId);
+          if (event.payload.providerThreadId !== null) {
+            providerThreadIds.add(event.payload.providerThreadId);
+          }
+        }
+        break;
+      case "thread.settled":
+      case "thread.unsettled":
+      case "thread.snoozed":
+      case "thread.unsnoozed":
+      case "thread.pinned":
+      case "thread.unpinned":
+      case "thread.pin-reordered":
+      case "thread.active-reordered":
+      case "thread.auto-settle-set":
+      case "thread.tags-updated":
+      case "thread.active-prompts-updated":
+      case "thread.visited":
+      case "thread.visit-recorded":
+      case "thread.marked-unread":
+      case "thread.issue-synced":
+      case "thread.runtime-mode-updated":
+      case "thread.interaction-mode-updated":
+      case "thread.model-selection-updated":
+      case "thread.guest-share-updated":
+      case "run.output-submitted":
+      case "node.updated":
+      case "plan.updated":
+      case "checkpoint-scope.created":
+      case "checkpoint.captured":
+      case "checkpoint.rollback-requested":
+      case "context-handoff.updated":
+      case "context-transfer.created":
+      case "context-transfer.updated":
+        break;
+      default: {
+        const _exhaustive: never = event;
+        return _exhaustive;
+      }
+    }
+  }
+  if (threadIds.size === 0 && providerThreadIds.size === 0) {
+    return EMPTY_TASKS_INVALIDATION_TARGETS;
+  }
+  return {
+    threadIds: Array.from(threadIds),
+    providerThreadIds: Array.from(providerThreadIds),
+  };
+}
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
@@ -514,13 +447,10 @@ export interface EventSinkV2Shape {
   readonly readByCommandId: (input: {
     readonly commandId: CommandId;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
-  /** Post-commit semantic Tasks invalidations (excluding text/reasoning/usage/visit/progress churn). */
-  readonly tasksInvalidations: Stream.Stream<ThreadId>;
-  /** Scoped Tasks/child-status reader registration so writer work and parent lookups stay opt-in. */
-  readonly openTasksInvalidationReader: (input: {
-    readonly threadIds: ReadonlyArray<ThreadId>;
-    readonly trackChildren?: boolean;
-  }) => Effect.Effect<TasksInvalidationReaderRegistration, never, Scope.Scope>;
+  /** Scoped Tasks/child-status reader registration; holds this reader's own interest set and 1-slot dirty queue. */
+  readonly openTasksInvalidationReader: (
+    interest: TasksInvalidationInterest,
+  ) => Effect.Effect<TasksInvalidationReaderRegistration, never, Scope.Scope>;
   readonly notifyTasksInvalidated: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<void>;
   readonly writeProviderLiveness: (
     input: Parameters<ProjectionStore.ProjectionStoreV2Shape["setProviderLiveness"]>[0],
@@ -557,309 +487,146 @@ const layerBase: Layer.Layer<
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
-    const tasksInvalidationPubSub = yield* PubSub.unbounded<ThreadId>();
-    // Compact semantic fingerprints prevent non-Tasks churn (progress text, usage, timestamps) from dirtying readers.
-    // Kept opt-in (active only while readers exist) and applied strictly post-commit.
-    const tasksSemanticKeys = new Map<string, string>();
-    const MAX_TASKS_SEMANTIC_KEYS = 4096;
-    const setTasksSemanticKey = (recordKey: string, fingerprint: string): void => {
-      if (tasksSemanticKeys.size >= MAX_TASKS_SEMANTIC_KEYS && !tasksSemanticKeys.has(recordKey)) {
-        const oldest = tasksSemanticKeys.keys().next().value;
-        if (oldest !== undefined) tasksSemanticKeys.delete(oldest);
-      }
-      tasksSemanticKeys.set(recordKey, fingerprint);
-    };
 
     interface TasksReaderEntry {
-      readonly directThreads: ReadonlySet<ThreadId>;
-      readonly trackChildren: boolean;
-      childrenIndexed: boolean;
-      watchedChildren: Set<ThreadId>;
+      threadIds: Set<ThreadId>;
+      providerThreadIds: Set<ProviderThreadId>;
+      readonly dirty: Queue.Queue<void>;
+      closed: boolean;
     }
-    const tasksReaders = new Set<TasksReaderEntry>();
-    let genericTasksReaderCount = 0;
-    let unindexedParentReaderCount = 0;
-    const directThreadReaderCounts = new Map<ThreadId, number>();
-    const childToParentReaderCounts = new Map<ThreadId, Map<ThreadId, number>>();
-    const dynamicChildToParents = new Map<ThreadId, Set<ThreadId>>();
+    let tasksRouterPosition = 0;
+    const readersByThreadId = new Map<ThreadId, Set<TasksReaderEntry>>();
+    const readersByProviderThreadId = new Map<ProviderThreadId, Set<TasksReaderEntry>>();
 
-    const hasAnyTasksReader = () => genericTasksReaderCount > 0 || tasksReaders.size > 0;
-    const isThreadDirectlyWatched = (threadId: ThreadId) =>
-      genericTasksReaderCount > 0 || (directThreadReaderCounts.get(threadId) ?? 0) > 0;
-    const isChildIndexed = (childId: ThreadId) =>
-      (childToParentReaderCounts.get(childId)?.size ?? 0) > 0 ||
-      (dynamicChildToParents.get(childId)?.size ?? 0) > 0;
-    const isThreadRelevantToAnyReader = (threadId: ThreadId) =>
-      isThreadDirectlyWatched(threadId) ||
-      unindexedParentReaderCount > 0 ||
-      isChildIndexed(threadId);
-
-    const addChildParentEdge = (childId: ThreadId, parentId: ThreadId) => {
-      let parents = childToParentReaderCounts.get(childId);
-      if (parents === undefined) {
-        parents = new Map();
-        childToParentReaderCounts.set(childId, parents);
+    const addReaderKey = <K>(
+      map: Map<K, Set<TasksReaderEntry>>,
+      key: K,
+      entry: TasksReaderEntry,
+    ) => {
+      let set = map.get(key);
+      if (set === undefined) {
+        set = new Set();
+        map.set(key, set);
       }
-      parents.set(parentId, (parents.get(parentId) ?? 0) + 1);
+      set.add(entry);
     };
-    const removeChildParentEdge = (childId: ThreadId, parentId: ThreadId) => {
-      const parents = childToParentReaderCounts.get(childId);
-      if (parents === undefined) return;
-      const next = (parents.get(parentId) ?? 0) - 1;
-      if (next <= 0) parents.delete(parentId);
-      else parents.set(parentId, next);
-      if (parents.size === 0) childToParentReaderCounts.delete(childId);
-    };
-    const removeDynamicChildParentEdge = (childId: ThreadId, parentId: ThreadId) => {
-      const parents = dynamicChildToParents.get(childId);
-      if (parents === undefined) return;
-      parents.delete(parentId);
-      if (parents.size === 0) dynamicChildToParents.delete(childId);
-    };
-    const cleanupCachesIfIdle = () => {
-      if (!hasAnyTasksReader()) {
-        tasksSemanticKeys.clear();
-        dynamicChildToParents.clear();
-      }
+    const removeReaderKey = <K>(
+      map: Map<K, Set<TasksReaderEntry>>,
+      key: K,
+      entry: TasksReaderEntry,
+    ) => {
+      const set = map.get(key);
+      if (set === undefined) return;
+      set.delete(entry);
+      if (set.size === 0) map.delete(key);
     };
 
     const openTasksInvalidationReader: EventSinkV2Shape["openTasksInvalidationReader"] =
-      Effect.fnUntraced(function* (input) {
-        const directThreads = new Set<ThreadId>(input.threadIds);
-        const trackChildren = input.trackChildren === true;
+      Effect.fnUntraced(function* (initial) {
+        const dirty = yield* Queue.dropping<void>(1);
         const entry: TasksReaderEntry = {
-          directThreads,
-          trackChildren,
-          childrenIndexed: !trackChildren,
-          watchedChildren: new Set(),
+          threadIds: new Set(initial.threadIds),
+          providerThreadIds: new Set(initial.providerThreadIds ?? []),
+          dirty,
+          closed: false,
         };
-        const subscription = yield* PubSub.subscribe(tasksInvalidationPubSub);
         yield* Effect.acquireRelease(
           Effect.sync(() => {
-            tasksReaders.add(entry);
-            for (const tid of directThreads) {
-              directThreadReaderCounts.set(tid, (directThreadReaderCounts.get(tid) ?? 0) + 1);
+            for (const tid of entry.threadIds) addReaderKey(readersByThreadId, tid, entry);
+            for (const ptId of entry.providerThreadIds) {
+              addReaderKey(readersByProviderThreadId, ptId, entry);
             }
-            if (trackChildren) unindexedParentReaderCount += 1;
           }),
           () =>
             Effect.sync(() => {
-              tasksReaders.delete(entry);
-              for (const tid of directThreads) {
-                const next = (directThreadReaderCounts.get(tid) ?? 0) - 1;
-                if (next <= 0) directThreadReaderCounts.delete(tid);
-                else directThreadReaderCounts.set(tid, next);
+              entry.closed = true;
+              for (const tid of entry.threadIds) removeReaderKey(readersByThreadId, tid, entry);
+              for (const ptId of entry.providerThreadIds) {
+                removeReaderKey(readersByProviderThreadId, ptId, entry);
               }
-              if (trackChildren && !entry.childrenIndexed) {
-                unindexedParentReaderCount = Math.max(0, unindexedParentReaderCount - 1);
-              }
-              for (const childId of entry.watchedChildren) {
-                for (const parentId of directThreads) {
-                  removeChildParentEdge(childId, parentId);
-                  removeDynamicChildParentEdge(childId, parentId);
-                }
-              }
-              entry.watchedChildren.clear();
-              cleanupCachesIfIdle();
-            }),
+              entry.threadIds.clear();
+              entry.providerThreadIds.clear();
+            }).pipe(Effect.andThen(Queue.shutdown(dirty))),
         );
 
-        const setWatchedChildren = (childThreadIds: ReadonlyArray<ThreadId>) =>
+        const setInterest = (next: TasksInvalidationInterest) =>
           Effect.sync(() => {
-            if (!tasksReaders.has(entry) || !trackChildren) return;
-            const nextChildren = new Set<ThreadId>(childThreadIds);
-            for (const prevChild of entry.watchedChildren) {
-              if (!nextChildren.has(prevChild)) {
-                for (const parentId of directThreads) {
-                  removeChildParentEdge(prevChild, parentId);
-                  removeDynamicChildParentEdge(prevChild, parentId);
-                }
+            if (entry.closed) return;
+            const nextThreads = new Set(next.threadIds);
+            const nextProviders = new Set(next.providerThreadIds ?? []);
+            for (const prev of entry.threadIds) {
+              if (!nextThreads.has(prev)) removeReaderKey(readersByThreadId, prev, entry);
+            }
+            for (const tid of nextThreads) {
+              if (!entry.threadIds.has(tid)) addReaderKey(readersByThreadId, tid, entry);
+            }
+            for (const prev of entry.providerThreadIds) {
+              if (!nextProviders.has(prev)) {
+                removeReaderKey(readersByProviderThreadId, prev, entry);
               }
             }
-            for (const nextChild of nextChildren) {
-              if (!entry.watchedChildren.has(nextChild)) {
-                for (const parentId of directThreads) {
-                  addChildParentEdge(nextChild, parentId);
-                }
+            for (const ptId of nextProviders) {
+              if (!entry.providerThreadIds.has(ptId)) {
+                addReaderKey(readersByProviderThreadId, ptId, entry);
               }
             }
-            entry.watchedChildren = nextChildren;
-            if (!entry.childrenIndexed) {
-              entry.childrenIndexed = true;
-              unindexedParentReaderCount = Math.max(0, unindexedParentReaderCount - 1);
-            }
-          });
-
-        const seedSemanticKeys = (entries: ReadonlyArray<TasksSemanticKeyEntry>) =>
-          Effect.sync(() => {
-            if (!tasksReaders.has(entry)) return;
-            for (const [recordKey, fingerprint] of entries) {
-              if (!tasksSemanticKeys.has(recordKey)) {
-                setTasksSemanticKey(recordKey, fingerprint);
-              }
-            }
+            entry.threadIds = nextThreads;
+            entry.providerThreadIds = nextProviders;
           });
 
         return {
-          stream: Stream.fromSubscription(subscription),
-          setWatchedChildren,
-          seedSemanticKeys,
+          position: () => tasksRouterPosition,
+          setInterest,
+          takeDirty: Queue.take(dirty),
+          clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         } satisfies TasksInvalidationReaderRegistration;
       });
 
-    const tasksInvalidationsStream: Stream.Stream<ThreadId> = Stream.unwrap(
-      Effect.gen(function* () {
-        const subscription = yield* PubSub.subscribe(tasksInvalidationPubSub);
-        yield* Effect.acquireRelease(
-          Effect.sync(() => {
-            genericTasksReaderCount += 1;
-          }),
-          () =>
-            Effect.sync(() => {
-              genericTasksReaderCount = Math.max(0, genericTasksReaderCount - 1);
-              cleanupCachesIfIdle();
-            }),
-        );
-        return Stream.fromSubscription(subscription);
-      }),
-    );
+    // Runs strictly post-commit inside `publishLane` (or `notifyTasksInvalidated`) in commit order.
+    const routeTasksInvalidations = (targets: TasksInvalidationTargets): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        if (targets.threadIds.length === 0 && targets.providerThreadIds.length === 0) {
+          return Effect.void;
+        }
+        tasksRouterPosition += 1;
+        if (readersByThreadId.size === 0 && readersByProviderThreadId.size === 0) {
+          return Effect.void;
+        }
+        const signalled = new Set<TasksReaderEntry>();
+        for (const threadId of targets.threadIds) {
+          const readers = readersByThreadId.get(threadId);
+          if (readers === undefined) continue;
+          for (const reader of readers) {
+            if (!reader.closed) signalled.add(reader);
+          }
+        }
+        for (const providerThreadId of targets.providerThreadIds) {
+          const readers = readersByProviderThreadId.get(providerThreadId);
+          if (readers === undefined) continue;
+          for (const reader of readers) {
+            if (!reader.closed) signalled.add(reader);
+          }
+        }
+        if (signalled.size === 0) return Effect.void;
+        return Effect.forEach(signalled, (reader) => Queue.offer(reader.dirty, undefined), {
+          discard: true,
+        });
+      });
 
-    const publishTasksInvalidated = (threadIds: ReadonlyArray<ThreadId>) =>
-      threadIds.length === 0
-        ? Effect.void
-        : Effect.forEach(
-            threadIds,
-            (threadId) => PubSub.publish(tasksInvalidationPubSub, threadId),
-            { discard: true },
-          );
-    const applyAndPublishTasksInvalidations = (prepared: PreparedTasksInvalidations) =>
-      Effect.sync(() => {
-        if (!hasAnyTasksReader()) return;
-        for (const [recordKey, fingerprint] of prepared.keyTransitions) {
-          setTasksSemanticKey(recordKey, fingerprint);
-        }
-        for (const [childId, parentId] of prepared.newChildLinks) {
-          if ((directThreadReaderCounts.get(parentId) ?? 0) > 0) {
-            let parents = dynamicChildToParents.get(childId);
-            if (parents === undefined) {
-              parents = new Set();
-              dynamicChildToParents.set(childId, parents);
-            }
-            parents.add(parentId);
-          }
-        }
-      }).pipe(Effect.andThen(publishTasksInvalidated(prepared.affectedThreads)));
-
-    const expandTasksInvalidatedThreads = Effect.fnUntraced(function* (
-      threadIds: ReadonlyArray<ThreadId>,
-    ) {
-      if (!hasAnyTasksReader() || threadIds.length === 0) return [] as ReadonlyArray<ThreadId>;
-      const expanded = new Set<ThreadId>();
-      const needsSqlParentLookup = genericTasksReaderCount > 0 || unindexedParentReaderCount > 0;
-      for (const threadId of new Set(threadIds)) {
-        if (isThreadDirectlyWatched(threadId)) expanded.add(threadId);
-        const indexedParents = childToParentReaderCounts.get(threadId);
-        if (indexedParents !== undefined) {
-          for (const parentId of indexedParents.keys()) expanded.add(parentId);
-        }
-        const dynamicParents = dynamicChildToParents.get(threadId);
-        if (dynamicParents !== undefined) {
-          for (const parentId of dynamicParents) {
-            if ((directThreadReaderCounts.get(parentId) ?? 0) > 0) expanded.add(parentId);
-          }
-        }
-        if (needsSqlParentLookup) {
-          const parents = yield* Effect.suspend(() =>
-            projectionStore.getParentThreadIdsForChild(threadId),
-          ).pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadId>)));
-          for (const parentId of parents) {
-            if (genericTasksReaderCount > 0 || (directThreadReaderCounts.get(parentId) ?? 0) > 0) {
-              expanded.add(parentId);
-            }
-          }
-        }
-      }
-      return Array.from(expanded);
-    });
-    const prepareTasksInvalidations = Effect.fnUntraced(function* (
-      events: ReadonlyArray<OrchestrationV2StoredEvent>,
-    ): Effect.fn.Return<PreparedTasksInvalidations> {
-      if (!hasAnyTasksReader() || events.length === 0) return EMPTY_PREPARED_TASKS_INVALIDATIONS;
-      const batch = yield* CurrentProviderBatch;
-      const localStaged = new Map<string, string>();
-      const keyTransitions: Array<TasksSemanticKeyEntry> = [];
-      const newChildLinks: Array<readonly [ThreadId, ThreadId]> = [];
-      const affected: ThreadId[] = [];
-      for (const stored of events) {
-        const event = stored.event;
-        const appThreadId =
-          event.type === "provider-thread.updated" ? event.payload.appThreadId : null;
-        let ownerNodeThreadId: ThreadId | null = null;
-        if (event.type === "provider-thread.updated" && event.payload.ownerNodeId !== null) {
-          const ownerNodeRows = yield* sql<{ readonly thread_id: string }>`
-            SELECT thread_id
-            FROM orchestration_v2_projection_nodes
-            WHERE node_id = ${event.payload.ownerNodeId}
-            LIMIT 1
-          `.pipe(
-            Effect.catchCause(() =>
-              Effect.succeed([] as ReadonlyArray<{ readonly thread_id: string }>),
-            ),
-          );
-          const resolved = ownerNodeRows[0]?.thread_id;
-          if (resolved !== undefined) {
-            ownerNodeThreadId = ThreadId.make(resolved);
-          }
-        }
-        if (
-          !isThreadRelevantToAnyReader(event.threadId) &&
-          (appThreadId === null || !isThreadRelevantToAnyReader(appThreadId)) &&
-          (ownerNodeThreadId === null || !isThreadRelevantToAnyReader(ownerNodeThreadId))
-        ) {
-          continue;
-        }
-        const update = computeTasksSemanticUpdate(event);
-        if (!update.relevant) continue;
-        if (update.transition !== undefined) {
-          const [recordKey, fingerprint] = update.transition;
-          const previous =
-            localStaged.get(recordKey) ??
-            batch?.stagedTasksSemanticKeys.get(recordKey) ??
-            tasksSemanticKeys.get(recordKey);
-          if (previous === fingerprint) continue;
-          localStaged.set(recordKey, fingerprint);
-          keyTransitions.push(update.transition);
-        }
-        affected.push(event.threadId);
-        if (appThreadId !== null) affected.push(appThreadId);
-        if (ownerNodeThreadId !== null) affected.push(ownerNodeThreadId);
-        if (event.type === "subagent.updated" && event.payload.childThreadId !== null) {
-          newChildLinks.push([event.payload.childThreadId, event.threadId]);
-        }
-      }
-      if (batch !== undefined) {
-        for (const [recordKey, fingerprint] of localStaged) {
-          batch.stagedTasksSemanticKeys.set(recordKey, fingerprint);
-        }
-      }
-      if (affected.length === 0 && keyTransitions.length === 0 && newChildLinks.length === 0) {
-        return EMPTY_PREPARED_TASKS_INVALIDATIONS;
-      }
-      const affectedThreads = yield* expandTasksInvalidatedThreads(affected);
-      return { affectedThreads, keyTransitions, newChildLinks };
-    });
     const notifyTasksInvalidated = Effect.fnUntraced(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
       if (threadIds.length === 0) return;
-      const expanded = yield* expandTasksInvalidatedThreads(threadIds);
-      if (expanded.length === 0) return;
+      const targets: TasksInvalidationTargets = {
+        threadIds: Array.from(new Set(threadIds)),
+        providerThreadIds: [],
+      };
       const batch = yield* CurrentProviderBatch;
       if (batch !== undefined) {
-        batch.publish.push(publishTasksInvalidated(expanded));
+        batch.publish.push(routeTasksInvalidations(targets));
         return;
       }
-      yield* publishTasksInvalidated(expanded);
+      yield* routeTasksInvalidations(targets);
     });
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
@@ -887,14 +654,14 @@ const layerBase: Layer.Layer<
     const publishStoredEvents = (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
-      tasksInvalidations: PreparedTasksInvalidations,
+      tasksTargets: TasksInvalidationTargets,
     ) =>
       runOutcomes
         .record(outcomes)
         .pipe(
           Effect.andThen(eventStore.publishCommitted(events)),
           Effect.andThen(publishLiveEvents(events)),
-          Effect.andThen(applyAndPublishTasksInvalidations(tasksInvalidations)),
+          Effect.andThen(routeTasksInvalidations(tasksTargets)),
         );
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
@@ -1064,11 +831,12 @@ const layerBase: Layer.Layer<
         if (batch !== undefined) batch.projectedSequence = sequence;
         else yield* recordProjectedSequence(sequence);
       }
-      // Read lineage and Tasks parent invalidations here, on the connection this transaction holds; see makeRunOutcomeRecorder.
+      // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
+      // Tasks routing collects only static event IDs and dispatches post-commit in `publishLane`.
       return {
         storedEvents,
         outcomes: yield* runOutcomes.prepare(storedEvents),
-        tasksAffectedThreads: yield* prepareTasksInvalidations(storedEvents),
+        tasksTargets: collectTasksInvalidationTargets(storedEvents),
       };
     });
 
@@ -1124,7 +892,7 @@ const layerBase: Layer.Layer<
               return {
                 committed: [],
                 outcomes: [],
-                tasksAffectedThreads: EMPTY_PREPARED_TASKS_INVALIDATIONS,
+                tasksTargets: EMPTY_TASKS_INVALIDATION_TARGETS,
               };
             }
           }
@@ -1141,12 +909,12 @@ const layerBase: Layer.Layer<
           const {
             storedEvents: committed,
             outcomes,
-            tasksAffectedThreads,
+            tasksTargets,
           } = yield* appendProjectedEvents(normalized, input.commandId);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes, tasksAffectedThreads };
+          return { committed, outcomes, tasksTargets };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes, tasksAffectedThreads }) =>
+        ({ committed, outcomes, tasksTargets }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
@@ -1157,7 +925,7 @@ const layerBase: Layer.Layer<
                 yield* effectOutbox.notifyPendingStartChanged(startThreads);
               }
             }
-            yield* publishStoredEvents(committed, outcomes, tasksAffectedThreads);
+            yield* publishStoredEvents(committed, outcomes, tasksTargets);
           }),
       );
       return committed;
@@ -1222,12 +990,12 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const { storedEvents, outcomes, tasksAffectedThreads } = yield* appendProjectedEvents(
+            const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(
               normalized,
               input.commandId,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
-            return { committed: true as const, storedEvents, outcomes, tasksAffectedThreads };
+            return { committed: true as const, storedEvents, outcomes, tasksTargets };
           }),
           (result) =>
             Effect.gen(function* () {
@@ -1241,11 +1009,7 @@ const layerBase: Layer.Layer<
                   yield* effectOutbox.notifyPendingStartChanged(startThreads);
                 }
               }
-              yield* publishStoredEvents(
-                result.storedEvents,
-                result.outcomes,
-                result.tasksAffectedThreads,
-              );
+              yield* publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets);
             }),
         );
       },
@@ -1297,15 +1061,15 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const { storedEvents, outcomes, tasksAffectedThreads } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
-          return { committed: true as const, storedEvents, outcomes, tasksAffectedThreads };
+          return { committed: true as const, storedEvents, outcomes, tasksTargets };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksAffectedThreads)
+            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets)
             : Effect.void,
       );
     });
@@ -1328,13 +1092,12 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const { storedEvents, outcomes, tasksAffectedThreads } =
-            yield* appendProjectedEvents(normalized);
-          return { committed: true as const, storedEvents, outcomes, tasksAffectedThreads };
+          const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(normalized);
+          return { committed: true as const, storedEvents, outcomes, tasksTargets };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksAffectedThreads)
+            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets)
             : Effect.void,
       );
 
@@ -1472,7 +1235,7 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
-          const { storedEvents, outcomes, tasksAffectedThreads } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, tasksTargets } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
@@ -1509,7 +1272,7 @@ const layerBase: Layer.Layer<
             receipt,
             storedEvents,
             outcomes,
-            tasksAffectedThreads,
+            tasksTargets,
             committed: true as const,
             cancelledEffectIds,
           };
@@ -1538,11 +1301,7 @@ const layerBase: Layer.Layer<
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
             if (result.committed) {
-              yield* publishStoredEvents(
-                result.storedEvents,
-                result.outcomes,
-                result.tasksAffectedThreads,
-              );
+              yield* publishStoredEvents(result.storedEvents, result.outcomes, result.tasksTargets);
             }
           }),
       );
@@ -1752,7 +1511,6 @@ const layerBase: Layer.Layer<
         publish: [],
         eventCount: 0,
         projection: { nodeReads: new Map(), threadTouches: new Map() },
-        stagedTasksSemanticKeys: new Map(),
         projectedSequence: undefined,
       };
       let started = false;
@@ -1816,7 +1574,6 @@ const layerBase: Layer.Layer<
         const eventCount = batch?.eventCount ?? 0;
         const projectedSequence = batch?.projectedSequence;
         const threadTouches = new Map(batch?.projection.threadTouches);
-        const stagedTasksSemanticKeys = new Map(batch?.stagedTasksSemanticKeys);
         return yield* sql.withTransaction(work).pipe(
           Effect.onError(() =>
             Effect.sync(() => {
@@ -1828,9 +1585,6 @@ const layerBase: Layer.Layer<
                 batch.projection.threadTouches.clear();
                 for (const [threadId, updatedAt] of threadTouches)
                   batch.projection.threadTouches.set(threadId, updatedAt);
-                batch.stagedTasksSemanticKeys.clear();
-                for (const [recordKey, fingerprint] of stagedTasksSemanticKeys)
-                  batch.stagedTasksSemanticKeys.set(recordKey, fingerprint);
               }
             }),
           ),
@@ -1977,39 +1731,34 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
-      tasksInvalidations: tasksInvalidationsStream,
       openTasksInvalidationReader,
       notifyTasksInvalidated,
       writeProviderLiveness: (input) =>
         commitThenPublish(
           [input.threadId],
-          Effect.gen(function* () {
-            const changed = yield* projectionStore.setProviderLiveness(input);
-            const tasksAffectedThreads = changed
-              ? yield* expandTasksInvalidatedThreads([input.threadId])
-              : [];
-            return { changed, tasksAffectedThreads };
-          }),
-          ({ tasksAffectedThreads }) => publishTasksInvalidated(tasksAffectedThreads),
-        ).pipe(
-          Effect.map(({ changed }) => changed),
-          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
-        ),
+          projectionStore.setProviderLiveness(input),
+          (written) =>
+            written
+              ? routeTasksInvalidations({
+                  threadIds: [input.threadId],
+                  providerThreadIds:
+                    input.providerThreadId === null ? [] : [input.providerThreadId],
+                })
+              : Effect.void,
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       clearProviderLiveness: (input) =>
         commitThenPublish(
           [input.threadId],
-          Effect.gen(function* () {
-            const changed = yield* projectionStore.clearProviderLiveness(input);
-            const tasksAffectedThreads = changed
-              ? yield* expandTasksInvalidatedThreads([input.threadId])
-              : [];
-            return { changed, tasksAffectedThreads };
-          }),
-          ({ tasksAffectedThreads }) => publishTasksInvalidated(tasksAffectedThreads),
-        ).pipe(
-          Effect.map(({ changed }) => changed),
-          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
-        ),
+          projectionStore.clearProviderLiveness(input),
+          (written) =>
+            written
+              ? routeTasksInvalidations({
+                  threadIds: [input.threadId],
+                  providerThreadIds:
+                    input.providerThreadId === undefined ? [] : [input.providerThreadId],
+                })
+              : Effect.void,
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
     } satisfies EventSinkV2Shape);
   }),
 );

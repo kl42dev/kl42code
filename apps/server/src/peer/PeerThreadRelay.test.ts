@@ -168,12 +168,27 @@ const serveBox = Effect.gen(function* () {
       }),
   });
   const eventSink = Layer.mock(EventSink.EventSinkV2)({
-    tasksInvalidations: Stream.fromPubSub(childStatusInvalidations),
-    openTasksInvalidationReader: () =>
-      Effect.succeed({
-        stream: Stream.fromPubSub(childStatusInvalidations),
-        setWatchedChildren: () => Effect.void,
-        seedSemanticKeys: () => Effect.void,
+    openTasksInvalidationReader: (initial) =>
+      Effect.gen(function* () {
+        let watched = new Set<ThreadId>(initial.threadIds);
+        const dirty = yield* Queue.dropping<void>(1);
+        const sub = yield* PubSub.subscribe(childStatusInvalidations);
+        yield* Effect.forkScoped(
+          Stream.fromSubscription(sub).pipe(
+            Stream.filter((tid) => watched.has(tid)),
+            Stream.runForEach(() => Queue.offer(dirty, undefined).pipe(Effect.asVoid)),
+          ),
+          { startImmediately: true },
+        );
+        return {
+          position: () => 0,
+          setInterest: (next) =>
+            Effect.sync(() => {
+              watched = new Set(next.threadIds);
+            }),
+          takeDirty: Queue.take(dirty),
+          clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
+        };
       }),
   });
   const peer = yield* servePeer(box, Layer.empty, LinkThreadHttp.layer).pipe(

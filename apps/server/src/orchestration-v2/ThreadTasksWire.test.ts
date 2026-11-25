@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
@@ -22,16 +23,20 @@ import {
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2AppThread,
+  type OrchestrationV2StoredEvent,
   type ThreadTasksFrameV1 as ThreadTasksFrameV1Type,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -101,37 +106,52 @@ function makeThread(threadId: ThreadId, now: DateTime.Utc): OrchestrationV2AppTh
 }
 
 function makeWireLayer(options?: {
-  readonly onParentLookup?: () => void;
-  readonly onActiveWorkRead?: () => void;
+  readonly dbPath?: string;
+  readonly gatePublication?: (
+    events: ReadonlyArray<OrchestrationV2StoredEvent>,
+  ) => Effect.Effect<void>;
+  readonly onActiveWorkRead?: (threadId: ThreadId) => void;
   readonly scheduleThreadChanges?: Stream.Stream<ThreadId | "*">;
 }) {
-  const layerDb = Sqlite.layerMemory;
+  const layerDb =
+    options?.dbPath === undefined ? Sqlite.layerMemory : Sqlite.layerFromPath(options.dbPath);
   const layerInfra = Layer.mergeAll(
     OrchestrationEventStore.layer,
     OrchestrationCommandReceipts.layer,
   ).pipe(Layer.provide(layerDb));
-  const layerEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
+  const baseEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
     Layer.provide(layerInfra),
   );
+  const layerEventStore =
+    options?.gatePublication === undefined
+      ? baseEventStore
+      : Layer.effect(
+          EventStore.EventStoreV2,
+          Effect.map(EventStore.EventStoreV2, (store) =>
+            EventStore.EventStoreV2.of({
+              ...store,
+              publishCommitted: (events) =>
+                options.gatePublication!(events).pipe(
+                  Effect.andThen(store.publishCommitted(events)),
+                ),
+            }),
+          ),
+        ).pipe(Layer.provide(baseEventStore));
   const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
     Layer.provide(layerInfra),
   );
   const baseProjection = ProjectionStore.layer.pipe(Layer.provide(layerDb));
   const layerProjection =
-    options?.onParentLookup === undefined && options?.onActiveWorkRead === undefined
+    options?.onActiveWorkRead === undefined
       ? baseProjection
       : Layer.effect(
           ProjectionStore.ProjectionStoreV2,
           Effect.map(ProjectionStore.ProjectionStoreV2, (store) =>
             ProjectionStore.ProjectionStoreV2.of({
               ...store,
-              getParentThreadIdsForChild: (childId) =>
-                Effect.sync(() => {
-                  options.onParentLookup?.();
-                }).pipe(Effect.andThen(store.getParentThreadIdsForChild(childId))),
               getThreadActiveWork: (threadId, opts) =>
                 Effect.sync(() => {
-                  options.onActiveWorkRead?.();
+                  options.onActiveWorkRead?.(threadId);
                 }).pipe(Effect.andThen(store.getThreadActiveWork(threadId, opts))),
             }),
           ),
@@ -610,7 +630,6 @@ describe("ThreadTasksWire", () => {
         const dynItemId = TurnItemId.make("item:wire-dyn:1");
         const cmdItemId = TurnItemId.make("item:wire-cmd:1");
         const owner = { environmentId: envId, threadId };
-        let parentLookupCount = 0;
         let activeWorkReadCount = 0;
         const schedulePubSub = yield* PubSub.unbounded<ThreadId | "*">();
 
@@ -766,11 +785,6 @@ describe("ThreadTasksWire", () => {
             ],
           });
           assert.strictEqual(
-            parentLookupCount,
-            0,
-            "zero parent lookups should run when no Tasks or child-status readers exist",
-          );
-          assert.strictEqual(
             activeWorkReadCount,
             0,
             "zero Tasks active-work reads should run when no Tasks reader exists",
@@ -795,8 +809,64 @@ describe("ThreadTasksWire", () => {
           const readsAfterOpen = activeWorkReadCount;
           assert.strictEqual(readsAfterOpen, 1);
 
-          // 3. Unchanged stdout, usage, roster churn, and schedule changes on another thread
-          // must emit ZERO frames and trigger ZERO Tasks reloads or parent lookups.
+          // 3a. Non-Tasks event types (text, reasoning, visit) and other-thread schedule writes
+          // must trigger ZERO Tasks reloads, ZERO parent lookups, and ZERO frames.
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sem:assistant-text"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:wire-assistant:1"),
+                  type: "assistant_message",
+                  status: "running",
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:wire-sem:1"),
+                  providerThreadId: ptId,
+                  providerTurnId: pTurnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 3,
+                  title: null,
+                  messageId: MessageId.make("msg:wire-assistant:1"),
+                  text: "streaming token",
+                  streaming: true,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:sem:visit"),
+                type: "thread.visit-recorded",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  threadId,
+                  visitedAt: now,
+                },
+              },
+            ],
+          });
+          yield* PubSub.publish(schedulePubSub, otherThreadId);
+          yield* TestClock.adjust("500 millis");
+          assert.lengthOf(
+            yield* Queue.clear(collected),
+            0,
+            "non-Tasks event types and other-thread schedules must emit zero frames",
+          );
+          assert.strictEqual(
+            activeWorkReadCount,
+            readsAfterOpen,
+            "non-Tasks event types and other-thread schedules must not reload Tasks",
+          );
+
+          // 3b. Unchanged stdout, usage, and identical roster updates coalesce on the reader,
+          // compare against the last sent cut, and emit ZERO frames with ZERO parent lookups.
           yield* eventSink.write({
             events: [
               {
@@ -850,22 +920,11 @@ describe("ThreadTasksWire", () => {
               },
             ],
           });
-          yield* PubSub.publish(schedulePubSub, otherThreadId);
           yield* TestClock.adjust("500 millis");
           assert.lengthOf(
             yield* Queue.clear(collected),
             0,
-            "unchanged stdout/usage/roster churn and other-thread schedules must emit zero frames",
-          );
-          assert.strictEqual(
-            activeWorkReadCount,
-            readsAfterOpen,
-            "unchanged churn and other-thread schedules must not reload Tasks",
-          );
-          assert.strictEqual(
-            parentLookupCount,
-            0,
-            "indexed Tasks reader must not run SQL parent lookups",
+            "unchanged stdout/usage/roster churn must emit zero frames after reader comparison",
           );
 
           // 4. Dynamic tool switching input.persistent to true must emit a patch (tool -> background).
@@ -984,13 +1043,451 @@ describe("ThreadTasksWire", () => {
         }).pipe(
           Effect.provide(
             makeWireLayer({
-              onParentLookup: () => {
-                parentLookupCount += 1;
-              },
               onActiveWorkRead: () => {
                 activeWorkReadCount += 1;
               },
               scheduleThreadChanges: Stream.fromPubSub(schedulePubSub),
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect(
+    "delivers committed A -> B -> A transitions when writer 2 prepares while writer 1 is publishing on separate WAL connections",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-tasks-order-" });
+        const dbPath = path.join(tempDir, "order.sqlite");
+
+        const publishEntered = yield* Deferred.make<void>();
+        const allowFirstPublish = yield* Deferred.make<void>();
+        const secondPrepared = yield* Deferred.make<void>();
+        const allowSecondCommit = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:wal-order-aba");
+          const owner = { environmentId: envId, threadId };
+          const itemId = TurnItemId.make("item:wal-order-aba");
+
+          const itemEvent = (id: string, title: string) => ({
+            id: EventId.make(id),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: itemId,
+              type: "dynamic_tool" as const,
+              status: "running" as const,
+              threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              title,
+              toolName: "probe",
+              input: { persistent: true },
+              output: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          });
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:aba:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now),
+              },
+              itemEvent("e:aba:initial-a", "state A"),
+            ],
+          });
+
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1Type>();
+          const fiber = yield* tasks.subscribe({ owner, authority }).pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, frame)),
+            Effect.forkScoped,
+          );
+          const nextCut = Effect.gen(function* () {
+            const received: Array<ThreadTasksFrameV1Type> = [];
+            for (;;) {
+              const frame = yield* Queue.take(frames);
+              received.push(frame);
+              if (frame.kind === "ready") break;
+            }
+            return received;
+          });
+          const titleOfCut = (cutFrames: ReadonlyArray<ThreadTasksFrameV1Type>) =>
+            cutFrames
+              .flatMap((frame) =>
+                frame.kind === "rows" ? frame.entries : frame.kind === "patch" ? frame.upserts : [],
+              )
+              .find((entry) => entry.kind === "row" && entry.row.kind === "background")?.row.title;
+
+          assert.strictEqual(titleOfCut(yield* nextCut), "state A");
+
+          // Writer 1 commits B and pauses in EventStore publication.
+          const first = yield* eventSink
+            .write({ events: [itemEvent("e:aba:b", "state B")] })
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(publishEntered);
+
+          // Writer 2 stages A inside a batch while Writer 1 is still publishing B.
+          const second = yield* eventSink
+            .withProviderBatch(
+              Effect.gen(function* () {
+                yield* eventSink.write({ events: [itemEvent("e:aba:final-a", "state A")] });
+                yield* Deferred.succeed(secondPrepared, undefined);
+                yield* Deferred.await(allowSecondCommit);
+              }),
+            )
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(secondPrepared);
+
+          // Release Writer 1 -> stream receives B.
+          yield* Deferred.succeed(allowFirstPublish, undefined);
+          yield* Fiber.join(first);
+          yield* TestClock.adjust("300 millis");
+          assert.strictEqual(titleOfCut(yield* nextCut), "state B");
+
+          // Release Writer 2 -> stream MUST receive A (must not be suppressed by stale cache).
+          yield* Deferred.succeed(allowSecondCommit, undefined);
+          yield* Fiber.join(second);
+          yield* TestClock.adjust("300 millis");
+          assert.strictEqual(
+            titleOfCut(yield* nextCut),
+            "state A",
+            "writer 2 commit A must emit a ready cut after writer 1 published B",
+          );
+
+          yield* Fiber.interrupt(fiber);
+        }).pipe(
+          Effect.provide(
+            makeWireLayer({
+              dbPath,
+              gatePublication: (events) =>
+                events.some((stored) => stored.event.id === "e:aba:b")
+                  ? Deferred.succeed(publishEntered, undefined).pipe(
+                      Effect.andThen(Deferred.await(allowFirstPublish)),
+                    )
+                  : Effect.void,
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "delivers a batch prepared before the first subscriber registers and committed afterward on separate WAL connections",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-tasks-cold-open-" });
+        const dbPath = path.join(tempDir, "cold-open.sqlite");
+
+        const batchPrepared = yield* Deferred.make<void>();
+        const allowCommit = yield* Deferred.make<void>();
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:wal-cold-open");
+          const owner = { environmentId: envId, threadId };
+          const itemId = TurnItemId.make("item:wal-cold-open");
+
+          const itemEvent = (id: string, title: string) => ({
+            id: EventId.make(id),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: itemId,
+              type: "dynamic_tool" as const,
+              status: "running" as const,
+              threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              title,
+              toolName: "probe",
+              input: { persistent: true },
+              output: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          });
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:cold:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now),
+              },
+              itemEvent("e:cold:initial-a", "state A"),
+            ],
+          });
+
+          // Writer prepares B while ZERO readers exist, then waits before commit.
+          const writer = yield* eventSink
+            .withProviderBatch(
+              Effect.gen(function* () {
+                yield* eventSink.write({ events: [itemEvent("e:cold:during-open", "state B")] });
+                yield* Deferred.succeed(batchPrepared, undefined);
+                yield* Deferred.await(allowCommit);
+              }),
+            )
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(batchPrepared);
+
+          // First subscriber opens while B is still uncommitted -> sees A.
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1Type>();
+          const fiber = yield* tasks.subscribe({ owner, authority }).pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, frame)),
+            Effect.forkScoped,
+          );
+          const nextCut = Effect.gen(function* () {
+            const received: Array<ThreadTasksFrameV1Type> = [];
+            for (;;) {
+              const frame = yield* Queue.take(frames);
+              received.push(frame);
+              if (frame.kind === "ready") break;
+            }
+            return received;
+          });
+          const titleOfCut = (cutFrames: ReadonlyArray<ThreadTasksFrameV1Type>) =>
+            cutFrames
+              .flatMap((frame) =>
+                frame.kind === "rows" ? frame.entries : frame.kind === "patch" ? frame.upserts : [],
+              )
+              .find((entry) => entry.kind === "row" && entry.row.kind === "background")?.row.title;
+
+          assert.strictEqual(titleOfCut(yield* nextCut), "state A");
+
+          // Writer commits B -> open subscriber MUST receive revision 2 with B.
+          yield* Deferred.succeed(allowCommit, undefined);
+          yield* Fiber.join(writer);
+          yield* TestClock.adjust("300 millis");
+          assert.strictEqual(
+            titleOfCut(yield* nextCut),
+            "state B",
+            "batch committed after cold-open subscriber read A must emit a ready cut",
+          );
+
+          yield* Fiber.interrupt(fiber);
+        }).pipe(Effect.provide(makeWireLayer({ dbPath })));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "routes writes only to interested reader registrations and drops late child edges when the parent unmounts",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const parentId = ThreadId.make("thread:scoped-parent");
+        const childId = ThreadId.make("thread:scoped-child");
+        const unrelatedId = ThreadId.make("thread:scoped-unrelated");
+        const readsByThread = new Map<ThreadId, number>();
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sc:p"),
+                type: "thread.created",
+                threadId: parentId,
+                occurredAt: now,
+                payload: makeThread(parentId, now),
+              },
+              {
+                id: EventId.make("e:sc:c"),
+                type: "thread.created",
+                threadId: childId,
+                occurredAt: now,
+                payload: makeThread(childId, now),
+              },
+              {
+                id: EventId.make("e:sc:u"),
+                type: "thread.created",
+                threadId: unrelatedId,
+                occurredAt: now,
+                payload: makeThread(unrelatedId, now),
+              },
+            ],
+          });
+
+          // Mount unrelated reader (stays mounted across parent unmount).
+          const unrelatedReady = yield* Queue.unbounded<number>();
+          const unrelatedFiber = yield* tasks
+            .subscribe({ owner: { environmentId: envId, threadId: unrelatedId }, authority })
+            .pipe(
+              Stream.runForEach((frame) =>
+                frame.kind === "ready" ? Queue.offer(unrelatedReady, frame.revision) : Effect.void,
+              ),
+              Effect.forkScoped,
+            );
+          assert.strictEqual(yield* Queue.take(unrelatedReady), 1);
+
+          // Mount parent reader in its own closeable scope.
+          const parentScope = yield* Scope.make();
+          const parentReady = yield* Queue.unbounded<number>();
+          yield* tasks
+            .subscribe({ owner: { environmentId: envId, threadId: parentId }, authority })
+            .pipe(
+              Stream.runForEach((frame) =>
+                frame.kind === "ready" ? Queue.offer(parentReady, frame.revision) : Effect.void,
+              ),
+              Effect.forkIn(parentScope),
+            );
+          assert.strictEqual(yield* Queue.take(parentReady), 1);
+
+          // Write a subagent edge linking childId under parentId AFTER parent's cut, then immediately
+          // close parentScope BEFORE parent reads again (unrelated reader stays mounted).
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sc:sub-rolledback"),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make("sub:sc:late"),
+                  threadId: parentId,
+                  runId: RunId.make("run:sc:rb"),
+                  parentNodeId: NodeId.make("node:sc:rb"),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  providerInstanceId: instanceId,
+                  driver,
+                  providerThreadId: null,
+                  childThreadId: childId,
+                  nativeTaskRef: null,
+                  prompt: "late",
+                  title: "Late child",
+                  model: null,
+                  status: "completed",
+                  result: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:sc:run-rb"),
+                type: "run.created",
+                threadId: parentId,
+                runId: RunId.make("run:sc:rb"),
+                occurredAt: now,
+                payload: {
+                  id: RunId.make("run:sc:rb"),
+                  threadId: parentId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make("msg:sc:rb"),
+                  rootNodeId: NodeId.make("node:sc:rb"),
+                  activeAttemptId: null,
+                  status: "rolled_back",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+          yield* Scope.close(parentScope, { _tag: "Success", value: undefined } as never);
+
+          // Re-mount a fresh parent reader: its cut excludes the rolled-back subagent, so childId is NOT watched.
+          const parentReady2 = yield* Queue.unbounded<number>();
+          const parentFiber2 = yield* tasks
+            .subscribe({ owner: { environmentId: envId, threadId: parentId }, authority })
+            .pipe(
+              Stream.runForEach((frame) =>
+                frame.kind === "ready" ? Queue.offer(parentReady2, frame.revision) : Effect.void,
+              ),
+              Effect.forkScoped,
+            );
+          assert.strictEqual(yield* Queue.take(parentReady2), 1);
+
+          const parentReadsBefore = readsByThread.get(parentId) ?? 0;
+          const unrelatedReadsBefore = readsByThread.get(unrelatedId) ?? 0;
+
+          // Write to childId: neither parent2 nor unrelated should wake or run a read!
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sc:child-run"),
+                type: "run.created",
+                threadId: childId,
+                runId: RunId.make("run:sc:child:1"),
+                occurredAt: now,
+                payload: {
+                  id: RunId.make("run:sc:child:1"),
+                  threadId: childId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make("msg:sc:child:1"),
+                  rootNodeId: NodeId.make("node:sc:child:1"),
+                  activeAttemptId: null,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+          yield* TestClock.adjust("500 millis");
+          assert.strictEqual(
+            readsByThread.get(parentId) ?? 0,
+            parentReadsBefore,
+            "late child edge from unmounted parent must not wake new parent reader",
+          );
+          assert.strictEqual(
+            readsByThread.get(unrelatedId) ?? 0,
+            unrelatedReadsBefore,
+            "write to child thread must do zero work on unrelated reader",
+          );
+
+          yield* Fiber.interrupt(parentFiber2);
+          yield* Fiber.interrupt(unrelatedFiber);
+        }).pipe(
+          Effect.provide(
+            makeWireLayer({
+              onActiveWorkRead: (tid) => {
+                readsByThread.set(tid, (readsByThread.get(tid) ?? 0) + 1);
+              },
             }),
           ),
         );

@@ -2071,12 +2071,9 @@ describe("ThreadTasksService", () => {
 
           // 1. Two runs sharing a provider thread: run2 sets pending: true, duplicate flag is a no-op,
           //    and older run1's late false/true writes are rejected without deleting or stealing ownership.
-          const dirtySignals = yield* Queue.unbounded<ThreadId>();
-          const invalidationFiber = yield* eventSink.tasksInvalidations.pipe(
-            Stream.runForEach((tid) => Queue.offer(dirtySignals, tid)),
-            Effect.forkScoped,
-          );
-          yield* Effect.yieldNow;
+          const livenessReader = yield* eventSink.openTasksInvalidationReader({
+            threadIds: [threadId],
+          });
 
           const firstChanged = yield* eventSink.writeProviderLiveness({
             threadId,
@@ -2097,8 +2094,7 @@ describe("ThreadTasksService", () => {
             },
           });
           assert.isTrue(firstChanged, "initial pending=true transition must change state");
-          yield* Effect.yieldNow;
-          assert.isTrue((yield* Queue.clear(dirtySignals)).includes(threadId));
+          assert.isTrue(yield* livenessReader.clearDirty);
 
           const duplicateChanged = yield* eventSink.writeProviderLiveness({
             threadId,
@@ -2119,8 +2115,7 @@ describe("ThreadTasksService", () => {
             },
           });
           assert.isFalse(duplicateChanged, "identical pending=true flag must be a no-op");
-          yield* Effect.yieldNow;
-          assert.lengthOf(yield* Queue.clear(dirtySignals), 0);
+          assert.isFalse(yield* livenessReader.clearDirty);
 
           const staleFalseChanged = yield* eventSink.writeProviderLiveness({
             threadId,
@@ -2177,8 +2172,7 @@ describe("ThreadTasksService", () => {
             run2Id,
             "stale run1 true must not steal ownership from run2",
           );
-          yield* Effect.yieldNow;
-          assert.lengthOf(yield* Queue.clear(dirtySignals), 0);
+          assert.isFalse(yield* livenessReader.clearDirty);
 
           // 2. Liveness-only update held inside a provider batch must NOT notify before commit,
           //    and a rolled-back liveness-only batch must persist nothing and emit zero invalidations.
@@ -2205,20 +2199,15 @@ describe("ThreadTasksService", () => {
             ),
           );
           yield* Deferred.await(enteredBatch);
-          yield* Effect.yieldNow;
-          const signalsBeforeCommit = yield* Queue.clear(dirtySignals);
-          assert.lengthOf(
-            signalsBeforeCommit,
-            0,
+          assert.isFalse(
+            yield* livenessReader.clearDirty,
             "liveness invalidation must NOT fire before batch commit",
           );
 
           yield* Deferred.succeed(releaseBatch, undefined);
           yield* Fiber.join(batchFiber);
-          yield* Effect.yieldNow;
-          const signalsAfterCommit = yield* Queue.clear(dirtySignals);
           assert.isTrue(
-            signalsAfterCommit.includes(threadId),
+            yield* livenessReader.clearDirty,
             "liveness invalidation must fire after batch commit",
           );
 
@@ -2243,11 +2232,8 @@ describe("ThreadTasksService", () => {
             ),
           );
           assert.equal(rollbackExit._tag, "Failure");
-          yield* Effect.yieldNow;
-          const signalsAfterRollback = yield* Queue.clear(dirtySignals);
-          assert.lengthOf(
-            signalsAfterRollback,
-            0,
+          assert.isFalse(
+            yield* livenessReader.clearDirty,
             "rolled-back liveness batch must emit zero invalidations",
           );
           const workAfterRollback = yield* projections.getThreadActiveWork(threadId);
@@ -2303,7 +2289,177 @@ describe("ThreadTasksService", () => {
             afterRestartBg?.kind === "background" ? afterRestartBg.status : undefined,
             "lastReported",
           );
-          yield* Fiber.interrupt(invalidationFiber);
+        }).pipe(Effect.provide(makeHarness({ liveSessions })));
+      }),
+  );
+
+  it.effect(
+    "notifies open Tasks stream on an accepted true-to-true liveness handoff from a detached session to a live session",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:liveness-handoff");
+        const owner = { environmentId: envId, threadId };
+        const ptId = ProviderThreadId.make("pt:liveness-handoff");
+        const runA = RunId.make("run:liveness-handoff:a");
+        const runB = RunId.make("run:liveness-handoff:b");
+        const attemptA = RunAttemptId.make("attempt:liveness-handoff:a");
+        const attemptB = RunAttemptId.make("attempt:liveness-handoff:b");
+        const detachedSessionId = ProviderSessionId.make("session:liveness-detached");
+        const liveSessionId = ProviderSessionId.make("session:liveness-live");
+        const liveSessions = yield* Ref.make<
+          ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>
+        >(
+          new Map([
+            [
+              liveSessionId,
+              {
+                driver,
+                instanceId,
+                providerSessionId: liveSessionId,
+                providerSession: { status: "ready" },
+              } as unknown as ProviderAdapterV2SessionRuntime,
+            ],
+          ]),
+        );
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const makeRunEvent = (id: RunId, activeAttemptId: RunAttemptId, ordinal: number) => ({
+            id: EventId.make(`e:lh:${id}`),
+            type: "run.created" as const,
+            threadId,
+            runId: id,
+            occurredAt: now,
+            payload: {
+              id,
+              threadId,
+              ordinal,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId: ptId,
+              userMessageId: MessageId.make(`msg:lh:${id}`),
+              rootNodeId: NodeId.make(`node:lh:${id}`),
+              activeAttemptId,
+              status: "running" as const,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          });
+          const makePtEvent = (lastRunOrdinal: number) => ({
+            id: EventId.make(`e:lh:pt:${lastRunOrdinal}`),
+            type: "provider-thread.updated" as const,
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: ptId,
+              appThreadId: threadId,
+              ownerNodeId: null,
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "active" as const,
+              firstRunOrdinal: 1,
+              lastRunOrdinal,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          });
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:lh:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now),
+              },
+              makeRunEvent(runA, attemptA, 1),
+              makePtEvent(1),
+            ],
+          });
+
+          assert.isTrue(
+            yield* eventSink.writeProviderLiveness({
+              threadId,
+              ownerKey: `provider_thread:${ptId}`,
+              source: "provider_thread",
+              providerThreadId: ptId,
+              providerTurnId: null,
+              runId: runA,
+              providerSessionId: detachedSessionId,
+              pending: true,
+              updatedAt: now,
+              ownerGuard: {
+                providerThreadId: ptId,
+                runId: runA,
+                activeAttemptId: attemptA,
+                expectedLastRunOrdinal: 1,
+                enforceProviderThreadOwner: true,
+              },
+            }),
+          );
+
+          yield* eventSink.write({
+            events: [makeRunEvent(runB, attemptB, 2), makePtEvent(2)],
+          });
+
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, frame)),
+            Effect.forkScoped,
+          );
+          const nextCut = Effect.gen(function* () {
+            const cut: Array<ThreadTasksFrameV1> = [];
+            for (;;) {
+              const frame = yield* Queue.take(frames);
+              cut.push(frame);
+              if (frame.kind === "ready") break;
+            }
+            return cut;
+          });
+          const hintStatus = (cut: ReadonlyArray<ThreadTasksFrameV1>) =>
+            cut
+              .flatMap((f) => (f.kind === "rows" ? f.entries : f.kind === "patch" ? f.upserts : []))
+              .find((e) => e.kind === "row" && e.row.kind === "background")?.row.status;
+
+          assert.strictEqual(hintStatus(yield* nextCut), "lastReported");
+
+          const handoffChanged = yield* eventSink.writeProviderLiveness({
+            threadId,
+            ownerKey: `provider_thread:${ptId}`,
+            source: "provider_thread",
+            providerThreadId: ptId,
+            providerTurnId: null,
+            runId: runB,
+            providerSessionId: liveSessionId,
+            pending: true,
+            updatedAt: now,
+            ownerGuard: {
+              providerThreadId: ptId,
+              runId: runB,
+              activeAttemptId: attemptB,
+              expectedLastRunOrdinal: 2,
+              enforceProviderThreadOwner: true,
+            },
+          });
+          assert.isTrue(handoffChanged, "accepted ownership handoff must report a change");
+          yield* TestClock.adjust("300 millis");
+          assert.strictEqual(
+            hintStatus(yield* nextCut),
+            "running",
+            "open stream must transition detached hint to running after ownership handoff",
+          );
+          yield* Fiber.interrupt(subFiber);
         }).pipe(Effect.provide(makeHarness({ liveSessions })));
       }),
   );

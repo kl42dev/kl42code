@@ -376,11 +376,15 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     providerSessions: ReadonlyArray<OrchestrationV2ProviderSession>,
     providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>,
+    providerLiveness: ReadonlyArray<ProjectionStore.ProjectionThreadProviderLiveness>,
   ) {
     const sessionIds = new Set<OrchestrationV2ProviderSession["id"]>();
     for (const session of providerSessions) sessionIds.add(session.id);
     for (const pt of providerThreads) {
       if (pt.providerSessionId !== null) sessionIds.add(pt.providerSessionId);
+    }
+    for (const hint of providerLiveness) {
+      if (hint.providerSessionId !== null) sessionIds.add(hint.providerSessionId);
     }
     const liveRuntimes = new Map<
       OrchestrationV2ProviderSession["id"],
@@ -458,6 +462,7 @@ const make = Effect.gen(function* () {
             owner.threadId,
             activeWork.providerSessions,
             activeWork.providerThreads,
+            activeWork.providerLiveness,
           );
 
     const rows: Array<ThreadTasksRowV1> = [];
@@ -1765,29 +1770,8 @@ const make = Effect.gen(function* () {
       } satisfies ThreadTaskActiveWork,
       remotePeerGroups,
       localChildIds: Array.from(localChildTasks.keys()),
+      watchedProviderThreadIds: activeWork.providerThreads.map((pt) => pt.id),
       nearestScheduleExpiryAt,
-      semanticKeys: [
-        ...activeWork.runs.map((run) => EventSink.tasksRunSemanticKey(owner.threadId, run)),
-        ...activeWork.attempts.map((attempt) =>
-          EventSink.tasksRunAttemptSemanticKey(owner.threadId, attempt),
-        ),
-        ...activeWork.turnItems.flatMap((item) => {
-          const entry = EventSink.tasksTurnItemSemanticKey(owner.threadId, item);
-          return entry === null ? [] : [entry];
-        }),
-        ...activeWork.runtimeRequests.map((req) =>
-          EventSink.tasksRuntimeRequestSemanticKey(owner.threadId, req),
-        ),
-        ...activeWork.providerThreads.map((pt) =>
-          EventSink.tasksProviderThreadSemanticKey(owner.threadId, pt),
-        ),
-        ...activeWork.providerTurns.map((turn) =>
-          EventSink.tasksProviderTurnSemanticKey(owner.threadId, turn),
-        ),
-        ...activeWork.subagents.map((sub) =>
-          EventSink.tasksSubagentSemanticKey(owner.threadId, sub),
-        ),
-      ] satisfies ReadonlyArray<EventSink.TasksSemanticKeyEntry>,
     };
   });
 
@@ -1825,16 +1809,13 @@ const make = Effect.gen(function* () {
         const dirtyQueue = yield* Queue.dropping<void>(1);
         const markDirty = Queue.offer(dirtyQueue, undefined).pipe(Effect.asVoid);
 
-        // Subscribe to EVERY invalidation source BEFORE the initial read to avoid missed wakes.
+        // Register this reader's own interest set BEFORE the initial read; position checks close
+        // the registration race without locks or writer-side caches.
         const tasksReader = yield* eventSink.openTasksInvalidationReader({
           threadIds: [input.owner.threadId],
-          trackChildren: true,
         });
         yield* Effect.forkScoped(
-          tasksReader.stream.pipe(
-            Stream.filter((threadId) => threadId === input.owner.threadId),
-            Stream.runForEach(() => markDirty),
-          ),
+          Effect.forever(tasksReader.takeDirty.pipe(Effect.andThen(markDirty))),
           { startImmediately: true },
         );
         yield* Effect.forkScoped(
@@ -2008,37 +1989,52 @@ const make = Effect.gen(function* () {
         });
 
         const loadCut = Effect.fnUntraced(function* () {
-          const peerStates = yield* Ref.get(peerStatesRef);
-          const [
-            { activeWork, remotePeerGroups, localChildIds, nearestScheduleExpiryAt, semanticKeys },
-            receipts,
-          ] = yield* Effect.all([
-            assembleNormalized({ ...input, peerStates }),
-            receiptReader
-              .recent({ owner: input.owner, authority: input.authority })
-              .pipe(
-                Effect.catchCause(() =>
-                  Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
+          for (;;) {
+            const posBefore = tasksReader.position();
+            const peerStates = yield* Ref.get(peerStatesRef);
+            const [
+              {
+                activeWork,
+                remotePeerGroups,
+                localChildIds,
+                watchedProviderThreadIds,
+                nearestScheduleExpiryAt,
+              },
+              receipts,
+            ] = yield* Effect.all([
+              assembleNormalized({ ...input, peerStates }),
+              receiptReader
+                .recent({ owner: input.owner, authority: input.authority })
+                .pipe(
+                  Effect.catchCause(() =>
+                    Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
+                  ),
                 ),
-              ),
-          ]);
-          yield* tasksReader.setWatchedChildren(localChildIds);
-          yield* tasksReader.seedSemanticKeys(semanticKeys);
-          yield* syncScheduleExpiryTimer(nearestScheduleExpiryAt);
-          yield* syncPeerObservers(remotePeerGroups);
-          const refreshedPeerStates = yield* Ref.get(peerStatesRef);
-          const finalWork =
-            refreshedPeerStates === peerStates
-              ? activeWork
-              : (yield* assembleNormalized({ ...input, peerStates: refreshedPeerStates }))
-                  .activeWork;
-          return {
-            owner: finalWork.owner,
-            ownerAvailability: finalWork.ownerAvailability,
-            sources: finalWork.sources,
-            rows: finalWork.rows,
-            receipts,
-          } satisfies ThreadTasksSnapshot;
+            ]);
+            yield* tasksReader.setInterest({
+              threadIds: [input.owner.threadId, ...localChildIds],
+              providerThreadIds: watchedProviderThreadIds,
+            });
+            if (tasksReader.position() > posBefore) {
+              yield* tasksReader.clearDirty;
+              continue;
+            }
+            yield* syncScheduleExpiryTimer(nearestScheduleExpiryAt);
+            yield* syncPeerObservers(remotePeerGroups);
+            const refreshedPeerStates = yield* Ref.get(peerStatesRef);
+            const finalWork =
+              refreshedPeerStates === peerStates
+                ? activeWork
+                : (yield* assembleNormalized({ ...input, peerStates: refreshedPeerStates }))
+                    .activeWork;
+            return {
+              owner: finalWork.owner,
+              ownerAvailability: finalWork.ownerAvailability,
+              sources: finalWork.sources,
+              rows: finalWork.rows,
+              receipts,
+            } satisfies ThreadTasksSnapshot;
+          }
         });
 
         const outQueue = yield* Queue.bounded<ThreadTasksFrameV1, ThreadTasksError | Cause.Done>(

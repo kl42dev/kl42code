@@ -159,7 +159,6 @@ function layerProjectionStore(
       getRuntimeRecoveryProjection: () => Effect.die("unused getRuntimeRecoveryProjection"),
       getThreadActiveWork: () => Effect.die("unused getThreadActiveWork"),
       getDelegatedChildActiveStatus: () => Effect.die("unused getDelegatedChildActiveStatus"),
-      getParentThreadIdsForChild: () => Effect.succeed([]),
       setProviderLiveness: () => Effect.succeed(false),
       clearProviderLiveness: () => Effect.succeed(false),
       markProviderLivenessUnknownForProcessLoss: Effect.succeed([]),

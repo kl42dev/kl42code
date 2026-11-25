@@ -324,34 +324,34 @@ const makeChildStatusRoute = (
       }
 
       const random = yield* SecureRandom.SecureRandom;
-      const watchedIds = new Set<ThreadId>(requestInput.childThreadIds);
 
       const frameStream: Stream.Stream<PeerThreadChildStatusFrameV1> = Stream.unwrap(
         Effect.gen(function* () {
           const epoch = (yield* random.uuidV4()) as ThreadTaskRequestId;
-          const dirtyQueue = yield* Queue.dropping<void>(1);
           const outQueue = yield* Queue.bounded<PeerThreadChildStatusFrameV1, Cause.Done>(32);
 
-          // Subscribe before the initial cut so no child status change is missed.
+          // Register this reader's interest set BEFORE the initial read; position checks close
+          // the registration race without locks or writer-side caches.
           const tasksReader = yield* eventSink.openTasksInvalidationReader({
             threadIds: requestInput.childThreadIds,
-            trackChildren: false,
           });
-          yield* Effect.forkScoped(
-            tasksReader.stream.pipe(
-              Stream.filter((threadId) => watchedIds.has(threadId)),
-              Stream.runForEach(() => Queue.offer(dirtyQueue, undefined).pipe(Effect.asVoid)),
-            ),
-            { startImmediately: true },
-          );
 
-          const readStatuses = () =>
-            projections.getDelegatedChildActiveStatus({
-              parentEnvironmentId: requestInput.parentEnvironmentId,
-              parentThreadId: requestInput.parentThreadId,
-              callerSessionId: admitted.client.sessionId,
-              childThreadIds: requestInput.childThreadIds,
-            });
+          const readStatuses = Effect.gen(function* () {
+            for (;;) {
+              const posBefore = tasksReader.position();
+              const statuses = yield* projections.getDelegatedChildActiveStatus({
+                parentEnvironmentId: requestInput.parentEnvironmentId,
+                parentThreadId: requestInput.parentThreadId,
+                callerSessionId: admitted.client.sessionId,
+                childThreadIds: requestInput.childThreadIds,
+              });
+              if (tasksReader.position() > posBefore) {
+                yield* tasksReader.clearDirty;
+                continue;
+              }
+              return statuses;
+            }
+          });
 
           const cutBytes = (frames: ReadonlyArray<PeerThreadChildStatusFrameV1>) =>
             frames.reduce((total, frame) => total + threadTasksJsonBytes(frame), 0);
@@ -359,7 +359,7 @@ const makeChildStatusRoute = (
           yield* Effect.forkScoped(
             Effect.gen(function* () {
               let revision = 1;
-              const initialStatuses = yield* readStatuses();
+              const initialStatuses = yield* readStatuses;
               let lastSignature = childStatusSignature(initialStatuses);
               const initialFrames = framePeerChildStatuses({
                 epoch,
@@ -372,10 +372,10 @@ const makeChildStatusRoute = (
               }
 
               while (true) {
-                yield* Queue.take(dirtyQueue);
+                yield* tasksReader.takeDirty;
                 yield* Effect.sleep(Duration.millis(threadTasksPacingDelayMs(lastEncodedBytes)));
-                yield* Queue.clear(dirtyQueue);
-                const nextStatuses = yield* readStatuses();
+                yield* tasksReader.clearDirty;
+                const nextStatuses = yield* readStatuses;
                 const nextSignature = childStatusSignature(nextStatuses);
                 if (nextSignature === lastSignature) continue;
                 revision += 1;
