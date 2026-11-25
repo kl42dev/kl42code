@@ -7,6 +7,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import deTranslations from "../../i18n/translations/de.json";
 import {
   threadTaskReceiptSummaryLabel,
   threadTasksStopAllPolicyNote,
@@ -168,5 +169,11 @@ describe("threadTasksPresentation Stop all preview and receipt summaries", () =>
     expect(mixedDispositionSummary).toContain("1 held");
     expect(mixedDispositionSummary).toContain("1 removed");
     expect(mixedDispositionSummary).toContain("1 stopped");
+  });
+
+  it("uses grammatical German for the older-server Tasks fallback notice (P3-1)", () => {
+    const notice = deTranslations["8ad1091388836d5a"];
+    expect(notice).not.toBe("Aufgaben erfordert einen neueren Server.");
+    expect(notice).toBe("Für die Aufgabenansicht ist eine neuere Serverversion erforderlich.");
   });
 });

@@ -22,6 +22,9 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { m } from "~/i18n/messages";
+import deTranslations from "~/i18n/translations/de.json";
+import jaTranslations from "~/i18n/translations/ja.json";
+import koTranslations from "~/i18n/translations/ko.json";
 
 import {
   canShowRecentStopsControl,
@@ -414,5 +417,24 @@ describe("agentTasks.logic", () => {
     expect(promotePendingRequest(list, req1.requestId)).toBe(list);
     expect(promotePendingRequest(list, req2.requestId)).toEqual([req2, req1]);
     expect(promotePendingRequest(list, RuntimeRequestId.make("missing"))).toBe(list);
+  });
+
+  it("uses resumption wording rather than notification wording for completion wakes in German, Japanese, and Korean catalogs (P3-1)", () => {
+    const completionWakeKeys = [
+      "5531cbb7c43b7a5b",
+      "eff9791a92c70c92",
+      "a4cc253cf089111b",
+      "d90314e374387ee9",
+      "8ca850a7678cb7ec",
+    ] as const;
+
+    for (const keyId of completionWakeKeys) {
+      expect(deTranslations[keyId]).not.toMatch(/Benachrichtigung/i);
+      expect(deTranslations[keyId]).toMatch(/Fortsetzung/i);
+      expect(jaTranslations[keyId]).not.toContain("完了通知");
+      expect(jaTranslations[keyId]).toContain("再開");
+      expect(koTranslations[keyId]).not.toContain("알림");
+      expect(koTranslations[keyId]).toContain("재개");
+    }
   });
 });
