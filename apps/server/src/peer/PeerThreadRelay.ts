@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -545,6 +546,8 @@ function mapPeerErrorToAvailability(
 
 const REMOTE_CHILD_RETRY_BASE_MS = 1_000;
 const REMOTE_CHILD_RETRY_MAX_MS = 30_000;
+/** Maximum wait between decoded SSE frames of an in-flight child-status cut (heartbeats do not reset it). */
+const CHILD_CUT_PROGRESS_TIMEOUT = Duration.seconds(15);
 
 const remoteChildRetryDelay = (retries: number): Duration.Duration =>
   Duration.millis(
@@ -568,6 +571,7 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
           Effect.gen(function* () {
             const requestedSet = new Set<ThreadId>(childThreadIds);
             let lastCommittedStatuses: ReadonlyMap<ThreadId, PeerThreadChildStatusV1> | undefined;
+            let lastEmittedAvailability: ThreadTasksAvailability | undefined;
             let grantVersion = 0;
             const grantWake = yield* Queue.dropping<void>(1);
             yield* Effect.forkScoped(
@@ -614,9 +618,37 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                     readonly buffer: Map<ThreadId, PeerThreadChildStatusV1>;
                   } | null = null;
                   let nextRetries = retries;
+                  let cutWatchdog: Fiber.Fiber<void, never> | null = null;
+                  const cutStalled = yield* Deferred.make<PeerLinkThreadReadError>();
+                  const attemptScope = yield* Effect.scope;
 
                   const invalidCutError = () =>
                     unreachable(initialLabel ?? peerEnvironmentId, "Incomplete peer child cut");
+
+                  const disarmCutWatchdog = Effect.suspend(() => {
+                    const prev = cutWatchdog;
+                    cutWatchdog = null;
+                    return prev === null ? Effect.void : Fiber.interrupt(prev);
+                  });
+
+                  const armCutWatchdog = disarmCutWatchdog.pipe(
+                    Effect.andThen(
+                      Effect.forkIn(
+                        Effect.sleep(CHILD_CUT_PROGRESS_TIMEOUT).pipe(
+                          Effect.andThen(Deferred.succeed(cutStalled, invalidCutError())),
+                          Effect.asVoid,
+                        ),
+                        attemptScope,
+                        { startImmediately: true },
+                      ),
+                    ),
+                    Effect.tap((fiber) =>
+                      Effect.sync(() => {
+                        cutWatchdog = fiber;
+                      }),
+                    ),
+                    Effect.asVoid,
+                  );
 
                   return relay
                     .subscribeChildStatuses({
@@ -635,79 +667,114 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                         ): Effect.Effect<
                           Option.Option<RemotePeerChildBatchObservation>,
                           PeerLinkThreadReadError
-                        > => {
-                          if (pinnedEpoch !== null && frame.epoch !== pinnedEpoch) {
-                            return Effect.fail(invalidCutError());
-                          }
-                          if (frame.kind === "reset") {
-                            if (
-                              activeTransfer !== null ||
-                              frame.revision <= lastCommittedRevision ||
-                              frame.totalCount !== requestedSet.size
-                            ) {
-                              return Effect.fail(invalidCutError());
+                        > =>
+                          Effect.gen(function* () {
+                            if (pinnedEpoch !== null && frame.epoch !== pinnedEpoch) {
+                              return yield* invalidCutError();
                             }
-                            pinnedEpoch = frame.epoch;
-                            activeTransfer = {
-                              revision: frame.revision,
-                              expectedTotal: frame.totalCount,
-                              expectedChunkIndex: 0,
-                              buffer: new Map(),
-                            };
-                            return Effect.succeedNone;
-                          }
-                          if (
-                            activeTransfer === null ||
-                            frame.revision !== activeTransfer.revision
-                          ) {
-                            return Effect.fail(invalidCutError());
-                          }
-                          if (frame.kind === "rows") {
-                            if (
-                              frame.index !== activeTransfer.expectedChunkIndex ||
-                              frame.children.length === 0
-                            ) {
-                              return Effect.fail(invalidCutError());
-                            }
-                            for (const child of frame.children) {
+                            if (frame.kind === "reset") {
                               if (
-                                !requestedSet.has(child.threadId) ||
-                                activeTransfer.buffer.has(child.threadId)
+                                activeTransfer !== null ||
+                                frame.revision <= lastCommittedRevision ||
+                                frame.totalCount !== requestedSet.size
                               ) {
-                                return Effect.fail(invalidCutError());
+                                return yield* invalidCutError();
                               }
-                              activeTransfer.buffer.set(child.threadId, child);
+                              pinnedEpoch = frame.epoch;
+                              activeTransfer = {
+                                revision: frame.revision,
+                                expectedTotal: frame.totalCount,
+                                expectedChunkIndex: 0,
+                                buffer: new Map(),
+                              };
+                              yield* armCutWatchdog;
+                              // An accepted reset for a newer revision immediately suspends
+                              // verification of any currently verified cut until ready arrives.
+                              if (
+                                lastEmittedAvailability === "complete" &&
+                                lastCommittedStatuses !== undefined
+                              ) {
+                                lastEmittedAvailability = "incomplete";
+                                return Option.some<RemotePeerChildBatchObservation>({
+                                  availability: "incomplete",
+                                  ...(initialLabel === undefined ? {} : { label: initialLabel }),
+                                  statuses: new Map(lastCommittedStatuses),
+                                });
+                              }
+                              return Option.none();
                             }
-                            activeTransfer.expectedChunkIndex += 1;
-                            return Effect.succeedNone;
-                          }
-                          // ready frame commits the batch cut only if chunk sequence and requested IDs match.
-                          const expectedFinalChunkIndex =
-                            activeTransfer.expectedChunkIndex === 0
-                              ? null
-                              : activeTransfer.expectedChunkIndex - 1;
-                          if (
-                            frame.totalCount !== requestedSet.size ||
-                            frame.totalCount !== activeTransfer.expectedTotal ||
-                            activeTransfer.buffer.size !== requestedSet.size ||
-                            frame.finalChunkIndex !== expectedFinalChunkIndex
-                          ) {
-                            return Effect.fail(invalidCutError());
-                          }
-                          lastCommittedRevision = frame.revision;
-                          lastCommittedStatuses = new Map(activeTransfer.buffer);
-                          activeTransfer = null;
-                          nextRetries = 0;
-                          return Effect.succeedSome<RemotePeerChildBatchObservation>({
-                            availability: "complete",
-                            ...(initialLabel === undefined ? {} : { label: initialLabel }),
-                            statuses: new Map(lastCommittedStatuses),
-                          });
-                        },
+                            if (
+                              activeTransfer === null ||
+                              frame.revision !== activeTransfer.revision
+                            ) {
+                              return yield* invalidCutError();
+                            }
+                            if (frame.kind === "rows") {
+                              if (
+                                frame.index !== activeTransfer.expectedChunkIndex ||
+                                frame.children.length === 0
+                              ) {
+                                return yield* invalidCutError();
+                              }
+                              for (const child of frame.children) {
+                                if (
+                                  !requestedSet.has(child.threadId) ||
+                                  activeTransfer.buffer.has(child.threadId)
+                                ) {
+                                  return yield* invalidCutError();
+                                }
+                                activeTransfer.buffer.set(child.threadId, child);
+                              }
+                              activeTransfer.expectedChunkIndex += 1;
+                              yield* armCutWatchdog;
+                              return Option.none();
+                            }
+                            // ready frame commits the batch cut only if chunk sequence and requested IDs match.
+                            const expectedFinalChunkIndex =
+                              activeTransfer.expectedChunkIndex === 0
+                                ? null
+                                : activeTransfer.expectedChunkIndex - 1;
+                            if (
+                              frame.totalCount !== requestedSet.size ||
+                              frame.totalCount !== activeTransfer.expectedTotal ||
+                              activeTransfer.buffer.size !== requestedSet.size ||
+                              frame.finalChunkIndex !== expectedFinalChunkIndex
+                            ) {
+                              return yield* invalidCutError();
+                            }
+                            yield* disarmCutWatchdog;
+                            lastCommittedRevision = frame.revision;
+                            lastCommittedStatuses = new Map(activeTransfer.buffer);
+                            lastEmittedAvailability = "complete";
+                            activeTransfer = null;
+                            nextRetries = 0;
+                            return Option.some<RemotePeerChildBatchObservation>({
+                              availability: "complete",
+                              ...(initialLabel === undefined ? {} : { label: initialLabel }),
+                              statuses: new Map(lastCommittedStatuses),
+                            });
+                          }),
                       ),
                       Stream.filterMap((obs) =>
                         Option.isSome(obs) ? Result.succeed(obs.value) : Result.failVoid,
                       ),
+                      Stream.interruptWhen(Deferred.await(cutStalled).pipe(Effect.asVoid)),
+                      Stream.concat(
+                        Stream.unwrap(
+                          Deferred.isDone(cutStalled).pipe(
+                            Effect.flatMap((done) =>
+                              done
+                                ? Deferred.await(cutStalled).pipe(
+                                    Effect.map((err) => Stream.fail(err)),
+                                  )
+                                : activeTransfer !== null
+                                  ? Effect.succeed(Stream.fail(invalidCutError()))
+                                  : Effect.succeed(Stream.empty),
+                            ),
+                          ),
+                        ),
+                      ),
+                      Stream.ensuring(disarmCutWatchdog),
                       Stream.catch((error: PeerLinkThreadReadError) =>
                         Stream.unwrap(
                           Effect.gen(function* () {
@@ -764,11 +831,17 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                               yield* waitForLinkStateChange(catchBaseline);
                               return 0;
                             });
-                            return Stream.make(unavailableObs).pipe(
-                              Stream.concat(
-                                Stream.unwrap(waitNext.pipe(Effect.map((r) => runAttempt(r)))),
-                              ),
+                            const retryStream = Stream.unwrap(
+                              waitNext.pipe(Effect.map((r) => runAttempt(r))),
                             );
+                            if (
+                              availability === "incomplete" &&
+                              lastEmittedAvailability === "incomplete"
+                            ) {
+                              return retryStream;
+                            }
+                            lastEmittedAvailability = availability;
+                            return Stream.make(unavailableObs).pipe(Stream.concat(retryStream));
                           }),
                         ),
                       ),

@@ -3139,4 +3139,137 @@ describe("ThreadTasksService", () => {
       }).pipe(Effect.provide(makeHarness()));
     }),
   );
+
+  it.effect(
+    "tracks remote peer availability per batch so a verified idle batch clears while another batch is incomplete",
+    () =>
+      Effect.gen(function* () {
+        const peerEnv = EnvironmentId.make("env:per-batch-peer");
+        const ownerThread = ThreadId.make("thread:per-batch-owner");
+        const owner = { environmentId: envId, threadId: ownerThread };
+        const childIds = Array.from({ length: 130 }, (_, i) =>
+          ThreadId.make(`thread:per-batch-child:${String(i).padStart(3, "0")}`),
+        );
+        let batchCalls = 0;
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:per-batch:thread"),
+                type: "thread.created",
+                threadId: ownerThread,
+                occurredAt: now,
+                payload: makeThread(ownerThread, now),
+              },
+              ...childIds.map((cid, i) => ({
+                id: EventId.make(`e:per-batch:sub:${i}`),
+                type: "subagent.updated" as const,
+                threadId: ownerThread,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make(`sub:per-batch:${i}`),
+                  threadId: ownerThread,
+                  runId: null,
+                  parentNodeId: NodeId.make("node:per-batch:root"),
+                  childThreadId: null,
+                  origin: "app_owned" as const,
+                  createdBy: "agent" as const,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  nativeTaskRef: null,
+                  title: `Child ${i}`,
+                  prompt: "done",
+                  model: null,
+                  status: "completed" as const,
+                  result: "ok",
+                  remoteChild: {
+                    environmentId: peerEnv,
+                    threadId: cid,
+                    label: "Peer Box",
+                    title: `Child ${i}`,
+                    stoppedThere: true,
+                  },
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              })),
+            ],
+          });
+
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const fiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, frame)),
+            Effect.forkScoped,
+          );
+          const nextCut = Effect.gen(function* () {
+            const cut: Array<ThreadTasksFrameV1> = [];
+            for (;;) {
+              const frame = yield* Queue.take(frames);
+              cut.push(frame);
+              if (frame.kind === "ready") break;
+            }
+            return cut;
+          });
+
+          // Batch 1 (128 children) immediately completes as idle while batch 2 (2 children) is incomplete.
+          // Per-batch availability must clear batch 1's 128 verified-idle children and keep only batch 2's 2 unknown rows,
+          // while the peer source displays aggregated availability "incomplete".
+          const initialCut = yield* nextCut;
+          assert.strictEqual(batchCalls, 2);
+          const initialEntries = initialCut.flatMap((f) => (f.kind === "rows" ? f.entries : []));
+          const childRows = initialEntries.filter(
+            (e) => e.kind === "row" && e.row.kind === "child",
+          );
+          assert.strictEqual(
+            childRows.length,
+            2,
+            "batch 1's 128 verified-idle children must clear even while batch 2 is incomplete",
+          );
+          const peerSource = initialEntries.find(
+            (e) => e.kind === "source" && e.source.kind === "peer",
+          );
+          assert.isDefined(peerSource);
+          if (peerSource !== undefined && peerSource.kind === "source") {
+            assert.strictEqual(peerSource.source.availability, "incomplete");
+          }
+
+          yield* Fiber.interrupt(fiber);
+        }).pipe(
+          Effect.provide(
+            makeHarness({
+              remoteChildObserver: Layer.succeed(
+                ThreadTasksService.ThreadTasksRemoteChildObserver,
+                {
+                  observeBatch: ({ childThreadIds }) => {
+                    batchCalls += 1;
+                    if (childThreadIds.length === 128) {
+                      return Stream.make({
+                        availability: "complete" as const,
+                        label: "Peer Box",
+                        statuses: new Map(
+                          childThreadIds.map((id) => [
+                            id,
+                            { threadId: id, status: "idle" as const },
+                          ]),
+                        ),
+                      }).pipe(Stream.concat(Stream.never));
+                    }
+                    return Stream.make({
+                      availability: "incomplete" as const,
+                      label: "Peer Box",
+                    }).pipe(Stream.concat(Stream.never));
+                  },
+                },
+              ),
+            }),
+          ),
+        );
+      }),
+  );
 });

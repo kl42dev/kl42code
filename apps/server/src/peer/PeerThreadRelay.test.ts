@@ -685,6 +685,8 @@ it.effect(
         yield* PubSub.publish(b.childStatusInvalidations, childIdle);
         yield* TestClock.adjust("1 millis");
         yield* TestClock.adjust("300 millis");
+        const suspendedObs = yield* Queue.take(observations);
+        expect(suspendedObs.availability).toBe("incomplete");
         const secondObs = yield* Queue.take(observations);
         expect(secondObs.availability).toBe("complete");
         expect(secondObs.statuses?.get(childIdle)).toEqual({
@@ -1262,6 +1264,118 @@ it.effect(
         const preDeliveryRecovered = yield* Queue.take(obs3);
         expect(preDeliveryRecovered.availability).toBe("complete");
         yield* Fiber.interrupt(fiber3);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect(
+  "suspends verification immediately on a partial new peer revision and times out stalled cuts despite SSE heartbeats",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:parent-point10");
+        const c1 = ThreadId.make("thread:child-point10-1");
+        const epoch1 = "00000000-0000-4000-8000-000000000201" as ThreadTaskRequestId;
+        const epoch2 = "00000000-0000-4000-8000-000000000202" as ThreadTaskRequestId;
+        let attempts = 0;
+
+        const stallingPeer = yield* servePeer(
+          descriptorOf("environment-stalling-peer", "StallingBox", {
+            linkThreadStream: true,
+            linkThreadTasksReadV1: true,
+          }),
+          Layer.empty,
+          HttpRouter.add(
+            "POST",
+            PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
+            Effect.sync(() => {
+              attempts += 1;
+              if (attempts === 1) {
+                const rev1AndPartialRev2 = [
+                  `data: ${JSON.stringify({ version: 1, epoch: epoch1, revision: 1, kind: "reset", totalCount: 1 })}\n\n`,
+                  `data: ${JSON.stringify({ version: 1, epoch: epoch1, revision: 1, kind: "rows", index: 0, children: [{ threadId: c1, status: "idle" }] })}\n\n`,
+                  `data: ${JSON.stringify({ version: 1, epoch: epoch1, revision: 1, kind: "ready", totalCount: 1, finalChunkIndex: 0 })}\n\n`,
+                  `data: ${JSON.stringify({ version: 1, epoch: epoch1, revision: 2, kind: "reset", totalCount: 1 })}\n\n`,
+                ];
+                // Keep sending SSE comment heartbeats every 5 seconds while rev 2 never finishes.
+                const heartbeats = Stream.fromEffect(
+                  Effect.sleep(Duration.seconds(5)).pipe(Effect.as(": ping\n\n")),
+                ).pipe(Stream.forever);
+                return HttpServerResponse.stream(
+                  Stream.fromIterable(rev1AndPartialRev2).pipe(
+                    Stream.concat(heartbeats),
+                    Stream.encodeText,
+                  ),
+                  { contentType: "text/event-stream" },
+                );
+              }
+              const recovered = [
+                `data: ${JSON.stringify({ version: 1, epoch: epoch2, revision: 1, kind: "reset", totalCount: 1 })}\n\n`,
+                `data: ${JSON.stringify({ version: 1, epoch: epoch2, revision: 1, kind: "rows", index: 0, children: [{ threadId: c1, status: "active", activity: ["foreground"] }] })}\n\n`,
+                `data: ${JSON.stringify({ version: 1, epoch: epoch2, revision: 1, kind: "ready", totalCount: 1, finalChunkIndex: 0 })}\n\n`,
+              ];
+              return HttpServerResponse.stream(
+                Stream.fromIterable(recovered).pipe(Stream.concat(Stream.never), Stream.encodeText),
+                { contentType: "text/event-stream" },
+              );
+            }),
+          ),
+        );
+
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, stallingPeer, "read-only");
+        const observerCtx = yield* Layer.build(
+          PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+            Layer.provide(
+              Layer.merge(
+                Layer.succeed(PeerThreadRelay.PeerThreadRelay, a.relay),
+                Layer.succeed(PeerLinks.PeerLinks, a.links),
+              ),
+            ),
+          ),
+        );
+        const observer = Context.get(
+          observerCtx,
+          ThreadTasksService.ThreadTasksRemoteChildObserver,
+        );
+
+        const obsQueue =
+          yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const fiber = yield* observer
+          .observeBatch({
+            peerEnvironmentId: EnvironmentId.make("environment-stalling-peer"),
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [c1],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(obsQueue, obs)),
+            Effect.forkScoped,
+          );
+
+        // 1. Rev 1 commits complete (idle).
+        const rev1Obs = yield* Queue.take(obsQueue);
+        expect(rev1Obs.availability).toBe("complete");
+        expect(rev1Obs.statuses?.get(c1)?.status).toBe("idle");
+
+        // 2. Partial rev 2 reset MUST immediately suspend verification (incomplete) BEFORE any timeout!
+        const suspendedObs = yield* Queue.take(obsQueue);
+        expect(suspendedObs.availability).toBe("incomplete");
+        expect(suspendedObs.statuses?.get(c1)?.status).toBe("idle");
+
+        // 3. Advance TestClock across SSE heartbeats (5s each) past the cut-progress timeout + 1s retry backoff.
+        yield* TestClock.adjust("5 seconds");
+        yield* TestClock.adjust("5 seconds");
+        yield* TestClock.adjust("5 seconds");
+        yield* TestClock.adjust("1 second");
+
+        // 4. Stalled cut MUST have timed out despite heartbeats and reopened into attempt 2 (complete, active).
+        const recoveredObs = yield* Queue.take(obsQueue);
+        expect(recoveredObs.availability).toBe("complete");
+        expect(recoveredObs.statuses?.get(c1)?.status).toBe("active");
+        expect(attempts).toBe(2);
+
+        yield* Fiber.interrupt(fiber);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

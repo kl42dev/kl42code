@@ -347,6 +347,7 @@ interface RemotePeerState {
   readonly peerEnvironmentId: EnvironmentId;
   readonly label: string;
   readonly availability: ThreadTasksAvailability;
+  readonly availabilityByChildId: ReadonlyMap<ThreadId, ThreadTasksAvailability>;
   readonly statuses: ReadonlyMap<ThreadId, PeerThreadChildStatusV1>;
   readonly oversizedChildIds: ReadonlySet<ThreadId>;
 }
@@ -1463,12 +1464,14 @@ const make = Effect.gen(function* () {
 
       const isOversized = peerState?.oversizedChildIds.has(group.threadId) === true;
       const childStatus = peerState?.statuses.get(group.threadId);
+      const batchAvailability =
+        peerState?.availabilityByChildId.get(group.threadId) ?? peerState?.availability;
       const peerAvailability: ThreadTasksAvailability = isOversized
         ? "incomplete"
-        : peerState === undefined
+        : batchAvailability === undefined
           ? "offline"
-          : peerState.availability !== "complete"
-            ? peerState.availability
+          : batchAvailability !== "complete"
+            ? batchAvailability
             : childStatus === undefined
               ? "incomplete"
               : childStatus.status === "provenance_mismatch"
@@ -1476,18 +1479,22 @@ const make = Effect.gen(function* () {
                 : childStatus.status === "not_found"
                   ? "not_found"
                   : "complete";
+      const sourceAvailability =
+        peerState === undefined
+          ? peerAvailability
+          : mergePeerAvailability(peerState.availability, peerAvailability);
 
-      // Only an explicit verified "idle" from the receiver clears prior live activity of a finished child.
+      // Only an explicit verified "idle" from the child's own batch clears prior live activity.
       const verifiedIdle = peerAvailability === "complete" && childStatus?.status === "idle";
       if (verifiedIdle && liveOrOwedTasks.length === 0) {
-        ensurePeerSource(group.environmentId, peerState?.label ?? group.label, "complete");
+        ensurePeerSource(group.environmentId, peerState?.label ?? group.label, sourceAvailability);
         continue;
       }
 
       const sourceKey = ensurePeerSource(
         group.environmentId,
         peerState?.label ?? group.label,
-        peerAvailability,
+        sourceAvailability,
       );
       const childRowKey = threadTasksSha256([
         "child",
@@ -1896,26 +1903,32 @@ const make = Effect.gen(function* () {
               Ref.update(peerStatesRef, (current) => {
                 const next = new Map(current);
                 const statuses = new Map<ThreadId, PeerThreadChildStatusV1>();
+                const availabilityByChildId = new Map<ThreadId, ThreadTasksAvailability>();
                 let availability: ThreadTasksAvailability =
-                  batches.length === 0
-                    ? oversized.size > 0
-                      ? "incomplete"
-                      : "complete"
-                    : "complete";
+                  oversized.size > 0 ? "incomplete" : "complete";
                 let label = labelOverride ?? current.get(peerId)?.label ?? group.label;
-                for (const obs of batchObservations) {
+                for (let idx = 0; idx < batchObservations.length; idx += 1) {
+                  const obs = batchObservations[idx]!;
+                  const batchIds = batches[idx]!;
                   if (obs.label !== undefined) label = obs.label;
                   if (obs.availability !== "complete" && availability === "complete") {
                     availability = obs.availability;
+                  }
+                  for (const childId of batchIds) {
+                    availabilityByChildId.set(childId, obs.availability);
                   }
                   if (obs.statuses !== undefined) {
                     for (const [childId, st] of obs.statuses) statuses.set(childId, st);
                   }
                 }
+                for (const childId of oversized) {
+                  availabilityByChildId.set(childId, "incomplete");
+                }
                 next.set(peerId, {
                   peerEnvironmentId: peerId,
                   label,
                   availability,
+                  availabilityByChildId,
                   statuses,
                   oversizedChildIds: oversized,
                 });
