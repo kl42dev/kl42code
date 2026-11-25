@@ -2,14 +2,14 @@ import type { ScopedProjectRef, SidebarMode } from "@t3tools/contracts";
 
 import { createNewTaskDraft } from "../../state/use-composer-drafts";
 import { requestMobileChatDraft } from "../home/useChatMode";
+import type { NewTaskDraftRouteParams } from "./thread-route-state";
 
 type ThreadRouteParams = ReactNavigation.RootParamList["Thread"];
-export type MobileThreadRouteDraft = NonNullable<ThreadRouteParams["draft"]>;
 
 interface MobileThreadRouteStart {
   readonly mode: SidebarMode;
   readonly openThreadRoute: (params: ThreadRouteParams) => void;
-  readonly code?: MobileThreadRouteDraft | (() => MobileThreadRouteDraft);
+  readonly code?: NewTaskDraftRouteParams | (() => NewTaskDraftRouteParams);
 }
 
 interface MobileStoredDraftStart {
