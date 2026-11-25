@@ -234,7 +234,9 @@ export function managedHostPresentation(
     removal:
       host.removalBlocked === true
         ? resolve(msg("Resolve recovery or cancel queued work before removing this provider."))
-        : null,
+        : host.epoch !== undefined && host.reason !== "instance-host-must-stop"
+          ? resolve(reasons["instance-host-must-stop"])
+          : null,
     versions:
       host.hostVersion === undefined || host.runtimeVersion === undefined
         ? null

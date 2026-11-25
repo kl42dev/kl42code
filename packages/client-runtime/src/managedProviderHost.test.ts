@@ -202,3 +202,19 @@ it("explains how to release a held queue in Settings even after the host epoch i
     }),
   ).toBeNull();
 });
+
+it("includes stop-before-remove guidance whenever an active host epoch is present", () => {
+  expect(
+    managedHostPresentation({ phase: "running", activeCount: 1, parkedCount: 0, epoch }, true)
+      .removal,
+  ).toBe("Stop the host before removing this provider.");
+  expect(
+    managedHostPresentation(
+      { phase: "stopped", activeCount: 0, parkedCount: 0, removalBlocked: true },
+      false,
+    ).removal,
+  ).toBe("Resolve recovery or cancel queued work before removing this provider.");
+  expect(
+    managedHostPresentation({ phase: "stopped", activeCount: 0, parkedCount: 0 }, false).removal,
+  ).toBeNull();
+});

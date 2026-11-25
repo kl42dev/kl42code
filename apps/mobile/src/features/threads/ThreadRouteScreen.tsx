@@ -1011,6 +1011,7 @@ function ThreadRouteContent({
     freshSessionPending: composer.freshSessionPending,
     queueHeld: composer.queueHeld,
     hasQueuedRuns: composer.hasQueuedRuns,
+    recoveryBlocked: composer.managedHostRecovery !== null,
   });
   const renderThreadRouteBody = () => (
     <>

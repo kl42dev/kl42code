@@ -10,6 +10,8 @@ import {
   type LinkedThreadFailure,
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { managedThreadRecovery } from "@t3tools/client-runtime/state/thread-execution";
 import {
   toolCallLines,
   turnItemDetailRevision,
@@ -289,6 +291,9 @@ export function LinkedThreadView(props: {
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);
   const working = projection !== null && isLinkedThreadWorking(projection);
+  const recovery =
+    projection === null ? null : (managedThreadRecovery(projection)?.recovery ?? null);
+  const recoveryDisplay = recovery === null ? null : managedRecoveryPresentation(recovery, m);
   const connection = useConnectLinkedEnvironment(target);
   const connectState = connection.state;
   const openThread = useOpenLinkedThread();
@@ -399,6 +404,16 @@ export function LinkedThreadView(props: {
         >
           {projection !== null && agentPanel && failure ? (
             <FailureCard failure={failure} stale onRetry={retry} />
+          ) : null}
+          {recoveryDisplay !== null ? (
+            <View className="gap-1 rounded-xl border border-border-subtle bg-subtle px-3 py-2">
+              <Text accessibilityLiveRegion="polite" className="text-sm text-foreground">
+                {recoveryDisplay.status}
+              </Text>
+              {recoveryDisplay.reason ? (
+                <Text className="text-sm text-foreground-muted">{recoveryDisplay.reason}</Text>
+              ) : null}
+            </View>
           ) : null}
           <LinkedThreadComposer
             label={label}

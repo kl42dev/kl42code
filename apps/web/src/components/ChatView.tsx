@@ -2643,6 +2643,7 @@ export default function ChatView(props: ChatViewProps) {
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const managedRecovery = serverProjection ? managedThreadRecovery(serverProjection) : null;
   const agentCompactDisabled = agentPanelCompactionBlocked({
     sendUnavailable:
       compactSendUnavailable ||
@@ -2659,6 +2660,7 @@ export default function ChatView(props: ChatViewProps) {
     freshSessionPending,
     queueHeld: hasHeldQueuedRuns,
     hasQueuedRuns: queuedRunCount > 0,
+    recoveryBlocked: managedRecovery !== null,
   });
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
@@ -2805,12 +2807,8 @@ export default function ChatView(props: ChatViewProps) {
     );
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
     const hostRecoveryBanner =
-      serverProjection !== null && activeEnvironment?.connection.phase === "connected"
-        ? managedHostRecoveryBannerItem(
-            environmentId,
-            managedThreadRecovery(serverProjection),
-            messages,
-          )
+      activeEnvironment?.connection.phase === "connected"
+        ? managedHostRecoveryBannerItem(environmentId, managedRecovery, messages)
         : null;
     const hostRecoveryItems = hostRecoveryBanner === null ? [] : [hostRecoveryBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];

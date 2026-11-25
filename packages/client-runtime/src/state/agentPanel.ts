@@ -27,6 +27,7 @@ import type {
   ThreadStructureVisibleTurnItem,
 } from "./models.ts";
 import { sameThreadStructure } from "./threadDetail.ts";
+import { managedThreadRecovery } from "./threadExecution.ts";
 
 type Reading<Value> =
   | { readonly kind: "known"; readonly value: Value }
@@ -64,7 +65,8 @@ type PanelShell = Pick<
   | "activeProviderThreadId"
   | "pendingBackgroundTasks"
   | "providerInstanceHistory"
->;
+> &
+  Partial<Pick<EnvironmentThreadShell, "runtime">>;
 
 type ContextCompaction = Extract<ThreadStructureTurnItem, { readonly type: "compaction" }>;
 type TokenCapabilities = NonNullable<NonNullable<ServerProviderCapabilities["usage"]>["tokens"]>;
@@ -271,6 +273,10 @@ export function selectAgentPanel(
     status: reading(
       active?.status ?? (thread.activeProviderThreadId === null ? "not_loaded" : null),
     ),
+    recovery:
+      (projection === null ? null : (managedThreadRecovery(projection)?.recovery ?? null)) ??
+      shell?.runtime?.managedHostRecovery ??
+      null,
     backgroundWork: reading(shell?.pendingBackgroundTasks.length),
     model: reading(model?.name ?? selection?.model),
     options: modelOptions(selection, model),
@@ -373,6 +379,7 @@ export function agentPanelCompactionBlocked(input: {
   readonly freshSessionPending: boolean;
   readonly queueHeld: boolean;
   readonly hasQueuedRuns: boolean;
+  readonly recoveryBlocked?: boolean;
 }): boolean {
   return (
     input.sendUnavailable ||
@@ -380,7 +387,8 @@ export function agentPanelCompactionBlocked(input: {
     input.awaitingInput ||
     input.freshSessionPending ||
     input.queueHeld ||
-    input.hasQueuedRuns
+    input.hasQueuedRuns ||
+    input.recoveryBlocked === true
   );
 }
 

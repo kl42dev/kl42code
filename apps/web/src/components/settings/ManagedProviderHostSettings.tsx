@@ -112,11 +112,7 @@ export function ManagedProviderHostSettings({
             {error}
           </p>
         ) : null}
-        {display.removal ? (
-          <p>{display.removal}</p>
-        ) : host.epoch !== undefined ? (
-          <p>{gt("Stop the host before removing this provider.")}</p>
-        ) : null}
+        {display.removal ? <p>{display.removal}</p> : null}
       </div>
     </SettingsRow>
   );

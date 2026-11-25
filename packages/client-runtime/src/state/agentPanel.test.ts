@@ -156,6 +156,7 @@ describe("selectAgentPanelCompaction", () => {
     "freshSessionPending",
     "queueHeld",
     "hasQueuedRuns",
+    "recoveryBlocked",
   ] as const)("disables compaction when %s", (blocker) => {
     const blocked = agentPanelCompactionBlocked({ ...ready, [blocker]: true });
     expect(selectAgentPanelCompaction(panel, selection, blocked)).toBe("disabled");
@@ -671,5 +672,43 @@ describe("selectAgentPanel", () => {
         },
       }),
     ).toEqual({ value: "Not supported by this provider", coverageNote: null });
+  });
+
+  it("exposes read-only managed host recovery status in direct and linked agent panels", () => {
+    const recoveringRun: OrchestrationV2ThreadProjection["runs"][number] = {
+      id: "run-recovery" as never,
+      threadId: projection.thread.id,
+      ordinal: 1,
+      status: "interrupted",
+      userMessageId: "msg-1" as never,
+      providerInstanceId: activeInstance,
+      modelSelection: selection,
+      providerThreadId: activeThreadId,
+      rootNodeId: NodeId.make("root"),
+      activeAttemptId: null,
+      checkpointId: null,
+      contextHandoffId: null,
+      requestedAt: v2Now,
+      startedAt,
+      completedAt,
+      managedHostRecovery: {
+        state: "blocked",
+        blocker: "credential-unavailable",
+        retryable: true,
+      },
+    };
+    const directPanel = select({ ...projection, runs: [recoveringRun] })!;
+    const linkedPanel = selectAgentPanel({
+      connection: "linked",
+      environmentLabel: "Linked Studio",
+      projection: { ...projection, runs: [recoveringRun] },
+    })!;
+    for (const candidate of [directPanel, linkedPanel]) {
+      expect(presentAgentPanel(candidate, "en", mFallback).sessionRows).toContainEqual({
+        id: "recovery",
+        label: "Recovery",
+        value: "Recovery required · The saved secret reference did not return a usable API key.",
+      });
+    }
   });
 });
