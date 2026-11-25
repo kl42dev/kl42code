@@ -1629,7 +1629,13 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       return;
     }
     const cancelTimeoutMs =
-      options.cancelTerminalDeadlineMs ?? OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs;
+      options.cancelTerminalDeadlineMs !== undefined &&
+      Number.isFinite(options.cancelTerminalDeadlineMs)
+        ? Math.max(
+            OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs,
+            Math.floor(options.cancelTerminalDeadlineMs),
+          )
+        : OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs;
     yield* Effect.raceFirst(
       Deferred.await(terminalReceived).pipe(Effect.as("resolved" as const)),
       Effect.raceFirst(

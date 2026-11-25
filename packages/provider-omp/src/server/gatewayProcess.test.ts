@@ -4561,6 +4561,58 @@ it.live(
           ).toBe(false);
         }
 
+        // 8b. [R-DEADLINE-12] Parent enforces the 15_000 ms floor on cancelTerminalDeadlineMs
+        // while honoring larger configured values.
+        for (const [configuredMs, expectedMs, gen] of [
+          [1_000, OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs, 10],
+          [25_000, 25_000, 11],
+        ] as const) {
+          const floorRdv = yield* startRendezvous();
+          const armed = yield* Deferred.make<void>();
+          let observedMs = 0;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: `cancel-floor-${configuredMs}`,
+                profileDir: path.join(dir, `p-cancel-floor-${configuredMs}`),
+                childGeneration: gen,
+                hostEnv: process.env,
+                cancelTerminalDeadlineMs: configuredMs,
+                extraEnv: {
+                  LIMIT_MODE: "ignore-cancel-forever",
+                  RENDEZVOUS_PORT: String(floorRdv.port),
+                },
+                deadlineFactory: (kind, ms) => {
+                  if (kind === "cancel-terminal") {
+                    observedMs = ms;
+                    Deferred.doneUnsafe(armed, Exit.void);
+                    return Effect.never;
+                  }
+                  return undefined;
+                },
+              });
+
+              const slotScope = yield* Scope.make();
+              yield* child
+                .openExchange({
+                  exchangeId: `ex-floor-${configuredMs}`,
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  initialCredits: 2,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                })
+                .pipe(Scope.provide(slotScope));
+              yield* Scope.close(slotScope, Exit.void);
+              expect(yield* floorRdv.arrived).toBe(`cancel-ignored:ex-floor-${configuredMs}`);
+              yield* Deferred.await(armed);
+              expect(observedMs).toBe(expectedMs);
+            }),
+          );
+        }
+
         // 9. [R-DRAIN-2] drain.ack while a cancelled exchange has not emitted a terminal frame
         // MUST fail closed with drain-failed rather than authorizing replacement.
         {

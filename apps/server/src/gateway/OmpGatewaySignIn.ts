@@ -463,6 +463,15 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
   const enabled = options.enabled ?? false;
   const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+  // R-DEADLINE-12: production parent MUST NOT configure cancelTerminalDeadlineMs below 15_000 ms.
+  const cancelTerminalDeadlineMs =
+    options.cancelTerminalDeadlineMs !== undefined &&
+    Number.isFinite(options.cancelTerminalDeadlineMs)
+      ? Math.max(
+          OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs,
+          Math.floor(options.cancelTerminalDeadlineMs),
+        )
+      : OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs;
   const hostEnv = options.env ?? process.env;
   const runtimePaths = wsOmpRuntimePaths(path, config.baseDir);
 
@@ -1108,9 +1117,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             ...(options.controlTimeoutMs === undefined
               ? {}
               : { controlTimeoutMs: options.controlTimeoutMs }),
-            ...(options.cancelTerminalDeadlineMs === undefined
-              ? {}
-              : { cancelTerminalDeadlineMs: options.cancelTerminalDeadlineMs }),
+            cancelTerminalDeadlineMs,
             ...(options.deadlineFactory === undefined
               ? {}
               : { deadlineFactory: options.deadlineFactory }),
