@@ -1,3 +1,10 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import type {
+  PiDurablePreparedDelivery,
+  PiDurableUnitBoundary,
+} from "@t3tools/contracts/piDurableHost";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
+import * as Deferred from "effect/Deferred";
 import { assert, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
@@ -10,6 +17,7 @@ import {
   MessageId,
   NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderThread,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -25,6 +33,8 @@ import {
   type ThreadTasksPolicy,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as FileSystem from "effect/FileSystem";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -2023,12 +2033,56 @@ it.effect.each([
   { followUp: "was promoted", startedBeforeRelease: false },
   { followUp: "switched provider instance", startedBeforeRelease: true, switchesInstance: true },
   { followUp: "has fresh context", startedBeforeRelease: true, freshContext: true },
+  { followUp: "was promoted on Pi Durable", startedBeforeRelease: false, durable: true },
+  {
+    followUp: "was promoted after switching from Pi Durable",
+    startedBeforeRelease: false,
+    mixed: true,
+  },
+  {
+    followUp: "was promoted with file-backed SQLite",
+    startedBeforeRelease: false,
+    fileBacked: true,
+  },
+  {
+    followUp: "was promoted with a Pi Durable child binding",
+    startedBeforeRelease: false,
+    durableChild: true,
+  },
 ])(
   "Force stop keeps only the session of a queued follow-up that $followUp",
-  ({ startedBeforeRelease, switchesInstance = false, freshContext = false }) =>
+  ({
+    startedBeforeRelease,
+    switchesInstance = false,
+    freshContext = false,
+    durable = false,
+    mixed = false,
+    fileBacked = false,
+    durableChild = false,
+  }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("thread-stop-force-stop-follow-up");
-      const driver = adapter.driver;
+      const driver = durable ? PI_DURABLE_DRIVER : adapter.driver;
+      const reactionGate = yield* Deferred.make<void>();
+      const delayReaction = durable || mixed || fileBacked;
+      const boundaries = new Map<string, PiDurableUnitBoundary>();
+      const owner = { epoch: "00000000-0000-4000-8000-000000000001", controllerGeneration: 1 };
+      const databasePath = fileBacked
+        ? yield* FileSystem.FileSystem.pipe(
+            Effect.flatMap((fs) => fs.makeTempDirectoryScoped()),
+            Effect.map((dir) => `${dir}/force-stop.sqlite`),
+            Effect.provide(NodeServices.layer),
+          )
+        : undefined;
+      const persistence =
+        databasePath === undefined
+          ? layerDatabase
+          : SqlitePersistence.layerFromPath(databasePath).pipe(Layer.provide(NodeServices.layer));
+      const sql = Context.get(yield* Layer.build(persistence), SqlClient.SqlClient);
+      const database = Layer.succeed(SqlClient.SqlClient, sql);
+      const selection = durable
+        ? { instanceId: ProviderInstanceId.make("durable-work"), model: "fixture/model" }
+        : modelSelection;
       const otherInstanceId = ProviderInstanceId.make("codex-other");
       const eventQueues = new Map<
         ProviderSessionId,
@@ -2037,6 +2091,8 @@ it.effect.each([
       const started: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
       const interrupted: Array<ProviderAdapter.ProviderAdapterV2InterruptInput> = [];
       let opened = 0;
+      let childBinding: OrchestrationV2ProviderThread | undefined;
+      let protectedSlotReads = 0;
       // Fresh context on a one-thread-per-session provider puts the follow-up on its own session.
       // The session itself reports shared threads so fresh-context cleanup leaves the stopped
       // run's session to Force stop, as pending background work would.
@@ -2054,10 +2110,12 @@ it.effect.each([
       ): ProviderAdapter.ProviderAdapterV2["Service"] => ({
         ...adapter,
         instanceId,
+        driver,
         getCapabilities: () => Effect.succeed(adapterCapabilities),
         openSession: (input) =>
           Effect.gen(function* () {
             opened += 1;
+
             const now = yield* DateTime.now;
             const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
             eventQueues.set(input.providerSessionId, events);
@@ -2071,7 +2129,7 @@ it.effect.each([
                 providerInstanceId: instanceId,
                 status: "ready",
                 cwd,
-                model: modelSelection.model,
+                model: selection.model,
                 capabilities: CodexProviderCapabilitiesV2,
                 createdAt: now,
                 updatedAt: now,
@@ -2079,39 +2137,60 @@ it.effect.each([
               },
               events: Stream.fromQueue(events),
               ensureThread: ({ threadId }) =>
-                Effect.succeed({
-                  id: ProviderThreadId.make(
-                    `provider-thread:${input.providerSessionId}:${threadId}`,
-                  ),
-                  driver,
-                  providerInstanceId: instanceId,
-                  providerSessionId: input.providerSessionId,
-                  appThreadId: threadId,
-                  ownerNodeId: null,
-                  nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
-                  nativeConversationHeadRef: null,
-                  status: "idle",
-                  firstRunOrdinal: null,
-                  lastRunOrdinal: null,
-                  handoffIds: [],
-                  forkedFrom: null,
-                  createdAt: now,
-                  updatedAt: now,
+                Effect.gen(function* () {
+                  let nativeId = `native-thread-${instanceId}`;
+                  if (driver === PI_DURABLE_DRIVER) {
+                    const rows = yield* sql<{
+                      readonly storage_id: string;
+                      readonly conversation_id: number;
+                    }>`
+                SELECT storage_id, conversation_id FROM orchestration_v2_pi_durable_deliveries
+                WHERE thread_id = ${threadId} AND instance_id = ${instanceId} AND operation = 'start'
+                ORDER BY rowid DESC LIMIT 1
+              `.pipe(Effect.orDie);
+                    if (rows[0] !== undefined) {
+                      nativeId = `${rows[0].storage_id}#${rows[0].conversation_id}`;
+                    }
+                  }
+                  return {
+                    id: ProviderThreadId.make(
+                      `provider-thread:${input.providerSessionId}:${threadId}`,
+                    ),
+                    driver: driver,
+                    providerInstanceId: instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId: threadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver: driver,
+                      nativeId,
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "idle",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  } satisfies OrchestrationV2ProviderThread;
                 }),
               resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
               startTurn: (turn) =>
                 Effect.gen(function* () {
                   started.push(turn);
-                  yield* Queue.offer(events, {
+                  const providerTurnId = ProviderTurnId.make(`provider-turn:${turn.attemptId}`);
+                  const turnUpdatedEvent: ProviderAdapter.ProviderAdapterV2Event = {
                     type: "provider_turn.updated",
-                    driver,
+                    driver: driver,
                     providerTurn: {
-                      id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                      id: providerTurnId,
                       providerThreadId: turn.providerThread.id,
                       nodeId: turn.rootNodeId,
                       runAttemptId: turn.attemptId,
                       nativeTurnRef: {
-                        driver,
+                        driver: driver,
                         nativeId: `native:${turn.attemptId}`,
                         strength: "strong",
                       },
@@ -2120,8 +2199,86 @@ it.effect.each([
                       startedAt: now,
                       completedAt: null,
                     },
-                  });
+                  };
+                  if (
+                    turn.piDurableDelivery !== undefined &&
+                    turn.deliveryRequestId !== undefined
+                  ) {
+                    const rows = yield* sql<{
+                      readonly storage_id: string;
+                      readonly conversation_id: number;
+                    }>`
+                SELECT storage_id, conversation_id FROM orchestration_v2_pi_durable_deliveries
+                WHERE effect_id = ${turn.deliveryRequestId}
+              `.pipe(Effect.orDie);
+                    const binding = {
+                      storageId: rows[0]!.storage_id,
+                      conversationId: rows[0]!.conversation_id,
+                    };
+                    const identity = {
+                      deliveryId: turn.deliveryRequestId,
+                      runId: turn.runId,
+                      attemptId: turn.attemptId,
+                      providerTurnId,
+                      messageId: turn.message.messageId,
+                    };
+                    const fingerprint = "0".repeat(64);
+                    const envelope: PiDurablePreparedDelivery = {
+                      version: 1,
+                      operation: "start",
+                      binding,
+                      input: { mode: "start", identity, text: turn.message.text },
+                      fingerprint,
+                      workspace: cwd,
+                      checkpointScopeId: turn.piDurableCheckpointScopeId!,
+                      permissionRevision: "1".repeat(64),
+                      attachmentIds: [],
+                    };
+                    yield* turn.piDurableDelivery.authorize(owner, envelope);
+                    const boundary: PiDurableUnitBoundary = {
+                      version: 1,
+                      effectId: turn.deliveryRequestId,
+                      binding,
+                      owner,
+                      sourceId: `admit:${turn.attemptId}`,
+                      digest: "2".repeat(64),
+                      from: null,
+                      to: { token: `admitted:${turn.attemptId}`, rawEntry: 1, revision: 1 },
+                    };
+                    boundaries.set(turn.attemptId, boundary);
+                    yield* Queue.offer(events, {
+                      type: "pi_durable.unit",
+                      driver: driver,
+                      threadId: turn.threadId,
+                      runId: turn.runId,
+                      attemptId: turn.attemptId,
+                      boundary,
+                      proof: {
+                        version: 1,
+                        kind: "admission",
+                        identity,
+                        binding,
+                        fingerprint,
+                        revision: 1,
+                        receipt: {
+                          id: 1,
+                          identity,
+                          mode: "start",
+                          status: "placed",
+                          entry: 1,
+                          afterEntry: 1,
+                        },
+                      },
+                      events: [turnUpdatedEvent],
+                      acknowledge: (res) => {
+                        assert.equal(res, "committed");
+                      },
+                    });
+                    return;
+                  }
+                  yield* Queue.offer(events, turnUpdatedEvent);
                 }),
+              ...(durable ? { forceStopTurn: () => Effect.succeed(true) } : {}),
               steerTurn: () => Effect.die("unused"),
               interruptTurn: (interrupt) => Effect.sync(() => interrupted.push(interrupt)),
               respondToRuntimeRequest: () => Effect.die("unused"),
@@ -2140,9 +2297,18 @@ it.effect.each([
           return ProviderSessionManager.ProviderSessionManagerV2.of({
             ...sessions,
             releaseUnlessBusy: (input) =>
-              (startedBeforeRelease ? worker.drain().pipe(Effect.orDie) : Effect.void).pipe(
-                Effect.andThen(sessions.releaseUnlessBusy(input)),
-              ),
+              Effect.gen(function* () {
+                if (startedBeforeRelease) yield* worker.drain().pipe(Effect.orDie);
+                if (delayReaction) {
+                  const keep = yield* input.keepIf!;
+                  yield* Deferred.succeed(reactionGate, undefined);
+                  assert.isTrue(
+                    keep,
+                    "Force stop would release the follow-up's session while the terminal reaction was blocked",
+                  );
+                }
+                return yield* sessions.releaseUnlessBusy(input);
+              }),
           });
         }),
       );
@@ -2150,22 +2316,59 @@ it.effect.each([
         Layer.provide(layerSessionsStartingFollowUpFirst),
         Layer.provideMerge(
           Layer.mergeAll(
-            layerDatabase,
-            ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
-            EventStore.layer.pipe(Layer.provide(layerDatabase)),
-            EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+            database,
+            ProjectionStore.layer.pipe(Layer.provide(database)),
+            EventStore.layer.pipe(Layer.provide(database)),
+            EffectOutbox.layer.pipe(Layer.provide(database)),
             ProviderReplayHarness.layerWithRegistry(
               { name: "thread-stop-force-stop-follow-up" },
               ProviderAdapterRegistry.layerFromAdapters([
-                liveAdapter(instanceId),
+                liveAdapter(selection.instanceId),
                 liveAdapter(otherInstanceId),
               ]),
-              { databaseLayer: layerDatabase, runEffectWorker: false },
+              {
+                databaseLayer: database,
+                runEffectWorker: false,
+                wrapProjectionStore: (store) => ({
+                  ...store,
+                  getThreadRecords: (threadId, fields, filter) =>
+                    store.getThreadRecords(threadId, fields, filter).pipe(
+                      Effect.map((records) => {
+                        if (childBinding === undefined || !("providerThreads" in records)) {
+                          return records;
+                        }
+                        const bindings =
+                          records.providerThreads as ReadonlyArray<OrchestrationV2ProviderThread>;
+                        return { ...records, providerThreads: [...bindings, childBinding] };
+                      }),
+                    ),
+                }),
+                wrapEventSink: (sink) => ({
+                  ...sink,
+                  pendingPiDurableProtectedSteerSlots: (threadId) =>
+                    Effect.sync(() => {
+                      if (childBinding !== undefined) protectedSlotReads++;
+                    }).pipe(Effect.andThen(sink.pendingPiDurableProtectedSteerSlots(threadId))),
+                  stream: (input) =>
+                    sink
+                      .stream(input)
+                      .pipe(
+                        Stream.tap(({ event }) =>
+                          delayReaction &&
+                          input?.eventType === "run.updated" &&
+                          event.type === "run.updated" &&
+                          event.payload.status === "interrupted"
+                            ? Deferred.await(reactionGate)
+                            : Effect.void,
+                        ),
+                      ),
+                }),
+              },
             ),
           ),
         ),
         Layer.provideMerge(ServerSettings.layerTest()),
-        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(database))),
       );
 
       yield* Effect.gen(function* () {
@@ -2188,7 +2391,7 @@ it.effect.each([
           threadId,
           projectId: ProjectId.make("project:thread-stop"),
           title: "Force stop follow-up",
-          modelSelection,
+          modelSelection: selection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -2200,6 +2403,40 @@ it.effect.each([
         yield* send(threadId, "first", "start_immediately");
         yield* worker.drain();
         yield* Fiber.join(firstRunning);
+        if (durableChild) {
+          childBinding = {
+            ...started[0]!.providerThread,
+            id: ProviderThreadId.make("provider-thread:pi-child"),
+            driver: PI_DURABLE_DRIVER,
+            providerInstanceId: ProviderInstanceId.make("pi-child"),
+            providerSessionId: null,
+            appThreadId: ThreadId.make("thread:pi-child"),
+          };
+        }
+        if (mixed) {
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const binding = started[0]!.providerThread;
+          const now = yield* DateTime.now;
+          yield* projections.apply({
+            id: EventId.make("event:previous-pi-binding"),
+            type: "provider-thread.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...binding,
+              id: ProviderThreadId.make("provider-thread:previous-pi-binding"),
+              driver: PI_DURABLE_DRIVER,
+              providerInstanceId: ProviderInstanceId.make("previous-pi"),
+              providerSessionId: null,
+              nativeThreadRef: {
+                driver: PI_DURABLE_DRIVER,
+                nativeId: "previous#1",
+                strength: "strong",
+              },
+              status: "idle",
+            },
+          });
+        }
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("send:force-stop-follow-up"),
@@ -2218,6 +2455,13 @@ it.effect.each([
 
         const result = yield* threads.forceStopThread({ threadId });
         yield* worker.drain();
+        if (durableChild) {
+          assert.equal(
+            protectedSlotReads,
+            0,
+            "A child's binding enabled protected reads for its parent",
+          );
+        }
 
         assert.deepEqual(
           started.map((turn) => turn.runOrdinal),
@@ -2253,7 +2497,7 @@ it.effect.each([
         );
 
         // The first run's provider never confirms the stop; the follow-up's turn ends normally.
-        yield* Queue.offer(eventQueues.get(providerSessionId)!, {
+        const terminal = {
           type: "turn.terminal",
           driver,
           providerThreadId: followUp.providerThread.id,
@@ -2262,7 +2506,32 @@ it.effect.each([
           status: "completed",
           failure: null,
           threadDisposition: "reusable",
-        });
+        } as const;
+        const events = eventQueues.get(providerSessionId)!;
+        if (durable) {
+          const boundary = boundaries.get(followUp.attemptId)!;
+          const acknowledged = yield* Deferred.make<string>();
+          yield* Queue.offer(events, {
+            type: "pi_durable.unit",
+            driver,
+            threadId,
+            runId: followUp.runId,
+            attemptId: followUp.attemptId,
+            boundary: {
+              ...boundary,
+              sourceId: `terminal:${followUp.attemptId}`,
+              digest: "3".repeat(64),
+              from: boundary.to,
+              to: { token: `terminal:${followUp.attemptId}`, rawEntry: 2, revision: 2 },
+            },
+            terminal: true,
+            events: [terminal],
+            acknowledge: (result) => Deferred.doneUnsafe(acknowledged, Effect.succeed(result)),
+          });
+          assert.equal(yield* Deferred.await(acknowledged), "committed");
+        } else {
+          yield* Queue.offer(events, terminal);
+        }
         yield* worker.drain();
         yield* TestClock.adjust("31 minutes");
         assert.isFalse(

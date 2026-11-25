@@ -258,7 +258,7 @@ import {
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
-import { isPiDurableDriver } from "@t3tools/provider-pi-durable/server";
+import { isPiDurableDriver, PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import {
@@ -627,6 +627,7 @@ export interface OrchestratorV2Shape {
     input: CommitLocalDelegateNativeOutcomeInput<E>,
   ) => Effect.Effect<CommitLocalDelegateNativeOutcomeResult, E | OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  readonly settleForceStopQueue: (threadId: ThreadId) => Effect.Effect<void>;
   readonly withProviderQueuesHeld: <A, E, R>(
     instanceId: ProviderInstanceId,
     stop: Effect.Effect<A, E, R>,
@@ -1958,6 +1959,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadInstanceId: ProviderInstanceId,
     selectedInstanceId: ProviderInstanceId,
   ) => providerHostsStopping.has(threadInstanceId) || providerHostsStopping.has(selectedInstanceId);
+  const hasPiDurableBinding = (
+    threadId: ThreadId,
+    { providerThreads }: Pick<OrchestrationV2ThreadProjection, "providerThreads">,
+  ) =>
+    providerThreads.some(
+      (binding) => binding.appThreadId === threadId && isPiDurableDriver(binding.driver),
+    );
   const instanceHasManagedHost = Effect.fn("Orchestrator.instanceHasManagedHost")(function* (
     instanceId: ProviderInstanceId,
   ) {
@@ -3359,11 +3367,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ) {
       yield* reconcileRuntimeModeChange(threadId);
-      if ((yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId)).length > 0) return;
-      const recordedSelection = yield* eventSink.getPiDurableSelectedStart(
-        threadId,
-        options?.selectionCommandId,
-      );
+      const readyProjection = (yield* projectionStore.canStartQueuedRun(threadId))
+        ? yield* readCommandProjection(threadId)
+        : undefined;
+      // An earlier Pi Durable binding can still own a protected slot after a provider switch.
+      const hasProtectedQueue =
+        readyProjection === undefined
+          ? yield* projectionStore.hasProviderThreadForDriver(threadId, PI_DURABLE_DRIVER)
+          : hasPiDurableBinding(threadId, readyProjection);
+      if (
+        hasProtectedQueue &&
+        (yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId)).length > 0
+      )
+        return;
+      const recordedSelection = hasProtectedQueue
+        ? yield* eventSink.getPiDurableSelectedStart(threadId, options?.selectionCommandId)
+        : undefined;
       const selectedStart = recordedSelection?.ready === true ? recordedSelection : undefined;
       if (
         recordedSelection !== undefined &&
@@ -3373,12 +3392,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       const selectedRunId = selectedStart?.runId ?? options?.queuedRunId;
       const automaticStarts =
-        options?.userStarted === true || selectedStart !== undefined
+        !hasProtectedQueue || options?.userStarted === true || selectedStart !== undefined
           ? []
           : yield* eventSink.findPiDurableAutomaticLinkedStarts(threadId);
-      if (!(yield* projectionStore.canStartQueuedRun(threadId)) && automaticStarts.length === 0)
-        return;
-      let projection = yield* readCommandProjection(threadId);
+      if (readyProjection === undefined && automaticStarts.length === 0) return;
+      let projection = readyProjection ?? (yield* readCommandProjection(threadId));
       if (
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
@@ -4559,15 +4577,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           candidate.runId === item.runId,
       );
       if (run === undefined || message === undefined || isActiveRun(run)) continue;
-      const firstEffect = Option.getOrUndefined(
-        yield* effectOutbox.firstSteer(threadId, message.id),
-      );
-      if (
-        firstEffect !== undefined &&
-        (yield* eventSink.getPiDurableProtectedSteer(firstEffect.id)) !== undefined
-      )
-        continue;
       if (runUsesPiDurable(run, projection.providerThreads)) {
+        const firstEffect = Option.getOrUndefined(
+          yield* effectOutbox.firstSteer(threadId, message.id),
+        );
+        if (
+          firstEffect !== undefined &&
+          (yield* eventSink.getPiDurableProtectedSteer(firstEffect.id)) !== undefined
+        )
+          continue;
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
           {
@@ -7565,9 +7583,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const nextQueuePosition = Effect.fn("Orchestrator.nextQueuePosition")(function* (
     threadId: ThreadId,
-    projection: Pick<OrchestrationV2ThreadProjection, "runs">,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerThreads">,
   ) {
-    const slots = yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId);
+    const slots = hasPiDurableBinding(threadId, projection)
+      ? yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId)
+      : [];
     return (
       Math.max(
         0,
@@ -7586,7 +7606,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         { type: "message.dispatch" | "queued-message.promote-to-steer" }
       >;
       readonly effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>;
-      readonly projection: Pick<OrchestrationV2ThreadProjection, "runs">;
+      readonly projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerThreads">;
       readonly start: NonNullable<
         Effect.Success<ReturnType<EventSinkV2Shape["getPiDurableAdmittedStart"]>>
       >;
@@ -18909,6 +18929,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
   });
+  const settleEndedRunDelivery = (threadId: ThreadId, runId: RunId) =>
+    finalizeDelegatedCompletionDelivery(threadId, runId).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to settle a delegated completion delivery", {
+          threadId,
+          runId,
+          cause,
+        }),
+      ),
+    );
+
+  const promoteAfterRun = (threadId: ThreadId, run: OrchestrationV2Run) =>
+    requeueUnreadSteers(threadId, [run.id]).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to read unread steers", { threadId, cause }),
+      ),
+      Effect.andThen(
+        startNextQueuedRun(threadId, {
+          endedRunId: run.id,
+          ...(run.status === "failed" ? { failedRunId: run.id } : {}),
+        }),
+      ),
+    );
+
+  const settleForceStopQueue = Effect.fn("Orchestrator.settleForceStopQueue")(
+    function* (threadId: ThreadId) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+        runStatuses: [],
+        includeLatestExecutedRun: true,
+      });
+      const run = latestExecutedRun(runs);
+      if (run === null) {
+        yield* startNextQueuedRun(threadId);
+      } else if (delegatedTaskTerminalStatus(run.status) !== null) {
+        yield* settleEndedRunDelivery(threadId, run.id);
+        yield* promoteAfterRun(threadId, run);
+      }
+    },
+    (effect, threadId) => threadDispatch.withLock(threadId, effect),
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning(
+            "Failed to promote queued work before Force Stop releases its session",
+            {
+              threadId,
+              cause,
+            },
+          ),
+        ),
+      ),
+  );
+
   const handleRunUpdate = Effect.fn("Orchestrator.handleRunUpdate")(
     function* (stored: OrchestrationV2StoredEvent) {
       if (stored.event.type !== "run.updated") return;
@@ -18930,38 +19003,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           );
         }
-        yield* threadDispatch
-          .withLock(threadId, finalizeDelegatedCompletionDelivery(threadId, run.id))
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to settle a delegated completion delivery", {
-                threadId,
-                runId: run.id,
-                cause,
-              }),
-            ),
-          );
+        yield* threadDispatch.withLock(threadId, settleEndedRunDelivery(threadId, run.id));
         yield* threadDispatch
           .withLock(
             threadId,
             (run.status === "completed"
               ? releaseUnattendedHolds(threadId, run.id)
               : Effect.void
-            ).pipe(
-              Effect.andThen(
-                requeueUnreadSteers(threadId, [run.id]).pipe(
-                  Effect.catchCause((cause) =>
-                    Effect.logWarning("Failed to read unread steers", { threadId, cause }),
-                  ),
-                ),
-              ),
-              Effect.andThen(
-                startNextQueuedRun(threadId, {
-                  endedRunId: run.id,
-                  ...(run.status === "failed" ? { failedRunId: run.id } : {}),
-                }),
-              ),
-            ),
+            ).pipe(Effect.andThen(promoteAfterRun(threadId, run))),
           )
           .pipe(
             Effect.catchCause((cause) =>
@@ -21399,6 +21448,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     executeLocalDelegateStop,
     commitLocalDelegateNativeOutcome,
     resumeQueuedRuns,
+    settleForceStopQueue,
     withProviderQueuesHeld,
     recoverDelegatedTasks,
     recoverDelegatedTask,

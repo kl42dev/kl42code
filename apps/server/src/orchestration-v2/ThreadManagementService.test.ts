@@ -1032,6 +1032,7 @@ it.effect.each([
                 },
               ],
             } as unknown as OrchestrationV2ThreadProjection),
+          settleForceStopQueue: () => Effect.void,
           dispatch: (command) =>
             Effect.sync(() => {
               dispatched.push(command);
