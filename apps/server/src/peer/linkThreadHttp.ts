@@ -337,24 +337,21 @@ const makeChildStatusRoute = (
           });
 
           const readStatuses = Effect.gen(function* () {
-            for (;;) {
-              const posBefore = tasksReader.position();
-              const cut = yield* projections.getDelegatedChildActiveStatus({
-                parentEnvironmentId: requestInput.parentEnvironmentId,
-                parentThreadId: requestInput.parentThreadId,
-                callerSessionId: admitted.client.sessionId,
-                childThreadIds: requestInput.childThreadIds,
-              });
-              yield* tasksReader.setInterest({
+            const posBefore = tasksReader.position();
+            const cut = yield* projections.getDelegatedChildActiveStatus({
+              parentEnvironmentId: requestInput.parentEnvironmentId,
+              parentThreadId: requestInput.parentThreadId,
+              callerSessionId: admitted.client.sessionId,
+              childThreadIds: requestInput.childThreadIds,
+            });
+            const raced = yield* tasksReader.setInterest(
+              {
                 threadIds: requestInput.childThreadIds,
                 providerThreadIds: cut.referencedProviderThreadIds,
-              });
-              if (tasksReader.position() > posBefore) {
-                yield* tasksReader.clearDirty;
-                continue;
-              }
-              return cut.statuses;
-            }
+              },
+              posBefore,
+            );
+            return { statuses: cut.statuses, raced };
           });
 
           const cutBytes = (frames: ReadonlyArray<PeerThreadChildStatusFrameV1>) =>
@@ -363,12 +360,16 @@ const makeChildStatusRoute = (
           yield* Effect.forkScoped(
             Effect.gen(function* () {
               let revision = 1;
-              const initialStatuses = yield* readStatuses;
-              let lastSignature = childStatusSignature(initialStatuses);
+              let initialCut = yield* readStatuses;
+              if (initialCut.raced) {
+                yield* tasksReader.clearDirty;
+                initialCut = yield* readStatuses;
+              }
+              let lastSignature = childStatusSignature(initialCut.statuses);
               const initialFrames = framePeerChildStatuses({
                 epoch,
                 revision,
-                statuses: initialStatuses,
+                statuses: initialCut.statuses,
               });
               let lastEncodedBytes = cutBytes(initialFrames);
               for (const frame of initialFrames) {
@@ -379,7 +380,7 @@ const makeChildStatusRoute = (
                 yield* tasksReader.takeDirty;
                 yield* Effect.sleep(Duration.millis(threadTasksPacingDelayMs(lastEncodedBytes)));
                 yield* tasksReader.clearDirty;
-                const nextStatuses = yield* readStatuses;
+                const { statuses: nextStatuses } = yield* readStatuses;
                 const nextSignature = childStatusSignature(nextStatuses);
                 if (nextSignature === lastSignature) continue;
                 revision += 1;

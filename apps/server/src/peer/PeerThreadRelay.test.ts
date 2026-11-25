@@ -197,8 +197,10 @@ const serveBox = Effect.gen(function* () {
             Effect.sync(() => {
               watchedThreads = new Set(next.threadIds);
               watchedProviderThreads = new Set(next.providerThreadIds ?? []);
+              return false;
             }),
           takeDirty: Queue.take(dirty),
+          markDirty: Queue.offer(dirty, undefined).pipe(Effect.asVoid),
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         };
       }),

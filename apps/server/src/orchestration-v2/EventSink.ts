@@ -90,10 +90,14 @@ export interface TasksInvalidationInterest {
 export interface TasksInvalidationReaderRegistration {
   /** Monotonic router position advanced on every committed Tasks-relevant publication. */
   readonly position: () => number;
-  /** Replace this reader's interest set wholesale; dropped on registration close. */
-  readonly setInterest: (interest: TasksInvalidationInterest) => Effect.Effect<void>;
+  /** Replace interest and report whether newly watched IDs raced a publication. */
+  readonly setInterest: (
+    interest: TasksInvalidationInterest,
+    readPosition: number,
+  ) => Effect.Effect<boolean>;
   /** Wait for a coalesced dirty signal (one slot per registration). */
   readonly takeDirty: Effect.Effect<void>;
+  readonly markDirty: Effect.Effect<void>;
   /** Clear any pending dirty signal and report whether one was waiting. */
   readonly clearDirty: Effect.Effect<boolean>;
 }
@@ -555,16 +559,21 @@ const layerBase: Layer.Layer<
             }).pipe(Effect.andThen(Queue.shutdown(dirty))),
         );
 
-        const setInterest = (next: TasksInvalidationInterest) =>
+        const markDirty = Queue.offer(dirty, undefined).pipe(Effect.asVoid);
+        const setInterest = (next: TasksInvalidationInterest, readPosition: number) =>
           Effect.sync(() => {
-            if (entry.closed) return;
+            if (entry.closed) return false;
+            let acquired = false;
             const nextThreads = new Set(next.threadIds);
             const nextProviders = new Set(next.providerThreadIds ?? []);
             for (const prev of entry.threadIds) {
               if (!nextThreads.has(prev)) removeReaderKey(readersByThreadId, prev, entry);
             }
             for (const tid of nextThreads) {
-              if (!entry.threadIds.has(tid)) addReaderKey(readersByThreadId, tid, entry);
+              if (!entry.threadIds.has(tid)) {
+                addReaderKey(readersByThreadId, tid, entry);
+                acquired = true;
+              }
             }
             for (const prev of entry.providerThreadIds) {
               if (!nextProviders.has(prev)) {
@@ -574,16 +583,19 @@ const layerBase: Layer.Layer<
             for (const ptId of nextProviders) {
               if (!entry.providerThreadIds.has(ptId)) {
                 addReaderKey(readersByProviderThreadId, ptId, entry);
+                acquired = true;
               }
             }
             entry.threadIds = nextThreads;
             entry.providerThreadIds = nextProviders;
-          });
+            return acquired && tasksRouterPosition > readPosition;
+          }).pipe(Effect.tap((raced) => (raced ? markDirty : Effect.void)));
 
         return {
           position: () => tasksRouterPosition,
           setInterest,
           takeDirty: Queue.take(dirty),
+          markDirty,
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
         } satisfies TasksInvalidationReaderRegistration;
       });

@@ -109,6 +109,7 @@ function makeWireLayer(options?: {
   readonly dbPath?: string;
   readonly gatePublication?: (events: ReadonlyArray<unknown>) => Effect.Effect<void>;
   readonly onActiveWorkRead?: (threadId: ThreadId) => void;
+  readonly afterActiveWorkRead?: (threadId: ThreadId) => Effect.Effect<void>;
   readonly scheduleThreadChanges?: Stream.Stream<ThreadId | "*">;
 }) {
   const layerDb =
@@ -142,7 +143,7 @@ function makeWireLayer(options?: {
   );
   const baseProjection = ProjectionStore.layer.pipe(Layer.provide(layerDb));
   const layerProjection =
-    options?.onActiveWorkRead === undefined
+    options?.onActiveWorkRead === undefined && options?.afterActiveWorkRead === undefined
       ? baseProjection
       : Layer.effect(
           ProjectionStore.ProjectionStoreV2,
@@ -152,7 +153,10 @@ function makeWireLayer(options?: {
               getThreadActiveWork: (threadId, opts) =>
                 Effect.sync(() => {
                   options.onActiveWorkRead?.(threadId);
-                }).pipe(Effect.andThen(store.getThreadActiveWork(threadId, opts))),
+                }).pipe(
+                  Effect.andThen(store.getThreadActiveWork(threadId, opts)),
+                  Effect.tap(() => options.afterActiveWorkRead?.(threadId) ?? Effect.void),
+                ),
             }),
           ),
         ).pipe(Layer.provide(baseProjection));
@@ -1565,5 +1569,198 @@ describe("ThreadTasksWire", () => {
           ),
         );
       }),
+  );
+  it.effect(
+    "reconciles a child write between the initial cut and registration of its dependency",
+    () =>
+      Effect.gen(function* () {
+        const localCutRead = yield* Deferred.make<void>();
+        const releaseLocalCut = yield* Deferred.make<void>();
+        const parentId = ThreadId.make("tasks:fence:parent");
+        const childId = ThreadId.make("tasks:fence:child");
+        const notWatched = ThreadId.make("tasks:fence:unrelated");
+        let parentReads = 0;
+        yield* Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const sink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          yield* sink.write({
+            events: [parentId, childId, notWatched].map((threadId) => ({
+              id: EventId.make(threadId + ":created"),
+              type: "thread.created" as const,
+              threadId,
+              occurredAt: now,
+              payload: makeThread(threadId, now),
+            })),
+          });
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("tasks:fence:edge"),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make("tasks:fence:subagent"),
+                  threadId: parentId,
+                  runId: null,
+                  parentNodeId: NodeId.make("tasks:fence:node"),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  childThreadId: childId,
+                  nativeTaskRef: null,
+                  prompt: "Child fixture",
+                  title: "Child",
+                  model: null,
+                  status: "completed",
+                  result: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          const unrelatedReader = yield* sink.openTasksInvalidationReader({
+            threadIds: [notWatched],
+          });
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1Type>();
+          const stream = yield* tasks
+            .subscribe({
+              owner: { environmentId: envId, threadId: parentId },
+              authority,
+            })
+            .pipe(
+              Stream.runForEach((frame) => Queue.offer(frames, frame)),
+              Effect.forkScoped,
+            );
+          yield* Deferred.await(localCutRead);
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("tasks:fence:child-running"),
+                type: "run.created",
+                threadId: childId,
+                runId: RunId.make("tasks:fence:run"),
+                occurredAt: now,
+                payload: {
+                  id: RunId.make("tasks:fence:run"),
+                  threadId: childId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make("tasks:fence:message"),
+                  rootNodeId: NodeId.make("tasks:fence:root"),
+                  activeAttemptId: null,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+          assert.isFalse(yield* unrelatedReader.clearDirty);
+          yield* Deferred.succeed(releaseLocalCut, undefined);
+          const rows = [];
+          for (;;) {
+            const frame = yield* Queue.take(frames);
+            if (frame.kind === "rows") rows.push(...frame.entries);
+            if (frame.kind === "ready") break;
+          }
+          assert.isTrue(rows.some((e) => e.kind === "row" && e.row.kind === "child"));
+          assert.strictEqual(parentReads, 2);
+          yield* Fiber.interrupt(stream);
+        }).pipe(
+          Effect.provide(
+            makeWireLayer({
+              afterActiveWorkRead: (threadId) =>
+                Effect.suspend(() =>
+                  threadId === parentId && ++parentReads === 1
+                    ? Deferred.succeed(localCutRead, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseLocalCut)),
+                      )
+                    : Effect.void,
+                ),
+            }),
+          ),
+        );
+      }),
+  );
+
+  it.effect("returns the initial cut without retrying for six unrelated publications", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:paused-read");
+      const unrelatedId = ThreadId.make("thread:unrelated-writes");
+      const milestones = yield* Queue.unbounded<"read" | "ready">();
+      const releaseRead = yield* Queue.unbounded<void>();
+      let reads = 0;
+      yield* Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const sink = yield* EventSink.EventSinkV2;
+        const tasks = yield* ThreadTasksService.ThreadTasksService;
+        yield* sink.write({
+          events: [threadId, unrelatedId].map((id) => ({
+            id: EventId.make(id),
+            type: "thread.created" as const,
+            threadId: id,
+            occurredAt: now,
+            payload: makeThread(id, now),
+          })),
+        });
+        const registration = yield* sink.openTasksInvalidationReader({ threadIds: [threadId] });
+        yield* tasks.subscribe({ owner: { environmentId: envId, threadId }, authority }).pipe(
+          Stream.runForEach((frame) =>
+            frame.kind === "ready" ? Queue.offer(milestones, "ready") : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+        let milestone = yield* Queue.take(milestones);
+        assert.strictEqual(milestone, "read");
+        for (const index of [1, 2, 3, 4, 5, 6]) {
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("e:unrelated:metadata:" + index),
+                type: "thread.metadata-updated",
+                threadId: unrelatedId,
+                occurredAt: now,
+                payload: { ...makeThread(unrelatedId, now), title: "Unrelated " + index },
+              },
+            ],
+          });
+          assert.isFalse(yield* registration.clearDirty);
+          if (milestone === "read") {
+            yield* Queue.offer(releaseRead, undefined);
+            milestone = yield* Queue.take(milestones);
+          }
+        }
+        if (milestone === "read") {
+          yield* Queue.offer(releaseRead, undefined);
+          assert.strictEqual(yield* Queue.take(milestones), "ready");
+        }
+        assert.strictEqual(reads, 1, "unrelated commits must not repeat a projection read");
+      }).pipe(
+        Effect.provide(
+          makeWireLayer({
+            afterActiveWorkRead: (seen) =>
+              seen !== threadId
+                ? Effect.void
+                : Effect.sync(() => {
+                    reads += 1;
+                  }).pipe(
+                    Effect.andThen(Queue.offer(milestones, "read")),
+                    Effect.andThen(Queue.take(releaseRead)),
+                  ),
+          }),
+        ),
+      );
+    }),
   );
 });

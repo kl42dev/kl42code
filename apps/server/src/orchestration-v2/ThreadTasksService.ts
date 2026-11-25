@@ -1824,18 +1824,12 @@ const make = Effect.gen(function* () {
     Stream.unwrap(
       Effect.gen(function* () {
         const epoch = (yield* random.uuidV4()) as ThreadTaskRequestId;
-        const dirtyQueue = yield* Queue.dropping<void>(1);
-        const markDirty = Queue.offer(dirtyQueue, undefined).pipe(Effect.asVoid);
-
         // Register this reader's own interest set BEFORE the initial read; position checks close
         // the registration race without locks or writer-side caches.
         const tasksReader = yield* eventSink.openTasksInvalidationReader({
           threadIds: [input.owner.threadId],
         });
-        yield* Effect.forkScoped(
-          Effect.forever(tasksReader.takeDirty.pipe(Effect.andThen(markDirty))),
-          { startImmediately: true },
-        );
+        const { markDirty } = tasksReader;
         yield* Effect.forkScoped(
           effectOutbox.pendingStartChanges.pipe(
             Stream.filter((threadId) => threadId === input.owner.threadId),
@@ -2011,39 +2005,46 @@ const make = Effect.gen(function* () {
           );
         });
 
-        const loadCut = Effect.fnUntraced(function* () {
-          for (;;) {
-            const posBefore = tasksReader.position();
-            const [local, receipts] = yield* Effect.all([
-              readLocalInputs(input),
-              receiptReader
-                .recent({ owner: input.owner, authority: input.authority })
-                .pipe(
-                  Effect.catchCause(() =>
-                    Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
-                  ),
+        const readCut = Effect.gen(function* () {
+          const posBefore = tasksReader.position();
+          const [local, receipts] = yield* Effect.all([
+            readLocalInputs(input),
+            receiptReader
+              .recent({ owner: input.owner, authority: input.authority })
+              .pipe(
+                Effect.catchCause(() =>
+                  Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
                 ),
-            ]);
-            yield* tasksReader.setInterest({
+              ),
+          ]);
+          const raced = yield* tasksReader.setInterest(
+            {
               threadIds: [input.owner.threadId, ...local.localChildIds],
               providerThreadIds: local.watchedProviderThreadIds,
-            });
-            if (tasksReader.position() > posBefore) {
-              yield* tasksReader.clearDirty;
-              continue;
-            }
-            yield* syncScheduleExpiryTimer(local.nearestScheduleExpiryAt);
-            yield* syncPeerObservers(local.remotePeerGroups);
-            const peerStates = yield* Ref.get(peerStatesRef);
-            const finalWork = projectNormalized(input, local, peerStates);
-            return {
-              owner: finalWork.owner,
-              ownerAvailability: finalWork.ownerAvailability,
-              sources: finalWork.sources,
-              rows: finalWork.rows,
-              receipts,
-            } satisfies ThreadTasksSnapshot;
+            },
+            posBefore,
+          );
+          return { local, receipts, raced };
+        });
+
+        const loadCut = Effect.fnUntraced(function* (initial = false) {
+          let cut = yield* readCut;
+          if (initial && cut.raced) {
+            yield* tasksReader.clearDirty;
+            cut = yield* readCut;
           }
+          const { local, receipts } = cut;
+          yield* syncScheduleExpiryTimer(local.nearestScheduleExpiryAt);
+          yield* syncPeerObservers(local.remotePeerGroups);
+          const peerStates = yield* Ref.get(peerStatesRef);
+          const finalWork = projectNormalized(input, local, peerStates);
+          return {
+            owner: finalWork.owner,
+            ownerAvailability: finalWork.ownerAvailability,
+            sources: finalWork.sources,
+            rows: finalWork.rows,
+            receipts,
+          } satisfies ThreadTasksSnapshot;
         });
 
         const outQueue = yield* Queue.bounded<ThreadTasksFrameV1, ThreadTasksError | Cause.Done>(
@@ -2054,7 +2055,7 @@ const make = Effect.gen(function* () {
         yield* Effect.forkScoped(
           Effect.gen(function* () {
             let revision = 1;
-            let lastSnapshot = yield* loadCut();
+            let lastSnapshot = yield* loadCut(true);
             const initial = frameThreadTasksSnapshot({
               epoch,
               revision,
@@ -2066,11 +2067,11 @@ const make = Effect.gen(function* () {
             }
 
             while (true) {
-              yield* Queue.take(dirtyQueue);
+              yield* tasksReader.takeDirty;
               const waitMs = threadTasksPacingDelayMs(lastEncodedBytes);
               yield* Effect.sleep(Duration.millis(waitMs));
               // Drain any coalesced dirty notifications that arrived during the pacing window.
-              yield* Queue.clear(dirtyQueue);
+              yield* tasksReader.clearDirty;
 
               const nextSnapshot = yield* loadCut();
               const nextRevision = revision + 1;
