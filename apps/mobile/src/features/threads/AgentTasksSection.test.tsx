@@ -173,7 +173,20 @@ vi.mock("@react-navigation/native", () => ({
 vi.mock("../../components/ui/AppBar", () => ({ AppBar: () => null }));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
-vi.mock("../../components/ui/AppText", () => ({ AppText: renderSlot }));
+vi.mock("../../components/ui/AppText", () => ({
+  AppText: ({
+    children,
+    accessibilityLiveRegion,
+  }: {
+    children?: ReactNode;
+    accessibilityLiveRegion?: string;
+  }) =>
+    accessibilityLiveRegion === undefined ? (
+      children
+    ) : (
+      <span data-live-region={accessibilityLiveRegion}>{children}</span>
+    ),
+}));
 vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: renderSlot }));
 vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn(), confirm: vi.fn() }));
 vi.mock("../../components/ui/IconButton", () => ({
@@ -2331,7 +2344,9 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     expect(container.textContent).toContain("Queue paused");
   });
 
-  it("keeps the latest submitted row notice and announcement when an older row reply arrives late (R2-5)", async () => {
+  it("announces only the latest submitted row when an older reply arrives late", async () => {
+    const platform = process.env.T3_MOBILE_TEST_PLATFORM === "android" ? "android" : "ios";
+    mocks.platformOS = platform;
     const owner = threadTasksFixtures.local.owner;
     const epoch = "b4c395b8-ed9c-4fda-a43d-dd447a8665d0";
     const row = (key: string, title: string, ordinal: number): ThreadTasksRowV1 => ({
@@ -2432,13 +2447,28 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     act(() => buttonByLabel("Remove Older request")!.click());
     act(() => buttonByLabel("Remove Most recent request")!.click());
     expect(mocks.applyTaskAction).toHaveBeenCalledTimes(2);
-    act(() => registry.set(directStateAtom, cut([], 2)));
+    if (platform === "ios") act(() => registry.set(directStateAtom, cut([], 2)));
+    const liveResults = () =>
+      [...container.querySelectorAll('[data-live-region="polite"]')]
+        .map((node) => node.textContent)
+        .filter((text) => text?.endsWith("Removed"));
     await act(async () => finishB({ kind: "receipt", receipt: receiptB }));
-    expect(container.textContent).toContain("Most recent request: Removed");
+    const currentLiveResults = liveResults();
+    if (platform === "android") {
+      const liveText = container.querySelector('[data-live-region="polite"]')?.textContent;
+      expect(currentLiveResults, liveText ?? "Live region missing").toHaveLength(1);
+    } else expect(container.textContent).toContain("Most recent request: Removed");
+
     mocks.announceForAccessibility.mockClear();
     await act(async () => finishA({ kind: "receipt", receipt: receiptA }));
-    expect(container.textContent).toContain("Most recent request: Removed");
-    expect(container.textContent).not.toContain("Older request: Removed");
+    if (platform === "android") {
+      expect(liveResults()).toEqual(currentLiveResults);
+      expect(liveResults()).toEqual(["Most recent request: Removed"]);
+      expect(buttonByLabel("Remove Older request")).toBeDefined();
+    } else {
+      expect(container.textContent).toContain("Most recent request: Removed");
+      expect(container.textContent).not.toContain("Older request: Removed");
+    }
     expect(mocks.announceForAccessibility).not.toHaveBeenCalledWith(
       expect.stringContaining("Older request"),
     );

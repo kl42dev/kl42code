@@ -32,6 +32,7 @@ import { type ComponentRef, use, useEffect, useRef, useState } from "react";
 import {
   AccessibilityInfo,
   findNodeHandle,
+  Platform,
   Pressable,
   useWindowDimensions,
   View,
@@ -306,6 +307,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const lastRowSubmissionSeqRef = useRef(0);
+  const [currentSubmission, setCurrentSubmission] = useState<"row" | "all" | null>(null);
   const cutReady =
     view.status === "ready" &&
     (props.mode === "linked" || (view.accessKey !== null && view.accessKey === sessionAccessKey));
@@ -338,6 +340,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       props.threadId,
       selection,
     );
+    setCurrentSubmission("all");
     setLastStopAll({
       authorityKey: scopeAuthorityKey,
       pendingKey: submittedKey,
@@ -383,6 +386,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       return { kind: "discarded" as const };
     }
     const seq = ++lastRowSubmissionSeqRef.current;
+    setCurrentSubmission("row");
     setLastRowAction({
       authorityKey: scopeAuthorityKey,
       rowKey: input.rowKey,
@@ -554,6 +558,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       props.threadId,
       stopAllRetry.selection,
     );
+    setCurrentSubmission("all");
     setLastStopAll({
       authorityKey: scopeAuthorityKey,
       pendingKey: submittedKey,
@@ -640,8 +645,13 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     }
     return null;
   })();
-  useAccessibilityAnnouncement(stopAllFeedbackText);
-  useAccessibilityAnnouncement(submittedRowAnnouncementText);
+  const announcement =
+    currentSubmission === "row"
+      ? submittedRowAnnouncementText
+      : currentSubmission === "all"
+        ? stopAllFeedbackText
+        : null;
+  useAccessibilityAnnouncement(announcement);
 
   const headingRef = useRef<ComponentRef<typeof View> | null>(null);
   const rowFocusRefs = useRef(new Map<ThreadTaskKey, unknown>());
@@ -794,11 +804,14 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         </Text>
       ) : null}
 
+      {Platform.OS === "android" ? (
+        <Text accessibilityLiveRegion="polite" className="absolute h-px w-px overflow-hidden">
+          {announcement}
+        </Text>
+      ) : null}
+
       {stopAllFeedbackText !== null ? (
-        <View
-          accessibilityLiveRegion="polite"
-          className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl bg-subtle px-3 py-2"
-        >
+        <View className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl bg-subtle px-3 py-2">
           <Text className="min-w-0 flex-1 text-xs text-foreground">{stopAllFeedbackText}</Text>
           {stopAllRetry !== null &&
           props.mode === "direct" &&
@@ -818,7 +831,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       ) : null}
 
       {vanishedRowFeedbackText !== null ? (
-        <View accessibilityLiveRegion="polite" className="rounded-xl bg-subtle px-3 py-2">
+        <View className="rounded-xl bg-subtle px-3 py-2">
           <Text className="text-xs text-foreground">{vanishedRowFeedbackText}</Text>
         </View>
       ) : null}
@@ -1571,7 +1584,6 @@ function TaskRow(props: {
       ) : null}
       {outcomeText !== null ? (
         <Text
-          accessibilityLiveRegion="polite"
           className={
             outcomeIsDanger ? "text-xs text-danger-foreground" : "text-xs text-foreground-muted"
           }
