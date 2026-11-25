@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationOperateScope,
+  DEFAULT_THREAD_TASKS_POLICY,
   PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES,
   PEER_THREAD_CHILD_STATUS_MAX_IDS,
   THREAD_TASKS_MAX_LOCATOR_BYTES,
@@ -34,6 +35,7 @@ import type {
   ProviderAdapterV2SessionRuntime,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -47,6 +49,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -66,6 +69,14 @@ import {
 } from "./ThreadTasksFraming.ts";
 import type { ThreadTaskCandidate, ThreadTaskStopReader } from "./ThreadTaskStopService.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import { readThreadTaskStopFences, threadTaskWatchKey } from "./ThreadTaskStopFences.ts";
+import {
+  computeThreadTaskGeneration,
+  makeRowStopCandidate,
+  planThreadTaskControls,
+  threadTaskPermissionFor,
+  ThreadTasksPolicyService,
+} from "./ThreadTaskStopPlanning.ts";
 
 export interface ThreadTaskOwner {
   readonly environmentId: EnvironmentId;
@@ -105,7 +116,13 @@ interface ThreadTasksReadInput {
   readonly authority: ThreadTasksAuthority;
 }
 
-type ThreadTasksSnapshotInput = ThreadTasksReadInput & Pick<SubscribeThreadTasksInputV1, "targets">;
+type ThreadTasksSnapshotInput = ThreadTasksReadInput &
+  Pick<SubscribeThreadTasksInputV1, "targets"> & {
+    readonly actions?: {
+      readonly enabled: Effect.Effect<boolean>;
+      readonly changes: Stream.Stream<void>;
+    };
+  };
 
 export interface RemotePeerChildBatchObservation {
   readonly availability: ThreadTasksAvailability;
@@ -367,6 +384,11 @@ const make = Effect.gen(function* () {
   const remoteChildObserver = yield* ThreadTasksRemoteChildObserver;
   const receiptReader = yield* ThreadTasksReceiptReader;
   const random = yield* SecureRandom.SecureRandom;
+  const sql = yield* SqlClient.SqlClient;
+  const policy = Option.getOrElse(
+    yield* Effect.serviceOption(ThreadTasksPolicyService),
+    () => DEFAULT_THREAD_TASKS_POLICY,
+  );
 
   const peekSessions = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -396,11 +418,10 @@ const make = Effect.gen(function* () {
     return { liveRuntimes, handles };
   });
 
-  const readLocalInputs = Effect.fn("ThreadTasksService.readLocalInputs")(function* (input: {
-    readonly owner: ThreadTaskOwner;
-    readonly authority: ThreadTasksAuthority;
-    readonly targets?: ReadonlyArray<ThreadTaskLocator>;
-  }) {
+  const readLocalInputs = Effect.fn("ThreadTasksService.readLocalInputs")(function* (
+    input: ThreadTasksSnapshotInput,
+    withActions: boolean,
+  ) {
     const { owner, authority, targets } = input;
     const activeWorkOptions: ProjectionStore.ProjectionThreadActiveWorkOptions | undefined =
       targets === undefined
@@ -420,7 +441,7 @@ const make = Effect.gen(function* () {
           };
     const needSchedules = targets === undefined || targets.some((t) => t.kind === "schedule");
 
-    const activeWork = yield* projections
+    const readProjection = projections
       .getThreadActiveWork(owner.threadId, activeWorkOptions)
       .pipe(
         Effect.mapError((error) =>
@@ -429,6 +450,36 @@ const make = Effect.gen(function* () {
             : new ThreadTasksError({ reason: "unavailable" }),
         ),
       );
+
+    const readSchedules =
+      !needSchedules || isTeamHostAudience(authority.audience)
+        ? Effect.succeed(null)
+        : scheduledTasks.listForThread(owner.threadId).pipe(Effect.option);
+
+    // Fences and their visible rows must observe the same committed versions.
+    const actionCut = withActions
+      ? yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const activeWork = yield* readProjection;
+              const boundSchedules = yield* readSchedules;
+              const stopFences = yield* readThreadTaskStopFences(
+                owner.threadId,
+                activeWork,
+                boundSchedules !== null &&
+                  Option.isSome(boundSchedules) &&
+                  boundSchedules.value.length > 0,
+              ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              return { activeWork, boundSchedules, stopFences };
+            }),
+          )
+          .pipe(
+            Effect.provideService(SqlClient.BeginTransaction, "BEGIN"),
+            NodeSqliteClient.readOnly,
+            Effect.catchTags({ SqlError: () => new ThreadTasksError({ reason: "unavailable" }) }),
+          )
+      : undefined;
+    const activeWork = actionCut?.activeWork ?? (yield* readProjection);
 
     const { liveRuntimes, handles } =
       activeWorkOptions?.includeProviderDetails === false
@@ -442,12 +493,8 @@ const make = Effect.gen(function* () {
             activeWork.providerThreads,
           );
 
-    const boundSchedules: Option.Option<
-      ReadonlyArray<ScheduledTaskService.BoundThreadScheduleSummary>
-    > | null =
-      !needSchedules || isTeamHostAudience(authority.audience)
-        ? null
-        : yield* scheduledTasks.listForThread(owner.threadId).pipe(Effect.option);
+    const boundSchedules =
+      actionCut === undefined ? yield* readSchedules : actionCut.boundSchedules;
 
     const localChildIds = new Set<ThreadId>();
     const remotePeerGroups = new Map<
@@ -511,6 +558,7 @@ const make = Effect.gen(function* () {
       localChildIds: [...localChildIds],
       watchedProviderThreadIds,
       nearestScheduleExpiryAt,
+      stopFences: actionCut?.stopFences,
     };
   });
 
@@ -524,7 +572,7 @@ const make = Effect.gen(function* () {
     peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>,
   ): ThreadTaskActiveWork => {
     const { owner, authority } = input;
-    const { activeWork, liveRuntimes, handles, needSchedules, boundSchedules } = local;
+    const { activeWork, liveRuntimes, handles, needSchedules, boundSchedules, stopFences } = local;
     const redact = isTeamHostAudience(authority.audience);
 
     const rows: Array<ThreadTasksRowV1> = [];
@@ -622,31 +670,19 @@ const make = Effect.gen(function* () {
         matchingStarts.length === 1;
       if (hasUnclaimedInitialStart && canAddressRun) {
         const effectId = matchingStarts[0]!;
-        const expectedGeneration = threadTasksSha256([
-          "initialStart",
-          owner.environmentId,
-          owner.threadId,
-          run.id,
-          attempt.id,
-          effectId,
-        ]);
-        candidates.push({
-          kind: "row",
-          owner,
-          rowKey: key,
-          selection: {
-            kind: "row",
-            action: "cancelStart",
-            locator: runLocator,
-            expectedGeneration,
-          },
-          fence: {
-            kind: "initialStart",
-            runId: run.id,
-            attemptId: attempt.id,
-            effectId,
-          },
-        });
+        candidates.push(
+          makeRowStopCandidate({
+            owner,
+            rowKey: key,
+            selection: { action: "cancelStart", locator: runLocator },
+            fence: {
+              kind: "initialStart",
+              runId: run.id,
+              attemptId: attempt.id,
+              effectId,
+            },
+          }),
+        );
       }
 
       // Exact live turn interrupt handle from peeked runtime (for WP2b).
@@ -744,40 +780,24 @@ const make = Effect.gen(function* () {
       const canAddressRun = locatorFits(runLocator);
       const held = run.queueHeld === true;
 
-      if (canAddressRun) {
-        const queueGeneration = threadTasksSha256([
-          "queueGen",
-          run.id,
-          run.userMessageId,
-          run.activeAttemptId,
-        ]);
-        const expectedGeneration = threadTasksSha256([
-          "removeQueued",
-          owner.environmentId,
-          owner.threadId,
-          run.id,
-          queueGeneration,
-        ]);
-        candidates.push({
-          kind: "row",
-          owner,
-          rowKey: key,
-          selection: {
-            kind: "row",
-            action: "removeQueued",
-            locator: runLocator,
-            expectedGeneration,
-          },
-          fence: {
-            kind: "queue",
-            runId: run.id,
-            messageId: run.userMessageId,
-            attemptId: run.activeAttemptId,
-            queueGeneration,
-            origin,
-            held,
-          },
-        });
+      const queueGeneration = stopFences?.queueGenerations.get(run.id);
+      if (canAddressRun && queueGeneration !== undefined) {
+        candidates.push(
+          makeRowStopCandidate({
+            owner,
+            rowKey: key,
+            selection: { action: "removeQueued", locator: runLocator },
+            fence: {
+              kind: "queue",
+              runId: run.id,
+              messageId: run.userMessageId,
+              attemptId: run.activeAttemptId,
+              queueGeneration,
+              origin,
+              held,
+            },
+          }),
+        );
       }
 
       const rawTitle =
@@ -1397,7 +1417,36 @@ const make = Effect.gen(function* () {
         ]);
         const subagentLocator: ThreadTaskLocator = { kind: "subagent", taskId: task.id };
         const subagentFits = locatorFits(subagentLocator);
-        const matchedChildRunStatus = childActivity?.runStatusByDelegatedTaskId.get(task.id);
+        const childRun = stopFences?.delegateRuns.get(task.id);
+        if (subagentFits && childRun !== undefined) {
+          candidates.push(
+            makeRowStopCandidate({
+              owner,
+              rowKey: delegateKey,
+              selection: {
+                action:
+                  childRun.execution.kind === "queue"
+                    ? "removeQueuedDelegate"
+                    : "cancelDelegateStart",
+                locator: subagentLocator,
+              },
+              fence: {
+                kind: "localDelegate",
+                taskId: task.id,
+                child: { environmentId: owner.environmentId, threadId: childRun.threadId },
+                runId: childRun.runId,
+                messageId: childRun.messageId,
+                execution: childRun.execution,
+              },
+            }),
+          );
+        }
+        const matchedChildRunStatus =
+          childRun === undefined
+            ? childActivity?.runStatusByDelegatedTaskId.get(task.id)
+            : childRun.execution.kind === "queue"
+              ? "queued"
+              : "starting";
         const delegateStatus: Extract<ThreadTasksRowV1, { readonly kind: "delegate" }>["status"] =
           matchedChildRunStatus === "queued"
             ? "queued"
@@ -1631,27 +1680,24 @@ const make = Effect.gen(function* () {
         cohort.nextGeneration,
         members,
       ]);
-      const expectedGeneration = threadTasksSha256([
-        "completionCohort",
-        owner.environmentId,
-        owner.threadId,
-        run.id,
-        cohort.nextGeneration,
-        cohort.delivery?.messageId ?? null,
+      const fence = {
+        kind: "completionCohort" as const,
+        parentRunId: run.id,
+        nextGeneration: cohort.nextGeneration,
+        deliveryMessageId: cohort.delivery?.messageId ?? null,
         members,
-      ]);
+      };
       candidates.push({
         kind: "completionCohort",
         owner,
         rowKey: key,
-        expectedGeneration,
-        fence: {
-          kind: "completionCohort",
-          parentRunId: run.id,
-          nextGeneration: cohort.nextGeneration,
-          deliveryMessageId: cohort.delivery?.messageId ?? null,
-          members,
-        },
+        expectedGeneration: computeThreadTaskGeneration({
+          destinationEnvironmentId: owner.environmentId,
+          threadId: owner.threadId,
+          action: "closeCompletionCohort",
+          fence,
+        }),
+        fence,
       });
       const wakeRow: ThreadTasksRowV1 = {
         key,
@@ -1679,6 +1725,21 @@ const make = Effect.gen(function* () {
         number: watch.number,
       };
       const watchFits = locatorFits(watchLocator);
+      const watchGeneration = stopFences?.watchGenerations.get(threadTaskWatchKey(watch));
+      if (watchFits && watchGeneration !== undefined) {
+        candidates.push(
+          makeRowStopCandidate({
+            owner,
+            rowKey: key,
+            selection: { action: "unwatch", locator: watchLocator },
+            fence: {
+              kind: "watch",
+              key: { host: watch.host, repository: watch.repository, number: watch.number },
+              watchGeneration,
+            },
+          }),
+        );
+      }
       watchKeyByRowKey.set(key, {
         host: watch.host,
         repository: watch.repository,
@@ -1749,6 +1810,20 @@ const make = Effect.gen(function* () {
           const scheduleFits = locatorFits(scheduleLocator);
           scheduleIdByRowKey.set(key, schedule.id);
           const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
+          const configGeneration = stopFences?.scheduleGenerations.get(schedule.id);
+          if (scheduleFits && status !== "expired" && configGeneration !== undefined) {
+            candidates.push(
+              makeRowStopCandidate({
+                owner,
+                rowKey: key,
+                selection: {
+                  action: status === "enabled" ? "pauseSchedule" : "resumeSchedule",
+                  locator: scheduleLocator,
+                },
+                fence: { kind: "schedule", scheduleId: schedule.id, configGeneration },
+              }),
+            );
+          }
           const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
           const scheduleRow: ThreadTasksRowV1 = {
             key,
@@ -1793,7 +1868,10 @@ const make = Effect.gen(function* () {
       ownerAvailability: "complete" as const,
       sources: filtered.sources,
       rows: filtered.rows,
-      candidates,
+      candidates:
+        stopFences === undefined
+          ? candidates
+          : candidates.filter((candidate) => candidate.fence.kind !== "provider"),
       backgroundOwners,
     } satisfies ThreadTaskActiveWork;
   };
@@ -1801,29 +1879,65 @@ const make = Effect.gen(function* () {
   const readLocal: ThreadTasksService["Service"]["readLocal"] = Effect.fn(
     "ThreadTasksService.readLocal",
   )(function* (input) {
-    const local = yield* readLocalInputs(input);
+    const local = yield* readLocalInputs(
+      input,
+      threadTaskPermissionFor(input.authority, "removeQueued", policy) !== null,
+    );
     return projectNormalized(input, local);
   });
+
+  const actionGateFor = (input: ThreadTasksSnapshotInput) =>
+    threadTaskPermissionFor(input.authority, "removeQueued", policy) === null
+      ? undefined
+      : input.actions;
+
+  const buildSnapshot = (
+    input: ThreadTasksSnapshotInput,
+    local: Effect.Success<ReturnType<typeof readLocalInputs>>,
+    receipts: ReadonlyArray<ThreadTaskStopSummaryV1>,
+    peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>,
+  ): ThreadTasksSnapshot => {
+    const work = projectNormalized(input, local, peerStates);
+    const snapshot = {
+      owner: work.owner,
+      ownerAvailability: work.ownerAvailability,
+      sources: work.sources,
+      rows: work.rows,
+      receipts,
+    };
+    if (local.stopFences === undefined) return snapshot;
+
+    // Peer observations enrich inventory. The locked writer stamps the local cut.
+    const planningWork = peerStates?.size ? projectNormalized(input, local) : work;
+    const { selections, stopAll } = planThreadTaskControls({
+      work: planningWork,
+      authority: input.authority,
+      policy,
+      includeStopAll: input.targets === undefined,
+    });
+    return {
+      ...snapshot,
+      rows: snapshot.rows.map((row) => {
+        const control = selections.get(row.key);
+        return control === undefined ? row : enforceThreadTasksRowBudget({ ...row, control });
+      }),
+      ...(stopAll === undefined ? {} : { stopAll }),
+    };
+  };
 
   const readSnapshot: ThreadTasksService["Service"]["readSnapshot"] = Effect.fn(
     "ThreadTasksService.readSnapshot",
   )(function* (input) {
+    const withActions = yield* actionGateFor(input)?.enabled ?? Effect.succeed(false);
     const [local, receipts] = yield* Effect.all([
-      readLocalInputs(input),
+      readLocalInputs(input, withActions),
       receiptReader
         .recent({ owner: input.owner, authority: input.authority })
         .pipe(
           Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>)),
         ),
     ]);
-    const activeWork = projectNormalized(input, local);
-    return {
-      owner: activeWork.owner,
-      ownerAvailability: activeWork.ownerAvailability,
-      sources: activeWork.sources,
-      rows: activeWork.rows,
-      receipts,
-    } satisfies ThreadTasksSnapshot;
+    return buildSnapshot(input, local, receipts);
   });
 
   const subscribe: ThreadTasksService["Service"]["subscribe"] = (input) =>
@@ -1836,9 +1950,12 @@ const make = Effect.gen(function* () {
           threadIds: [input.owner.threadId],
         });
         const { markDirty, markDirtyAfterCommit } = tasksReader;
-        if (receiptReader.gateChanges !== undefined) {
+        const actionGate = actionGateFor(input);
+        const actionsEnabled = actionGate?.enabled ?? Effect.succeed(false);
+        const gateChanges = receiptReader.gateChanges ?? actionGate?.changes;
+        if (gateChanges !== undefined) {
           yield* Effect.forkScoped(
-            receiptReader.gateChanges.pipe(Stream.runForEach(() => markDirtyAfterCommit)),
+            gateChanges.pipe(Stream.runForEach(() => markDirtyAfterCommit)),
             { startImmediately: true },
           );
         }
@@ -1850,10 +1967,17 @@ const make = Effect.gen(function* () {
           ),
           { startImmediately: true },
         );
+        let watchedChildStarts = new Set<ThreadId>();
+        let childStartsDuringCut: Set<ThreadId> | undefined;
         yield* Effect.forkScoped(
           effectOutbox.pendingStartChanges.pipe(
-            Stream.filter((threadId) => threadId === input.owner.threadId),
-            Stream.runForEach(() => markDirtyAfterCommit),
+            Stream.runForEach((threadId) => {
+              if (threadId === input.owner.threadId || watchedChildStarts.has(threadId)) {
+                return markDirtyAfterCommit;
+              }
+              childStartsDuringCut?.add(threadId);
+              return Effect.void;
+            }),
           ),
           { startImmediately: true },
         );
@@ -2027,8 +2151,10 @@ const make = Effect.gen(function* () {
 
         const readCut = Effect.gen(function* () {
           const posBefore = tasksReader.position();
+          const withActions = yield* actionsEnabled;
+          childStartsDuringCut = withActions ? new Set() : undefined;
           const [local, receipts] = yield* Effect.all([
-            readLocalInputs(input),
+            readLocalInputs(input, withActions),
             receiptReader
               .recent({ owner: input.owner, authority: input.authority })
               .pipe(
@@ -2037,6 +2163,10 @@ const make = Effect.gen(function* () {
                 ),
               ),
           ]);
+          watchedChildStarts = new Set(withActions ? local.localChildIds : []);
+          const racedChildStart = local.localChildIds.some((id) => childStartsDuringCut?.has(id));
+          childStartsDuringCut = undefined;
+          if (racedChildStart) yield* markDirtyAfterCommit;
           const raced = yield* tasksReader.setInterest(
             {
               threadIds: [input.owner.threadId, ...local.localChildIds],
@@ -2044,7 +2174,7 @@ const make = Effect.gen(function* () {
             },
             posBefore,
           );
-          return { local, receipts, raced };
+          return { local, receipts, raced: raced || racedChildStart };
         });
 
         const loadCut = Effect.fnUntraced(function* (initial = false) {
@@ -2057,14 +2187,7 @@ const make = Effect.gen(function* () {
           yield* syncScheduleExpiryTimer(local.nearestScheduleExpiryAt);
           yield* syncPeerObservers(local.remotePeerGroups);
           const peerStates = yield* Ref.get(peerStatesRef);
-          const finalWork = projectNormalized(input, local, peerStates);
-          return {
-            owner: finalWork.owner,
-            ownerAvailability: finalWork.ownerAvailability,
-            sources: finalWork.sources,
-            rows: finalWork.rows,
-            receipts,
-          } satisfies ThreadTasksSnapshot;
+          return buildSnapshot(input, local, receipts, peerStates);
         });
 
         const outQueue = yield* Queue.bounded<ThreadTasksFrameV1, ThreadTasksError | Cause.Done>(

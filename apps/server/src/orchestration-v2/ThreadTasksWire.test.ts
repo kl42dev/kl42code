@@ -225,6 +225,7 @@ function makeWireLayer(options?: {
   const layerTasks = ThreadTasksService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        layerDb,
         layerProjection,
         layerEventSink,
         layerOutbox,

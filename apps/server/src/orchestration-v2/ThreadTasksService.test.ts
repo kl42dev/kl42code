@@ -6,6 +6,7 @@ import {
   AuthOrchestrationReadScope,
   AuthSessionId,
   CommandId,
+  DEFAULT_THREAD_TASKS_POLICY,
   EnvironmentId,
   EventId,
   MessageId,
@@ -92,6 +93,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
+import { planThreadTaskControls } from "./ThreadTaskStopPlanning.ts";
 import * as ThreadTasksService from "./ThreadTasksService.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -276,6 +278,7 @@ function makeHarness<ReceiptError = never>(options?: {
   const layerTasks = ThreadTasksService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        layerDb,
         layerProjection,
         layerEventSink,
         layerOutbox,
@@ -1895,6 +1898,77 @@ describe("ThreadTasksService", () => {
           assert.isTrue(snap.rows.some((row) => row.kind === "child" && row.status === "active"));
           assert.isFalse(snap.rows.some((row) => row.kind === "delegate"));
           yield* Fiber.interrupt(subFiber);
+
+          const queuedTaskId = NodeId.make("node:p:queued-delegate");
+          const queuedRunId = RunId.make("run:c:queued-delegate");
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:p:sub-queued"),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: queuedTaskId,
+                  threadId: parentId,
+                  runId: null,
+                  parentNodeId: NodeId.make("node:p:1"),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  childThreadId: childId,
+                  nativeTaskRef: null,
+                  prompt: "delegate",
+                  title: "Queued delegate",
+                  model: null,
+                  status: "pending",
+                  result: null,
+                  startedAt: null,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:c:queued-delegate"),
+                type: "run.created",
+                threadId: childId,
+                runId: queuedRunId,
+                occurredAt: now,
+                payload: {
+                  id: queuedRunId,
+                  threadId: childId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make("msg:c:queued-delegate"),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  delegatedTaskId: queuedTaskId,
+                  status: "queued",
+                  queuePosition: 1,
+                  requestedAt: now,
+                  startedAt: null,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+          const actions = { enabled: Effect.succeed(true), changes: Stream.empty };
+          const withDelegate = yield* tasks.readSnapshot({
+            owner,
+            authority: ordinaryOperator,
+            actions,
+          });
+          const delegate = withDelegate.rows.find((row) => row.kind === "delegate");
+          assert(delegate?.control.kind === "row");
+          assert.strictEqual(delegate.control.action, "removeQueuedDelegate");
+          assert.deepEqual(delegate.control.locator, { kind: "subagent", taskId: queuedTaskId });
+          assert.deepEqual(withDelegate.stopAll?.targets, [{ kind: "delegate", count: 1 }]);
         }).pipe(Effect.provide(makeHarness()));
       }),
   );
@@ -3432,6 +3506,7 @@ describe("ThreadTasksService", () => {
         const layerTasks = ThreadTasksService.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
+              layerDb,
               layerProjection,
               layerEventSink,
               layerOutbox,
@@ -3477,17 +3552,23 @@ describe("ThreadTasksService", () => {
 
           const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
           const readyRevisions = yield* Queue.unbounded<number>();
-          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
-            Stream.runForEach((frame) =>
-              Effect.gen(function* () {
-                yield* Queue.offer(frames, frame);
-                if (frame.kind === "ready") {
-                  yield* Queue.offer(readyRevisions, frame.revision);
-                }
-              }),
-            ),
-            Effect.forkScoped,
-          );
+          const subFiber = yield* tasks
+            .subscribe({
+              owner,
+              authority: ordinaryOperator,
+              actions: { enabled: Effect.succeed(true), changes: Stream.empty },
+            })
+            .pipe(
+              Stream.runForEach((frame) =>
+                Effect.gen(function* () {
+                  yield* Queue.offer(frames, frame);
+                  if (frame.kind === "ready") {
+                    yield* Queue.offer(readyRevisions, frame.revision);
+                  }
+                }),
+              ),
+              Effect.forkScoped,
+            );
 
           assert.strictEqual(yield* Queue.take(readyRevisions), 1);
           const rev1Frames = yield* Queue.clear(frames);
@@ -3502,6 +3583,13 @@ describe("ThreadTasksService", () => {
             "paused",
             "initial stream cut reports paused before runAt",
           );
+          assert(rev1ScheduleRow?.kind === "row" && rev1ScheduleRow.row.control.kind === "row");
+          assert.strictEqual(rev1ScheduleRow.row.control.action, "resumeSchedule");
+          assert.deepEqual(rev1ScheduleRow.row.control.locator, {
+            kind: "schedule",
+            scheduleId: taskId,
+          });
+          assert.isUndefined(rev1Frames.find((frame) => frame.kind === "ready")?.stopAll);
 
           // Advance TestClock past runAt + pacing floor with ZERO incoming writes on this quiet thread.
           yield* TestClock.adjust("10 seconds");
@@ -4431,7 +4519,7 @@ describe("ThreadTasksService", () => {
   );
 
   it.effect(
-    "redacts Team Host queued message previews even when the 256-char SQL cut clips the capability URL delimiter",
+    "publishes queue proofs only to authorized readers and redacts Team Host queue previews",
     () =>
       Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
@@ -4510,19 +4598,85 @@ describe("ThreadTasksService", () => {
           ],
         });
 
-        for (const authority of [teamHostViewer, teamHostOperator]) {
+        const enabled = { enabled: Effect.succeed(true), changes: Stream.empty };
+        const disabled = { enabled: Effect.succeed(false), changes: Stream.empty };
+        for (const [authority, canStop] of [
+          [ordinaryOperator, true],
+          [teamHostOperator, true],
+          [{ ...teamHostViewer, scopes: ordinaryOperator.scopes }, false],
+          [ordinaryReader, false],
+          [{ ...linkedReader, scopes: ordinaryOperator.scopes }, false],
+        ] as const) {
           const snap = yield* tasks.readSnapshot({
             owner: { environmentId: envId, threadId },
             authority,
+            actions: enabled,
           });
           const queueRow = snap.rows.find((row) => row.kind === "queue");
-          assert.isDefined(queueRow);
-          assert.strictEqual(queueRow?.title, "/api/assets/redacted");
-          assert.isFalse(
-            queueRow?.title?.includes(claimPrefix) ?? false,
-            `${authority.audience} queue preview must not leak truncated capability claims`,
-          );
+          assert(queueRow);
+          assert.strictEqual(queueRow.control.kind, canStop ? "row" : "readOnly");
+          if (canStop) {
+            assert(queueRow.control.kind === "row");
+            assert.strictEqual(queueRow.control.action, "removeQueued");
+            assert.deepEqual(queueRow.control.locator, { kind: "run", runId });
+            assert.deepEqual(snap.stopAll?.targets, [{ kind: "queue", count: 1 }]);
+            assert.strictEqual(snap.stopAll?.queuePolicy, "hold");
+            assert.strictEqual(snap.stopAll?.excludedCount, 0);
+          } else {
+            assert.isUndefined(snap.stopAll);
+          }
+          if (authority.audience === "viewer" || authority.audience === "trusted-operator") {
+            assert.strictEqual(queueRow.title, "/api/assets/redacted");
+            assert.isFalse(
+              queueRow.title?.includes(claimPrefix) ?? false,
+              `${authority.audience} queue preview must not leak truncated capability claims`,
+            );
+          }
+          const off = yield* tasks.readSnapshot({
+            owner: { environmentId: envId, threadId },
+            authority,
+            actions: disabled,
+          });
+          assert.strictEqual(off.rows[0]?.control.kind, "readOnly");
+          assert.isUndefined(off.stopAll);
         }
+
+        const work = yield* tasks.readLocal({
+          owner: { environmentId: envId, threadId },
+          authority: ordinaryOperator,
+        });
+        const sourceKey = work.rows[0]!.key;
+        for (const incomplete of [
+          { ...work, ownerAvailability: "incomplete" as const },
+          {
+            ...work,
+            rows: work.rows.map((row) => ({ ...row, sourceKey })),
+            sources: [
+              { key: sourceKey, kind: "provider" as const, availability: "incomplete" as const },
+            ],
+          },
+        ]) {
+          const controls = planThreadTaskControls({
+            work: incomplete,
+            authority: ordinaryOperator,
+            policy: DEFAULT_THREAD_TASKS_POLICY,
+            includeStopAll: true,
+          });
+          assert.strictEqual(controls.selections.size, 0);
+          assert.isUndefined(controls.stopAll);
+        }
+        const policy = {
+          stopAllQueuePolicy: "clear",
+          allowTrustedOperatorTasksStopAll: false,
+        } as const;
+        const controls = planThreadTaskControls({
+          work,
+          authority: teamHostOperator,
+          policy,
+          includeStopAll: true,
+        });
+        assert.strictEqual(controls.selections.size, 1);
+        assert.isUndefined(controls.stopAll);
       }).pipe(Effect.provide(makeHarness())),
   );
 });

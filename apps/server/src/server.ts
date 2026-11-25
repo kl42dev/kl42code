@@ -245,6 +245,7 @@ import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
+import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as IdleCompactionService from "./orchestration-v2/IdleCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
@@ -942,8 +943,11 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer.pipe(
       Layer.provide(
-        ThreadToolsService.layer.pipe(
-          Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
+        Layer.merge(
+          ThreadToolsService.layer.pipe(
+            Layer.provide(Layer.merge(ProjectionStoreV2.layer, McpCatalogEvidence.layer)),
+          ),
+          ThreadTaskStopService.layer,
         ),
       ),
     ),

@@ -2516,14 +2516,13 @@ export const layerWsRpc = (
           Stream.unwrap(
             Effect.gen(function* () {
               const environmentId = yield* serverEnvironment.getEnvironmentId;
+              const actions = Option.isSome(threadTaskStopOpt)
+                ? serverEnvironment.threadTaskActionsGate
+                : undefined;
               return threadTasks.subscribe({
                 owner: { environmentId, threadId: input.threadId },
-                authority: {
-                  audience: teamHost === undefined ? "ordinary" : teamHost.profile,
-                  sessionId: currentSessionId,
-                  principal: currentSession.subject,
-                  scopes: currentSession.scopes,
-                },
+                authority: threadTasksAuthority(),
+                ...(actions === undefined ? {} : { actions }),
                 ...(input.targets === undefined ? {} : { targets: input.targets }),
               });
             }),

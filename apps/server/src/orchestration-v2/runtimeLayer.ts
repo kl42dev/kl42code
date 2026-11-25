@@ -410,17 +410,6 @@ const layerThreadTaskStopServiceBase = ThreadTaskStopService.layer.pipe(
     ),
   ),
 );
-const layerThreadTaskStopServiceProvided = Layer.fresh(ThreadTaskStopService.layer).pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerOrchestratorProvided,
-      ThreadTaskStopStore.layer,
-      AuthSessions.layer,
-      TeamHostEnrollments.layer,
-      layerScheduledTaskProvided,
-    ),
-  ),
-);
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
   Layer.provide(
     Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
@@ -454,7 +443,7 @@ const layerMcpSignInProvided = McpSignIn.layer.pipe(
   Layer.provide(Layer.merge(layerThreadManagementProvided, layerProviderSessionManagerProvided)),
 );
 
-export const layer = Layer.mergeAll(
+const layerCore = Layer.mergeAll(
   layerCommandOutputHubProvided,
   layerOrchestratorProvided,
   layerMcpAppRequestsProvided,
@@ -464,7 +453,6 @@ export const layer = Layer.mergeAll(
   TeamHostEnrollments.layer,
   ThreadTaskStopStore.layer,
   layerThreadTaskStopWorkerProvided,
-  layerThreadTaskStopServiceBase,
   layerEffectWorkerProvided,
   layerProviderSessionManagerProvided,
   layerProviderAuthServiceProvided,
@@ -475,6 +463,8 @@ export const layer = Layer.mergeAll(
   EffectOutbox.layer,
   ProjectionStore.layer,
 );
+
+export const layer = Layer.merge(layerCore, layerThreadTaskStopServiceBase);
 
 export const layerProduction = Layer.mergeAll(
   ThreadContextFiles.layer.pipe(
@@ -497,11 +487,10 @@ export const layerProduction = Layer.mergeAll(
   WorktreeBranchSync.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, ProjectionStore.layer)),
   ),
-  layer,
+  layerCore,
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerScheduledTaskProvided,
-  layerThreadTaskStopServiceProvided,
   layerScratchThreadPromotionProvided,
   layerSecretRequestsProvided,
   GuestShareService.layer.pipe(

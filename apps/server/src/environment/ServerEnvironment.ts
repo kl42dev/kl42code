@@ -50,6 +50,7 @@ export class ServerEnvironment extends Context.Service<
   {
     readonly getEnvironmentId: Effect.Effect<EnvironmentId>;
     readonly getDescriptor: Effect.Effect<ExecutionEnvironmentDescriptor>;
+    readonly threadTaskActionsGate?: ThreadTaskActionsGate["Service"];
   }
 >()("t3/environment/ServerEnvironment") {}
 
@@ -350,6 +351,9 @@ export const make = Effect.gen(function* () {
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
+    ...(Option.isSome(threadTaskActionsGateOpt)
+      ? { threadTaskActionsGate: threadTaskActionsGateOpt.value }
+      : {}),
     // Publishing opt-in, relay links, and Tasks action activation can resolve per request.
     getDescriptor: Effect.all([
       readAgentActivityPublishingActive(secrets),

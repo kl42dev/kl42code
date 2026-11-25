@@ -31,6 +31,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_V2_WS_METHODS,
+  CommandId,
   EnvironmentId,
   EventId,
   GatewayMutation,
@@ -45,6 +46,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   SourceControlRepositoryError,
   ThreadTaskGeneration,
   ThreadTaskKey,
@@ -63,6 +65,7 @@ import {
   type OrchestrationProjectShell,
   type ServerConfig,
   type ServerProvider,
+  type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { SOCKET_FRAME_PARTS_QUERY_PARAM } from "@t3tools/shared/socketFrameParts";
@@ -220,6 +223,7 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
@@ -3575,6 +3579,7 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
 );
 
 const threadTaskActionTags = [
+  ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
   ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
   ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
 ] as const;
@@ -3608,7 +3613,8 @@ it.effect(
         { databaseLayer: database, runEffectWorker: false },
       );
       const gateEnabledRef = yield* Ref.make(false);
-      const readLocalCalls = yield* Ref.make(0);
+      const gateChanges = yield* PubSub.unbounded<void>();
+      const gate = { enabled: Ref.get(gateEnabledRef), changes: Stream.fromPubSub(gateChanges) };
 
       const serverEnvBaseLayer = Layer.fresh(ServerEnvironment.layer).pipe(
         Layer.provide(
@@ -3619,10 +3625,7 @@ it.effect(
             Layer.mock(ServerSecretStore.ServerSecretStore)({
               get: () => Effect.succeedNone,
             }),
-            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
-              enabled: Ref.get(gateEnabledRef),
-              changes: Stream.empty,
-            }),
+            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
             NodeServices.layer,
             NodeCrypto.layer,
           ),
@@ -3642,6 +3645,8 @@ it.effect(
         const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
         const sql = yield* SqlClient.SqlClient;
         const threadId = ThreadId.make("thread:ws-gate");
+        const requestId = (n: number) =>
+          ThreadTaskRequestId.make(`00000000-0000-4000-8000-${String(n).padStart(12, "0")}`);
 
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -3656,6 +3661,33 @@ it.effect(
           worktreePath: null,
           createdBy: "user",
           creationSource: "web",
+        });
+
+        const send = (text: string, scheduledTaskId?: ScheduledTaskId) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:ws-gate:${text}`),
+            threadId,
+            messageId: MessageId.make(`msg:ws-gate:${text}`),
+            text,
+            attachments: [],
+            dispatchMode: { type: text === "active" ? "start_immediately" : "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+            ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
+          });
+        yield* send("active");
+        yield* send("editable");
+        yield* send("removable");
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("cmd:ws-gate:watch"),
+          threadId,
+          host: "github.com",
+          repository: "example/tasks",
+          number: 7,
+          watching: true,
+          link: { url: "https://github.com/example/tasks/pull/7", source: "agent" },
         });
 
         // Pre-seed a committed receipt in the private store (e.g. from WP2d/composer) to prove
@@ -3683,23 +3715,37 @@ it.effect(
           ],
         });
 
-        const tasksReadLayer = Layer.succeed(
-          ThreadTasksService.ThreadTasksService,
-          ThreadTasksService.ThreadTasksService.of({
-            readLocal: ({ owner }) =>
-              Ref.update(readLocalCalls, (n) => n + 1).pipe(
-                Effect.as({
-                  owner,
-                  ownerAvailability: "complete" as const,
-                  sources: [],
-                  rows: [],
-                  candidates: [],
-                  backgroundOwners: [],
-                }),
+        const schedules = Layer.mock(ScheduledTasks.ScheduledTaskService)({
+          listForThread: () => Effect.succeed([]),
+          watchThreadChanges: () => Stream.empty,
+        });
+        const tasksReadLayer = ThreadTasksService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(
+                ProjectionStore.ProjectionStoreV2,
+                yield* ProjectionStore.ProjectionStoreV2,
               ),
-            readSnapshot: () => Effect.die("unused"),
-            subscribe: () => Stream.empty,
-          }),
+              Layer.succeed(EventSink.EventSinkV2, yield* EventSink.EventSinkV2),
+              Layer.succeed(EffectOutbox.EffectOutboxV2, yield* EffectOutbox.EffectOutboxV2),
+              Layer.succeed(
+                ProviderSessionManager.ProviderSessionManagerV2,
+                yield* ProviderSessionManager.ProviderSessionManagerV2,
+              ),
+              Layer.succeed(ThreadTaskStopStore, stopStore),
+              Layer.succeed(SqlClient.SqlClient, sql),
+              schedules,
+              NodeCrypto.layer,
+              ThreadTasksService.layerReceiptReader.pipe(
+                Layer.provide(
+                  Layer.merge(
+                    Layer.succeed(ThreadTaskStopStore, stopStore),
+                    Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate),
+                  ),
+                ),
+              ),
+            ),
+          ),
         );
         const stopServiceWithRead = Layer.fresh(ThreadTaskStopService.layer).pipe(
           Layer.provide(
@@ -3737,6 +3783,7 @@ it.effect(
           Layer.succeed(SqlClient.SqlClient, sql),
           serverEnvLayer,
           stopServiceWithRead,
+          tasksReadLayer,
         );
 
         const client = yield* RpcTest.makeClient(threadTaskActionRpcs).pipe(
@@ -3774,7 +3821,6 @@ it.effect(
         if (missingThreadApply._tag !== "ThreadTasksError")
           return assert.fail("expected ThreadTasksError");
         assert.strictEqual(missingThreadApply.reason, "unsupported");
-        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
 
         const liveThreadApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
           threadId,
@@ -3785,7 +3831,6 @@ it.effect(
         if (liveThreadApply._tag !== "ThreadTasksError")
           return assert.fail("expected ThreadTasksError");
         assert.strictEqual(liveThreadApply.reason, "unsupported");
-        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
         assert.isTrue(
           Option.isNone(
             yield* stopStore.getOperation(
@@ -3806,16 +3851,203 @@ it.effect(
         // Private store remains independently reachable while the public WS gate is OFF.
         assert.isTrue(Option.isSome(yield* stopStore.getOperation(privateOpId)));
 
-        // Activation ON (same descriptor source): both descriptor and handlers open together.
+        const subscribe = () =>
+          client[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId });
+        const readCut = (stream: ReturnType<typeof subscribe>) =>
+          stream.pipe(
+            Stream.takeUntil((frame) => frame.kind === "ready"),
+            Stream.runCollect,
+          );
+        const closedCut = yield* readCut(subscribe());
+        assert.isTrue(
+          closedCut.every((frame) => frame.kind !== "ready" || frame.stopAll === undefined),
+        );
+        assert.isFalse(
+          closedCut.some(
+            (frame) =>
+              frame.kind === "rows" && frame.entries.some((entry) => entry.kind === "receipt"),
+          ),
+        );
+
+        // Reuse the exact selections returned by the server.
         yield* Ref.set(gateEnabledRef, true);
+        yield* PubSub.publish(gateChanges, undefined);
         assert.isTrue((yield* serverEnvService.getDescriptor).capabilities.threadTaskActionsV1);
-        const openedApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+        const openedCut = yield* readCut(subscribe());
+        assert.isTrue(
+          openedCut.some(
+            (frame) =>
+              frame.kind === "rows" &&
+              frame.entries.some(
+                (entry) => entry.kind === "receipt" && entry.receipt.operationId === privateOpId,
+              ),
+          ),
+        );
+        const queueControls = openedCut
+          .flatMap((frame) => (frame.kind === "rows" ? frame.entries : []))
+          .flatMap((entry) =>
+            entry.kind === "row" && entry.row.kind === "queue" ? [entry.row.control] : [],
+          );
+        assert.lengthOf(queueControls, 2);
+        const [editable, removable] = queueControls;
+        assert(
+          editable?.kind === "row" && editable.locator.kind === "run",
+          "expected the streamed editable queue selection",
+        );
+        assert(removable?.kind === "row", "expected the streamed removable queue selection");
+        const initialReady = openedCut.find((frame) => frame.kind === "ready");
+        assert(initialReady?.stopAll);
+        assert.includeDeepMembers(
+          [...initialReady.stopAll.targets],
+          [
+            { kind: "queue", count: 2 },
+            { kind: "watch", count: 1 },
+          ],
+        );
+        const watch = openedCut
+          .flatMap((frame) => (frame.kind === "rows" ? frame.entries : []))
+          .find((entry) => entry.kind === "row" && entry.row.kind === "watch");
+        assert(watch?.kind === "row" && watch.row.control.kind === "row");
+        assert.strictEqual(watch.row.control.action, "unwatch");
+
+        const mountedFrames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        yield* subscribe().pipe(
+          Stream.runForEach((frame) => Queue.offer(mountedFrames, frame)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const readMountedCut = () => readCut(Stream.fromQueue(mountedFrames));
+        const nextMountedCut = () =>
+          TestClock.adjust("250 millis").pipe(Effect.andThen(readMountedCut));
+        assert.deepEqual(
+          (yield* readMountedCut()).find((frame) => frame.kind === "ready")?.stopAll,
+          initialReady.stopAll,
+        );
+
+        const apply = (
+          id: number,
+          selection:
+            | typeof editable
+            | {
+                readonly kind: "all";
+                readonly actionSetStamp: ThreadTaskGeneration;
+              },
+        ) =>
+          client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+            threadId,
+            requestId: requestId(id),
+            selection,
+          });
+
+        yield* orchestrator.dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make("cmd:ws-gate:edit"),
           threadId,
-          requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
-          selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+          runId: editable.locator.runId,
+          text: "edited without changing the message ID",
         });
-        assert.strictEqual(openedApply.receipt.totals.refused, 1);
-        assert.strictEqual(yield* Ref.get(readLocalCalls), 1);
+        const staleRow = yield* apply(9002, editable);
+        assert.strictEqual(staleRow.receipt.totals.refused, 1);
+        const staleRowPage = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+          threadId,
+          page: { kind: "targets", operationId: requestId(9002) },
+        });
+        assert(staleRowPage.kind === "targets");
+        assert.deepEqual(staleRowPage.targets[0]?.outcome, {
+          state: "refused",
+          reason: "stale_generation",
+        });
+        const editCut = yield* nextMountedCut();
+        const edited = editCut
+          .flatMap((frame) => (frame.kind === "patch" ? frame.upserts : []))
+          .find(
+            (entry) =>
+              entry.kind === "row" && entry.row.title === "edited without changing the message ID",
+          );
+        assert(edited?.kind === "row" && edited.row.control.kind === "row");
+        assert.notEqual(edited.row.control.expectedGeneration, editable.expectedGeneration);
+        assert.strictEqual((yield* apply(9003, removable)).receipt.totals.confirmed, 1);
+
+        const beforeAdd = (yield* nextMountedCut()).find((frame) => frame.kind === "ready");
+        assert(beforeAdd?.stopAll);
+        assert.notEqual(beforeAdd.stopAll.actionSetStamp, initialReady.stopAll.actionSetStamp);
+        yield* send("scheduled", ScheduledTaskId.make("schedule:ws-gate"));
+        const staleAll = yield* apply(9004, {
+          kind: "all",
+          actionSetStamp: beforeAdd.stopAll.actionSetStamp,
+        });
+        assert.strictEqual(staleAll.receipt.totals.refused, 1);
+        const staleOperation = yield* stopStore.getOperation(requestId(9004));
+        assert(Option.isSome(staleOperation));
+        assert.strictEqual(
+          staleOperation.value.operation.operationRefusalReason,
+          "stale_action_set",
+        );
+
+        const current = (yield* nextMountedCut()).find((frame) => frame.kind === "ready");
+        assert(current?.stopAll);
+        assert.strictEqual(current.stopAll.queuePolicy, "hold");
+        assert.notEqual(current.stopAll.actionSetStamp, beforeAdd.stopAll.actionSetStamp);
+        const stopped = yield* apply(9005, {
+          kind: "all",
+          actionSetStamp: current.stopAll.actionSetStamp,
+        });
+        assert.strictEqual(stopped.receipt.totals.refused, 0);
+        const stoppedProjection = yield* orchestrator.getThreadProjection(threadId);
+        const queued = stoppedProjection.runs.filter((run) => run.status === "queued");
+        assert.lengthOf(queued, 2);
+        assert.isTrue(queued.every((run) => run.queueHeld && run.queueHoldReason === "tasks_stop"));
+        assert.isUndefined(stoppedProjection.thread.pullRequests?.[0]?.watch);
+        const heldCut = yield* nextMountedCut();
+        assert.isUndefined(heldCut.find((frame) => frame.kind === "ready")?.stopAll);
+        const held = heldCut
+          .flatMap((frame) => (frame.kind === "patch" ? frame.upserts : []))
+          .find(
+            (entry) =>
+              entry.kind === "row" && entry.row.title === "edited without changing the message ID",
+          );
+        assert(held?.kind === "row" && held.row.control.kind === "row");
+        assert.strictEqual(
+          held.row.control.expectedGeneration,
+          edited.row.control.expectedGeneration,
+        );
+
+        yield* Ref.set(gateEnabledRef, false);
+        yield* PubSub.publish(gateChanges, undefined);
+        const disabledCut = yield* nextMountedCut();
+        assert.isTrue(
+          disabledCut.some(
+            (frame) =>
+              frame.kind === "patch" &&
+              frame.upserts.some(
+                (entry) =>
+                  entry.kind === "row" &&
+                  entry.row.kind === "queue" &&
+                  entry.row.control.kind === "readOnly",
+              ),
+          ),
+        );
+        yield* Ref.set(gateEnabledRef, true);
+        yield* PubSub.publish(gateChanges, undefined);
+        const reenabledCut = yield* nextMountedCut();
+        assert.isTrue(
+          reenabledCut.some(
+            (frame) =>
+              frame.kind === "patch" &&
+              frame.upserts.some(
+                (entry) =>
+                  entry.kind === "row" &&
+                  entry.row.kind === "queue" &&
+                  entry.row.control.kind === "row",
+              ),
+          ),
+        );
+
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("cmd:ws-gate:resume"),
+          threadId,
+        });
+        assert((yield* nextMountedCut()).find((frame) => frame.kind === "ready")?.stopAll);
 
         const openedRead = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
           threadId,
