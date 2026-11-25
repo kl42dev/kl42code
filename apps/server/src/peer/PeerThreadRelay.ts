@@ -29,6 +29,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -148,6 +149,7 @@ const fromStatus = (status: number, code: string | undefined, label: string) => 
         code === "linked_environments_off"
           ? `${label} has Linked environments turned off. Turn it on in its Settings → Labs.`
           : `${label} refused the read. Its link may have been revoked there; link it again.`,
+      ...(code === "linked_environments_off" ? { cause: "linked_environments_off" } : {}),
     });
   }
   return unreachable(label, `HTTP ${status}`);
@@ -562,185 +564,221 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
 
     return {
       observeBatch: ({ peerEnvironmentId, parentEnvironmentId, parentThreadId, childThreadIds }) =>
-        Stream.suspend(() => {
-          const requestedSet = new Set<ThreadId>(childThreadIds);
-          let lastCommittedStatuses: ReadonlyMap<ThreadId, PeerThreadChildStatusV1> | undefined;
-
-          const snapshotLinkState = Effect.gen(function* () {
-            const on = yield* links.enabled;
-            const rec = yield* links
-              .get(peerEnvironmentId)
-              .pipe(Effect.orElseSucceed(() => Option.none()));
-            return `${on}:${Option.isSome(rec) ? DateTime.toEpochMillis(rec.value.linkedAt) : "none"}`;
-          });
-
-          const waitForLinkStateChange = (baseline: string) =>
-            Stream.merge(
-              Stream.succeed(undefined),
-              links.watchGrantChanges?.(peerEnvironmentId) ?? Stream.empty,
-            ).pipe(
-              Stream.mapEffect(() => snapshotLinkState),
-              Stream.filter((current) => current !== baseline),
-              Stream.runHead,
-              Effect.asVoid,
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const requestedSet = new Set<ThreadId>(childThreadIds);
+            let lastCommittedStatuses: ReadonlyMap<ThreadId, PeerThreadChildStatusV1> | undefined;
+            let grantVersion = 0;
+            const grantWake = yield* Queue.dropping<void>(1);
+            yield* Effect.forkScoped(
+              (links.watchGrantChanges?.(peerEnvironmentId) ?? Stream.empty).pipe(
+                Stream.runForEach(() =>
+                  Effect.sync(() => {
+                    grantVersion += 1;
+                  }).pipe(Effect.andThen(Queue.offer(grantWake, undefined))),
+                ),
+              ),
+              { startImmediately: true },
             );
 
-          const runAttempt = (retries: number): Stream.Stream<RemotePeerChildBatchObservation> =>
-            Stream.unwrap(
-              Effect.gen(function* () {
-                const linkRecord = yield* links
-                  .get(peerEnvironmentId)
-                  .pipe(Effect.orElseSucceed(() => Option.none()));
-                const initialLabel = Option.getOrUndefined(linkRecord)?.label;
+            const snapshotLinkState = Effect.gen(function* () {
+              const version = grantVersion;
+              const on = yield* links.enabled;
+              const rec = yield* links
+                .get(peerEnvironmentId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+              return `${version}:${on}:${Option.isSome(rec) ? DateTime.toEpochMillis(rec.value.linkedAt) : "none"}`;
+            });
 
-                let pinnedEpoch: string | null = null;
-                let lastCommittedRevision = 0;
-                let activeTransfer: {
-                  readonly revision: number;
-                  readonly expectedTotal: number;
-                  expectedChunkIndex: number;
-                  readonly buffer: Map<ThreadId, PeerThreadChildStatusV1>;
-                } | null = null;
-                let nextRetries = retries;
+            const waitForLinkStateChange = Effect.fnUntraced(function* (baseline: string) {
+              for (;;) {
+                if ((yield* snapshotLinkState) !== baseline) return;
+                yield* Queue.take(grantWake);
+              }
+            });
 
-                const invalidCutError = () =>
-                  unreachable(initialLabel ?? peerEnvironmentId, "Incomplete peer child cut");
+            const runAttempt = (retries: number): Stream.Stream<RemotePeerChildBatchObservation> =>
+              Stream.unwrap(
+                Effect.gen(function* () {
+                  const linkRecord = yield* links
+                    .get(peerEnvironmentId)
+                    .pipe(Effect.orElseSucceed(() => Option.none()));
+                  const initialLabel = Option.getOrUndefined(linkRecord)?.label;
 
-                return relay
-                  .subscribeChildStatuses({
-                    environmentId: peerEnvironmentId,
-                    request: {
-                      version: 1,
-                      parentEnvironmentId,
-                      parentThreadId,
-                      childThreadIds,
-                    },
-                  })
-                  .pipe(
-                    Stream.mapEffect(
-                      (
-                        frame,
-                      ): Effect.Effect<
-                        Option.Option<RemotePeerChildBatchObservation>,
-                        PeerLinkThreadReadError
-                      > => {
-                        if (pinnedEpoch !== null && frame.epoch !== pinnedEpoch) {
-                          return Effect.fail(invalidCutError());
-                        }
-                        if (frame.kind === "reset") {
-                          if (
-                            activeTransfer !== null ||
-                            frame.revision <= lastCommittedRevision ||
-                            frame.totalCount !== requestedSet.size
-                          ) {
+                  let pinnedEpoch: string | null = null;
+                  let lastCommittedRevision = 0;
+                  let activeTransfer: {
+                    readonly revision: number;
+                    readonly expectedTotal: number;
+                    expectedChunkIndex: number;
+                    readonly buffer: Map<ThreadId, PeerThreadChildStatusV1>;
+                  } | null = null;
+                  let nextRetries = retries;
+
+                  const invalidCutError = () =>
+                    unreachable(initialLabel ?? peerEnvironmentId, "Incomplete peer child cut");
+
+                  return relay
+                    .subscribeChildStatuses({
+                      environmentId: peerEnvironmentId,
+                      request: {
+                        version: 1,
+                        parentEnvironmentId,
+                        parentThreadId,
+                        childThreadIds,
+                      },
+                    })
+                    .pipe(
+                      Stream.mapEffect(
+                        (
+                          frame,
+                        ): Effect.Effect<
+                          Option.Option<RemotePeerChildBatchObservation>,
+                          PeerLinkThreadReadError
+                        > => {
+                          if (pinnedEpoch !== null && frame.epoch !== pinnedEpoch) {
                             return Effect.fail(invalidCutError());
                           }
-                          pinnedEpoch = frame.epoch;
-                          activeTransfer = {
-                            revision: frame.revision,
-                            expectedTotal: frame.totalCount,
-                            expectedChunkIndex: 0,
-                            buffer: new Map(),
-                          };
-                          return Effect.succeedNone;
-                        }
-                        if (activeTransfer === null || frame.revision !== activeTransfer.revision) {
-                          return Effect.fail(invalidCutError());
-                        }
-                        if (frame.kind === "rows") {
-                          if (
-                            frame.index !== activeTransfer.expectedChunkIndex ||
-                            frame.children.length === 0
-                          ) {
-                            return Effect.fail(invalidCutError());
-                          }
-                          for (const child of frame.children) {
+                          if (frame.kind === "reset") {
                             if (
-                              !requestedSet.has(child.threadId) ||
-                              activeTransfer.buffer.has(child.threadId)
+                              activeTransfer !== null ||
+                              frame.revision <= lastCommittedRevision ||
+                              frame.totalCount !== requestedSet.size
                             ) {
                               return Effect.fail(invalidCutError());
                             }
-                            activeTransfer.buffer.set(child.threadId, child);
+                            pinnedEpoch = frame.epoch;
+                            activeTransfer = {
+                              revision: frame.revision,
+                              expectedTotal: frame.totalCount,
+                              expectedChunkIndex: 0,
+                              buffer: new Map(),
+                            };
+                            return Effect.succeedNone;
                           }
-                          activeTransfer.expectedChunkIndex += 1;
-                          return Effect.succeedNone;
-                        }
-                        // ready frame commits the batch cut only if chunk sequence and requested IDs match.
-                        const expectedFinalChunkIndex =
-                          activeTransfer.expectedChunkIndex === 0
-                            ? null
-                            : activeTransfer.expectedChunkIndex - 1;
-                        if (
-                          frame.totalCount !== requestedSet.size ||
-                          frame.totalCount !== activeTransfer.expectedTotal ||
-                          activeTransfer.buffer.size !== requestedSet.size ||
-                          frame.finalChunkIndex !== expectedFinalChunkIndex
-                        ) {
-                          return Effect.fail(invalidCutError());
-                        }
-                        lastCommittedRevision = frame.revision;
-                        lastCommittedStatuses = new Map(activeTransfer.buffer);
-                        activeTransfer = null;
-                        nextRetries = 0;
-                        return Effect.succeedSome<RemotePeerChildBatchObservation>({
-                          availability: "complete",
-                          ...(initialLabel === undefined ? {} : { label: initialLabel }),
-                          statuses: new Map(lastCommittedStatuses),
-                        });
-                      },
-                    ),
-                    Stream.filterMap((obs) =>
-                      Option.isSome(obs) ? Result.succeed(obs.value) : Result.failVoid,
-                    ),
-                    Stream.catch((error: PeerLinkThreadReadError) => {
-                      const isIncompleteCut =
-                        error.reason === "unreachable" &&
-                        (error.cause === "Incomplete peer child cut" ||
-                          error.cause === "Malformed peer child status frame");
-                      const availability: ThreadTasksAvailability = isIncompleteCut
-                        ? "incomplete"
-                        : mapPeerErrorToAvailability(error.reason);
-                      const keepUnverified =
-                        availability === "offline" || availability === "incomplete";
-                      if (!keepUnverified) {
-                        lastCommittedStatuses = undefined;
-                      }
-                      const unavailableObs: RemotePeerChildBatchObservation = {
-                        availability,
-                        ...(error.label !== null
-                          ? { label: error.label }
-                          : initialLabel !== undefined
-                            ? { label: initialLabel }
-                            : {}),
-                        ...(keepUnverified && lastCommittedStatuses !== undefined
-                          ? { statuses: new Map(lastCommittedStatuses) }
-                          : {}),
-                      };
-                      const waitNext = Effect.gen(function* () {
-                        const baseline = yield* snapshotLinkState;
-                        if (error.reason === "unreachable") {
-                          yield* Effect.raceFirst(
-                            Effect.sleep(remoteChildRetryDelay(nextRetries)),
-                            waitForLinkStateChange(baseline),
-                          );
-                          return nextRetries + 1;
-                        }
-                        yield* waitForLinkStateChange(baseline);
-                        return 0;
-                      });
-                      return Stream.make(unavailableObs).pipe(
-                        Stream.concat(
-                          Stream.unwrap(waitNext.pipe(Effect.map((r) => runAttempt(r)))),
+                          if (
+                            activeTransfer === null ||
+                            frame.revision !== activeTransfer.revision
+                          ) {
+                            return Effect.fail(invalidCutError());
+                          }
+                          if (frame.kind === "rows") {
+                            if (
+                              frame.index !== activeTransfer.expectedChunkIndex ||
+                              frame.children.length === 0
+                            ) {
+                              return Effect.fail(invalidCutError());
+                            }
+                            for (const child of frame.children) {
+                              if (
+                                !requestedSet.has(child.threadId) ||
+                                activeTransfer.buffer.has(child.threadId)
+                              ) {
+                                return Effect.fail(invalidCutError());
+                              }
+                              activeTransfer.buffer.set(child.threadId, child);
+                            }
+                            activeTransfer.expectedChunkIndex += 1;
+                            return Effect.succeedNone;
+                          }
+                          // ready frame commits the batch cut only if chunk sequence and requested IDs match.
+                          const expectedFinalChunkIndex =
+                            activeTransfer.expectedChunkIndex === 0
+                              ? null
+                              : activeTransfer.expectedChunkIndex - 1;
+                          if (
+                            frame.totalCount !== requestedSet.size ||
+                            frame.totalCount !== activeTransfer.expectedTotal ||
+                            activeTransfer.buffer.size !== requestedSet.size ||
+                            frame.finalChunkIndex !== expectedFinalChunkIndex
+                          ) {
+                            return Effect.fail(invalidCutError());
+                          }
+                          lastCommittedRevision = frame.revision;
+                          lastCommittedStatuses = new Map(activeTransfer.buffer);
+                          activeTransfer = null;
+                          nextRetries = 0;
+                          return Effect.succeedSome<RemotePeerChildBatchObservation>({
+                            availability: "complete",
+                            ...(initialLabel === undefined ? {} : { label: initialLabel }),
+                            statuses: new Map(lastCommittedStatuses),
+                          });
+                        },
+                      ),
+                      Stream.filterMap((obs) =>
+                        Option.isSome(obs) ? Result.succeed(obs.value) : Result.failVoid,
+                      ),
+                      Stream.catch((error: PeerLinkThreadReadError) =>
+                        Stream.unwrap(
+                          Effect.gen(function* () {
+                            // Capture local link baseline BEFORE emitting the unavailable observation,
+                            // so a local re-enable or link replacement arriving before or during
+                            // delivery cannot be lost while waiting.
+                            const catchBaseline = yield* snapshotLinkState;
+                            const alreadyRecovered =
+                              (error.reason === "disabled" && (yield* links.enabled)) ||
+                              (error.reason === "unknown_link" &&
+                                Option.isSome(
+                                  yield* links
+                                    .get(peerEnvironmentId)
+                                    .pipe(Effect.orElseSucceed(() => Option.none())),
+                                ));
+                            const isIncompleteCut =
+                              error.reason === "unreachable" &&
+                              (error.cause === "Incomplete peer child cut" ||
+                                error.cause === "Malformed peer child status frame");
+                            const isOriginDisabled =
+                              error.reason === "rejected" &&
+                              error.cause === "linked_environments_off";
+                            const availability: ThreadTasksAvailability = isIncompleteCut
+                              ? "incomplete"
+                              : isOriginDisabled
+                                ? "offline"
+                                : mapPeerErrorToAvailability(error.reason);
+                            const keepUnverified =
+                              availability === "offline" || availability === "incomplete";
+                            if (!keepUnverified) {
+                              lastCommittedStatuses = undefined;
+                            }
+                            const unavailableObs: RemotePeerChildBatchObservation = {
+                              availability,
+                              ...(error.label !== null
+                                ? { label: error.label }
+                                : initialLabel !== undefined
+                                  ? { label: initialLabel }
+                                  : {}),
+                              ...(keepUnverified && lastCommittedStatuses !== undefined
+                                ? { statuses: new Map(lastCommittedStatuses) }
+                                : {}),
+                            };
+                            const waitNext = Effect.gen(function* () {
+                              if (alreadyRecovered) return 0;
+                              if (error.reason === "unreachable" || isOriginDisabled) {
+                                return yield* Effect.raceFirst(
+                                  Effect.sleep(remoteChildRetryDelay(nextRetries)).pipe(
+                                    Effect.as(nextRetries + 1),
+                                  ),
+                                  waitForLinkStateChange(catchBaseline).pipe(Effect.as(0)),
+                                );
+                              }
+                              yield* waitForLinkStateChange(catchBaseline);
+                              return 0;
+                            });
+                            return Stream.make(unavailableObs).pipe(
+                              Stream.concat(
+                                Stream.unwrap(waitNext.pipe(Effect.map((r) => runAttempt(r)))),
+                              ),
+                            );
+                          }),
                         ),
-                      );
-                    }),
-                  );
-              }),
-            );
+                      ),
+                    );
+                }),
+              );
 
-          return runAttempt(0);
-        }),
+            return runAttempt(0);
+          }),
+        ),
     };
   }),
 );

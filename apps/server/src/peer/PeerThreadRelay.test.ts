@@ -1145,3 +1145,123 @@ it.effect("scopes peer grant watchers by environment and ignores unrelated setti
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );
+
+it.effect(
+  "recovers child observer from origin-only linked_environments_off and pre-delivery local re-enable while keeping revoked links gated on fresh local grants",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        const parentThreadId = ThreadId.make("thread:parent-point9");
+        const childId = ThreadId.make("thread:child-point9");
+        yield* Ref.set(
+          b.childStatusesRef,
+          new Map<ThreadId, PeerThreadChildStatusV1>([
+            [childId, { threadId: childId, status: "active", activity: ["foreground"] }],
+          ]),
+        );
+        yield* linkTo(a.links, b, "read-only");
+
+        const observerCtx = yield* Layer.build(
+          PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+            Layer.provide(
+              Layer.merge(
+                Layer.succeed(PeerThreadRelay.PeerThreadRelay, a.relay),
+                Layer.succeed(PeerLinks.PeerLinks, a.links),
+              ),
+            ),
+          ),
+        );
+        const observer = Context.get(
+          observerCtx,
+          ThreadTasksService.ThreadTasksRemoteChildObserver,
+        );
+
+        // 1. Origin turns Linked environments OFF while intermediary stays ON.
+        yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        const obs1 = yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const fiber1 = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childId],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(obs1, obs)),
+            Effect.forkScoped,
+          );
+
+        const originOffObs = yield* Queue.take(obs1);
+        expect(originOffObs.availability).toBe("offline");
+
+        // Origin turns Linked environments back ON -> bounded backoff retry MUST recover!
+        yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: true });
+        yield* TestClock.adjust("1 second");
+        const originBackObs = yield* Queue.take(obs1);
+        expect(originBackObs.availability).toBe("complete");
+        expect(originBackObs.statuses?.get(childId)?.status).toBe("active");
+        yield* Fiber.interrupt(fiber1);
+
+        // 2. Permanent revocation (not linked_environments_off) stays permission_denied and does NOT poll on timer.
+        const sessions = yield* b.linkedSessions;
+        for (const s of sessions) {
+          yield* b.auth.revokeSession(s.sessionId);
+        }
+        const obs2 = yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const fiber2 = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childId],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(obs2, obs)),
+            Effect.forkScoped,
+          );
+        const revokedObs = yield* Queue.take(obs2);
+        expect(revokedObs.availability).toBe("permission_denied");
+        const callsBeforeTimer = (yield* Ref.get(b.childStatusCallsRef)).length;
+        yield* TestClock.adjust("60 seconds");
+        expect((yield* Ref.get(b.childStatusCallsRef)).length).toBe(callsBeforeTimer);
+        expect((yield* Queue.clear(obs2)).length).toBe(0);
+        // Fresh local re-link recovers immediately.
+        yield* linkTo(a.links, b, "read-only");
+        const relinkedObs = yield* Queue.take(obs2);
+        expect(relinkedObs.availability).toBe("complete");
+        yield* Fiber.interrupt(fiber2);
+
+        // 3. Pre-delivery local re-enable: intermediary re-enables BEFORE waitNext begins (during first offline delivery).
+        yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        const obs3 = yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        let toggledDuringDelivery = false;
+        const fiber3 = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childId],
+          })
+          .pipe(
+            Stream.mapEffect((obs) =>
+              Effect.gen(function* () {
+                if (!toggledDuringDelivery && obs.availability === "offline") {
+                  toggledDuringDelivery = true;
+                  yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: true });
+                }
+                yield* Queue.offer(obs3, obs);
+              }),
+            ),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+        const preDeliveryOffline = yield* Queue.take(obs3);
+        expect(preDeliveryOffline.availability).toBe("offline");
+        const preDeliveryRecovered = yield* Queue.take(obs3);
+        expect(preDeliveryRecovered.availability).toBe("complete");
+        yield* Fiber.interrupt(fiber3);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
