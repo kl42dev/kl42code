@@ -339,73 +339,115 @@ describe("agentTools.logic", () => {
     );
     expect(nativeChild.nativeChildNote).toBe("Follows the owning thread's read-only tool gate.");
 
-    // Folded sheet active only while sheetOpen is true and column is unsupported; stops immediately on close or unfold.
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: true,
-        sheetOpen: true,
-        columnSupported: false,
-        auxiliaryPaneVisible: false,
-      }),
-    ).toBe(true);
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: true,
-        sheetOpen: false,
-        columnSupported: false,
-        auxiliaryPaneVisible: false,
-      }),
-    ).toBe(false);
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: true,
-        sheetOpen: true,
-        columnSupported: true,
-        auxiliaryPaneVisible: true,
-      }),
-    ).toBe(false);
-    // Column active only when the column is supported and visible; collapsing to narrow stops reads.
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: false,
-        sheetOpen: false,
-        columnSupported: true,
-        auxiliaryPaneVisible: true,
-      }),
-    ).toBe(true);
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: false,
-        sheetOpen: false,
-        columnSupported: true,
-        auxiliaryPaneVisible: false,
-      }),
-    ).toBe(false);
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: false,
-        sheetOpen: false,
-        columnSupported: false,
-        auxiliaryPaneVisible: false,
-      }),
-    ).toBe(false);
-    // Even if auxiliaryPaneVisible lags behind a collapse, an unsupported column never reads.
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: false,
-        sheetOpen: false,
-        columnSupported: false,
-        auxiliaryPaneVisible: true,
-      }),
-    ).toBe(false);
-    expect(
-      isAgentInspectorReadActive({
-        inSheet: false,
-        sheetOpen: true,
-        columnSupported: false,
-        auxiliaryPaneVisible: false,
-      }),
-    ).toBe(false);
+    const readActiveCases: ReadonlyArray<{
+      readonly label: string;
+      readonly input: Parameters<typeof isAgentInspectorReadActive>[0];
+      readonly expected: boolean;
+    }> = [
+      {
+        label: "folded sheet active while open without column",
+        input: {
+          inSheet: true,
+          sheetOpen: true,
+          columnSupported: false,
+          auxiliaryPaneVisible: false,
+          nativeColumnVisible: false,
+        },
+        expected: true,
+      },
+      {
+        label: "folded sheet inactive once closed",
+        input: {
+          inSheet: true,
+          sheetOpen: false,
+          columnSupported: false,
+          auxiliaryPaneVisible: false,
+          nativeColumnVisible: false,
+        },
+        expected: false,
+      },
+      {
+        label: "folded sheet inactive after unfolding into column",
+        input: {
+          inSheet: true,
+          sheetOpen: true,
+          columnSupported: true,
+          auxiliaryPaneVisible: true,
+          nativeColumnVisible: true,
+        },
+        expected: false,
+      },
+      {
+        label: "column active when supported, visible in layout, and shown natively",
+        input: {
+          inSheet: false,
+          sheetOpen: false,
+          columnSupported: true,
+          auxiliaryPaneVisible: true,
+          nativeColumnVisible: true,
+        },
+        expected: true,
+      },
+      {
+        label: "column inactive when hidden in layout",
+        input: {
+          inSheet: false,
+          sheetOpen: false,
+          columnSupported: true,
+          auxiliaryPaneVisible: false,
+          nativeColumnVisible: false,
+        },
+        expected: false,
+      },
+      {
+        label:
+          "native-first collapse or hidden tab stops column reads even while wide metrics remain true",
+        input: {
+          inSheet: false,
+          sheetOpen: false,
+          columnSupported: true,
+          auxiliaryPaneVisible: true,
+          nativeColumnVisible: false,
+        },
+        expected: false,
+      },
+      {
+        label: "column inactive when unsupported and hidden",
+        input: {
+          inSheet: false,
+          sheetOpen: false,
+          columnSupported: false,
+          auxiliaryPaneVisible: false,
+          nativeColumnVisible: false,
+        },
+        expected: false,
+      },
+      {
+        label: "unsupported column never reads even if auxiliaryPaneVisible lags behind collapse",
+        input: {
+          inSheet: false,
+          sheetOpen: false,
+          columnSupported: false,
+          auxiliaryPaneVisible: true,
+          nativeColumnVisible: true,
+        },
+        expected: false,
+      },
+      {
+        label: "column inactive while narrow sheet is open",
+        input: {
+          inSheet: false,
+          sheetOpen: true,
+          columnSupported: false,
+          auxiliaryPaneVisible: false,
+          nativeColumnVisible: false,
+        },
+        expected: false,
+      },
+    ];
+    for (const testCase of readActiveCases) {
+      expect(isAgentInspectorReadActive(testCase.input), testCase.label).toBe(testCase.expected);
+    }
   });
 
   it("stacks rows at split/folded inspector widths or enlarged font scales and announces read results", () => {

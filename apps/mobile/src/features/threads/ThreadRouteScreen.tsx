@@ -122,6 +122,7 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
+import { InspectorColumnVisibleContext } from "../layout/inspector-bar-store";
 import {
   InspectorSheetContext,
   InspectorSheetOpenContext,
@@ -1330,6 +1331,7 @@ function AgentInspectorWhileVisible({
   const { panes, fileInspector } = useWorkspacePaneState();
   const inSheet = use(InspectorSheetContext) !== null;
   const sheetOpen = use(InspectorSheetOpenContext);
+  const nativeColumnVisible = use(InspectorColumnVisibleContext);
   const appActive = useAppActive();
   const active =
     routeFocused &&
@@ -1339,6 +1341,7 @@ function AgentInspectorWhileVisible({
       sheetOpen,
       columnSupported: fileInspector.supported,
       auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
+      nativeColumnVisible,
     });
   return <AgentInspector {...props} active={active} />;
 }

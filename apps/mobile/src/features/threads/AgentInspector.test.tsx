@@ -689,6 +689,7 @@ vi.mock("../../state/session", () => ({
 
 import { environmentSessionGenerationAtom } from "@t3tools/client-runtime/state/runtime";
 import { connectionAtomRuntime } from "../../connection/runtime";
+import { InspectorColumnVisibleContext } from "../layout/inspector-bar-store";
 import {
   nextInspectorSheetRoute,
   resolveInspectorSheetOpen,
@@ -1093,6 +1094,7 @@ it("keeps folded sheet presentation mounted during dismissal while releasing an 
       sheetOpen,
       columnSupported: false,
       auxiliaryPaneVisible: false,
+      nativeColumnVisible: false,
     });
     screen.render(
       <AgentInspector
@@ -1151,6 +1153,7 @@ it("stops reads at programmatic close and native dismissal start while preservin
       sheetOpen,
       columnSupported: false,
       auxiliaryPaneVisible: false,
+      nativeColumnVisible: false,
     });
     return (
       <AgentInspector
@@ -2649,6 +2652,7 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
   }) {
     const inSheet = use(InspectorSheetContext) !== null;
     const sheetOpen = use(InspectorSheetOpenContext);
+    const nativeColumnVisible = use(InspectorColumnVisibleContext);
     const active =
       props.routeFocused &&
       props.appActive &&
@@ -2657,6 +2661,7 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
         sheetOpen,
         columnSupported: props.columnSupported,
         auxiliaryPaneVisible: props.auxiliaryPaneVisible,
+        nativeColumnVisible,
       });
     return (
       <AgentInspector
@@ -2723,9 +2728,11 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
     );
     screen.render(
       <div>
-        <div data-testid="native-column" data-visible={String(column.visible)}>
-          {activeColumnPane?.render() ?? null}
-        </div>
+        <InspectorColumnVisibleContext value={column.visible}>
+          <div data-testid="native-column" data-visible={String(column.visible)}>
+            {activeColumnPane?.render() ?? null}
+          </div>
+        </InspectorColumnVisibleContext>
         <WorkspaceInspectorSheet open={sheetOpen} onClose={onClose} content={content} />
       </div>,
     );
@@ -2781,6 +2788,23 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
     awaitingCollapseHide: false,
   });
   expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
+
+  // 2b. Native-first collapse: onCollapse arrives before layout metrics drop columnSupported.
+  //     Native column visibility flips false, stopping Tasks and Tools immediately while retaining Agent chrome.
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: true,
+    awaitingCollapseHide: true,
+  });
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(
+    screen.container.querySelector('[data-testid="native-column"]')?.getAttribute("data-visible"),
+  ).toBe("false");
+  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
 
   // 3. Fold from wide column to narrow: no PaneSheet opens, column showInspector flips false,
   //    Tasks unmounts and Tools stops immediately while keeping Agent chrome (never blank) until hide settles.
