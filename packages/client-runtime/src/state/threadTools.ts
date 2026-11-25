@@ -471,8 +471,7 @@ export function advanceToolkitPolicySummaryTracker(
     if (
       candidate !== undefined &&
       previous.absentAtSequence !== null &&
-      seq !== undefined &&
-      seq <= previous.absentAtSequence
+      (seq === undefined || seq <= previous.absentAtSequence)
     ) {
       pendingUnsequencedRemoval = null;
       selectedSummary = undefined;
@@ -509,6 +508,29 @@ export function advanceToolkitPolicySummaryTracker(
       selectedSummary !== undefined &&
       previous.absentAtSequence !== null &&
       selectedSeq <= previous.absentAtSequence
+    ) {
+      selectedSummary = undefined;
+      selectedSeq = previous.absentAtSequence;
+    }
+  } else if (detailSeq !== undefined || shellSeq !== undefined) {
+    // A live observation with an authoritative per-row sequence outranks a conflicting
+    // row of unknown provenance (such as a rehydrated shell cache display seed).
+    pendingUnsequencedRemoval = null;
+    let liveSeq: number;
+    if (detailSeq !== undefined) {
+      selectedSummary = detailSummary;
+      selectedSource = "detail";
+      liveSeq = detailSeq;
+    } else {
+      selectedSummary = shellSummary;
+      selectedSource = "shell";
+      liveSeq = shellSeq as number;
+    }
+    selectedSeq = liveSeq;
+    if (
+      selectedSummary !== undefined &&
+      previous.absentAtSequence !== null &&
+      liveSeq <= previous.absentAtSequence
     ) {
       selectedSummary = undefined;
       selectedSeq = previous.absentAtSequence;

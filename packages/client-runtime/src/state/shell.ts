@@ -209,10 +209,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     ...EMPTY_SHELL_STATE,
     snapshot: cachedSnapshot,
     status: shellStatusForSnapshot(cachedSnapshot),
-    threadSequences: Option.match(cachedSnapshot, {
-      onNone: () => EMPTY_THREAD_SEQUENCES,
-      onSome: shellThreadSequencesFromSnapshot,
-    }),
+    // Cached rows are display seeds of unknown per-row provenance; preserve the snapshot's
+    // transport resume cursor without stamping rows until an authoritative snapshot or fresh delta.
+    threadSequences: EMPTY_THREAD_SEQUENCES,
   });
   const awaitingCompletion = yield* Ref.make(false);
   const activeSubscription = yield* Ref.make<ShellSubscription | null>(null);

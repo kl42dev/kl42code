@@ -3276,6 +3276,313 @@ describe("threadTools state", () => {
       }),
   );
 
+  it.effect(
+    "treats rehydrated direct shell cache rows as unsequenced display seeds that live policy updates outrank",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const rev1Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 1,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const rev3Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 3,
+          off: ["browser"],
+          unknownOffCount: 1,
+          restrictedWork: "active",
+        };
+
+        // 1. Live sequenced detail outranks a conflicting unsequenced cached shell seed,
+        //    and an unsequenced cached shell cannot resurrect a summary after a sequenced removal.
+        const liveBeatsCached = advanceToolkitPolicySummaryTracker(
+          INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+          {
+            detail: {
+              source: { id: THREAD_ID, toolkitPolicySummary: rev1Summary },
+              sequence: 10,
+            },
+            shell: {
+              source: { id: THREAD_ID, toolkitPolicySummary: rev2Summary },
+              sequence: undefined,
+            },
+          },
+        );
+        expect(liveBeatsCached.observation.summary).toEqual(rev1Summary);
+
+        const removedLive = advanceToolkitPolicySummaryTracker(liveBeatsCached, {
+          detail: { source: { id: THREAD_ID }, sequence: 20 },
+          shell: {
+            source: { id: THREAD_ID, toolkitPolicySummary: rev2Summary },
+            sequence: undefined,
+          },
+        });
+        expect(removedLive.observation.versionKey).toBe("removed:1");
+
+        const afterDetailDrop = advanceToolkitPolicySummaryTracker(removedLive, {
+          detail: null,
+          shell: {
+            source: { id: THREAD_ID, toolkitPolicySummary: rev2Summary },
+            sequence: undefined,
+          },
+        });
+        expect(afterDetailDrop.observation.versionKey).toBe("removed:1");
+
+        // 2. End-to-end direct cache bootstrap with saved cursor 21 (from an unrelated thread's
+        //    delta) keeps the resume cursor at 21, leaves per-thread positions unset, displays
+        //    the cached row as a seed before live detail arrives, and lets live detail removal
+        //    at seq 20 invalidate Tools immediately.
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const target = new PrimaryConnectionTarget({
+          environmentId: ENV_A,
+          label: "Cached Shell Host",
+          httpBaseUrl: "https://cached-shell.example.test",
+          wsBaseUrl: "wss://cached-shell.example.test",
+        });
+        const prepared: PreparedConnection = {
+          environmentId: ENV_A,
+          label: target.label,
+          httpBaseUrl: target.httpBaseUrl,
+          socketUrl: target.wsBaseUrl,
+          httpAuthorization: null,
+          target,
+        };
+        const supportedConfig = {
+          environment: {
+            environmentId: ENV_A,
+            label: "Cached Shell Host",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "1.0.0",
+            capabilities: { threadToolsReadVersion: 1 },
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const rpcSession = {
+          client: {
+            [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromQueue(shellItems),
+            [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () => Stream.fromQueue(threadItems),
+          },
+          initialConfig: Effect.succeed(supportedConfig),
+          subscribeServerConfig: () => Stream.never,
+          ready: Effect.void,
+          probe: Effect.void,
+          inboundFrames: Effect.succeed(0),
+          closed: Effect.never,
+        } as unknown as RpcSession;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target,
+          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+            generation: 1,
+          }),
+          session: yield* SubscriptionRef.make(Option.some(rpcSession)),
+          prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const envRegistryService: Partial<EnvironmentRegistry.EnvironmentRegistry["Service"]> = {
+          run: (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          followStream: (_id, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        };
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(
+              EnvironmentRegistry.EnvironmentRegistry,
+              envRegistryService as EnvironmentRegistry.EnvironmentRegistry["Service"],
+            ),
+            Layer.succeed(Persistence.EnvironmentCacheStore, {
+              loadShell: () =>
+                Effect.succeedSome({
+                  ...v2ShellSnapshot,
+                  snapshotSequence: 21,
+                  threads: [
+                    { ...v2ThreadShell, toolkitPolicySummary: rev2Summary } as typeof v2ThreadShell,
+                    { ...v2ThreadShell, id: ThreadId.make("cached-unrelated") },
+                  ],
+                }),
+              saveShell: () => Effect.void,
+              loadThread: () => Effect.succeedNone,
+              saveThread: () => Effect.void,
+              removeThread: () => Effect.void,
+            } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+            Layer.succeed(ShellSnapshotLoader.ShellSnapshotLoader, {
+              load: () => Effect.succeedNone,
+            }),
+            Layer.succeed(ThreadSnapshotLoader.ThreadSnapshotLoader, {
+              load: () => Effect.succeed({ _tag: "unavailable" as const }),
+            }),
+          ),
+        );
+
+        const envShell = createEnvironmentShellAtoms(runtime);
+        const envThreads = createEnvironmentThreadStateAtoms(runtime);
+        const envDetails = createEnvironmentThreadDetailAtoms(envThreads.stateAtom);
+
+        let currentSummary: ToolkitPolicySummary | undefined = rev2Summary;
+        let reads = 0;
+        const allowedSession = AsyncResult.success({
+          authenticated: true,
+          sessionMethod: "bearer",
+          permissions: AuthStandardClientScopes,
+        } as unknown as AuthSessionState);
+        const structureAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(
+            envDetails.quietThreadAtom({ environmentId: ENV_A, threadId: id }),
+            (entry) => entry?.projection ?? null,
+          ).pipe(Atom.setIdleTTL(0)),
+        );
+        const shellRowAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(envShell.stateValueAtom(ENV_A), (state) => {
+            const raw =
+              Option.getOrNull(state.snapshot)?.threads.find((candidate) => candidate.id === id) ??
+              null;
+            return raw === null ? null : presentThreadShell(ENV_A, raw);
+          }).pipe(Atom.setIdleTTL(0)),
+        );
+        const shellSeqAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(envShell.stateValueAtom(ENV_A), (state) => state.threadSequences?.get(id)).pipe(
+            Atom.setIdleTTL(0),
+          ),
+        );
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(allowedSession),
+          threadStructureAtom: (ref) => structureAtomFamily(ref.threadId),
+          threadShellAtom: (ref) => shellRowAtomFamily(ref.threadId),
+          threadSequenceAtom: envDetails.threadRowSequenceAtom,
+          threadShellSequenceAtom: (ref) => shellSeqAtomFamily(ref.threadId),
+          read: () =>
+            Effect.sync((): ThreadToolsSnapshot => ({
+              ...ownerWarmSnapshot,
+              threadId: v2ThreadId,
+              sampledAt: 1_700_000_750_000 + ++reads * 1_000,
+              policy:
+                currentSummary === undefined
+                  ? {
+                      revision: 0,
+                      off: [],
+                      unknownOffCount: 0,
+                      restrictedWork: "inactive",
+                      edit: "read_only",
+                    }
+                  : {
+                      revision: currentSummary.revision,
+                      off: currentSummary.off,
+                      unknownOffCount: currentSummary.unknownOffCount,
+                      restrictedWork: currentSummary.restrictedWork,
+                      edit: "read_only",
+                    },
+            })),
+        });
+
+        const ref = { environmentId: ENV_A, threadId: v2ThreadId };
+        const sessionGenAtom = environmentSessionGenerationAtom(runtime, ENV_A);
+        yield* AtomRegistry.mount(registry, sessionGenAtom);
+        yield* AtomRegistry.toStream(registry, sessionGenAtom).pipe(
+          Stream.filter((generation) => generation >= 1),
+          Stream.runHead,
+        );
+        yield* AtomRegistry.mount(registry, envShell.stateAtom(ENV_A));
+        yield* AtomRegistry.toStream(registry, envShell.stateValueAtom(ENV_A)).pipe(
+          Stream.filter((state) => Option.getOrNull(state.snapshot)?.snapshotSequence === 21),
+          Stream.runHead,
+        );
+        // Cached transport cursor stays 21 while per-row observation position is unset.
+        expect(registry.get(shellSeqAtomFamily(v2ThreadId))).toBeUndefined();
+
+        // Cached shell row serves as display seed before live detail connects.
+        const summaryAtom = tools.summaryAtom(ref);
+        yield* AtomRegistry.mount(registry, summaryAtom);
+        expect(registry.get(summaryAtom).summary).toEqual(rev2Summary);
+
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              toolkitPolicySummary: rev2Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+        yield* AtomRegistry.mount(registry, envThreads.stateAtom(ENV_A, v2ThreadId));
+        yield* AtomRegistry.toStream(registry, envDetails.sequenceAtom(ref)).pipe(
+          Stream.filter((sequence) => sequence === 10),
+          Stream.runHead,
+        );
+        const directAtom = tools.directAtom({ ...ref, expanded: true });
+        yield* AtomRegistry.mount(registry, directAtom);
+        yield* AtomRegistry.toStream(registry, directAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(reads).toBe(1);
+
+        // Live detail removes policy at seq 20 while cached shell still has rev 2 under cursor 21.
+        currentSummary = undefined;
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 20,
+          event: {
+            id: EventId.make("evt-cached-shell-detail-remove-20"),
+            type: "thread.metadata-updated",
+            threadId: v2ThreadId,
+            occurredAt: v2Now,
+            payload: v2Projection.thread,
+          },
+        });
+        yield* AtomRegistry.toStream(registry, envDetails.sequenceAtom(ref)).pipe(
+          Stream.filter((sequence) => sequence === 20),
+          Stream.runHead,
+        );
+        expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+        yield* AtomRegistry.toStream(registry, directAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_752_000,
+          ),
+          Stream.runHead,
+        );
+        expect(reads).toBe(2);
+
+        // A later fresh shell delta for this thread stamps its position and updates cleanly.
+        currentSummary = rev3Summary;
+        yield* Queue.offer(shellItems, {
+          kind: "thread.updated",
+          location: "active",
+          sequence: 25,
+          thread: {
+            ...v2ThreadShell,
+            toolkitPolicySummary: rev3Summary,
+          } as typeof v2ThreadShell,
+        });
+        yield* AtomRegistry.toStream(registry, directAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_753_000,
+          ),
+          Stream.runHead,
+        );
+        expect(registry.get(shellSeqAtomFamily(v2ThreadId))).toBe(25);
+        expect(registry.get(summaryAtom).summary).toEqual(rev3Summary);
+        expect(reads).toBe(3);
+      }),
+  );
+
   it("rejects deleted owning threads and deleted intermediate ancestors as unattributable", () => {
     const deletedOwnerId = ThreadId.make("deleted-owner");
     const liveOwnerId = ThreadId.make("live-owner");
