@@ -280,8 +280,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly title: string;
     readonly pendingKey: string;
     readonly selection: ThreadTaskRowSelectionV1;
-    readonly receipt: ThreadTaskStopSummaryV1 | null;
+    readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
+  const lastRowSubmissionSeqRef = useRef(0);
   const cutReady = view.status === "ready";
   const stopAllCapturedSelection =
     currentStopAllFeedback !== null
@@ -340,6 +341,59 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     }
   };
 
+  const submitRowAction = async (input: {
+    readonly rowKey: ThreadTaskKey;
+    readonly title: string;
+    readonly pendingKey: string;
+    readonly selection: ThreadTaskRowSelectionV1;
+    readonly sourceKey?: ThreadTaskKey;
+    readonly requestId?: ThreadTaskRequestId;
+    readonly freshRequestId?: boolean;
+  }) => {
+    if (props.mode !== "direct" || scopeAuthorityKey === null || sessionAccessKey === null) {
+      return { kind: "discarded" as const };
+    }
+    const seq = ++lastRowSubmissionSeqRef.current;
+    setLastRowAction({
+      authorityKey: scopeAuthorityKey,
+      rowKey: input.rowKey,
+      title: input.title,
+      pendingKey: input.pendingKey,
+      selection: input.selection,
+    });
+    const result = await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: input.selection,
+      expectedAccessKey: sessionAccessKey,
+      ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
+      ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+      ...(input.freshRequestId ? { freshRequestId: true } : {}),
+    });
+    if (result.kind === "discarded") {
+      setLastRowAction((current) =>
+        lastRowSubmissionSeqRef.current === seq && current?.pendingKey === input.pendingKey
+          ? null
+          : current,
+      );
+      return result;
+    }
+    const operationId =
+      result.kind === "receipt"
+        ? result.receipt.operationId
+        : result.kind === "ambiguous"
+          ? result.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastRowAction((current) =>
+        lastRowSubmissionSeqRef.current === seq && current?.pendingKey === input.pendingKey
+          ? { ...current, operationId }
+          : current,
+      );
+    }
+    return result;
+  };
+
   const incompleteSources = [...view.sources.values()].filter(
     (source) => source.availability !== "complete",
   );
@@ -365,13 +419,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
   const activeLastRowAction =
     scopeAuthorityKey !== null && lastRowAction?.authorityKey === scopeAuthorityKey
-      ? {
-          ...lastRowAction,
-          receipt:
-            lastRowAction.receipt === null
-              ? null
-              : resolveLatestThreadTaskReceipt(view.receipts, lastRowAction.receipt),
-        }
+      ? lastRowAction
       : null;
   const lastRowFeedback = useThreadTaskActionFeedback(
     activeLastRowAction === null ? null : activeLastRowAction.pendingKey,
@@ -382,11 +430,15 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       ? undefined
       : taskListItems.find((item) => item.row.key === activeLastRowAction.rowKey);
   const lastRowVanished = activeLastRowAction !== null && matchingSubmittedItem === undefined;
-  const vanishedRowReceipt =
-    activeLastRowAction?.receipt ??
-    (lastRowFeedback?.kind === "receipt"
+  const activeRowReceipt =
+    lastRowFeedback?.kind === "receipt"
       ? resolveLatestThreadTaskReceipt(view.receipts, lastRowFeedback.receipt)
-      : null);
+      : lastRowFeedback?.kind === "ambiguous"
+        ? (view.receipts.get(lastRowFeedback.request.requestId) ?? null)
+        : activeLastRowAction?.operationId !== undefined
+          ? (view.receipts.get(activeLastRowAction.operationId) ?? null)
+          : null;
+  const vanishedRowReceipt = activeRowReceipt;
   const stopAllReceiptForTargets =
     stopAllFeedback?.kind === "receipt" ? stopAllFeedback.receipt : null;
   const stopAllTargetsPage = useEnvironmentQuery(
@@ -525,8 +577,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
           : null
       : null;
   const submittedRowOperationId =
-    activeLastRowAction?.receipt?.operationId ??
-    (lastRowFeedback?.kind === "receipt" ? lastRowFeedback.receipt.operationId : null);
+    activeRowReceipt?.operationId ??
+    (lastRowFeedback?.kind === "ambiguous" ? lastRowFeedback.request.requestId : null);
   const submittedRowAnnouncementText = (() => {
     if (activeLastRowAction === null) return null;
     if (vanishedRowFeedbackText !== null) return vanishedRowFeedbackText;
@@ -540,9 +592,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     if (outcome !== null) {
       return `${activeLastRowAction.title}: ${threadTaskOutcomeLabel(outcome, messages)}`;
     }
-    if (activeLastRowAction.receipt !== null) {
+    if (activeRowReceipt !== null) {
       return `${activeLastRowAction.title}: ${threadTaskReceiptSummaryLabel(
-        activeLastRowAction.receipt,
+        activeRowReceipt,
         messages,
         { action: activeLastRowAction.selection.action },
       )}`;
@@ -821,35 +873,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   row={item.row}
                   selection={item.selection}
                   nested={item.nested}
-                  liveReceipt={
-                    activeLastRowAction?.rowKey === item.row.key
-                      ? activeLastRowAction.receipt
-                      : null
-                  }
-                  onRowActionSubmitted={(submitted) => {
-                    if (scopeAuthorityKey !== null) {
-                      setLastRowAction({
-                        authorityKey: scopeAuthorityKey,
-                        rowKey: item.row.key,
-                        title: submitted.title,
-                        pendingKey: submitted.pendingKey,
-                        selection: submitted.selection,
-                        receipt: null,
-                      });
-                    }
-                  }}
-                  onRowReceipt={(submitted) => {
-                    if (scopeAuthorityKey !== null) {
-                      setLastRowAction({
-                        authorityKey: scopeAuthorityKey,
-                        rowKey: item.row.key,
-                        title: submitted.title,
-                        pendingKey: submitted.pendingKey,
-                        selection: submitted.selection,
-                        receipt: submitted.receipt,
-                      });
-                    }
-                  }}
+                  receipts={view.receipts}
+                  onSubmitRowAction={submitRowAction}
                   registerFocusTarget={registerRowFocusTarget}
                   onRowFocus={handleRowFocus}
                   onRowBlur={handleRowBlur}
@@ -982,18 +1007,20 @@ function TaskRow(props: {
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly nested: boolean;
-  readonly liveReceipt?: ThreadTaskStopSummaryV1 | null;
-  readonly onRowActionSubmitted?: (submitted: {
+  readonly receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>;
+  readonly onSubmitRowAction: (input: {
+    readonly rowKey: ThreadTaskKey;
     readonly title: string;
     readonly pendingKey: string;
     readonly selection: ThreadTaskRowSelectionV1;
-  }) => void;
-  readonly onRowReceipt?: (submitted: {
-    readonly title: string;
-    readonly pendingKey: string;
-    readonly receipt: ThreadTaskStopSummaryV1;
-    readonly selection: ThreadTaskRowSelectionV1;
-  }) => void;
+    readonly sourceKey?: ThreadTaskKey;
+    readonly requestId?: ThreadTaskRequestId;
+    readonly freshRequestId?: boolean;
+  }) => Promise<
+    | { readonly kind: "receipt"; readonly receipt: ThreadTaskStopSummaryV1 }
+    | { readonly kind: "ambiguous"; readonly request: { readonly requestId: ThreadTaskRequestId } }
+    | { readonly kind: "discarded" | "skipped" | "error" }
+  >;
   readonly registerFocusTarget?: (key: ThreadTaskKey, target: unknown) => void;
   readonly onRowFocus?: (key: ThreadTaskKey) => void;
   readonly onRowBlur?: (key: ThreadTaskKey) => void;
@@ -1019,6 +1046,7 @@ function TaskRow(props: {
     readonly authorityKey: string;
     readonly pendingKey: string;
     readonly selection: ThreadTaskRowSelectionV1;
+    readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const lastSubmittedMatchesAuthority =
     props.authorityKey !== null && lastSubmitted?.authorityKey === props.authorityKey;
@@ -1031,18 +1059,30 @@ function TaskRow(props: {
     props.accessKey,
   );
   const rawLocalFeedback = currentFeedback ?? lastFeedback;
-  const localFeedback =
-    rawLocalFeedback?.kind === "receipt" &&
-    props.liveReceipt != null &&
-    props.liveReceipt.operationId === rawLocalFeedback.receipt.operationId &&
-    props.liveReceipt.revision >= rawLocalFeedback.receipt.revision
-      ? { ...rawLocalFeedback, receipt: props.liveReceipt }
-      : rawLocalFeedback;
+  const liveRowReceipt =
+    lastSubmittedMatchesAuthority && lastSubmitted.operationId !== undefined
+      ? (props.receipts.get(lastSubmitted.operationId) ?? null)
+      : null;
+  const localFeedback: ThreadTaskActionFeedback | null =
+    rawLocalFeedback?.kind === "receipt"
+      ? {
+          ...rawLocalFeedback,
+          receipt: resolveLatestThreadTaskReceipt(props.receipts, rawLocalFeedback.receipt),
+        }
+      : rawLocalFeedback !== null
+        ? rawLocalFeedback
+        : liveRowReceipt !== null && lastSubmittedMatchesAuthority
+          ? {
+              kind: "receipt",
+              receipt: liveRowReceipt,
+              selection: lastSubmitted.selection,
+              authorityKey: props.accessKey,
+            }
+          : null;
   const pending = useThreadTaskActionPending(
     pendingKey ?? (lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null),
     props.accessKey,
   );
-  const applyTaskAction = useApplyThreadTaskAction();
 
   const title = threadTaskRowTitle(row, messages);
   const status = threadTaskRowStatusLabel(row, messages);
@@ -1064,7 +1104,7 @@ function TaskRow(props: {
   const capturedSelectionForRetry =
     currentFeedback !== null
       ? selection
-      : lastSubmittedMatchesAuthority && lastFeedback !== null
+      : lastSubmittedMatchesAuthority && (lastFeedback !== null || liveRowReceipt !== null)
         ? lastSubmitted.selection
         : selection;
   const outcome =
@@ -1133,25 +1173,27 @@ function TaskRow(props: {
       pendingKey: submittedKey,
       selection,
     });
-    props.onRowActionSubmitted?.({ title, pendingKey: submittedKey, selection });
-    const result = await applyTaskAction({
-      environmentId: props.environmentId,
-      threadId: props.threadId,
+    const result = await props.onSubmitRowAction({
+      rowKey: row.key,
+      title,
+      pendingKey: submittedKey,
       selection,
-      expectedAccessKey: props.accessKey,
       ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
     });
     if (result.kind === "discarded") {
       setLastSubmitted((current) => (current?.pendingKey === submittedKey ? null : current));
       return;
     }
-    if (result.kind === "receipt") {
-      props.onRowReceipt?.({
-        title,
-        pendingKey: submittedKey,
-        receipt: result.receipt,
-        selection,
-      });
+    const operationId =
+      result.kind === "receipt"
+        ? result.receipt.operationId
+        : result.kind === "ambiguous"
+          ? result.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastSubmitted((current) =>
+        current?.pendingKey === submittedKey ? { ...current, operationId } : current,
+      );
     }
   };
 
@@ -1176,26 +1218,28 @@ function TaskRow(props: {
       pendingKey: submittedKey,
       selection: retryAction.selection,
     });
-    props.onRowActionSubmitted?.({
+    const result = await props.onSubmitRowAction({
+      rowKey: row.key,
       title,
       pendingKey: submittedKey,
       selection: retryAction.selection,
-    });
-    const result = await applyTaskAction({
-      environmentId: props.environmentId,
-      threadId: props.threadId,
-      selection: retryAction.selection,
-      expectedAccessKey: props.accessKey,
       ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
       ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
     });
-    if (result.kind === "receipt") {
-      props.onRowReceipt?.({
-        title,
-        pendingKey: submittedKey,
-        receipt: result.receipt,
-        selection: retryAction.selection,
-      });
+    if (result.kind === "discarded") {
+      setLastSubmitted((current) => (current?.pendingKey === submittedKey ? null : current));
+      return;
+    }
+    const operationId =
+      result.kind === "receipt"
+        ? result.receipt.operationId
+        : result.kind === "ambiguous"
+          ? result.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastSubmitted((current) =>
+        current?.pendingKey === submittedKey ? { ...current, operationId } : current,
+      );
     }
   };
 

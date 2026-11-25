@@ -24,6 +24,7 @@ import {
   type ThreadTasksFrameV1,
   type ThreadTasksRowV1,
   type ThreadTaskStopPageV1,
+  type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -352,7 +353,36 @@ vi.mock("../../state/threadTasks", () => ({
     const byKey = useAtomValue(feedbackByKeyAtom);
     return key === null ? null : (byKey.get(key) ?? mocks.feedback);
   },
-  useApplyThreadTaskAction: () => mocks.applyTaskAction,
+  useApplyThreadTaskAction:
+    () =>
+    async (input: {
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly selection: Parameters<typeof threadTaskSelectionPendingKey>[2];
+    }) => {
+      const result = (await mocks.applyTaskAction(input)) as
+        | { readonly kind: "receipt"; readonly receipt: ThreadTaskStopSummaryV1 }
+        | { readonly kind: string }
+        | undefined;
+      if (result?.kind === "receipt" && "receipt" in result) {
+        const key = threadTaskSelectionPendingKey(
+          input.environmentId,
+          input.threadId,
+          input.selection,
+        );
+        const current = registry.get(feedbackByKeyAtom);
+        if (!current.has(key)) {
+          const next = new Map(current);
+          next.set(key, {
+            kind: "receipt",
+            receipt: result.receipt,
+            selection: input.selection,
+          });
+          registry.set(feedbackByKeyAtom, next);
+        }
+      }
+      return result;
+    },
 }));
 vi.mock("./agentPanel.logic", () => ({
   useMobileAgentPanel: () => ({
@@ -2279,5 +2309,118 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     expect(firstPageBtn).toBeDefined();
     act(() => firstPageBtn!.click());
     expect(container.textContent).toContain("Queue paused");
+  });
+
+  it("keeps the latest submitted row notice and announcement when an older row reply arrives late (R2-5)", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const epoch = "b4c395b8-ed9c-4fda-a43d-dd447a8665d0";
+    const row = (key: string, title: string, ordinal: number): ThreadTasksRowV1 => ({
+      key,
+      kind: "queue",
+      status: "waiting",
+      origin: "human",
+      ordinal,
+      requestedAt: DateTime.makeUnsafe("2026-10-22T00:00:01.000Z"),
+      title,
+      control: {
+        kind: "row",
+        action: "removeQueued",
+        locator: { kind: "run", runId: RunId.make(`probe-run-${ordinal}`) },
+        expectedGeneration: key,
+      },
+    });
+    const cut = (rows: ReadonlyArray<ThreadTasksRowV1>, revision: number) =>
+      reduceThreadTasksFixture({
+        owner,
+        mode: "direct",
+        frames: [
+          {
+            version: 1,
+            epoch,
+            revision,
+            kind: "reset",
+            ownerAvailability: "complete",
+            totalCount: rows.length,
+          },
+          ...(rows.length > 0
+            ? [
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision,
+                  kind: "rows" as const,
+                  index: 0,
+                  entries: rows.map((entry) => ({ kind: "row" as const, row: entry })),
+                },
+              ]
+            : []),
+          {
+            version: 1,
+            epoch,
+            revision,
+            kind: "ready",
+            totalCount: rows.length,
+            finalChunkIndex: rows.length > 0 ? 0 : null,
+          },
+        ],
+      });
+    const a = row("a".repeat(64), "Older request", 1);
+    const b = row("b".repeat(64), "Most recent request", 2);
+    registry.set(directStateAtom, cut([a, b], 1));
+    const receiptA = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      operationId: "aaaa0000-0000-4000-8000-000000000002",
+      selectionKind: "row" as const,
+      settled: true,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 1,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    const receiptB = { ...receiptA, operationId: "bbbb0000-0000-4000-8000-000000000002" };
+    let finishA!: (result: unknown) => void;
+    let finishB!: (result: unknown) => void;
+    mocks.applyTaskAction
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishB = resolve;
+          }),
+      );
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    act(() => buttonByLabel("Remove Older request")!.click());
+    act(() => buttonByLabel("Remove Most recent request")!.click());
+    expect(mocks.applyTaskAction).toHaveBeenCalledTimes(2);
+    act(() => registry.set(directStateAtom, cut([], 2)));
+    await act(async () => finishB({ kind: "receipt", receipt: receiptB }));
+    expect(container.textContent).toContain("Most recent request: Removed");
+    mocks.announceForAccessibility.mockClear();
+    await act(async () => finishA({ kind: "receipt", receipt: receiptA }));
+    expect(container.textContent).toContain("Most recent request: Removed");
+    expect(container.textContent).not.toContain("Older request: Removed");
+    expect(mocks.announceForAccessibility).not.toHaveBeenCalledWith(
+      expect.stringContaining("Older request"),
+    );
   });
 });
