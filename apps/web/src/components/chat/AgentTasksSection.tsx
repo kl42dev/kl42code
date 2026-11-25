@@ -89,7 +89,9 @@ export interface DirectAgentTasksSectionProps {
   readonly threadId: ThreadId;
   readonly onOpenThread?: ((threadId: ThreadId, environmentId: EnvironmentId) => void) | undefined;
   readonly onOpenPullRequest?: ((target: WatchNavigationTarget) => void) | undefined;
-  readonly onFocusRequest?: ((requestId: RuntimeRequestId) => void) | undefined;
+  readonly onFocusRequest?:
+    | ((requestId: RuntimeRequestId, kind?: "approval" | "question" | "link") => void)
+    | undefined;
 }
 
 export interface LinkedAgentTasksSectionProps {
@@ -672,7 +674,9 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly onInspectNativeChild: (taskId: NodeId) => void;
   readonly onOpenThread?: ((threadId: ThreadId, environmentId: EnvironmentId) => void) | undefined;
   readonly onOpenPullRequest?: ((target: WatchNavigationTarget) => void) | undefined;
-  readonly onFocusRequest?: ((requestId: RuntimeRequestId) => void) | undefined;
+  readonly onFocusRequest?:
+    | ((requestId: RuntimeRequestId, kind?: "approval" | "question" | "link") => void)
+    | undefined;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -1142,7 +1146,12 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
               type="button"
               variant="ghost"
               size="xs"
-              onClick={() => props.onFocusRequest?.(requestNav.requestId)}
+              onClick={() =>
+                props.onFocusRequest?.(
+                  requestNav.requestId,
+                  row.kind === "request" ? row.request : undefined,
+                )
+              }
             >
               {gt("Respond")}
             </Button>
@@ -1182,7 +1191,9 @@ function AgentTasksSectionBody(props: {
   readonly onConnect?: (() => void) | undefined;
   readonly onOpenThread?: ((threadId: ThreadId, environmentId: EnvironmentId) => void) | undefined;
   readonly onOpenPullRequest?: ((target: WatchNavigationTarget) => void) | undefined;
-  readonly onFocusRequest?: ((requestId: RuntimeRequestId) => void) | undefined;
+  readonly onFocusRequest?:
+    | ((requestId: RuntimeRequestId, kind?: "approval" | "question" | "link") => void)
+    | undefined;
 }) {
   const gt = useGT();
   const resolve = useMessages();

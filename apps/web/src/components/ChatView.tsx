@@ -58,6 +58,12 @@ import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { derivePendingUserInputProgress } from "../pendingUserInput";
+import {
+  usePendingUserInputAnswers,
+  usePendingUserInputQuestionIndex,
+} from "../questionAttachments";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -1464,24 +1470,33 @@ export default function ChatView(props: ChatViewProps) {
     setLocalServerErrorsByThreadKey,
     setLocalDraftErrorsByDraftId,
   });
+  const chatColumnRef = useRef<HTMLDivElement>(null);
   const [focusedPendingRequest, setFocusedPendingRequest] = useState<{
     readonly threadKey: string;
     readonly requestId: RuntimeRequestId;
+    readonly kind?: "approval" | "question" | "link" | undefined;
     readonly sequence: number;
   } | null>(null);
+  const [handledPendingRequestFocusSeq, setHandledPendingRequestFocusSeq] = useState(0);
   const activeFocusedPendingRequest =
     focusedPendingRequest !== null && focusedPendingRequest.threadKey === routeThreadKey
       ? focusedPendingRequest
       : null;
-  const lastHandledPendingRequestFocusRef = useRef(0);
-  const focusPendingRequest = (requestId: RuntimeRequestId) => {
+  const focusPendingRequest = (
+    requestId: RuntimeRequestId,
+    kind?: "approval" | "question" | "link",
+  ) => {
     setFocusedPendingRequest((current) => ({
       threadKey: routeThreadKey,
       requestId,
+      kind,
       sequence: (current?.sequence ?? 0) + 1,
     }));
   };
   const focusPendingRequestStable = useStableCallback(focusPendingRequest);
+  const markPendingRequestFocusHandled = useStableCallback((sequence: number) => {
+    setHandledPendingRequestFocusSeq((current) => (sequence > current ? sequence : current));
+  });
   const {
     pendingApprovals,
     pendingUserInputs,
@@ -3448,47 +3463,91 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommand: runSideChatShellCommandStable,
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the specific pending approval or question selected from Tasks Respond after React commits its promoted state
-  useEffect(() => {
-    if (!activeThread || activeFocusedPendingRequest === null) return;
-    if (lastHandledPendingRequestFocusRef.current === activeFocusedPendingRequest.sequence) return;
-    lastHandledPendingRequestFocusRef.current = activeFocusedPendingRequest.sequence;
-    const escapedId = CSS.escape(activeFocusedPendingRequest.requestId);
-    const approvalElement = document.querySelector<HTMLElement>(
-      `[data-pending-request-id="${escapedId}"]`,
-    );
-    if (approvalElement !== null) {
-      approvalElement.scrollIntoView({ block: "nearest" });
-      const targetControl =
-        approvalElement.querySelector<HTMLElement>("button:not([disabled]), [tabindex='0']") ??
-        approvalElement;
-      targetControl.focus({ preventScroll: true });
-      return;
+  const pendingFocusRequest =
+    activeThread &&
+    activeFocusedPendingRequest !== null &&
+    activeFocusedPendingRequest.sequence > handledPendingRequestFocusSeq
+      ? activeFocusedPendingRequest
+      : null;
+  const pendingFocusTargetKind = (() => {
+    if (pendingFocusRequest === null) return null;
+    if (pendingFocusRequest.kind === "question") return "question" as const;
+    if (pendingFocusRequest.kind === "approval") return "approval" as const;
+    if (pendingUserInputs.some((q) => q.requestId === pendingFocusRequest.requestId)) {
+      return "question" as const;
     }
-    const questionElement = document.querySelector<HTMLElement>(
-      `[data-pending-user-input-request-id="${escapedId}"]`,
-    );
-    if (questionElement !== null) {
+    if (pendingApprovals.some((a) => a.requestId === pendingFocusRequest.requestId)) {
+      return "approval" as const;
+    }
+    return "other" as const;
+  })();
+  const focusedApprovalRequest =
+    pendingFocusRequest !== null && pendingFocusTargetKind === "approval"
+      ? { requestId: pendingFocusRequest.requestId, sequence: pendingFocusRequest.sequence }
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the specific pending question in this pane for its active step after React commits its promoted state
+  useEffect(() => {
+    if (pendingFocusRequest === null || pendingFocusTargetKind === "approval") return;
+    const chatColumn = chatColumnRef.current;
+    if (chatColumn === null) return;
+    if (pendingFocusTargetKind === "question") {
+      const escapedId = CSS.escape(pendingFocusRequest.requestId);
+      const questionElement = chatColumn.querySelector<HTMLElement>(
+        `[data-pending-user-input-request-id="${escapedId}"]`,
+      );
+      if (questionElement === null) {
+        if (pendingUserInputs.some((q) => q.requestId === pendingFocusRequest.requestId)) {
+          return;
+        }
+        markPendingRequestFocusHandled(pendingFocusRequest.sequence);
+        scheduleComposerFocusStable();
+        return;
+      }
       questionElement.scrollIntoView({ block: "nearest" });
-      const activeQuestion = activePendingUserInput?.questions[0];
-      if (activeQuestion?.allowCustomAnswer === false) {
-        const optionControl = questionElement.querySelector<HTMLElement>(
-          "button:not([disabled]):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss]), [tabindex='0']",
+      const matchedQuestion =
+        activePendingUserInput?.requestId === pendingFocusRequest.requestId
+          ? activePendingUserInput
+          : (pendingUserInputs.find((q) => q.requestId === pendingFocusRequest.requestId) ?? null);
+      const draftKey = userInputDraftKey(environmentId, activeThreadId, matchedQuestion?.requestId);
+      const questionIndex = draftKey
+        ? (usePendingUserInputQuestionIndex.getState()[draftKey] ?? 0)
+        : 0;
+      const draftAnswers = draftKey ? (usePendingUserInputAnswers.getState()[draftKey] ?? {}) : {};
+      const currentStep = matchedQuestion
+        ? derivePendingUserInputProgress(matchedQuestion.questions, draftAnswers, questionIndex)
+            .activeQuestion
+        : null;
+      if (currentStep?.allowCustomAnswer === false) {
+        const collapsedToggle = questionElement.querySelector<HTMLElement>(
+          'button[data-pending-user-input-toggle="collapsed"]:not([disabled])',
         );
+        const optionControl =
+          collapsedToggle ??
+          questionElement.querySelector<HTMLElement>(
+            "button:not([disabled]):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss])",
+          );
         if (optionControl !== null) {
           optionControl.focus({ preventScroll: true });
+          markPendingRequestFocusHandled(pendingFocusRequest.sequence);
           return;
         }
       }
       focusComposerStable();
+      markPendingRequestFocusHandled(pendingFocusRequest.sequence);
       return;
     }
+    markPendingRequestFocusHandled(pendingFocusRequest.sequence);
     scheduleComposerFocusStable();
   }, [
-    activeFocusedPendingRequest,
     activePendingUserInput,
-    activeThread,
+    activeThreadId,
+    environmentId,
     focusComposerStable,
+    markPendingRequestFocusHandled,
+    pendingFocusRequest,
+    pendingFocusTargetKind,
+    pendingUserInputs,
     scheduleComposerFocusStable,
   ]);
 
@@ -3616,6 +3675,7 @@ export default function ChatView(props: ChatViewProps) {
       )}
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
+        ref={chatColumnRef}
         className={cn(
           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
           rightPanelMaximized ? "w-0 flex-none" : "flex-1",
@@ -3752,6 +3812,8 @@ export default function ChatView(props: ChatViewProps) {
                   awaitingRequestId={
                     activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? null
                   }
+                  focusedApprovalRequest={focusedApprovalRequest}
+                  onFocusedApprovalHandled={markPendingRequestFocusHandled}
                   activeTurnStartedAt={activeWorkStartedAt}
                   providerStartingLabel={
                     activeActivityRun?.providerStartingLabelMsg

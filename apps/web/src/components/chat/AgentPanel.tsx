@@ -41,7 +41,9 @@ export interface AgentPanelProps {
   readonly onCompact: (selection: ModelSelection) => void;
   readonly onOpenThread?: ((threadId: ThreadId, environmentId: EnvironmentId) => void) | undefined;
   readonly onOpenPullRequest?: ((target: WatchNavigationTarget) => void) | undefined;
-  readonly onFocusRequest?: ((requestId: RuntimeRequestId) => void) | undefined;
+  readonly onFocusRequest?:
+    | ((requestId: RuntimeRequestId, kind?: "approval" | "question" | "link") => void)
+    | undefined;
 }
 
 function AgentPanelSection(props: {

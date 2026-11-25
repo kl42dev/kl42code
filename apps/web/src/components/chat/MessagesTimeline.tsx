@@ -227,6 +227,11 @@ interface MessagesTimelineProps {
   respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
   canOperateThread?: boolean;
   onRespondToApproval?: TimelineRowSharedState["onRespondToApproval"];
+  focusedApprovalRequest?: {
+    readonly requestId: string;
+    readonly sequence: number;
+  } | null;
+  onFocusedApprovalHandled?: ((sequence: number) => void) | undefined;
   citationRequest?: AssistantCitationRequest | null;
   citationHistory?: CitedHistory;
   onCiteAssistantText?: (
@@ -353,6 +358,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
   respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
   canOperateThread = false,
   onRespondToApproval,
+  focusedApprovalRequest = null,
+  onFocusedApprovalHandled,
   citationRequest = null,
   citationHistory = CITED_HISTORY_LOADING,
   onCiteAssistantText,
@@ -765,18 +772,33 @@ const ConversationTimeline = memo(function ConversationTimeline({
   });
   const rows = useStableRows(rawRows, listIdentityKey);
   const matchedApprovalRequestIds = new Set<string>();
-  for (const row of pendingApprovalRequestIds.size > 0 ? rows : []) {
+  let focusedApprovalRowIndex = -1;
+  let focusedApprovalRowId: string | null = null;
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+    if (pendingApprovalRequestIds.size === 0 && focusedApprovalRequest === null) break;
+    const row = rows[rowIndex]!;
     const entries =
       row.kind === "work" ? row.groupedEntries : row.kind === "work-live" ? [row.entry] : [];
     for (const entry of entries) {
       const item = entry.projectedItem?.item;
-      if (item?.type === "approval_request") matchedApprovalRequestIds.add(item.requestId);
+      if (item?.type === "approval_request") {
+        matchedApprovalRequestIds.add(item.requestId);
+        if (focusedApprovalRequest?.requestId === item.requestId) {
+          focusedApprovalRowIndex = rowIndex;
+          focusedApprovalRowId = row.id;
+        }
+      }
     }
   }
   const unmatchedPendingApprovals = pendingApprovals.filter(
     (approval) =>
       isVisiblePendingApproval(approval) && !matchedApprovalRequestIds.has(approval.requestId),
   );
+  const focusedApprovalUnmatched =
+    focusedApprovalRequest !== null &&
+    unmatchedPendingApprovals.some(
+      (approval) => approval.requestId === focusedApprovalRequest.requestId,
+    );
   // Run status/timestamps change per stream event; keep them out of shared row context.
   const runs = useStableHandoffRuns(runsProp);
   const minimapItems = deriveTimelineMinimapItems(rows);
@@ -869,6 +891,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const selectedRowIds = useSelectedTimelineRowIds(timelineViewportElement);
   const alwaysRenderIndices = [
     ...(restoringAlwaysRender?.indices ?? []),
+    ...(focusedApprovalRowIndex >= 0 ? [focusedApprovalRowIndex] : []),
     ...timelineRowSpanIndices(rows, selectedRowIds),
   ];
   // Screen readers can only reach headings in the DOM. Keeping the first and
@@ -878,6 +901,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const alwaysRenderKeys = [
     ...(firstMessageRow ? [firstMessageRow.id] : []),
     ...(lastMessageRow && lastMessageRow !== firstMessageRow ? [lastMessageRow.id] : []),
+    ...(focusedApprovalRowId === null ? [] : [focusedApprovalRowId]),
     ...(citationAlwaysRender?.keys ?? []),
     ...(fullscreenAppRowId === null ? [] : [fullscreenAppRowId]),
     ...new Set(
@@ -1344,6 +1368,47 @@ const ConversationTimeline = memo(function ConversationTimeline({
     contentInsetEndAdjustment,
   });
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls via timeline index navigation and focuses an approval row inside this pane once LegendList mounts it
+  useEffect(() => {
+    if (focusedApprovalRequest === null || timelineViewportElement === null) return;
+    const { requestId, sequence } = focusedApprovalRequest;
+    const escapedId = CSS.escape(requestId);
+    const tryFocusApproval = (): boolean => {
+      const approvalElement = timelineViewportElement.querySelector<HTMLElement>(
+        `[data-pending-request-id="${escapedId}"]`,
+      );
+      if (approvalElement === null) return false;
+      approvalElement.scrollIntoView({ block: "nearest" });
+      const targetControl =
+        approvalElement.querySelector<HTMLElement>("button:not([disabled])") ??
+        approvalElement.querySelector<HTMLElement>("[tabindex='0']") ??
+        approvalElement;
+      targetControl.focus({ preventScroll: true });
+      onFocusedApprovalHandled?.(sequence);
+      return true;
+    };
+    if (focusedApprovalRowIndex >= 0) {
+      viewportRef.current?.navigate({ releasesFollow: true });
+      void listRef.current?.scrollToIndex({ index: focusedApprovalRowIndex, animated: false });
+    } else if (focusedApprovalUnmatched) {
+      viewportRef.current?.navigate({ releasesFollow: true });
+      listRef.current?.scrollToEnd({ animated: false });
+    }
+    if (tryFocusApproval()) return;
+    const observer = new MutationObserver(() => {
+      if (tryFocusApproval()) observer.disconnect();
+    });
+    observer.observe(timelineViewportElement, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [
+    focusedApprovalRequest,
+    focusedApprovalRowIndex,
+    focusedApprovalUnmatched,
+    listRef,
+    onFocusedApprovalHandled,
+    timelineViewportElement,
+  ]);
+
   // LegendList moves rows one commit late; per-row providers prevent thread context leaks.
   const onAudioPlaybackChange = (rowId: string, event: SyntheticEvent) => {
     const audio = event.target;
@@ -1473,6 +1538,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
               contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
               maintainScrollAtEnd={
                 citationPositioning ||
+                focusedApprovalRequest !== null ||
                 (restoringThreadPosition && rememberedPosition?.atEnd === false) ||
                 anchoredEndSpace ||
                 !liveFollowEnabled ||
@@ -1485,6 +1551,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
               maintainVisibleContentPosition={
                 findActive ||
                 citationPositioning ||
+                focusedApprovalRequest !== null ||
                 (restoringThreadPosition && rememberedPosition?.atEnd === false)
                   ? false
                   : maintainVisibleContentPosition

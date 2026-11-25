@@ -6,6 +6,8 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { usePendingUserInputQuestionIndex } from "~/questionAttachments";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -1654,4 +1656,213 @@ it("selects a non-first pending request on Respond and opens linked-only childre
   await expect.element(screen.getByText("Linked peer grandchild")).toBeVisible();
   await screen.getByRole("button", { name: "Open thread", exact: true }).click();
   await expect.element(screen.getByText(`Answer 0 for ${linkedGrandchild.id}.`)).toBeVisible();
+});
+
+it("scopes Respond focus to the active pane, focuses the current question step control, and scrolls/mounts off-window approvals before focusing (R2-7)", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  await page.viewport(1280, 720);
+  const historyThread = threadWithHistory("tasks-r27", 60);
+  const approvalBase = withCommandApproval("tasks-r27-approval");
+  const questionBase = threadWithQuestion("tasks-r27-question", "Step 1 free text?");
+  const approvalRequest = approvalBase.runtimeRequests[0]!;
+  const approvalItemBase = approvalBase.items.find((item) => item.type === "approval_request")!;
+  const questionRequestBase = questionBase.runtimeRequests![0]!;
+  const questionItemBase = questionBase.items.find((item) => item.type === "user_input_request")!;
+  if (
+    approvalItemBase.type !== "approval_request" ||
+    questionItemBase.type !== "user_input_request" ||
+    questionRequestBase.kind !== "user_input"
+  ) {
+    throw new Error("missing approval or question fixture");
+  }
+  const twoStepQuestions = [
+    {
+      ...questionItemBase.questions[0]!,
+      id: "step-1",
+      header: "Step 1",
+      question: "Step 1 free text?",
+      allowCustomAnswer: true,
+    },
+    {
+      id: "step-2",
+      header: "Step 2",
+      question: "Step 2 choice only?",
+      required: true,
+      allowCustomAnswer: false,
+      options: [
+        { label: "Confirm step 2", value: "confirm", description: "Proceed with step 2" },
+        { label: "Skip step 2", value: "skip", description: "Skip step 2" },
+      ],
+    },
+  ];
+  const twoStepQuestionRequest = questionRequestBase;
+  const firstRunId = historyThread.runs[0]!.id;
+  const approvalItem = {
+    ...approvalItemBase,
+    threadId: historyThread.id,
+    runId: firstRunId,
+    sequence: 1,
+    prompt: "Run early approval command?",
+  };
+  const questionItem = {
+    ...questionItemBase,
+    threadId: historyThread.id,
+    runId: historyThread.runs.at(-1)!.id,
+    sequence: 999,
+    questions: twoStepQuestions,
+  };
+  const thread = {
+    ...historyThread,
+    items: [approvalItem, ...historyThread.items, questionItem],
+    runtimeRequests: [approvalRequest, twoStepQuestionRequest],
+  };
+
+  const draftKey = userInputDraftKey(ENVIRONMENT_ID, thread.id, twoStepQuestionRequest.id);
+  if (draftKey) {
+    usePendingUserInputQuestionIndex.setState({ [draftKey]: 1 });
+  }
+  using _resetStep = {
+    [Symbol.dispose]: () => {
+      usePendingUserInputQuestionIndex.setState({});
+    },
+  };
+
+  // Mount a decoy element OUTSIDE [data-chat-column] with the SAME requestId as the question.
+  const decoy = document.createElement("div");
+  decoy.setAttribute("data-pending-request-id", twoStepQuestionRequest.id);
+  const decoyButton = document.createElement("button");
+  decoyButton.type = "button";
+  decoyButton.textContent = "Other pane approval";
+  decoy.append(decoyButton);
+  document.body.prepend(decoy);
+  using _decoy = { [Symbol.dispose]: () => decoy.remove() };
+
+  const epoch = "7".repeat(64);
+  const directTasksFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: 2,
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "rows",
+      index: 0,
+      entries: [
+        {
+          kind: "row",
+          row: {
+            key: "1".repeat(64),
+            kind: "request",
+            request: "question",
+            title: "Two-step question row",
+            control: { kind: "readOnly", reason: "awaiting_input" },
+            navigation: { kind: "request", requestId: twoStepQuestionRequest.id },
+          },
+        },
+        {
+          kind: "row",
+          row: {
+            key: "2".repeat(64),
+            kind: "request",
+            request: "approval",
+            title: "Early off-window approval row",
+            control: { kind: "readOnly", reason: "awaiting_input" },
+            navigation: { kind: "request", requestId: approvalRequest.id },
+          },
+        },
+      ],
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "ready",
+      totalCount: 2,
+      finalChunkIndex: 0,
+    },
+  ];
+
+  using _environment = installFakeEnvironment([thread], {
+    capabilities: { threadTasksV1: true },
+  });
+  using _directTasks = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, () =>
+    Stream.concat(Stream.fromIterable(directTasksFrames), Stream.never),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+
+  // Wait for initial mount & step 2 of the question before refreshing the session for Tasks capabilities.
+  await expect.element(screen.getByText("Step 2 choice only?")).toBeVisible();
+  if (
+    appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))?.environment.capabilities
+      .threadTasksV1 !== true
+  ) {
+    await resetFakeEnvironmentSession();
+    await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID, {
+      reportFailure: false,
+    });
+    await act(() =>
+      appAtomRegistry.refresh(
+        serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+      ),
+    );
+  }
+  await vi.waitFor(() => {
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID));
+    expect(config?.environment.capabilities.threadTasksV1).toBe(true);
+  });
+
+  await act(() => {
+    useRightPanelStore
+      .getState()
+      .openAgentSection(scopeThreadRef(ENVIRONMENT_ID, thread.id), "tasks");
+  });
+  await expect.element(screen.getByText("Two-step question row")).toBeVisible();
+
+  // 1. Click Respond on the question: MUST focus step 2's option button ("Confirm step 2"), NEVER the other pane's decoy button!
+  const respondButtons = screen.getByRole("button", { name: "Respond", exact: true });
+  await respondButtons.nth(0).click();
+  await vi.waitFor(() => {
+    const active = document.activeElement;
+    expect(active).not.toBeNull();
+    expect(active?.textContent).not.toBe("Other pane approval");
+    expect(active?.textContent).toContain("Confirm step 2");
+    expect(
+      active?.closest(`[data-pending-user-input-request-id="${twoStepQuestionRequest.id}"]`),
+    ).not.toBeNull();
+  });
+
+  // 2. Verify the early approval row is genuinely off-window before clicking Respond.
+  const chatColumn = document.querySelector("[data-chat-column]");
+  expect(chatColumn).not.toBeNull();
+  expect(chatColumn!.querySelector(`[data-pending-request-id="${approvalRequest.id}"]`)).toBeNull();
+
+  // Click Respond on the off-window approval: MUST mount/scroll the approval row and focus its enabled approval button (NOT <code>, NOT composer!).
+  await respondButtons.nth(1).click();
+  await vi.waitFor(() => {
+    const approvalEl = chatColumn!.querySelector(
+      `[data-pending-request-id="${approvalRequest.id}"]`,
+    );
+    expect(approvalEl).not.toBeNull();
+    const active = document.activeElement;
+    expect(active).not.toBeNull();
+    expect(approvalEl!.contains(active)).toBe(true);
+    expect(active?.tagName).toBe("BUTTON");
+  });
 });
