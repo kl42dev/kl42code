@@ -1,4 +1,6 @@
 import {
+  EnvironmentId,
+  ThreadId,
   ThreadTaskRequestId,
   type ThreadTasksStopAllV1,
   type ThreadTaskStopSummaryV1,
@@ -9,6 +11,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import deTranslations from "../../i18n/translations/de.json";
 import {
+  threadTaskFeedbackMessage,
   threadTaskReceiptSummaryLabel,
   threadTasksStopAllPolicyNote,
 } from "./threadTasksPresentation";
@@ -169,6 +172,27 @@ describe("threadTasksPresentation Stop all preview and receipt summaries", () =>
     expect(mixedDispositionSummary).toContain("1 held");
     expect(mixedDispositionSummary).toContain("1 removed");
     expect(mixedDispositionSummary).toContain("1 stopped");
+  });
+
+  it("uses neutral copy for unknown outcomes without promising reconnect while preserving ambiguous copy", () => {
+    const operationId = ThreadTaskRequestId.make("55555555-5555-4555-8555-555555555554");
+    const unknownText = threadTaskFeedbackMessage({ kind: "unknown", operationId });
+    expect(unknownText).toBe("Status unknown");
+    expect(unknownText.toLowerCase()).not.toContain("reconnect");
+
+    const ambiguousText = threadTaskFeedbackMessage({
+      kind: "ambiguous",
+      request: {
+        environmentId: EnvironmentId.make("local"),
+        threadId: ThreadId.make("thread-1"),
+        selection: { kind: "all", actionSetStamp: "a".repeat(64) },
+        requestId: operationId,
+      },
+      reason: "unavailable",
+    });
+    expect(ambiguousText).toBe(
+      "Connection dropped before confirmation. It will check again on reconnect.",
+    );
   });
 
   it("uses grammatical German for the older-server Tasks fallback notice (P3-1)", () => {

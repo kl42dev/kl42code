@@ -5552,6 +5552,7 @@
   "7bc26963d8c7c339": "Målet är tillfälligt otillgängligt.",
   "3b9d6c49eac5df21": "Det stoppkvittot är inte längre tillgängligt.",
   "501a37424c8bb1b8": "Det gick inte att slutföra den här åtgärden.",
+  "7813f10f3f534004": "Status okänd",
   "282ceb0eb0a4ace5": "Anslutningen bröts före bekräftelsen. Den kontrolleras igen vid återanslutning.",
   "fa6b0d8006251db9": "{count, plural, one {1 tur} other {{count} turer}}",
   "75245a01f48bb24a": "{count, plural, one {1 köat objekt} other {{count} köade objekt}}",

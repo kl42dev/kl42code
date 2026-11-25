@@ -2171,14 +2171,16 @@ describe("AgentTasksSection fixtures and interactions", () => {
       );
     });
     expect(container.textContent).not.toContain("Changed before stop could run");
-    expect(container.textContent).toContain("Connection dropped before confirmation");
+    expect(container.textContent).toContain("Status unknown");
+    expect(container.textContent).not.toContain("reconnect");
     expect(buttonByLabel(/Try again/)).toBeUndefined();
 
     // Step 2: Same unknown status without row.stop stays non-actionable.
     act(() => {
       registry.set(directStateAtom, makeCut("session-B", 2, makeRow()));
     });
-    expect(container.textContent).toContain("Connection dropped before confirmation");
+    expect(container.textContent).toContain("Status unknown");
+    expect(container.textContent).not.toContain("reconnect");
     expect(buttonByLabel(/Try again/)).toBeUndefined();
 
     // Step 3: Session B cut publishes opA's receipt and reconciles the unknown entry on the surviving row.

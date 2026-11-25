@@ -5546,6 +5546,7 @@
   "7bc26963d8c7c339": "O destino está temporariamente indisponível.",
   "3b9d6c49eac5df21": "Este recibo de parada não está mais disponível.",
   "501a37424c8bb1b8": "Não foi possível concluir esta ação.",
+  "7813f10f3f534004": "Status desconhecido",
   "282ceb0eb0a4ace5": "A conexão caiu antes da confirmação. Será verificado novamente ao reconectar.",
   "fa6b0d8006251db9": "{count, plural, one {1 turno} other {{count} turnos}}",
   "75245a01f48bb24a": "{count, plural, one {1 item na fila} other {{count} itens na fila}}",
