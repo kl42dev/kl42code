@@ -613,6 +613,39 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(container.textContent).toContain("No running or waiting work.");
     expect(buttonByLabel("Stop all")).toBeUndefined();
 
+    // When action capability is off, idle cuts hide Recent stops, and cuts with live receipts
+    // show live summaries with no paging controls and zero receiptPage requests.
+    mocks.readAccess = {
+      readable: true,
+      accessKey: "test-session-access",
+      actionsSupported: false,
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={threadTasksFixtures.idle.owner.environmentId}
+            threadId={threadTasksFixtures.idle.owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(buttonByLabel("Recent stops")).toBeUndefined();
+    mocks.receiptPages.length = 0;
+    act(() => registry.set(directStateAtom, reduceThreadTasksFixture(threadTasksFixtures.local)));
+    expect(buttonByLabel("Recent stops")).toBeDefined();
+    act(() => buttonByLabel("Recent stops")!.click());
+    expect(container.textContent).toContain("1 target changed or was refused");
+    expect(buttonByLabel("Load earlier stops")).toBeUndefined();
+    expect(buttonByLabel(/Stop all: 1 target changed/)).toBeUndefined();
+    expect(mocks.receiptPages).toEqual([]);
+    mocks.readAccess = {
+      readable: true,
+      accessKey: "test-session-access",
+      actionsSupported: true,
+    };
+
     // Stale offline cut retains rows but suspends every action control.
     const localReady = reduceThreadTasksFixture(threadTasksFixtures.local);
     const staleOffline = reduceThreadTasks(localReady, {

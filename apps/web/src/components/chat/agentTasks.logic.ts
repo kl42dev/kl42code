@@ -3,7 +3,12 @@ import {
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
 import type { MessageResolver } from "~/i18n/messages";
-import type { ThreadTasksView } from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  canPageThreadTaskReceipts,
+  type ThreadTasksReadAccess,
+  type ThreadTasksState,
+  type ThreadTasksView,
+} from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   EnvironmentId,
   OrchestrationV2Subagent,
@@ -836,23 +841,21 @@ export function selectThreadTasksUnavailableReason(
  * (not while loading with unresolved config/access, and not on an unavailable or expired owner cut).
  */
 export function canShowRecentStopsControl(input: {
-  readonly mode: "direct" | "linked" | "targeted";
-  readonly readAccessReadable: boolean;
+  readonly state: ThreadTasksState;
+  readonly readAccess: Pick<ThreadTasksReadAccess, "readable" | "actionsSupported">;
   readonly selected: ThreadTasksView;
   readonly receiptCount: number;
 }): boolean {
-  const { mode, readAccessReadable, selected, receiptCount } = input;
+  const { state, readAccess, selected, receiptCount } = input;
   if (selectThreadTasksUnavailableReason(selected) !== null) return false;
-  if (mode === "linked") {
-    return (
-      selected.ownerAvailability === "complete" && (selected.status === "ready" || receiptCount > 0)
-    );
+  if (state.mode === "linked") {
+    return selected.ownerAvailability === "complete" && receiptCount > 0;
   }
-  if (!readAccessReadable) return false;
+  if (!readAccess.readable) return false;
   if ((selected.status === "loading" || selected.status === "receiving") && !selected.stale) {
     return false;
   }
-  return selected.ownerAvailability === "complete" || receiptCount > 0;
+  return receiptCount > 0 || canPageThreadTaskReceipts(state, readAccess);
 }
 
 export type ResolvedTaskThreadNavigation =

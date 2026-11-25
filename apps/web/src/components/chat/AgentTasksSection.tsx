@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { LegendList } from "@legendapp/list/react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  canPageThreadTaskReceipts,
   flattenThreadTaskRows,
   hasThreadTasksReadAccess,
   nativeChildInspectionTaskId,
@@ -166,7 +167,7 @@ const targetItemKey = (target: ThreadTaskStopTargetV1) => String(target.ordinal)
 function RecentStopItem(props: {
   readonly receipt: ThreadTaskStopSummaryV1;
   readonly detail: ReceiptDetailsState | undefined;
-  readonly mode: "direct" | "linked" | "targeted";
+  readonly canPageReceipts: boolean;
   readonly disclosureRef: RefObject<HTMLDivElement | null>;
   readonly onLoadTargets: (
     operationId: ThreadTaskRequestId,
@@ -237,7 +238,7 @@ function RecentStopItem(props: {
               {gt("In progress")}
             </Badge>
           ) : null}
-          {props.mode !== "linked" ? (
+          {props.canPageReceipts ? (
             <Button
               ref={refreshButtonRef}
               type="button"
@@ -348,7 +349,9 @@ function RecentStopsDisclosure(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly mode: "direct" | "linked" | "targeted";
+  readonly state: ThreadTasksState;
   readonly accessKey: string | null;
+  readonly canPageReceipts: boolean;
   readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
 }) {
   const gt = useGT();
@@ -400,7 +403,7 @@ function RecentStopsDisclosure(props: {
     cursor?: string,
     targetRevision = 0,
   ) => {
-    if (props.mode === "linked") return;
+    if (!props.canPageReceipts) return;
     const token = Symbol();
     targetRequestRef.current = token;
     const reading = {
@@ -417,6 +420,7 @@ function RecentStopsDisclosure(props: {
     const result = await fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: props.accessKey,
+      state: props.state,
       ...(targetRevision > 0 ? { revision: targetRevision } : {}),
       request: {
         threadId: props.threadId,
@@ -452,7 +456,7 @@ function RecentStopsDisclosure(props: {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the first target page when the expanded receipt's live revision advances
   useEffect(() => {
-    if (detail === null) return;
+    if (!props.canPageReceipts || detail === null) return;
     const current = props.receipts.find((receipt) => receipt.operationId === detail.operationId);
     if (
       current !== undefined &&
@@ -464,7 +468,7 @@ function RecentStopsDisclosure(props: {
   });
 
   const loadHistoryPage = async (cursor?: string) => {
-    if (props.mode === "linked" || historyLoading) return;
+    if (!props.canPageReceipts || historyLoading) return;
     if (
       (historyButtonRef.current !== null && document.activeElement === historyButtonRef.current) ||
       (historyFirstButtonRef.current !== null &&
@@ -479,6 +483,7 @@ function RecentStopsDisclosure(props: {
     const result = await fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: props.accessKey,
+      state: props.state,
       request: {
         threadId: props.threadId,
         page: {
@@ -521,7 +526,7 @@ function RecentStopsDisclosure(props: {
           <LegendList<ThreadTaskStopSummaryV1>
             data={allReceipts}
             keyExtractor={receiptItemKey}
-            extraData={{ detail, mode: props.mode }}
+            extraData={{ detail, canPageReceipts: props.canPageReceipts }}
             estimatedItemSize={32}
             drawDistance={100}
             recycleItems={false}
@@ -531,8 +536,12 @@ function RecentStopsDisclosure(props: {
             renderItem={({ item: receipt }) => (
               <RecentStopItem
                 receipt={receipt}
-                detail={detail?.operationId === receipt.operationId ? detail : undefined}
-                mode={props.mode}
+                detail={
+                  props.canPageReceipts && detail?.operationId === receipt.operationId
+                    ? detail
+                    : undefined
+                }
+                canPageReceipts={props.canPageReceipts}
                 disclosureRef={disclosureRef}
                 onLoadTargets={loadTargets}
               />
@@ -544,7 +553,7 @@ function RecentStopsDisclosure(props: {
         <p className="text-muted-foreground">
           {gt("Connect directly to inspect per-item stop details.")}
         </p>
-      ) : (
+      ) : props.canPageReceipts ? (
         <div className="flex flex-wrap items-center gap-2">
           {historyError ? (
             <p role="alert" className="text-destructive-foreground">
@@ -580,7 +589,7 @@ function RecentStopsDisclosure(props: {
             </Button>
           ) : null}
         </div>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -600,6 +609,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly ready: boolean;
   readonly showElapsed: boolean;
   readonly readable: boolean;
+  readonly canPageReceipts: boolean;
   readonly accessKey: string | null;
   readonly mode: "direct" | "linked" | "targeted";
   readonly row: ThreadTasksRowV1;
@@ -762,7 +772,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       ? presentThreadTaskOutcome(matchingRowStopOutcome, resolve, props.sourceLabel)
       : (scopedTargetOutcome?.outcome ?? null);
   const targetRefreshKey =
-    props.mode !== "linked" &&
+    props.canPageReceipts &&
     authorityKey !== null &&
     feedbackReceipt !== null &&
     matchingRowStopOutcome === null &&
@@ -883,6 +893,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
         ? { ...current, operationId: result.receipt.operationId }
         : current,
     );
+    if (!props.canPageReceipts) return;
     const resolved = await resolveReceiptOutcome({
       environmentId,
       threadId,
@@ -1165,6 +1176,8 @@ function AgentTasksSectionBody(props: {
     selected.accessKey === props.readAccess.accessKey
       ? props.readAccess.accessKey
       : null;
+  const canPageReceipts =
+    canPageThreadTaskReceipts(props.state, props.readAccess) && authorityKey !== null;
   const lastStopAllOnThread = lastStopAll?.scopeKey.startsWith(`${ownerKey}:`) ? lastStopAll : null;
   const lastStopAllOperationId =
     authorityKey === null ? null : (lastStopAllOnThread?.operationId ?? null);
@@ -1214,7 +1227,7 @@ function AgentTasksSectionBody(props: {
   } | null>(null);
   const stopAllTargetFetchKeyRef = useRef<string | null>(null);
   const stopAllNeedsTargets =
-    props.state.mode !== "linked" &&
+    canPageReceipts &&
     authorityKey !== null &&
     stopAllReceipt !== null &&
     (stopAllReceipt.totals.confirmed > 0 || receiptNeedsTargetDetail(stopAllReceipt));
@@ -1244,6 +1257,7 @@ function AgentTasksSectionBody(props: {
     void fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: authorityKey,
+      state: props.state,
       revision: capturedMinRevision,
       request: {
         threadId: props.threadId,
@@ -1279,6 +1293,7 @@ function AgentTasksSectionBody(props: {
     authorityKey,
     fetchStopPage,
     props.environmentId,
+    props.state,
     props.threadId,
     scopeKey,
     stopAllReceipt,
@@ -1408,8 +1423,8 @@ function AgentTasksSectionBody(props: {
   const receiptsList = Array.from(selected.receipts.values());
   const unavailableReason = selectThreadTasksUnavailableReason(selected);
   const canShowRecentStops = canShowRecentStopsControl({
-    mode: props.state.mode,
-    readAccessReadable: props.readAccess.readable,
+    state: props.state,
+    readAccess: props.readAccess,
     selected,
     receiptCount: receiptsList.length,
   });
@@ -1524,6 +1539,7 @@ function AgentTasksSectionBody(props: {
     ready: cutReady,
     showElapsed,
     readable: authorityKey !== null,
+    canPageReceipts,
     accessKey: selected.accessKey,
     mode: props.state.mode,
     receipts: selected.receipts,
@@ -1642,7 +1658,9 @@ function AgentTasksSectionBody(props: {
           environmentId={props.environmentId}
           threadId={props.threadId}
           mode={props.state.mode}
-          accessKey={props.readAccess.accessKey}
+          state={props.state}
+          accessKey={authorityKey}
+          canPageReceipts={canPageReceipts}
           receipts={receiptsList}
         />
       ) : null}
@@ -1767,6 +1785,7 @@ function AgentTasksSectionBody(props: {
                 ready={cutReady}
                 showElapsed={showElapsed}
                 readable={authorityKey !== null}
+                canPageReceipts={canPageReceipts}
                 accessKey={selected.accessKey}
                 mode={props.state.mode}
                 row={item.row}

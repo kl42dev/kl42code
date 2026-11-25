@@ -939,6 +939,7 @@ it("resets Recent stops history, target details, and Stop all feedback on access
       readonly accessKey: string | null;
       readonly actionsSupported: boolean;
     },
+    actionAllowed = access.actionsSupported,
   ) => (
     <AppAtomRegistryProvider>
       <ThreadTasksOverrideProvider
@@ -948,7 +949,7 @@ it("resets Recent stops history, target details, and Stop all feedback on access
               ? tasksState
               : { ...tasksState, cut: { ...tasksState.cut, accessKey: access.accessKey } },
           getReadAccess: () => access,
-          isActionAllowed: () => access.actionsSupported,
+          isActionAllowed: () => actionAllowed,
           dispatchAction: async ({ selection }) => {
             if (selection.kind === "row") {
               return new Promise((resolve) => {
@@ -1066,11 +1067,15 @@ it("resets Recent stops history, target details, and Stop all feedback on access
 
   // Reconnect under a new, downgraded viewer identity with an idle cut; late data from op-session-1 must not appear.
   await screen.rerender(
-    renderPanel(idleState, {
-      readable: true,
-      accessKey: "viewer-session-2",
-      actionsSupported: false,
-    }),
+    renderPanel(
+      idleState,
+      {
+        readable: true,
+        accessKey: "viewer-session-2",
+        actionsSupported: true,
+      },
+      false,
+    ),
   );
   await screen.getByRole("button", { name: "Recent stops", exact: true }).click();
   await expect.element(screen.getByText("No recent stops recorded.")).toBeVisible();
@@ -1434,6 +1439,70 @@ it("surfaces owner unavailability reasons on completed zero-row cuts and gates R
   await expect
     .element(screen.getByRole("button", { name: "Recent stops", exact: true }))
     .toBeVisible();
+
+  // Direct read access with action capability off hides Recent stops on an idle cut and shows live
+  // summaries without paging controls or page requests when receipts are present on the cut.
+  const pageCallsWhenOff: Array<unknown> = [];
+  await screen.rerender(
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => completeIdleState,
+        getReadAccess: () => ({
+          readable: true,
+          accessKey: "override:local-owner",
+          actionsSupported: false,
+        }),
+        fetchStopPage: async ({ request }) => {
+          pageCallsWhenOff.push(request);
+          return { _tag: "Success", value: threadTaskStopReceiptFixtures.history };
+        },
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
+
+  const localWithReceiptState = buildStateFromFixture(threadTasksFixtures.local);
+  await screen.rerender(
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => localWithReceiptState,
+        getReadAccess: () => ({
+          readable: true,
+          accessKey: "override:local-owner",
+          actionsSupported: false,
+        }),
+        fetchStopPage: async ({ request }) => {
+          pageCallsWhenOff.push(request);
+          return { _tag: "Success", value: threadTaskStopReceiptFixtures.history };
+        },
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  await screen.getByRole("button", { name: /Recent stops \(\d+\)/ }).click();
+  await expect.element(screen.getByText(/1 refused/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Load history", exact: true }).query()).toBeNull();
+  expect(screen.getByRole("button", { name: "Details", exact: true }).query()).toBeNull();
+  expect(pageCallsWhenOff).toEqual([]);
 });
 
 it("replays the same requestId after a lost reply, uses a new requestId after a definite failure, and shows the typed stale refusal reason (P2-2)", async () => {

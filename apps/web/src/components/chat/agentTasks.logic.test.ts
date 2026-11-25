@@ -260,52 +260,92 @@ describe("agentTasks.logic", () => {
       });
 
     for (const reason of ["expired", "provenance_mismatch", "unsupported"] as const) {
-      const selected = selectThreadTasks(buildZeroRowCut("linked", reason));
+      const state = buildZeroRowCut("linked", reason);
+      const selected = selectThreadTasks(state);
       expect(selectThreadTasksUnavailableReason(selected)).toBe(reason);
       expect(
         canShowRecentStopsControl({
-          mode: "linked",
-          readAccessReadable: false,
+          state,
+          readAccess: { readable: false, actionsSupported: false },
           selected,
           receiptCount: 0,
         }),
       ).toBe(false);
     }
 
-    const loadingSelected = selectThreadTasks({
+    const loadingState: ThreadTasksState = {
       owner,
       mode: "direct",
       connectionId: "c1",
       cut: null,
       sync: { kind: "loading" },
-    });
+    };
+    const loadingSelected = selectThreadTasks(loadingState);
     expect(selectThreadTasksUnavailableReason(loadingSelected)).toBeNull();
     expect(
       canShowRecentStopsControl({
-        mode: "direct",
-        readAccessReadable: false,
+        state: loadingState,
+        readAccess: { readable: false, actionsSupported: false },
         selected: loadingSelected,
         receiptCount: 0,
       }),
     ).toBe(false);
     expect(
       canShowRecentStopsControl({
-        mode: "direct",
-        readAccessReadable: true,
+        state: loadingState,
+        readAccess: { readable: true, actionsSupported: true },
         selected: loadingSelected,
         receiptCount: 0,
       }),
     ).toBe(false);
 
-    const completeIdleSelected = selectThreadTasks(buildZeroRowCut("direct", "complete"));
+    const completeIdleState = buildZeroRowCut("direct", "complete");
+    const completeIdleSelected = selectThreadTasks(completeIdleState);
     expect(selectThreadTasksUnavailableReason(completeIdleSelected)).toBeNull();
     expect(selectedTasksEmptyState(completeIdleSelected)).toBe("empty");
+    // Direct with read access and action capability off: hidden at 0 receipts, visible for live summaries.
     expect(
       canShowRecentStopsControl({
-        mode: "direct",
-        readAccessReadable: true,
+        state: completeIdleState,
+        readAccess: { readable: true, actionsSupported: false },
         selected: completeIdleSelected,
         receiptCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      canShowRecentStopsControl({
+        state: completeIdleState,
+        readAccess: { readable: true, actionsSupported: false },
+        selected: completeIdleSelected,
+        receiptCount: 1,
+      }),
+    ).toBe(true);
+    // Direct with read access and action capability on: paging control offered even at 0 receipts.
+    expect(
+      canShowRecentStopsControl({
+        state: completeIdleState,
+        readAccess: { readable: true, actionsSupported: true },
+        selected: completeIdleSelected,
+        receiptCount: 0,
+      }),
+    ).toBe(true);
+    // Linked view: never offers paging at 0 receipts, still shows live summaries when present.
+    const completeLinkedState = buildZeroRowCut("linked", "complete");
+    const completeLinkedSelected = selectThreadTasks(completeLinkedState);
+    expect(
+      canShowRecentStopsControl({
+        state: completeLinkedState,
+        readAccess: { readable: true, actionsSupported: true },
+        selected: completeLinkedSelected,
+        receiptCount: 0,
+      }),
+    ).toBe(false);
+    expect(
+      canShowRecentStopsControl({
+        state: completeLinkedState,
+        readAccess: { readable: true, actionsSupported: true },
+        selected: completeLinkedSelected,
+        receiptCount: 1,
       }),
     ).toBe(true);
   });

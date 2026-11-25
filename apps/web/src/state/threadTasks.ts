@@ -4,6 +4,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  canPageThreadTaskReceipts,
   canonicalThreadTaskTargets,
   createThreadTasksEnvironmentAtoms,
   executeThreadTaskAction,
@@ -450,6 +451,7 @@ export function useFetchThreadTaskStopPage() {
     readonly request: GetThreadTaskStopInputV1;
     readonly expectedAccessKey?: string | null;
     readonly revision?: number;
+    readonly state?: ThreadTasksState;
   }): Promise<
     | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
     | { readonly _tag: "Failure"; readonly message: string }
@@ -465,7 +467,8 @@ export function useFetchThreadTaskStopPage() {
             };
       const before = readAccess();
       if (
-        !before.readable ||
+        !canPageThreadTaskReceipts(input.state ?? null, before) ||
+        input.expectedAccessKey === null ||
         (input.expectedAccessKey !== undefined && before.accessKey !== input.expectedAccessKey)
       ) {
         return {
@@ -477,7 +480,7 @@ export function useFetchThreadTaskStopPage() {
       if (result._tag === "Success") {
         const after = readAccess();
         if (
-          !after.readable ||
+          !canPageThreadTaskReceipts(input.state ?? null, after) ||
           (input.expectedAccessKey !== undefined
             ? after.accessKey !== input.expectedAccessKey
             : after.accessKey !== before.accessKey)
@@ -501,6 +504,7 @@ export function useFetchThreadTaskStopPage() {
         ? {}
         : { expectedAccessKey: input.expectedAccessKey }),
       ...(input.revision === undefined ? {} : { revision: input.revision }),
+      ...(input.state === undefined ? {} : { state: input.state }),
     });
     if (result._tag === "Success") return { _tag: "Success", value: result.value };
     const error = squashAtomCommandFailure(result);

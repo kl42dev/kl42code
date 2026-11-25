@@ -2042,7 +2042,7 @@ describe("Thread Tasks environment atoms", () => {
         const started = yield* Deferred.make<void>();
         const releaseFirst = yield* Deferred.make<typeof threadTaskStopReceiptFixtures.history>();
         const { registry, sessionRef, atoms } = yield* makeTestRuntime(
-          { repositoryIdentity: false, threadTasksV1: true },
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
           {
             directFrames: local.frames,
             pendingStore,
@@ -2081,8 +2081,18 @@ describe("Thread Tasks environment atoms", () => {
           authorityKey: sessionAccessKey,
         });
         const authKey1 = threadTasksReadAuthorityKey(state1);
+        const readAccess1 = registry.get(atoms.readAccessAtom(local.owner.environmentId));
         expect(hasThreadTasksReadAccess(state1)).toBe(true);
-        expect(canPageThreadTaskReceipts(state1)).toBe(true);
+        expect(canPageThreadTaskReceipts(state1, readAccess1)).toBe(true);
+        expect(canPageThreadTaskReceipts(state1, { readable: true, actionsSupported: false })).toBe(
+          false,
+        );
+        expect(
+          canPageThreadTaskReceipts(
+            { ...state1, mode: "linked" },
+            { readable: true, actionsSupported: true },
+          ),
+        ).toBe(false);
         expect(authKey1).not.toBeNull();
 
         // Start a receipt page on session 1 using session 1's accessKey.
@@ -2102,7 +2112,7 @@ describe("Thread Tasks environment atoms", () => {
           receipts: [],
         };
         const session2 = makeSession(
-          { repositoryIdentity: false, threadTasksV1: true },
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
           {
             directFrames: local.frames,
             getThreadTaskStop: () => Effect.succeed(emptyHistory),
@@ -2149,8 +2159,55 @@ describe("Thread Tasks environment atoms", () => {
           reason: "permission_denied",
         });
         expect(hasThreadTasksReadAccess(denied)).toBe(false);
-        expect(canPageThreadTaskReceipts(denied)).toBe(false);
+        expect(canPageThreadTaskReceipts(denied, { readable: false, actionsSupported: true })).toBe(
+          false,
+        );
         expect(threadTasksReadAuthorityKey(denied)).toBeNull();
+
+        // A session with read access but threadTaskActionsV1 off offers no receipt paging and sends 0 page RPCs.
+        let readOnlyPageCalls = 0;
+        const readOnlySession = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: local.frames,
+            getThreadTaskStop: () => {
+              readOnlyPageCalls += 1;
+              return Effect.succeed(emptyHistory);
+            },
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(readOnlySession));
+        const stateReadOnly = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && state.connectionId !== state2.connectionId,
+        );
+        const readOnlyAccess = registry.get(atoms.readAccessAtom(local.owner.environmentId));
+        expect(readOnlyAccess.readable).toBe(true);
+        expect(readOnlyAccess.actionsSupported).toBe(false);
+        expect(canPageThreadTaskReceipts(stateReadOnly, readOnlyAccess)).toBe(false);
+        const blockedFetch = yield* Effect.promise(() =>
+          atoms.fetchReceiptPage(registry, {
+            environmentId: local.owner.environmentId,
+            expectedAccessKey: readOnlyAccess.accessKey,
+            input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          }),
+        );
+        expect(AsyncResult.isFailure(blockedFetch)).toBe(true);
+        const blockedPageAtom = atoms.receiptPage({
+          environmentId: local.owner.environmentId,
+          authorityKey: readOnlyAccess.accessKey!,
+          input: { threadId: local.owner.threadId, page: { kind: "history" } },
+        });
+        const unmountBlockedPage = registry.mount(blockedPageAtom);
+        const blockedPageResult = yield* awaitAtom(
+          registry,
+          blockedPageAtom,
+          (result) => AsyncResult.isFailure(result) && !result.waiting,
+        );
+        expect(AsyncResult.isFailure(blockedPageResult)).toBe(true);
+        expect(readOnlyPageCalls).toBe(0);
+        unmountBlockedPage();
 
         unmountPage2();
         unmountPage1();

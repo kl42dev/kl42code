@@ -1109,8 +1109,17 @@ export function hasThreadTasksReadAccess(state: ThreadTasksState): boolean {
   );
 }
 
-/** @public Whether receipt history/target paging is currently authorized on the direct cut. */
-export function canPageThreadTaskReceipts(state: ThreadTasksState): boolean {
+/** @public Whether receipt history/target paging is currently authorized and supported. */
+export function canPageThreadTaskReceipts(
+  state: ThreadTasksState | null,
+  access: Pick<ThreadTasksReadAccess, "readable" | "actionsSupported"> | ThreadTasksAccessSnapshot,
+): boolean {
+  const allowed =
+    "kind" in access
+      ? access.kind === "ready" && access.actionsSupported
+      : access.readable && access.actionsSupported;
+  if (!allowed) return false;
+  if (state === null) return true;
   return state.mode === "direct" && state.sync.kind === "ready" && hasThreadTasksReadAccess(state);
 }
 
@@ -2844,9 +2853,12 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           const before = registry.get(accessAtomForEnv);
           if (
             before.kind !== "ready" ||
+            !canPageThreadTaskReceipts(null, before) ||
             (queryInput.authorityKey !== "" && before.accessKey !== queryInput.authorityKey)
           ) {
-            return yield* readDeniedError("This connection cannot read Tasks here.");
+            return yield* before.kind === "ready" && !before.actionsSupported
+              ? new ThreadTasksError({ reason: "unsupported" })
+              : readDeniedError("This connection cannot read Tasks here.");
           }
           const pinnedSocket = before.socket;
           const pinnedAccessKey = before.accessKey;
@@ -2867,6 +2879,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           const accessLost = yield* Deferred.make<void>();
           const matchesPinned = (snapshot: TasksAccessSnapshot) =>
             snapshot.kind === "ready" &&
+            canPageThreadTaskReceipts(null, snapshot) &&
             snapshot.accessKey === pinnedAccessKey &&
             snapshot.socket === pinnedSocket;
           const unsubscribe = registry.subscribe(accessAtomForEnv, (snapshot) => {
@@ -2925,6 +2938,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       readonly input: GetThreadTaskStopInputV1;
       readonly expectedAccessKey?: string | null;
       readonly revision?: number;
+      readonly state?: ThreadTasksState;
     },
   ): Promise<AtomCommandResult<ThreadTaskStopPageV1, unknown>> => {
     const access = accessAtom(target.environmentId)("threadTasksV1");
@@ -2934,10 +2948,18 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
     if (
       target.expectedAccessKey === null ||
       before.kind !== "ready" ||
+      !canPageThreadTaskReceipts(target.state ?? null, before) ||
       (target.expectedAccessKey !== undefined && before.accessKey !== target.expectedAccessKey)
     ) {
-      return AsyncResult.failure<ThreadTaskStopPageV1, EnvironmentAuthorizationError>(
-        Cause.fail(readDeniedError("This connection cannot read Tasks here.")),
+      return AsyncResult.failure<
+        ThreadTaskStopPageV1,
+        ThreadTasksError | EnvironmentAuthorizationError
+      >(
+        Cause.fail(
+          before.kind === "ready" && !before.actionsSupported
+            ? new ThreadTasksError({ reason: "unsupported" })
+            : readDeniedError("This connection cannot read Tasks here."),
+        ),
       );
     }
     return executeAtomQuery(

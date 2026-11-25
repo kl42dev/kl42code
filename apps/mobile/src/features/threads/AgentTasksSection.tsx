@@ -174,7 +174,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         ? `${sessionAccessKey}|${readAuthorityKey}`
         : null
       : readAuthorityKey;
-  const canPageHistory = canPageThreadTaskReceipts(state) && sessionAccessKey !== null;
+  const canPageHistory = canPageThreadTaskReceipts(state, readAccess) && sessionAccessKey !== null;
 
   const [recentStopsOpenAuthority, setRecentStopsOpenAuthority] = useState<string | null>(null);
   const recentStopsOpen = hasReadAccess && recentStopsOpenAuthority === scopeAuthorityKey;
