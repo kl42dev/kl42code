@@ -11,6 +11,7 @@ import {
   type ThreadToolsDirectReadRequest,
 } from "@t3tools/client-runtime/state/thread-tools";
 import {
+  classifyContextPolicyCommandError,
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
 } from "@t3tools/client-runtime/state/threads";
@@ -101,7 +102,12 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
 
 export type SaveMobileContextPolicyResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly message: string; readonly cancelled?: true };
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly outcome?: "rejected" | "unknown" | "unavailable";
+      readonly cancelled?: true;
+    };
 
 export function useMobileContextPolicyActions(
   threadRef: ScopedThreadRef,
@@ -143,6 +149,7 @@ export function useMobileContextPolicyActions(
       const error = squashAtomCommandFailure(result);
       return {
         ok: false,
+        outcome: classifyContextPolicyCommandError(error),
         message: thrownErrorMessage(error, m) ?? m(msg("Could not save context policy.")),
       };
     }

@@ -23,6 +23,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   agentPanelCompactionBlocked,
+  classifyContextPolicyCommandError,
   contextPolicyBoundsForScale,
   convertContextPointUnit,
   formatContextPointForInput,
@@ -1630,6 +1631,17 @@ describe("selectAgentPanel", () => {
       expect(formatSavedContextPolicy({ mode: "off" }, "en", mFallback)).toBe(
         "Off (disable automatic compaction)",
       );
+      expect(classifyContextPolicyCommandError({ _tag: "TimeoutError" })).toBe("unknown");
+      expect(classifyContextPolicyCommandError({ _tag: "ConnectionTransientError" })).toBe(
+        "unknown",
+      );
+      expect(classifyContextPolicyCommandError({ _tag: "EnvironmentRpcUnavailableError" })).toBe(
+        "unknown",
+      );
+      expect(
+        classifyContextPolicyCommandError({ _tag: "OrchestrationV2CommandError", message: "bad" }),
+      ).toBe("rejected");
+      expect(classifyContextPolicyCommandError(new Error("Validation failed"))).toBe("rejected");
     });
   });
 });

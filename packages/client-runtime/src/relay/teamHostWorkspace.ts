@@ -26,11 +26,10 @@ import { thrownErrorMessage } from "../errors/translatable.ts";
 import {
   EnvironmentRpcRequestObserver,
   currentSession,
-  isRpcClientError,
   requestInSession,
   subscribe,
 } from "../rpc/client.ts";
-import type { AgentPanelConfig } from "../state/agentPanel.ts";
+import { classifyContextPolicyCommandError, type AgentPanelConfig } from "../state/agentPanel.ts";
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
@@ -190,17 +189,6 @@ export const sendTeamHostMessage = Effect.fn("teamHostWorkspace.sendMessage")(fu
   return outcome;
 });
 
-function isUnknownTeamHostTransportFailure(error: unknown): boolean {
-  if (isRpcClientError(error)) return true;
-  if (typeof error !== "object" || error === null || !("_tag" in error)) return false;
-  return (
-    error._tag === "TimeoutError" ||
-    error._tag === "TimeoutException" ||
-    error._tag === "ConnectionTransientError" ||
-    error._tag === "EnvironmentRpcUnavailableError"
-  );
-}
-
 export const setTeamHostContextPolicy = Effect.fn("teamHostWorkspace.setContextPolicy")(function* (
   handle: TeamHostConnection,
   input: {
@@ -292,8 +280,7 @@ export const setTeamHostContextPolicy = Effect.fn("teamHostWorkspace.setContextP
         }
         outcome = {
           ok: false,
-          outcome:
-            sentToSocket && isUnknownTeamHostTransportFailure(error) ? "unknown" : "rejected",
+          outcome: sentToSocket ? classifyContextPolicyCommandError(error) : "rejected",
           ...(errorMessage == null ? {} : { message: errorMessage }),
         };
       }),

@@ -199,6 +199,20 @@ function MobileContextPolicyEditor(props: {
   const parsedAt = parseContextPointInput(unit, atInput);
   const parsedBackground = backgroundEnabled ? parseContextPointInput(unit, backgroundInput) : null;
   const activeError = validationError ?? props.serverError;
+  const showModeField = !policy.editable.showCustomThresholdSwitch;
+  const showAtField = mode === "threshold";
+  const showBackgroundField =
+    mode === "threshold" && policy.editable.supportsBackground && backgroundEnabled;
+  const errorField: MobileFieldError["field"] | null =
+    activeError === null
+      ? null
+      : activeError.field === "backgroundAt" && !showBackgroundField
+        ? "form"
+        : activeError.field === "at" && !showAtField
+          ? "form"
+          : activeError.field === "mode" && !showModeField
+            ? "form"
+            : activeError.field;
 
   const clearErrors = () => {
     setValidationError(null);
@@ -377,7 +391,7 @@ function MobileContextPolicyEditor(props: {
               setMode(next);
             }}
           />
-          {activeError?.field === "mode" ? (
+          {errorField === "mode" && activeError !== null ? (
             <Text accessibilityLiveRegion="polite" className="text-xs text-danger-foreground">
               {activeError.message}
             </Text>
@@ -415,7 +429,7 @@ function MobileContextPolicyEditor(props: {
               setAtInput(text);
             }}
             onStep={handleStepAt}
-            errorMessage={activeError?.field === "at" ? activeError.message : null}
+            errorMessage={errorField === "at" && activeError !== null ? activeError.message : null}
           />
 
           {policy.editable.supportsBackground ? (
@@ -449,7 +463,11 @@ function MobileContextPolicyEditor(props: {
                     setBackgroundInput(text);
                   }}
                   onStep={handleStepBackground}
-                  errorMessage={activeError?.field === "backgroundAt" ? activeError.message : null}
+                  errorMessage={
+                    errorField === "backgroundAt" && activeError !== null
+                      ? activeError.message
+                      : null
+                  }
                 />
               ) : null}
             </View>
@@ -472,7 +490,7 @@ function MobileContextPolicyEditor(props: {
         </View>
       ) : null}
 
-      {activeError?.field === "form" ? (
+      {errorField === "form" && activeError !== null ? (
         <Text accessibilityLiveRegion="polite" className="text-xs text-danger-foreground">
           {activeError.message}
         </Text>
@@ -576,7 +594,13 @@ export function MobileContextPolicySection(props: {
       setExpanded(false);
       return;
     }
-    if (result.cancelled) return;
+    if (result.cancelled) {
+      pendingCommandRef.current = null;
+      return;
+    }
+    if (result.outcome !== "unknown") {
+      pendingCommandRef.current = null;
+    }
     setServerError({
       field: fieldForServerError(result.message),
       message: result.message,

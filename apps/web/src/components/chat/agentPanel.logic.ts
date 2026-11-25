@@ -12,6 +12,7 @@ import {
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools";
 import {
+  classifyContextPolicyCommandError,
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
   selectAgentPanelThreadCosts,
@@ -119,7 +120,12 @@ export function useWebAgentTools(
 
 export type SaveThreadContextPolicyResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly message: string; readonly cancelled?: true };
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly outcome?: "rejected" | "unknown" | "unavailable";
+      readonly cancelled?: true;
+    };
 
 export function useWebContextPolicyActions(
   threadRef: ScopedThreadRef,
@@ -160,6 +166,7 @@ export function useWebContextPolicyActions(
       const error = squashAtomCommandFailure(result);
       return {
         ok: false,
+        outcome: classifyContextPolicyCommandError(error),
         message: thrownErrorMessage(error, m) ?? m(msg("Could not save context policy.")),
       };
     }

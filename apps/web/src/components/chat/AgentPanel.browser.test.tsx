@@ -752,8 +752,8 @@ function makeContextPolicyPanel(options: {
 }
 
 describe("AgentPanel Context Policy controls", () => {
-  it("edits a threshold via keyboard and pointer drag, saves through dispatchCommand, and reuses CommandId on retry after server error", async () => {
-    let failOnce = true;
+  it("edits a threshold via keyboard and pointer drag, takes a fresh CommandId after definite refusal with form-level fallback, and reuses CommandId only after an unknown outcome", async () => {
+    let attempt = 0;
     const panel = makeContextPolicyPanel({
       capability: {
         mode: "native",
@@ -773,9 +773,20 @@ describe("AgentPanel Context Policy controls", () => {
       panel,
       canEditContextPolicy: true,
       onSavePolicy: async () => {
-        if (failOnce) {
-          failOnce = false;
-          return { ok: false, message: "Threshold rejected by server" };
+        attempt += 1;
+        if (attempt === 1) {
+          return {
+            ok: false,
+            outcome: "rejected",
+            message: "Background threshold rejected by server",
+          };
+        }
+        if (attempt === 2) {
+          return {
+            ok: false,
+            outcome: "unknown",
+            message: "Connection interrupted while saving",
+          };
         }
         return { ok: true };
       },
@@ -830,11 +841,12 @@ describe("AgentPanel Context Policy controls", () => {
       .dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: midX, pointerId: 1 }));
     await expect.element(slider).toHaveAttribute("aria-valuenow", "5000");
 
-    // First Apply fails on the server and displays the error next to the field.
+    // First Apply hits a definite refusal mentioning "background" even though no background field is mounted:
+    // the error must still render at form level (never swallowed), and retry must use a fresh CommandId.
     await screen.getByRole("button", { name: "Apply", exact: true }).click();
     await expect
       .element(screen.getByRole("alert"))
-      .toHaveTextContent("Threshold rejected by server");
+      .toHaveTextContent("Background threshold rejected by server");
     expect(mockState.savedPolicies).toHaveLength(1);
     const firstCommandId = mockState.savedPolicies[0]!.commandId;
     expect(mockState.savedPolicies[0]!.contextPolicy).toEqual({
@@ -842,13 +854,24 @@ describe("AgentPanel Context Policy controls", () => {
       at: { unit: "windowShare", basisPoints: 5_000 },
     });
 
-    // Retry Apply with the same draft reuses the exact CommandId and closes on success.
+    // Second Apply after definite refusal MUST generate a fresh CommandId; it fails with unknown transport outcome.
     await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("Connection interrupted while saving");
     expect(mockState.savedPolicies).toHaveLength(2);
-    expect(mockState.savedPolicies[1]!.commandId).toBe(firstCommandId);
+    const secondCommandId = mockState.savedPolicies[1]!.commandId;
+    expect(secondCommandId).not.toBe(firstCommandId);
+
+    // Third Apply after unknown transport outcome MUST reuse secondCommandId, and saved summary stays
+    // at streamed state until projection updates.
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    expect(mockState.savedPolicies).toHaveLength(3);
+    expect(mockState.savedPolicies[2]!.commandId).toBe(secondCommandId);
     await expect
       .element(screen.getByRole("button", { name: "Edit policy", exact: true }))
       .toBeVisible();
+    await expect.element(screen.getByText("Provider defaults").first()).toBeVisible();
   });
 
   it("shows honest Saved, not applied on unsupported provider with quick bypass and hides edit controls for read-only/linked viewers", async () => {

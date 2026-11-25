@@ -31,6 +31,7 @@ import {
 } from "@t3tools/shared/model";
 import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
+import { isRpcClientError } from "../rpc/client.ts";
 import { Atom } from "effect/reactivity";
 
 import type { LinkedThreadView } from "../linkedThread.ts";
@@ -250,6 +251,17 @@ export function parseContextPointInput(
     return { ok: false, error: "outOfRange" };
   }
   return { ok: true, point: { unit: "windowShare", basisPoints } };
+}
+
+export function classifyContextPolicyCommandError(error: unknown): "rejected" | "unknown" {
+  if (isRpcClientError(error)) return "unknown";
+  if (typeof error !== "object" || error === null || !("_tag" in error)) return "rejected";
+  return error._tag === "TimeoutError" ||
+    error._tag === "TimeoutException" ||
+    error._tag === "ConnectionTransientError" ||
+    error._tag === "EnvironmentRpcUnavailableError"
+    ? "unknown"
+    : "rejected";
 }
 
 export function formatContextPointForInput(point: ContextPoint): string {

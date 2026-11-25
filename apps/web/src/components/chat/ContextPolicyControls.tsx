@@ -365,6 +365,20 @@ function ContextPolicyEditor(props: {
   const parsedBackground = backgroundEnabled ? parseContextPointInput(unit, backgroundInput) : null;
 
   const activeError = validationError ?? props.serverError;
+  const showModeField = !policy.editable.showCustomThresholdSwitch;
+  const showAtField = mode === "threshold";
+  const showBackgroundField =
+    mode === "threshold" && policy.editable.supportsBackground && backgroundEnabled;
+  const errorField: DraftFieldError["field"] | null =
+    activeError === null
+      ? null
+      : activeError.field === "backgroundAt" && !showBackgroundField
+        ? "form"
+        : activeError.field === "at" && !showAtField
+          ? "form"
+          : activeError.field === "mode" && !showModeField
+            ? "form"
+            : activeError.field;
 
   const clearErrors = () => {
     setValidationError(null);
@@ -520,7 +534,7 @@ function ContextPolicyEditor(props: {
               </ToggleGroupItem>
             ) : null}
           </ToggleGroup>
-          {activeError?.field === "mode" ? (
+          {errorField === "mode" && activeError !== null ? (
             <p role="alert" className="text-2xs text-destructive-foreground">
               {activeError.message}
             </p>
@@ -593,13 +607,13 @@ function ContextPolicyEditor(props: {
               inputMode={unit === "tokens" ? "numeric" : "decimal"}
               value={atInput}
               disabled={props.saving}
-              aria-invalid={activeError?.field === "at" ? true : undefined}
+              aria-invalid={errorField === "at" ? true : undefined}
               onChange={(event) => {
                 clearErrors();
                 setAtInput(event.target.value);
               }}
             />
-            {activeError?.field === "at" ? (
+            {errorField === "at" && activeError !== null ? (
               <p role="alert" className="text-2xs text-destructive-foreground">
                 {activeError.message}
               </p>
@@ -633,13 +647,13 @@ function ContextPolicyEditor(props: {
                     inputMode={unit === "tokens" ? "numeric" : "decimal"}
                     value={backgroundInput}
                     disabled={props.saving}
-                    aria-invalid={activeError?.field === "backgroundAt" ? true : undefined}
+                    aria-invalid={errorField === "backgroundAt" ? true : undefined}
                     onChange={(event) => {
                       clearErrors();
                       setBackgroundInput(event.target.value);
                     }}
                   />
-                  {activeError?.field === "backgroundAt" ? (
+                  {errorField === "backgroundAt" && activeError !== null ? (
                     <p role="alert" className="text-2xs text-destructive-foreground">
                       {activeError.message}
                     </p>
@@ -666,7 +680,7 @@ function ContextPolicyEditor(props: {
         </div>
       ) : null}
 
-      {activeError?.field === "form" ? (
+      {errorField === "form" && activeError !== null ? (
         <p role="alert" className="text-2xs text-destructive-foreground">
           {activeError.message}
         </p>
@@ -790,7 +804,13 @@ export function ContextPolicySection(props: {
       setExpanded(false);
       return;
     }
-    if (result.cancelled) return;
+    if (result.cancelled) {
+      pendingCommandRef.current = null;
+      return;
+    }
+    if (result.outcome !== "unknown") {
+      pendingCommandRef.current = null;
+    }
     setServerError({
       field: fieldForServerError(result.message),
       message: result.message,

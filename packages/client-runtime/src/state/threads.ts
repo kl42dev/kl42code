@@ -1433,6 +1433,7 @@ export function createEnvironmentThreadStateAtoms<R, E>(
 export {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
+  classifyContextPolicyCommandError,
   contextPolicyBoundsForScale,
   convertContextPointUnit,
   formatContextPointForInput,

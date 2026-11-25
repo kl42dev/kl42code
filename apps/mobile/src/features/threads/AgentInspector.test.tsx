@@ -58,6 +58,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 import {
   AVAILABLE_CONNECTION_STATE,
+  ConnectionTransientError,
   EnvironmentRegistry,
   EnvironmentSupervisor,
   PrimaryConnectionTarget,
@@ -149,7 +150,9 @@ const { mocks } = vi.hoisted(() => {
           readonly contextPolicy: ThreadContextPolicy | null;
         };
       }>,
-      dispatchCommandResult: null as (() => Effect.Effect<unknown, MockDispatchError>) | null,
+      dispatchCommandResult: null as
+        | (() => Effect.Effect<unknown, MockDispatchError | ConnectionTransientError>)
+        | null,
     },
   };
 });
@@ -2046,11 +2049,19 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
   });
   screen.registry.set(mocks.contextPolicyPermittedAtom!, true);
 
-  let failOnce = true;
+  let attempt = 0;
   mocks.dispatchCommandResult = () => {
-    if (failOnce) {
-      failOnce = false;
-      return Effect.fail(new MockDispatchError({ message: "Threshold rejected by server" }));
+    attempt += 1;
+    if (attempt === 1) {
+      return Effect.fail(new MockDispatchError({ message: "Background threshold rejected" }));
+    }
+    if (attempt === 2) {
+      return Effect.fail(
+        new ConnectionTransientError({
+          reason: "transport",
+          detail: "Connection lost while saving",
+        }),
+      );
     }
     return Effect.succeed({ sequence: 2 });
   };
@@ -2090,7 +2101,8 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
   ) as HTMLInputElement;
   expect(thresholdInput.value).toBe("81");
 
-  // First Apply fails and surfaces inline error.
+  // First Apply hits a definite refusal mentioning "background" with no background input mounted:
+  // error must surface at form level instead of being swallowed.
   const applyButton = () =>
     Array.from(screen.container.querySelectorAll("button")).find(
       (btn) => btn.textContent === "Apply",
@@ -2099,7 +2111,7 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
     applyButton().click();
     await Promise.resolve();
   });
-  expect(screen.container.textContent).toContain("Threshold rejected by server");
+  expect(screen.container.textContent).toContain("Background threshold rejected");
   expect(mocks.dispatchedCommands).toHaveLength(1);
   const firstCommandId = mocks.dispatchedCommands[0]!.input.commandId;
   expect(mocks.dispatchedCommands[0]!.input.contextPolicy).toEqual({
@@ -2107,13 +2119,23 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
     at: { unit: "windowShare", basisPoints: 8_100 },
   });
 
-  // Retry Apply reuses the exact same CommandId and closes the editor on success.
+  // Second Apply after definite refusal MUST take a fresh CommandId; it fails with unknown transport outcome.
   await act(async () => {
     applyButton().click();
     await Promise.resolve();
   });
+  expect(screen.container.textContent).toContain("Connection lost while saving");
   expect(mocks.dispatchedCommands).toHaveLength(2);
-  expect(mocks.dispatchedCommands[1]!.input.commandId).toBe(firstCommandId);
+  const secondCommandId = mocks.dispatchedCommands[1]!.input.commandId;
+  expect(secondCommandId).not.toBe(firstCommandId);
+
+  // Third Apply after unknown transport outcome MUST reuse secondCommandId and close on success.
+  await act(async () => {
+    applyButton().click();
+    await Promise.resolve();
+  });
+  expect(mocks.dispatchedCommands).toHaveLength(3);
+  expect(mocks.dispatchedCommands[2]!.input.commandId).toBe(secondCommandId);
   expect(screen.container.querySelector('[role="switch"]')).toBeNull();
 
   // Read-only viewer on parked Claude Off sees honest note and zero edit/bypass buttons.
