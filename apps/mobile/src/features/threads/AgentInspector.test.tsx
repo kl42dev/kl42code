@@ -2710,7 +2710,6 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
       content,
     });
     const column = resolveNativeColumnInspector({
-      tabActive: true,
       columnSupported: input.columnSupported,
       visible: input.auxiliaryPaneVisible,
       collapsed: input.collapsed,

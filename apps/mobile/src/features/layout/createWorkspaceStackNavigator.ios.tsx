@@ -298,9 +298,7 @@ function WorkspaceColumns(
   const compose = useWorkspaceCompose();
   const detailCompose = deviceType === "duo-unfolded" ? compose?.onPress : undefined;
   // Pages a hidden tab opens as it's shown belong to the tab, so they appear in place.
-  const tabActivity = use(NativeWorkspaceTabActivityContext);
-  const headerOnly = tabActivity?.headerOnly === true;
-  const tabActive = tabActivity === null || (tabActivity.active && !headerOnly);
+  const headerOnly = use(NativeWorkspaceTabActivityContext)?.headerOnly === true;
   const [shownPages, setShownPages] = useState({ headerOnly, keys: new Set<string>() });
   if (shownPages.headerOnly !== headerOnly)
     setShownPages({
@@ -312,7 +310,6 @@ function WorkspaceColumns(
     createNativeInspectorCollapseState(layout.usesSplitView),
   );
   const nextInspectorCollapseState = syncNativeInspectorCollapseState(inspectorCollapseState, {
-    tabActive,
     usesSplitView: layout.usesSplitView,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
@@ -322,7 +319,6 @@ function WorkspaceColumns(
     setInspectorCollapseState(nextInspectorCollapseState);
   }
   const inspector = resolveNativeColumnInspector({
-    tabActive,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
     collapsed: nextInspectorCollapseState.collapsed,

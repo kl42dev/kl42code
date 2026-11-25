@@ -149,11 +149,10 @@ describe("inspector-panes presentation rules", () => {
     ).toBe(false);
   });
 
-  it("hides and retries the native split inspector across a fold without mounting hidden tabs or emptying in place", () => {
+  it("retains mounted inspector state across an ordinary wide tab switch and retries native collapse hide across a fold", () => {
     // 1. Wide layout with Agent open in the active tab.
     let state = createNativeInspectorCollapseState(true);
     state = syncNativeInspectorCollapseState(state, {
-      tabActive: true,
       usesSplitView: true,
       columnSupported: true,
       visible: true,
@@ -161,7 +160,6 @@ describe("inspector-panes presentation rules", () => {
     });
     expect(
       resolveNativeColumnInspector({
-        tabActive: true,
         columnSupported: true,
         visible: true,
         collapsed: state.collapsed,
@@ -172,22 +170,27 @@ describe("inspector-panes presentation rules", () => {
     ).toEqual({ visible: true, content: agentContent });
     expect(nativeInspectorWidthForSplitHost(380, { visible: true, hideRevision: 0 })).toBe(380);
 
-    // Prewarmed / inactive tabs never mount the inspector column or showInspector=true.
+    // Switching away to a tab without an inspector (e.g. Usage) hides the column but keeps the visited tab's mounted pane state intact.
+    const tabSwitchState = syncNativeInspectorCollapseState(state, {
+      usesSplitView: true,
+      columnSupported: true,
+      visible: false,
+      sheetOpen: false,
+    });
+    expect(tabSwitchState.awaitingCollapseHide).toBe(false);
     expect(
       resolveNativeColumnInspector({
-        tabActive: false,
         columnSupported: true,
-        visible: true,
-        collapsed: false,
+        visible: false,
+        collapsed: tabSwitchState.collapsed,
         sheetOpen: false,
-        awaitingCollapseHide: false,
+        awaitingCollapseHide: tabSwitchState.awaitingCollapseHide,
         content: agentContent,
       }),
-    ).toEqual({ visible: false, content: undefined });
+    ).toEqual({ visible: false, content: agentContent });
 
     // 2. Fold: metrics arrive first (compact, columnSupported=false), then native onCollapse fires.
     state = syncNativeInspectorCollapseState(state, {
-      tabActive: true,
       usesSplitView: false,
       columnSupported: false,
       visible: false,
@@ -197,7 +200,6 @@ describe("inspector-panes presentation rules", () => {
     expect(state.awaitingCollapseHide).toBe(true);
     expect(
       resolveNativeColumnInspector({
-        tabActive: true,
         columnSupported: false,
         visible: false,
         collapsed: state.collapsed,
@@ -232,7 +234,6 @@ describe("inspector-panes presentation rules", () => {
     expect(hiddenState.hideRevision).toBe(0);
     expect(
       resolveNativeColumnInspector({
-        tabActive: true,
         columnSupported: false,
         visible: false,
         collapsed: hiddenState.collapsed,
@@ -253,7 +254,6 @@ describe("inspector-panes presentation rules", () => {
     ).toBe(260);
     expect(
       resolveNativeColumnInspector({
-        tabActive: true,
         columnSupported: false,
         visible: false,
         collapsed: finalSettledState.collapsed,
@@ -267,7 +267,6 @@ describe("inspector-panes presentation rules", () => {
   it("handles onCollapse arriving before metrics, immediate folded sheet open, and re-unfolding", () => {
     let state = createNativeInspectorCollapseState(true);
     state = syncNativeInspectorCollapseState(state, {
-      tabActive: true,
       usesSplitView: true,
       columnSupported: true,
       visible: true,
@@ -282,7 +281,6 @@ describe("inspector-panes presentation rules", () => {
 
     // Next render before metrics arrive still hides the inspector immediately and preserves awaitingCollapseHide.
     const syncedBeforeMetrics = syncNativeInspectorCollapseState(state, {
-      tabActive: true,
       usesSplitView: true,
       columnSupported: true,
       visible: true,
@@ -291,7 +289,6 @@ describe("inspector-panes presentation rules", () => {
     expect(syncedBeforeMetrics).toBe(state);
     expect(
       resolveNativeColumnInspector({
-        tabActive: true,
         columnSupported: true,
         visible: true,
         collapsed: syncedBeforeMetrics.collapsed,
@@ -303,7 +300,6 @@ describe("inspector-panes presentation rules", () => {
 
     // If the user opens the folded sheet while awaitingCollapseHide, the column drops content at once so only one surface mounts.
     const withSheetOpening = syncNativeInspectorCollapseState(state, {
-      tabActive: true,
       usesSplitView: false,
       columnSupported: false,
       visible: false,
@@ -312,7 +308,6 @@ describe("inspector-panes presentation rules", () => {
     expect(withSheetOpening.awaitingCollapseHide).toBe(false);
     expect(
       resolveNativeColumnInspector({
-        tabActive: true,
         columnSupported: false,
         visible: false,
         collapsed: withSheetOpening.collapsed,
