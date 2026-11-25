@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- SHA-256 digest keeps raw --settings payloads off route evidence.
+import * as NodeCrypto from "node:crypto";
 import type { Settings as ClaudeSdkSettings } from "@anthropic-ai/claude-agent-sdk";
 import {
   parseProviderEndpointUrl,
@@ -14,6 +16,7 @@ import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { deepMerge } from "@t3tools/shared/Struct";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { parse as parseToml } from "smol-toml";
@@ -35,6 +38,93 @@ import {
 } from "./providerProcessEnvironment.ts";
 
 export const CLAUDE_FIRST_PARTY_ENDPOINT = "https://api.anthropic.com";
+
+export const ClaudeBypassSettings = Schema.StructWithRest(
+  Schema.Struct({
+    disableAutoMode: Schema.optionalKey(Schema.Literals(["disable", false])),
+    permissions: Schema.optionalKey(
+      Schema.StructWithRest(
+        Schema.Struct({
+          disableBypassPermissionsMode: Schema.optionalKey(Schema.Literals(["disable", false])),
+          disableAutoMode: Schema.optionalKey(Schema.Literals(["disable", false])),
+        }),
+        [Schema.Record(Schema.String, Schema.Unknown)],
+      ),
+    ),
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+);
+
+export const decodeClaudeBypassSettings = Schema.decodeUnknownEffect(
+  fromLenientJson(ClaudeBypassSettings),
+);
+
+export function claudeSdkBypassSettings(settings: typeof ClaudeBypassSettings.Type) {
+  const { disableAutoMode, permissions, ...rest } = settings;
+  const {
+    disableBypassPermissionsMode,
+    disableAutoMode: nestedAutoMode,
+    ...permissionRest
+  } = permissions ?? {};
+  return {
+    ...rest,
+    ...(disableAutoMode === "disable" ? { disableAutoMode } : {}),
+    ...(permissions
+      ? {
+          permissions: {
+            ...permissionRest,
+            ...(disableBypassPermissionsMode === "disable" ? { disableBypassPermissionsMode } : {}),
+            ...(nestedAutoMode === "disable" ? { disableAutoMode: nestedAutoMode } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+// --settings travels to the SDK as options.settings, whose type only allows "disable".
+// Shapes the schema rejects keep their current pass-through; resolveBypassAvailability
+// already treats them as a bypass failure.
+const decodeClaudeLaunchArgBypassSettingsOption = Schema.decodeUnknownOption(ClaudeBypassSettings);
+export function claudeSdkLaunchArgSettings(settings: ClaudeSdkSettings): ClaudeSdkSettings {
+  const decoded = decodeClaudeLaunchArgBypassSettingsOption(settings);
+  return Option.isNone(decoded)
+    ? settings
+    : (claudeSdkBypassSettings(decoded.value) as ClaudeSdkSettings);
+}
+
+/** All non-first-party backend selector env vars recognized by the Claude Agent SDK. */
+const CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS = [
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "CLAUDE_CODE_USE_MANTLE",
+  "CLAUDE_CODE_USE_GATEWAY",
+] as const;
+
+type ClaudeRouteEnvKey =
+  | "ANTHROPIC_BASE_URL"
+  | (typeof CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS)[number];
+
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .toSorted(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonicalJsonValue(entry)]),
+    );
+  }
+  return value;
+}
+
+function digestClaudeLaunchSettings(settings: ClaudeSdkSettings | undefined): string | undefined {
+  if (settings === undefined) return undefined;
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(canonicalJsonValue(settings)))
+    .digest("hex");
+}
 
 export class ClaudeSettingsLaunchArgError extends Schema.TaggedError<ClaudeSettingsLaunchArgError>()(
   "ClaudeSettingsLaunchArgError",
@@ -127,17 +217,12 @@ function normalizeClaudeApiEndpoint(baseUrl: unknown): string | null {
 function buildClaudeContextPolicyRoute(input: {
   readonly baseUrl: unknown;
   readonly apiProvider?: string | undefined;
-  readonly useBedrock?: unknown;
-  readonly useVertex?: unknown;
-  readonly useFoundry?: unknown;
+  readonly nonFirstPartyBackendFlags?: ReadonlyArray<unknown>;
 }): ProviderContextPolicyRoute {
   return {
     normalizedEndpoint: normalizeClaudeApiEndpoint(input.baseUrl),
     ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
-    usesCloudBackendEnv:
-      isClaudeEnvTruthy(input.useBedrock) ||
-      isClaudeEnvTruthy(input.useVertex) ||
-      isClaudeEnvTruthy(input.useFoundry),
+    usesCloudBackendEnv: (input.nonFirstPartyBackendFlags ?? []).some(isClaudeEnvTruthy),
   };
 }
 
@@ -187,9 +272,10 @@ export const claudeWorkspaceSettingsFilesByPrecedence = Effect.fn(
   ];
 });
 
-type ClaudeRouteFlagSettings = {
-  readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly secretEnv?: Readonly<Record<string, string | undefined>>;
+export type ClaudeRouteFlagSettings = {
+  readonly apiKeyHelper?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly secretEnv?: Readonly<Record<string, string>>;
 };
 
 export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRoute")(
@@ -204,9 +290,9 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
   }) {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    let launchSettingsEnv: Readonly<Record<string, unknown>> | undefined;
+    let resolvedLaunchSettings: ClaudeSdkSettings | undefined;
     if ("launchSettings" in input) {
-      launchSettingsEnv = input.launchSettings?.env;
+      resolvedLaunchSettings = input.launchSettings;
     } else {
       const launchSettingsResult = yield* readClaudeLaunchArgSettings({
         settings: input.config,
@@ -222,8 +308,10 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
           ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
         } satisfies ProviderContextPolicyRoute;
       }
-      launchSettingsEnv = launchSettingsResult.success?.env;
+      resolvedLaunchSettings = launchSettingsResult.success;
     }
+    const launchSettingsEnv = resolvedLaunchSettings?.env;
+    const launchSettingsDigest = digestClaudeLaunchSettings(resolvedLaunchSettings);
 
     const readEnvFile = (filePath: string) =>
       fileSystem.readFileString(filePath).pipe(
@@ -263,13 +351,7 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
       if (env !== undefined) workspaceEnvs.push(env);
     }
 
-    const effective = (
-      name:
-        | "ANTHROPIC_BASE_URL"
-        | "CLAUDE_CODE_USE_BEDROCK"
-        | "CLAUDE_CODE_USE_VERTEX"
-        | "CLAUDE_CODE_USE_FOUNDRY",
-    ): unknown => {
+    const effective = (name: ClaudeRouteEnvKey): unknown => {
       if (managedEnv[name] !== undefined) return managedEnv[name];
       if (providerFlags?.secretEnv?.[name] !== undefined) return providerFlags.secretEnv[name];
       if (providerFlags?.env?.[name] !== undefined) return providerFlags.env[name];
@@ -283,11 +365,10 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
       ...buildClaudeContextPolicyRoute({
         baseUrl: effective("ANTHROPIC_BASE_URL"),
         ...(input.apiProvider === undefined ? {} : { apiProvider: input.apiProvider }),
-        useBedrock: effective("CLAUDE_CODE_USE_BEDROCK"),
-        useVertex: effective("CLAUDE_CODE_USE_VERTEX"),
-        useFoundry: effective("CLAUDE_CODE_USE_FOUNDRY"),
+        nonFirstPartyBackendFlags: CLAUDE_NON_FIRST_PARTY_BACKEND_ENV_VARS.map(effective),
       }),
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+      ...(launchSettingsDigest === undefined ? {} : { launchSettingsDigest }),
     } satisfies ProviderContextPolicyRoute;
   },
 );

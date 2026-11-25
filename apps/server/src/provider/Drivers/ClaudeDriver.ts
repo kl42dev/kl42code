@@ -300,8 +300,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         contextPolicyQualification: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map(qualifyClaudeContextPolicy),
         ),
-        recheckContextPolicyApiProvider: (cwd) =>
-          probeClaudeCapabilities(effectiveConfig, processEnv, cwd ?? undefined, false).pipe(
+        recheckContextPolicyApiProvider: (cwd, launch) =>
+          probeClaudeCapabilities(
+            effectiveConfig,
+            launch?.environment ?? processEnv,
+            cwd ?? undefined,
+            false,
+            launch === undefined
+              ? undefined
+              : {
+                  launchSettings: launch.launchSettings,
+                  providerFlagSettings: launch.providerFlagSettings,
+                },
+          ).pipe(
             Effect.map((capabilities) => capabilities.apiProvider),
             Effect.orElseSucceed(() => undefined),
             Effect.provideService(FileSystem.FileSystem, fileSystem),

@@ -1,7 +1,10 @@
 import {
+  claudeSdkLaunchArgSettings,
   isolatesClaudeHomeAccount,
   readClaudeContextPolicyRoute,
+  readClaudeLaunchArgSettings,
   resolveClaudeEndpointFlags,
+  type ClaudeRouteFlagSettings,
 } from "./providerEndpointStatus.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
 import * as NodeChildProcess from "node:child_process";
@@ -34,6 +37,7 @@ import {
   query as claudeQuery,
   type ModelInfo as ClaudeModelInfo,
   type Options as ClaudeQueryOptions,
+  type Settings as ClaudeSdkSettings,
   type SlashCommand as ClaudeSlashCommand,
   type SDKControlGetUsageResponse,
   type SDKUserMessage,
@@ -522,39 +526,71 @@ const probeClaudeCapabilities = (
   environment?: NodeJS.ProcessEnv,
   cwd?: string,
   includeStatus = true,
+  launchOverrides?: {
+    readonly launchSettings?: ClaudeSdkSettings | undefined;
+    readonly providerFlagSettings?: ClaudeRouteFlagSettings | undefined;
+  },
 ) => {
   const abort = new AbortController();
   const abortProbe = Effect.sync(() => {
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const claudeEnvironment = yield* makeClaudeEnvironment(
       claudeSettings,
       isolateEndpointEnvironment("claudeAgent", claudeSettings, environment ?? process.env),
     );
-    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, claudeEnvironment);
-    const hasInstanceCredential = endpoint?.secretEnv !== undefined;
-    const isolatesHomeAccount = isolatesClaudeHomeAccount(endpoint);
+    const endpointFlags = yield* resolveClaudeEndpointFlags(claudeSettings, claudeEnvironment);
+    const endpoint: ClaudeRouteFlagSettings | undefined =
+      launchOverrides !== undefined && "providerFlagSettings" in launchOverrides
+        ? launchOverrides.providerFlagSettings
+        : endpointFlags;
+    const hasInstanceCredential =
+      endpoint?.secretEnv !== undefined && Object.keys(endpoint.secretEnv).length > 0;
+    const isolatesHomeAccount = isolatesClaudeHomeAccount(endpointFlags);
     const redact = endpointDiagnosticRedactor(
       hasInstanceCredential
         ? endpointCredentialValue(claudeSettings.endpointCredential)
         : undefined,
     );
-    const flagSettings = {
+    const launchSettings =
+      launchOverrides !== undefined && "launchSettings" in launchOverrides
+        ? launchOverrides.launchSettings
+        : yield* readClaudeLaunchArgSettings({
+            settings: claudeSettings,
+            cwd: cwd ?? null,
+            fileSystem,
+            path,
+          }).pipe(Effect.orElseSucceed(() => undefined));
+    const sanitizedLaunchSettings =
+      launchSettings === undefined ? undefined : claudeSdkLaunchArgSettings(launchSettings);
+    const flagEnv =
+      sanitizedLaunchSettings?.env === undefined &&
+      endpoint?.env === undefined &&
+      endpoint?.secretEnv === undefined
+        ? undefined
+        : {
+            ...sanitizedLaunchSettings?.env,
+            ...endpoint?.env,
+            ...endpoint?.secretEnv,
+          };
+    const flagSettings: ClaudeSdkSettings = {
+      ...sanitizedLaunchSettings,
       disableAllHooks: true,
-      ...(endpoint === undefined
-        ? {}
-        : { apiKeyHelper: endpoint.apiKeyHelper, env: { ...endpoint.env, ...endpoint.secretEnv } }),
+      ...(endpoint?.apiKeyHelper === undefined ? {} : { apiKeyHelper: endpoint.apiKeyHelper }),
+      ...(flagEnv === undefined ? {} : { env: flagEnv }),
     };
     // The SDK places inline settings in argv. A private file applies the credential at startup.
     const settings = hasInstanceCredential
       ? yield* Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-probe-" });
+          const directory = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-probe-",
+          });
           const settingsPath = path.join(directory, "settings.json");
           const settingsJson = yield* encodeProbeSettings(flagSettings);
-          yield* fs.writeFileString(settingsPath, settingsJson, { mode: 0o600 });
+          yield* fileSystem.writeFileString(settingsPath, settingsJson, { mode: 0o600 });
           return settingsPath;
         }).pipe(
           Effect.mapError(
@@ -576,6 +612,7 @@ const probeClaudeCapabilities = (
       ? claudeGatewayDiscoveryGraceMs({
           ...claudeEnvironment,
           ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
+          ...sanitizedLaunchSettings?.env,
           ...endpoint?.env,
         })
       : 0;

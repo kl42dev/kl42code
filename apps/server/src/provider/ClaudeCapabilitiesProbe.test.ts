@@ -200,3 +200,64 @@ it.effect("starts a Claude endpoint probe with private flag settings and skips O
     assert.isFalse(yield* fileSystem.exists(settingsPath!));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect("passes --settings launch payload into capability probe options", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped();
+    const executable = path.join(directory, "fake-claude");
+    yield* fileSystem.writeFileString(executable, "");
+    yield* fileSystem.chmod(executable, 0o700);
+    const settingsFile = path.join(directory, "launch-settings.json");
+    yield* fileSystem.writeFileString(
+      settingsFile,
+      JSON.stringify({
+        disableAllHooks: false,
+        forceLoginMethod: "gateway",
+        env: { CLAUDE_CODE_USE_GATEWAY: "1" },
+      }),
+    );
+    let capturedSettings: ClaudeSdk.Options["settings"];
+    const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
+      capturedSettings = options?.settings;
+      const settingsObj =
+        typeof options?.settings === "object" && options.settings !== null
+          ? options.settings
+          : undefined;
+      const apiProvider =
+        settingsObj?.env?.CLAUDE_CODE_USE_GATEWAY === "1" ||
+        settingsObj?.forceLoginMethod === "gateway"
+          ? "gateway"
+          : "firstParty";
+      return {
+        initializationResult: async () => ({
+          account: { apiProvider },
+          commands: [],
+          models: [],
+          agents: [],
+          output_style: "default",
+          available_output_styles: ["default"],
+        }),
+      } as unknown as ClaudeSdk.Query;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+
+    const capabilities = yield* probeClaudeCapabilities(
+      yield* decodeClaudeSettings({
+        binaryPath: executable,
+        homePath: directory,
+        launchArgs: `--settings ${JSON.stringify(settingsFile)}`,
+      }),
+      { HOME: directory },
+      directory,
+      false,
+    );
+    assert.equal(capabilities.apiProvider, "gateway");
+    assert.deepEqual(capturedSettings, {
+      disableAllHooks: true,
+      forceLoginMethod: "gateway",
+      env: { CLAUDE_CODE_USE_GATEWAY: "1" },
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

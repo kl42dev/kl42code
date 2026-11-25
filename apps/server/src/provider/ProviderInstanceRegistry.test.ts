@@ -1718,6 +1718,78 @@ it.effect(
             tokenSource: "oauth",
           },
         },
+        {
+          name: "Gateway apiProvider",
+          capabilities: {
+            apiProvider: "gateway",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+        },
+        {
+          name: "Anthropic AWS apiProvider",
+          capabilities: {
+            apiProvider: "anthropicAws",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+        },
+        {
+          name: "Anthropic Google Cloud apiProvider",
+          capabilities: {
+            apiProvider: "anthropicGoogleCloud",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+        },
+        {
+          name: "Mantle apiProvider",
+          capabilities: {
+            apiProvider: "mantle",
+            tokenSource: "none",
+            apiKeySource: "none",
+          },
+        },
+        {
+          name: "CLAUDE_CODE_USE_GATEWAY in --settings despite firstParty probe",
+          settings: {
+            launchArgs: `--settings '{"env":{"CLAUDE_CODE_USE_GATEWAY":"1"}}'`,
+          },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "CLAUDE_CODE_USE_ANTHROPIC_AWS in env despite firstParty probe",
+          env: { CLAUDE_CODE_USE_ANTHROPIC_AWS: "1" },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD in env despite firstParty probe",
+          env: { CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD: "1" },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
+        {
+          name: "CLAUDE_CODE_USE_MANTLE in --settings despite firstParty probe",
+          settings: {
+            launchArgs: `--settings '{"env":{"CLAUDE_CODE_USE_MANTLE":"1"}}'`,
+          },
+          capabilities: {
+            apiProvider: "firstParty",
+            subscriptionType: "max",
+            tokenSource: "oauth",
+          },
+        },
       ];
 
       for (const testCase of rejectedCases) {

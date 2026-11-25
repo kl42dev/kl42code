@@ -6440,6 +6440,220 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
+      "probes the prospective turn launch selector, rejects gateway and other SDK backends, and never reuses stale observations across replacements",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-backend-selector-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          const turnPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: baseDir,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const machineRouteQualification = {
+            ...qualification,
+            route: {
+              normalizedEndpoint: "https://api.anthropic.com",
+              apiProvider: "firstParty",
+              usesCloudBackendEnv: false,
+            },
+          };
+
+          // 1. Gateway and the other SDK-supported backend selector env vars in --settings
+          // never receive CLAUDE_CODE_AUTO_COMPACT_WINDOW and park with unsupportedThreshold.
+          for (const selectorVar of [
+            "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+            "CLAUDE_CODE_USE_MANTLE",
+          ] as const) {
+            const settingsFile = path.join(baseDir, `${selectorVar}.json`);
+            yield* fileSystem.writeFileString(
+              settingsFile,
+              JSON.stringify({ env: { [selectorVar]: "1" } }),
+            );
+            const selectorHarness = yield* makeWakeHarnessWithOptions({
+              settings: {
+                ...DEFAULT_CLAUDE_SETTINGS,
+                homePath: homeDir,
+                launchArgs: `--settings ${JSON.stringify(settingsFile)}`,
+              },
+              environment: { HOME: homeDir },
+              contextPolicyQualification: Effect.succeed(machineRouteQualification),
+              recheckContextPolicyApiProvider: () => Effect.succeed("firstParty"),
+              readContextPolicy: () =>
+                Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
+              freshQueueOnReopen: true,
+              close: Queue.shutdown,
+            });
+            // Turn 1 policy-free, then Turn 2 requests a threshold (mirrors backend-selector-probe.mts).
+            yield* selectorHarness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: selectorHarness.threadId,
+                providerThread: selectorHarness.providerThread,
+                now,
+                attemptId: RunAttemptId.make(`attempt-selector-${selectorVar}-1`),
+                text: "Turn 1 policy-free.",
+                attachments: [],
+                providerTurnOrdinal: 1,
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                runtimePolicy: turnPolicy,
+              }),
+            );
+            yield* result(selectorHarness, 1);
+            yield* selectorHarness.runtime.startTurn(
+              turn(selectorHarness, now, 2, desired, turnPolicy),
+            );
+            yield* result(selectorHarness, 2);
+            assert.lengthOf(selectorHarness.openedQueries, 1, selectorVar);
+            assert.isUndefined(launchWindow(selectorHarness.getOpenedOptions()), selectorVar);
+            assert.deepEqual(
+              binding(selectorHarness)?.result,
+              { status: "parked", reason: "unsupportedThreshold" },
+              selectorVar,
+            );
+          }
+
+          // 2. A non-env backend selector in --settings (e.g. forceLoginMethod: "gateway") reaches
+          // the recheck callback with the prospective launch settings and environment and parks
+          // before any process receives CLAUDE_CODE_AUTO_COMPACT_WINDOW.
+          const forceLoginFile = path.join(baseDir, "force-gateway.json");
+          yield* fileSystem.writeFileString(
+            forceLoginFile,
+            JSON.stringify({ forceLoginMethod: "gateway" }),
+          );
+          const receivedForceLogin: Array<unknown> = [];
+          const receivedEnvMarkers: Array<string | undefined> = [];
+          const nonEnvHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+              launchArgs: `--settings ${JSON.stringify(forceLoginFile)}`,
+            },
+            environment: { HOME: homeDir, CUSTOM_LAUNCH_MARKER: "turn-env" },
+            contextPolicyQualification: Effect.succeed(machineRouteQualification),
+            recheckContextPolicyApiProvider: (_cwd, launch) =>
+              Effect.sync(() => {
+                receivedForceLogin.push(launch?.launchSettings?.forceLoginMethod);
+                receivedEnvMarkers.push(launch?.environment.CUSTOM_LAUNCH_MARKER);
+                return launch?.launchSettings?.forceLoginMethod === "gateway"
+                  ? "gateway"
+                  : "firstParty";
+              }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* nonEnvHarness.runtime.startTurn(turn(nonEnvHarness, now, 1, desired, turnPolicy));
+          yield* result(nonEnvHarness, 1);
+          assert.deepEqual(receivedForceLogin, ["gateway"]);
+          assert.deepEqual(receivedEnvMarkers, ["turn-env"]);
+          assert.isUndefined(launchWindow(nonEnvHarness.getOpenedOptions()));
+          assert.deepEqual(binding(nonEnvHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 3. When ordinary reuse rejects an existing firstParty process (e.g. resume: true),
+          // the planner must not reuse the old process's observedApiProvider for the replacement.
+          let selectorForNextProbe = "firstParty";
+          let probeCalls = 0;
+          const rejectedReuseHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: homeDir },
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(machineRouteQualification),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                probeCalls += 1;
+                return selectorForNextProbe;
+              }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* rejectedReuseHarness.runtime.startTurn(
+            turn(rejectedReuseHarness, now, 1, desired, turnPolicy),
+          );
+          yield* result(rejectedReuseHarness, 1);
+          assert.equal(probeCalls, 1);
+          assert.equal(launchWindow(rejectedReuseHarness.getOpenedOptions()), "133000");
+
+          selectorForNextProbe = "gateway";
+          yield* rejectedReuseHarness.runtime.startTurn({
+            ...turn(rejectedReuseHarness, now, 2, desired, turnPolicy),
+            resume: true,
+          });
+          yield* result(rejectedReuseHarness, 2);
+          assert.equal(probeCalls, 2);
+          assert.lengthOf(rejectedReuseHarness.openedQueries, 2);
+          assert.isUndefined(launchWindow(rejectedReuseHarness.getOpenedOptions()));
+          assert.deepEqual(binding(rejectedReuseHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 4. When a live firstParty process reopens for a changed threshold and reloaded
+          // --settings switches to gateway, the prospective replacement probes fresh and never
+          // receives the threshold override.
+          const changingFile = path.join(baseDir, "changing-selector.json");
+          yield* fileSystem.writeFileString(changingFile, JSON.stringify({}));
+          const reloadSelectorHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+              launchArgs: `--settings ${JSON.stringify(changingFile)}`,
+            },
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(machineRouteQualification),
+            recheckContextPolicyApiProvider: (_cwd, launch) =>
+              Effect.succeed(
+                launch?.launchSettings?.forceLoginMethod === "gateway" ? "gateway" : "firstParty",
+              ),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* reloadSelectorHarness.runtime.startTurn(
+            turn(reloadSelectorHarness, now, 1, desired, turnPolicy),
+          );
+          yield* result(reloadSelectorHarness, 1);
+          assert.equal(launchWindow(reloadSelectorHarness.getOpenedOptions()), "133000");
+
+          yield* fileSystem.writeFileString(
+            changingFile,
+            JSON.stringify({ forceLoginMethod: "gateway" }),
+          );
+          const higherThreshold = policy(2, fixed(120_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* reloadSelectorHarness.runtime.startTurn(
+            turn(reloadSelectorHarness, now, 2, higherThreshold, turnPolicy),
+          );
+          yield* result(reloadSelectorHarness, 2);
+          assert.lengthOf(reloadSelectorHarness.openedQueries, 2);
+          assert.isUndefined(launchWindow(reloadSelectorHarness.getOpenedOptions()));
+          assert.deepEqual(binding(reloadSelectorHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
       "keeps the pre-reload ordinary reuse decision fixed without context policy while still cancelling unneeded policy-only reopens",
       () =>
         Effect.gen(function* () {

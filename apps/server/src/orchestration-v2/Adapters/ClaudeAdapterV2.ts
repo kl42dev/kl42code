@@ -1,6 +1,10 @@
 import {
+  ClaudeBypassSettings,
   ClaudeSettingsLaunchArgError,
+  claudeSdkBypassSettings,
+  claudeSdkLaunchArgSettings,
   claudeWorkspaceSettingsFilesByPrecedence,
+  decodeClaudeBypassSettings,
   isClaudeContextPolicyRouteQualified,
   isClaudeEnvTruthy,
   isolatesClaudeHomeAccount,
@@ -4089,58 +4093,7 @@ export function claudeRuntimeQueryPolicyForRuntimePolicy(
   };
 }
 
-const ClaudeBypassSettings = Schema.StructWithRest(
-  Schema.Struct({
-    disableAutoMode: Schema.optionalKey(Schema.Literals(["disable", false])),
-    permissions: Schema.optionalKey(
-      Schema.StructWithRest(
-        Schema.Struct({
-          disableBypassPermissionsMode: Schema.optionalKey(Schema.Literals(["disable", false])),
-          disableAutoMode: Schema.optionalKey(Schema.Literals(["disable", false])),
-        }),
-        [Schema.Record(Schema.String, Schema.Unknown)],
-      ),
-    ),
-  }),
-  [Schema.Record(Schema.String, Schema.Unknown)],
-);
-const decodeClaudeBypassSettings = Schema.decodeUnknownEffect(
-  fromLenientJson(ClaudeBypassSettings),
-);
 const decodeClaudeLaunchArgBypassSettings = Schema.decodeUnknownEffect(ClaudeBypassSettings);
-
-function claudeSdkBypassSettings(settings: typeof ClaudeBypassSettings.Type) {
-  const { disableAutoMode, permissions, ...rest } = settings;
-  const {
-    disableBypassPermissionsMode,
-    disableAutoMode: nestedAutoMode,
-    ...permissionRest
-  } = permissions ?? {};
-  return {
-    ...rest,
-    ...(disableAutoMode === "disable" ? { disableAutoMode } : {}),
-    ...(permissions
-      ? {
-          permissions: {
-            ...permissionRest,
-            ...(disableBypassPermissionsMode === "disable" ? { disableBypassPermissionsMode } : {}),
-            ...(nestedAutoMode === "disable" ? { disableAutoMode: nestedAutoMode } : {}),
-          },
-        }
-      : {}),
-  };
-}
-
-// --settings travels to the SDK as options.settings, whose type only allows "disable".
-// Shapes the schema rejects keep their current pass-through; resolveBypassAvailability
-// already treats them as a bypass failure.
-const decodeClaudeLaunchArgBypassSettingsOption = Schema.decodeUnknownOption(ClaudeBypassSettings);
-function claudeSdkLaunchArgSettings(settings: ClaudeSdkSettings): ClaudeSdkSettings {
-  const decoded = decodeClaudeLaunchArgBypassSettingsOption(settings);
-  return Option.isNone(decoded)
-    ? settings
-    : (claudeSdkBypassSettings(decoded.value) as ClaudeSdkSettings);
-}
 
 const ClaudePromptCacheTtl = Schema.Literals(["5m", "1h"]);
 const decodeClaudePromptCacheTtl = Schema.decodeUnknownOption(ClaudePromptCacheTtl);
@@ -6254,9 +6207,14 @@ export interface ClaudeAdapterV2Options {
   readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   readonly libraryCliVersion?: Effect.Effect<string | null>;
   readonly contextPolicyQualification?: Effect.Effect<ClaudeContextPolicyQualification | undefined>;
-  /** Rechecks the CLI backend selector for a workspace when cached route evidence no longer describes it. */
+  /** Rechecks the CLI backend selector for a prospective turn launch when cached route evidence no longer describes it. */
   readonly recheckContextPolicyApiProvider?: (
     cwd: string | null,
+    launch?: {
+      readonly launchSettings: ClaudeSdkSettings | undefined;
+      readonly environment: NodeJS.ProcessEnv;
+      readonly providerFlagSettings: ClaudeProviderFlagSettings | undefined;
+    },
   ) => Effect.Effect<string | undefined>;
   readonly environment: NodeJS.ProcessEnv;
   readonly pinTierModelsToSelected?: boolean;
@@ -14109,7 +14067,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             selection: CompiledClaudeModelSelection,
             catalog: ClaudeModelCatalog,
             launchSettings: ClaudeSdkSettings | undefined,
-            live: ClaudeLiveQueryContext | null,
+            windowLive: ClaudeLiveQueryContext | null,
+            observationLive: ClaudeLiveQueryContext | null,
           ): Effect.fn.Return<ClaudeContextPolicyPlan | undefined> {
             const { contextPolicy: snapshot, contextPolicyAttachment: attachment } = turn;
             if (
@@ -14132,14 +14091,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (
               qualification === undefined &&
               snapshot.capability === undefined &&
-              live?.contextPolicyBinding === undefined
+              windowLive?.contextPolicyBinding === undefined
             )
               return undefined;
 
             const cwd = turn.runtimePolicy.cwd;
-            const observed = live?.contextPolicyWindow;
+            const observed = windowLive?.contextPolicyWindow;
             const windowTokens =
-              live?.settingsCwd === cwd && observed?.model === selection.apiModelId
+              windowLive?.settingsCwd === cwd && observed?.model === selection.apiModelId
                 ? observed.tokens
                 : snapshot.basis.windowTokens;
             const identity = {
@@ -14226,7 +14185,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 evidence !== undefined &&
                 evidence.cwd === turnCwd &&
                 evidence.normalizedEndpoint === turnRoute.normalizedEndpoint &&
-                evidence.usesCloudBackendEnv === turnRoute.usesCloudBackendEnv;
+                evidence.usesCloudBackendEnv === turnRoute.usesCloudBackendEnv &&
+                evidence.launchSettingsDigest === turnRoute.launchSettingsDigest;
               let requireFirstParty = false;
               if (evidenceMatchesTurn) {
                 observedApiProvider = evidence.apiProvider;
@@ -14234,12 +14194,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               } else if (adapterOptions.recheckContextPolicyApiProvider !== undefined) {
                 requireFirstParty = true;
                 observedApiProvider =
-                  live !== null &&
-                  live.settingsCwd === cwd &&
-                  Equal.equals(live.launchArgSettings, launchSettings) &&
-                  live.observedApiProvider !== undefined
-                    ? live.observedApiProvider
-                    : yield* adapterOptions.recheckContextPolicyApiProvider(cwd);
+                  observationLive !== null &&
+                  observationLive.settingsCwd === cwd &&
+                  Equal.equals(observationLive.launchArgSettings, launchSettings) &&
+                  observationLive.observedApiProvider !== undefined
+                    ? observationLive.observedApiProvider
+                    : yield* adapterOptions.recheckContextPolicyApiProvider(cwd, {
+                        launchSettings,
+                        environment,
+                        providerFlagSettings,
+                      });
               } else if (evidence !== undefined) {
                 return {
                   identity,
@@ -14531,13 +14495,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             canReuseSelection(existing, initialSelection)
               ? existing
               : null;
-          const initialContextPolicyPlan = yield* resolveContextPolicyPlan(
-            turnInput,
-            initialSelection,
-            catalog,
-            launchArgSettings,
-            policyLive,
-          );
+          // When ordinary reuse already rejected the live process and settings will reload below,
+          // defer policy planning until the prospective replacement's launch settings are loaded.
+          const initialContextPolicyPlan =
+            reusable === null && reuseLaunchSettings
+              ? undefined
+              : yield* resolveContextPolicyPlan(
+                  turnInput,
+                  initialSelection,
+                  catalog,
+                  launchArgSettings,
+                  policyLive,
+                  reusable,
+                );
           let contextPolicyPlan = initialContextPolicyPlan;
           const reuseQuery = Effect.fn("ClaudeAdapterV2.reuseQuery")(function* (
             live: ClaudeLiveQueryContext,
@@ -14606,6 +14576,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               catalog,
               launchArgSettings,
               policyLive,
+              null,
             );
             // Cancel a policy-only reopen only when the reloaded selection still matches the live process.
             if (
