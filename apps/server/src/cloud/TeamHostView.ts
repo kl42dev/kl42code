@@ -24,9 +24,9 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 // Work history can carry capability URLs returned by server tools before the viewer connected.
 export function redactTeamHostCapabilityUrls(wire: string): string {
   return wire
-    .replace(/(\/api\/(?:assets|attachments\/upload)\/)[\w-]+\.[\w-]+/gu, "$1redacted")
+    .replace(/(\/api\/(?:assets|attachments\/upload)\/)[\w-]+(?:\.[\w-]+)?/gu, "$1redacted")
     .replace(/(\/api\/hooks\/[^/\s\\"?#]+\/)[\w-]+/gu, "$1redacted")
-    .replace(/(\/guest#)[\w-]+\.[\w-]+/gu, "$1redacted")
+    .replace(/(\/guest#)[\w-]+(?:\.[\w-]+)?/gu, "$1redacted")
     .replace(/(\/pair#token=)[\w-]+/gu, "$1redacted")
     .replace(/([?&](?:wsTicket|dpop)=)[\w.-]+/gu, "$1redacted");
 }

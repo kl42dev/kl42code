@@ -64,7 +64,11 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectHttp from "../project/http.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as TeamHostHttp from "./teamHostHttp.ts";
-import { teamHostLifecycle, teamHostServerConfig } from "./TeamHostView.ts";
+import {
+  redactTeamHostCapabilityUrls,
+  teamHostLifecycle,
+  teamHostServerConfig,
+} from "./TeamHostView.ts";
 import { EnvironmentSigningKey } from "./environmentKeys.ts";
 import {
   layerTeamHostAuthFixture,
@@ -1472,5 +1476,67 @@ it("propagates Team Host profile into config and welcome/ready lifecycle capabil
       assert.isTrue(operatorEv.payload.environment.capabilities.threadTaskActionsV1);
       assert.isTrue(operatorEv.payload.environment.capabilities.remoteComposerStopReadV1);
     }
+  }
+});
+
+it("redacts full and 256-char boundary-clipped synthetic capability URLs", () => {
+  const longClaims = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      kind: "project-favicon",
+      workspaceRoot: `/synthetic/example/workspace/${"p".repeat(240)}`,
+      relativePath: "favicon.ico",
+      expiresAt: 0,
+    }),
+  ).toString("base64url");
+  const claimPrefix = longClaims.slice(0, 24);
+
+  const cases = [
+    {
+      label: "asset full",
+      input: `/api/assets/${longClaims}.synthetic-signature/favicon.ico`,
+      expected: "/api/assets/redacted/favicon.ico",
+    },
+    {
+      label: "asset clipped before delimiter (256 chars)",
+      input: `/api/assets/${longClaims}.synthetic-signature/favicon.ico`.slice(0, 256),
+      expected: "/api/assets/redacted",
+    },
+    {
+      label: "asset clipped right on delimiter",
+      input: `/api/assets/${longClaims}.`,
+      expected: "/api/assets/redacted.",
+    },
+    {
+      label: "attachment upload full",
+      input: `upload https://env.test/api/attachments/upload/${longClaims}.synthetic-sig now`,
+      expected: "upload https://env.test/api/attachments/upload/redacted now",
+    },
+    {
+      label: "attachment upload clipped before delimiter (256 chars)",
+      input: `upload /api/attachments/upload/${longClaims}.synthetic-sig`.slice(0, 256),
+      expected: "upload /api/attachments/upload/redacted",
+    },
+    {
+      label: "guest full",
+      input: `share https://env.test/guest#${longClaims}.synthetic-sig please`,
+      expected: "share https://env.test/guest#redacted please",
+    },
+    {
+      label: "guest clipped before delimiter (256 chars)",
+      input: `share /guest#${longClaims}.synthetic-sig`.slice(0, 256),
+      expected: "share /guest#redacted",
+    },
+  ];
+
+  for (const testCase of cases) {
+    const redacted = redactTeamHostCapabilityUrls(testCase.input);
+    assert.strictEqual(redacted, testCase.expected, testCase.label);
+    assert.isFalse(redacted.includes(claimPrefix), `${testCase.label} must not leak claims prefix`);
+    assert.strictEqual(
+      redactTeamHostCapabilityUrls(redacted),
+      redacted,
+      `${testCase.label} redaction must be idempotent`,
+    );
   }
 });

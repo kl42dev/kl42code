@@ -3634,4 +3634,100 @@ describe("ThreadTasksService", () => {
         }).pipe(Effect.provide(makeHarness())),
       ),
   );
+
+  it.effect(
+    "redacts Team Host queued message previews even when the 256-char SQL cut clips the capability URL delimiter",
+    () =>
+      Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const tasks = yield* ThreadTasksService.ThreadTasksService;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:th-queue-preview");
+        const msgId = MessageId.make("msg:th-queue-1");
+        const runId = RunId.make("run:th-queue-1");
+
+        const longClaims = Buffer.from(
+          JSON.stringify({
+            version: 1,
+            kind: "project-favicon",
+            workspaceRoot: `/synthetic/example/workspace/${"p".repeat(240)}`,
+            relativePath: "favicon.ico",
+            expiresAt: 0,
+          }),
+        ).toString("base64url");
+        const fullUrl = `/api/assets/${longClaims}.synthetic-signature/favicon.ico`;
+        const claimPrefix = longClaims.slice(0, 20);
+
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("e:thq:thread"),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: makeThread(threadId, now),
+            },
+            {
+              id: EventId.make("e:thq:msg"),
+              type: "message.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: msgId,
+                threadId,
+                runId: null,
+                nodeId: null,
+                role: "user",
+                text: fullUrl,
+                attachments: [],
+                streaming: false,
+                createdBy: "user",
+                creationSource: "web",
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("e:thq:run"),
+              type: "run.created",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: msgId,
+                rootNodeId: NodeId.make("node:thq:1"),
+                activeAttemptId: null,
+                status: "queued",
+                queuePosition: 1,
+                requestedAt: now,
+                startedAt: null,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+
+        for (const authority of [teamHostViewer, teamHostOperator]) {
+          const snap = yield* tasks.readSnapshot({
+            owner: { environmentId: envId, threadId },
+            authority,
+          });
+          const queueRow = snap.rows.find((row) => row.kind === "queue");
+          assert.isDefined(queueRow);
+          assert.strictEqual(queueRow?.title, "/api/assets/redacted");
+          assert.isFalse(
+            queueRow?.title?.includes(claimPrefix) ?? false,
+            `${authority.audience} queue preview must not leak truncated capability claims`,
+          );
+        }
+      }).pipe(Effect.provide(makeHarness())),
+  );
 });
