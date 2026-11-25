@@ -57,6 +57,7 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   GuestShareId,
+  ProviderDriverKind,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -901,6 +902,10 @@ export interface ProjectionStoreV2Shape {
   >;
   readonly canStartQueuedRun: (
     threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  readonly hasProviderThreadForDriver: (
+    threadId: ThreadId,
+    driver: ProviderDriverKind,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
@@ -7078,6 +7083,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const hasProviderThreadForDriver = Effect.fn("ProjectionStore.hasProviderThreadForDriver")(
+      function* (threadId: ThreadId, driver: ProviderDriverKind) {
+        const rows = yield* sql`
+          SELECT 1 FROM orchestration_v2_projection_provider_threads
+          WHERE thread_id = ${threadId} AND driver = ${driver}
+          LIMIT 1
+        `;
+        return rows.length > 0;
+      },
+      (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getHeldQueuedRuns: ProjectionStoreV2Shape["getHeldQueuedRuns"] = (threadId) =>
       sql<PayloadRow>`
         SELECT payload_json FROM orchestration_v2_projection_runs
@@ -10386,6 +10403,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
+      hasProviderThreadForDriver: readOnReader(hasProviderThreadForDriver),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       hasFailedWorktreeSetup: readOnReader(hasFailedWorktreeSetup),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
