@@ -791,6 +791,8 @@ it("verifies every contract rule maps to an existing enforcing test or child-onl
       `Missing child-side obligation for ${requiredChildRule}`,
     ).toBeDefined();
   }
+  expect(contractMarkdown).toContain("- **Contract Version:** `1.3`");
+  expect(contractRules.childOnly["R-AUTH-8"]).toContain("emits no account.updated");
 
   for (const ruleId of Object.keys(contractRules.t3Enforced)) {
     expect(allRuleSet.has(ruleId)).toBe(true);

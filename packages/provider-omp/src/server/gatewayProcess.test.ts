@@ -1957,6 +1957,7 @@ const mode = process.env.ACCOUNT_MODE ?? "normal";
 const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
 let childGeneration = 1;
 let profileId = "acct-profile";
+let signedOutAlready = false;
 
 function writeFrame(frame) {
   process.stdout.write(JSON.stringify(frame) + "\n");
@@ -2154,11 +2155,14 @@ process.stdin.on("data", (chunk) => {
           credentialGeneration: 4,
           state: "signed-out",
         });
-        writeFrame({
-          type: "account.updated",
-          childGeneration,
-          account: signedOut,
-        });
+        if (!signedOutAlready) {
+          signedOutAlready = true;
+          writeFrame({
+            type: "account.updated",
+            childGeneration,
+            account: signedOut,
+          });
+        }
         writeFrame({
           type: "auth.sign_out_result",
           childGeneration,
@@ -2459,6 +2463,12 @@ it.live(
             const signedOut = yield* child.signOut();
             expect(signedOut.state).toBe("signed-out");
             expect(signedOut.credentialGeneration).toBe(4);
+
+            // [R-AUTH-8] Sign-out when already signed-out replies with the unchanged snapshot
+            // (same credentialGeneration) and emits no account.updated.
+            const signedOutAgain = yield* child.signOut();
+            expect(signedOutAgain).toEqual(signedOut);
+            expect((yield* child.currentAccount).credentialGeneration).toBe(4);
 
             const exErr = yield* Effect.scoped(
               child.openExchange({
