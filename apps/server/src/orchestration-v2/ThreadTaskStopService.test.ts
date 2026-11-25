@@ -1241,7 +1241,7 @@ describe("ThreadTaskStopStore", () => {
             assert.isTrue(yield* Deferred.await(scheduleDisabledNotified));
             yield* Fiber.interrupt(receiptSub);
             yield* Fiber.interrupt(scheduleSub);
-          }).pipe(Effect.provide(wrappedScheduledLayer), Effect.provide(schedBaseLayer));
+          }).pipe(Effect.provide(wrappedScheduledLayer.pipe(Layer.provideMerge(schedBaseLayer))));
         }
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
