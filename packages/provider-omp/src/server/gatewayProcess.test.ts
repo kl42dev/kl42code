@@ -2522,23 +2522,40 @@ it.live(
 );
 
 const DRAIN_STRICT_CHILD_SOURCE = String.raw`
+import * as fs from "node:fs";
 import * as net from "node:net";
 
 const mode = process.env.DRAIN_MODE ?? "clean";
 const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+const preRendezvousPort = process.env.PRE_RENDEZVOUS_PORT
+  ? Number(process.env.PRE_RENDEZVOUS_PORT)
+  : 0;
+const postDrainLogPath = process.env.POST_DRAIN_CONTROL_LOG ?? "";
 let childGeneration = 1;
 let profileId = "drain-profile";
+let sawDrain = false;
+let pendingPreDrainStatusId = null;
+const signedInAccount = {
+  credentialGeneration: 2,
+  state: "signed-in",
+  accountLabel: "fixture@example.invalid",
+  lineageTag: "lineage-a",
+  authorizedAt: "2026-11-01T00:00:00.000Z",
+  estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+  invalidatedReason: null,
+  refresherActive: true,
+};
 
 function writeFrame(frame) {
   process.stdout.write(JSON.stringify(frame) + "\n");
 }
 
-function notify(tag, onGo) {
-  if (!rendezvousPort) {
+function notifyPort(port, tag, onGo) {
+  if (!port) {
     if (onGo) onGo();
     return;
   }
-  const s = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
+  const s = net.createConnection({ host: "127.0.0.1", port }, () => {
     s.write(tag + "\n");
   });
   s.on("error", () => {});
@@ -2552,6 +2569,10 @@ function notify(tag, onGo) {
       }
     });
   }
+}
+
+function notify(tag, onGo) {
+  notifyPort(rendezvousPort, tag, onGo);
 }
 
 let buf = "";
@@ -2590,7 +2611,53 @@ process.stdin.on("data", (chunk) => {
       });
       continue;
     }
+    if (frame.type === "status.get") {
+      if (sawDrain) {
+        if (postDrainLogPath) fs.appendFileSync(postDrainLogPath, frame.type + "\n");
+        writeFrame({
+          type: "status.result",
+          childGeneration,
+          requestId: frame.requestId,
+          account: signedInAccount,
+        });
+        continue;
+      }
+      if (mode === "hold-drain-and-reply-pre-controls") {
+        pendingPreDrainStatusId = frame.requestId;
+        notifyPort(preRendezvousPort, "pre-status-held");
+        continue;
+      }
+    }
+    if (sawDrain && frame.type !== "drain") {
+      if (postDrainLogPath) fs.appendFileSync(postDrainLogPath, frame.type + "\n");
+      continue;
+    }
     if (frame.type === "drain") {
+      sawDrain = true;
+      if (mode === "hold-drain-and-reply-pre-controls") {
+        if (pendingPreDrainStatusId !== null) {
+          writeFrame({
+            type: "status.result",
+            childGeneration,
+            requestId: pendingPreDrainStatusId,
+            account: signedInAccount,
+          });
+          pendingPreDrainStatusId = null;
+        }
+        notify("drain-held", () => {
+          writeFrame({
+            type: "drain.ack",
+            childGeneration,
+            requestId: frame.requestId,
+            refreshPersisted: true,
+            storeClosed: true,
+            leaseReleased: true,
+          });
+          process.stdout.end();
+          process.stdin.once("end", () => process.exit(0));
+        });
+        return;
+      }
       if (mode === "lost-ack") {
         process.exit(0);
       }
@@ -2846,6 +2913,72 @@ it.live("requires all three drain claims and exit code 0 within one combined dea
           yield* child.terminate;
         }),
       );
+
+      // [R-DRAIN-1] Controls sent before drain are answered before drain.ack; after drain begins,
+      // parent sends no new control frames and fails every non-drain control call locally with channel-closed.
+      {
+        const preRdv = yield* startRendezvous();
+        const drainRdv = yield* startRendezvous();
+        const postDrainLogPath = path.join(dir, "post-drain-controls.log");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "drain-controls",
+              profileDir: path.join(dir, "drain-controls"),
+              childGeneration: 11,
+              hostEnv: process.env,
+              extraEnv: {
+                DRAIN_MODE: "hold-drain-and-reply-pre-controls",
+                PRE_RENDEZVOUS_PORT: String(preRdv.port),
+                RENDEZVOUS_PORT: String(drainRdv.port),
+                POST_DRAIN_CONTROL_LOG: postDrainLogPath,
+              },
+              deadlineFactory: (kind) =>
+                kind === "drain" || kind === "control" ? Effect.never : undefined,
+            });
+
+            const preStatusFiber = yield* child.getStatus().pipe(Effect.forkScoped);
+            expect(yield* preRdv.arrived).toBe("pre-status-held");
+
+            const drainFiber = yield* child.drain("maintenance").pipe(Effect.forkScoped);
+            expect(yield* drainRdv.arrived).toBe("drain-held");
+
+            // The control read before drain was answered before drain.ack.
+            const preStatus = yield* Fiber.join(preStatusFiber);
+            expect(preStatus.state).toBe("signed-in");
+            expect(preStatus.credentialGeneration).toBe(2);
+
+            // Every non-drain control call after drain begins MUST fail locally with channel-closed.
+            expect((yield* child.getStatus().pipe(Effect.flip)).reason).toBe("channel-closed");
+            expect(
+              (yield* Effect.scoped(
+                child.startAuth({ flowId: "flow-post-drain", mode: "manual-only" }),
+              ).pipe(Effect.flip)).reason,
+            ).toBe("channel-closed");
+            expect(
+              (yield* child
+                .submitManualAuthInput({ flowId: "flow-post-drain", code: "abc", state: null })
+                .pipe(Effect.flip)).reason,
+            ).toBe("channel-closed");
+            expect((yield* child.cancelAuth("flow-post-drain").pipe(Effect.flip)).reason).toBe(
+              "channel-closed",
+            );
+            expect((yield* child.signOut().pipe(Effect.flip)).reason).toBe("channel-closed");
+
+            yield* drainRdv.release;
+            const drainResult = yield* Fiber.join(drainFiber);
+            expect(drainResult).toEqual({
+              refreshPersisted: true,
+              storeClosed: true,
+              leaseReleased: true,
+              exitCode: 0,
+            });
+          }),
+        );
+        expect(yield* fs.exists(postDrainLogPath)).toBe(false);
+      }
     }),
   ).pipe(Effect.provide(testLayer)),
 );

@@ -1376,6 +1376,9 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     readonly timeoutMs?: number;
     readonly deadlineKind?: OmpGatewayDeadlineKind;
   }): Effect.fn.Return<OmpGatewayChildFrame, OmpGatewayProcessError> {
+    if (draining && input.expectedType !== "drain.ack") {
+      return yield* new OmpGatewayProcessError({ reason: "channel-closed" });
+    }
     if (pendingControls.size >= OMP_GATEWAY_PROTOCOL.maxPendingControls) {
       return yield* new OmpGatewayProcessError({ reason: "control-limit-reached" });
     }
