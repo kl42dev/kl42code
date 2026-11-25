@@ -16,7 +16,9 @@ import {
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
 
-export function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]): boolean {
+export function isTerminalDelegatedTaskStatus(
+  status: OrchestrationV2Subagent["status"],
+): status is "completed" | "failed" | "cancelled" | "interrupted" {
   return (
     status === "completed" ||
     status === "failed" ||

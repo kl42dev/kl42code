@@ -90,6 +90,7 @@ describe("V2 preview upgrade", () => {
         [114, "AuthTeamHostLinks"],
         [115, "ProviderHostQueueHolds"],
         [116, "PiDurableDeliveryRecovery"],
+        [119, "ThreadTaskStops"],
         [123, "PiDurableSteerHandoff"],
         [125, "ProviderThreadContextPolicyBindingEpoch"],
       ]);
@@ -225,6 +226,7 @@ describe("V2 preview upgrade", () => {
         [114, "AuthTeamHostLinks"],
         [115, "ProviderHostQueueHolds"],
         [116, "PiDurableDeliveryRecovery"],
+        [119, "ThreadTaskStops"],
         [123, "PiDurableSteerHandoff"],
         [125, "ProviderThreadContextPolicyBindingEpoch"],
       ]);

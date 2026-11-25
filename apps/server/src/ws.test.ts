@@ -46,6 +46,9 @@ import {
   ProviderThreadId,
   RunId,
   SourceControlRepositoryError,
+  ThreadTaskGeneration,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
@@ -77,6 +80,7 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -215,12 +219,20 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
+import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./orchestration-v2/ThreadTaskStopStore.ts";
+import { ThreadTasksService } from "./orchestration-v2/ThreadTasksService.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { projectIdentitiesDigest } from "./orchestration-v2/ShellStream.ts";
+import * as AuthSessions from "./persistence/AuthSessions.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "./persistence/TeamHostEnrollments.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
@@ -3559,4 +3571,265 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
       ),
     ),
   ),
+);
+
+const threadTaskActionTags = [
+  ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
+] as const;
+const threadTaskActionRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      (typeof threadTaskActionTags)[number]
+    > => !(threadTaskActionTags as ReadonlyArray<string>).includes(tag),
+  ),
+);
+
+it.effect(
+  "gates public Tasks action and receipt RPC handlers on the server-owned activation capability before thread lookup or replay while keeping private store/issuer independent",
+  () =>
+    Effect.gen(function* () {
+      const database = SqlitePersistence.layerMemory;
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      const adapter = {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      };
+      const replayLayer = ProviderReplayHarness.layerWithRegistry(
+        { name: "ws-task-action-gate" },
+        ProviderAdapterRegistry.layerFromAdapters([adapter as never]),
+        { databaseLayer: database, runEffectWorker: false },
+      );
+      const gateEnabledRef = yield* Ref.make(false);
+      const readLocalCalls = yield* Ref.make(0);
+
+      const serverEnvBaseLayer = Layer.fresh(ServerEnvironment.layer).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerConfigModule.layerTest(process.cwd(), { prefix: "t3-ws-task-gate-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+            Layer.mock(ServerSecretStore.ServerSecretStore)({
+              get: () => Effect.succeedNone,
+            }),
+            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
+              enabled: Ref.get(gateEnabledRef),
+            }),
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      const serverEnvService = yield* ServerEnvironment.ServerEnvironment.pipe(
+        Effect.provide(serverEnvBaseLayer),
+      );
+      const realEnvId = yield* serverEnvService.getEnvironmentId;
+      const defaultDescriptor = yield* serverEnvService.getDescriptor;
+      assert.isUndefined(defaultDescriptor.capabilities.threadTaskActionsV1);
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const stopStore = yield* ThreadTaskStopStore;
+        const authSessions = yield* AuthSessions.AuthSessionRepository;
+        const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("thread:ws-gate");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: "cmd:ws-gate-create" as never,
+          threadId,
+          projectId: ProjectId.make("project:ws-gate"),
+          title: "WS gate thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        // Pre-seed a committed receipt in the private store (e.g. from WP2d/composer) to prove
+        // the private store remains reachable while the public WS gate is closed.
+        const privateOpId = "00000000-0000-4000-8000-000000009001" as ThreadTaskRequestId;
+        yield* stopStore.insertOperation({
+          operationId: privateOpId,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: realEnvId,
+          principal: "ws-gate-operator",
+          audience: "ordinary",
+          canonicalRequestDigest: "1".repeat(64),
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "a".repeat(64) as ThreadTaskKey,
+              action: "removeQueued",
+              expectedGeneration: "2".repeat(64) as ThreadTaskGeneration,
+              targetKind: "sync",
+              outcome: { state: "confirmed", disposition: "removed" },
+            },
+          ],
+        });
+
+        const tasksReadLayer = Layer.succeed(
+          ThreadTasksService,
+          ThreadTasksService.of({
+            readLocal: ({ owner }) =>
+              Ref.update(readLocalCalls, (n) => n + 1).pipe(
+                Effect.as({
+                  owner,
+                  ownerAvailability: "complete" as const,
+                  sources: [],
+                  rows: [],
+                  candidates: [],
+                  backgroundOwners: [],
+                }),
+              ),
+            readSnapshot: () => Effect.die("unused"),
+            subscribe: () => Stream.empty,
+          }),
+        );
+        const stopServiceWithRead = Layer.fresh(ThreadTaskStopService.layer).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+              Layer.succeed(ThreadTaskStopStore, stopStore),
+              Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+              Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+              ManagedPolicy.layerTest().pipe(Layer.orDie),
+              tasksReadLayer,
+            ),
+          ),
+        );
+        const serverEnvLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvService);
+
+        const dependencies = Layer.mergeAll(
+          layerUnusedConfigRpcServices,
+          Layer.fresh(layerConfigSources),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+          Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+          Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+          Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
+          Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({}),
+          Layer.mock(ThreadManagement.ThreadManagementService)({}),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(AgentSessionImporter.AgentSessionImporter)({}),
+          Layer.mock(AcpRegistrySessions.AcpRegistrySessions)({}),
+          Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+          Layer.succeed(SqlClient.SqlClient, sql),
+          serverEnvLayer,
+          stopServiceWithRead,
+        );
+
+        const client = yield* RpcTest.makeClient(threadTaskActionRpcs).pipe(
+          Effect.provide(
+            layerWsRpc(
+              {
+                sessionId: AuthSessionId.make("ws-gate-session"),
+                subject: "ws-gate-operator",
+                method: "browser-session-cookie",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              },
+              {},
+              yield* ServerBrowser.ServerBrowser,
+              () => Effect.void,
+              { secretReferences: true },
+            ).pipe(
+              Layer.provide(dependencies),
+              Layer.merge(
+                RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
+              ),
+            ),
+          ),
+        );
+
+        // Activation OFF: public applyThreadTaskAction returns unsupported BEFORE thread lookup,
+        // replay lookup, or readLocal even when ThreadTasksService is wired!
+        const missingThreadApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction](
+          {
+            threadId: ThreadId.make("thread:does-not-exist"),
+            requestId: privateOpId,
+            selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+          },
+        ).pipe(Effect.flip);
+        assert.strictEqual(missingThreadApply._tag, "ThreadTasksError");
+        if (missingThreadApply._tag !== "ThreadTasksError")
+          return assert.fail("expected ThreadTasksError");
+        assert.strictEqual(missingThreadApply.reason, "unsupported");
+        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
+
+        const liveThreadApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+          threadId,
+          requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
+          selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+        }).pipe(Effect.flip);
+        assert.strictEqual(liveThreadApply._tag, "ThreadTasksError");
+        if (liveThreadApply._tag !== "ThreadTasksError")
+          return assert.fail("expected ThreadTasksError");
+        assert.strictEqual(liveThreadApply.reason, "unsupported");
+        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
+        assert.isTrue(
+          Option.isNone(
+            yield* stopStore.getOperation(
+              "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
+            ),
+          ),
+        );
+
+        // Activation OFF: public getThreadTaskStop returns unavailable BEFORE reading the store!
+        const gatedRead = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+          threadId,
+          page: { kind: "history" },
+        }).pipe(Effect.flip);
+        assert.strictEqual(gatedRead._tag, "ThreadTasksError");
+        if (gatedRead._tag !== "ThreadTasksError") return assert.fail("expected ThreadTasksError");
+        assert.strictEqual(gatedRead.reason, "unavailable");
+
+        // Private store remains independently reachable while the public WS gate is OFF.
+        assert.isTrue(Option.isSome(yield* stopStore.getOperation(privateOpId)));
+
+        // Activation ON (same descriptor source): both descriptor and handlers open together.
+        yield* Ref.set(gateEnabledRef, true);
+        assert.isTrue((yield* serverEnvService.getDescriptor).capabilities.threadTaskActionsV1);
+        const openedApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+          threadId,
+          requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
+          selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+        });
+        assert.strictEqual(openedApply.receipt.totals.refused, 1);
+        assert.strictEqual(yield* Ref.get(readLocalCalls), 1);
+
+        const openedRead = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+          threadId,
+          page: { kind: "history" },
+        });
+        assert.strictEqual(openedRead.kind, "history");
+        if (openedRead.kind === "history") {
+          assert.isAtLeast(openedRead.receipts.length, 2);
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(database, replayLayer)));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
 );

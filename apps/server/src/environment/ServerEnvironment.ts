@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -57,6 +58,14 @@ export class ServerEnvironmentIdentity extends Context.Service<
     readonly getEnvironmentId: Effect.Effect<EnvironmentId>;
   }
 >()("t3/environment/ServerEnvironment/ServerEnvironmentIdentity") {}
+
+/** @public Server-owned activation gate shared by descriptor capability advertisement and public Tasks RPC handlers. */
+export class ThreadTaskActionsGate extends Context.Service<
+  ThreadTaskActionsGate,
+  {
+    readonly enabled: Effect.Effect<boolean>;
+  }
+>()("t3/environment/ServerEnvironment/ThreadTaskActionsGate") {}
 
 function platformOs(platform: NodeJS.Platform): ExecutionEnvironmentDescriptor["platform"]["os"] {
   switch (platform) {
@@ -189,6 +198,11 @@ export const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const identity = yield* ServerEnvironmentIdentity;
+  const threadTaskActionsGateOpt = yield* Effect.serviceOption(ThreadTaskActionsGate);
+  const readThreadTaskActionsEnabled = Option.match(threadTaskActionsGateOpt, {
+    onNone: () => Effect.succeed(false),
+    onSome: (gate) => gate.enabled,
+  });
   const hostPlatform = yield* HostProcess.Platform;
   const hostArchitecture = yield* HostProcess.Architecture;
   const hostLibc = hostPlatform === "linux" ? yield* HostProcess.LinuxLibc : undefined;
@@ -331,11 +345,18 @@ export const make = Effect.gen(function* () {
 
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
-    // Publishing opt-in and relay links change at runtime; read the capability per request.
-    getDescriptor: readAgentActivityPublishingActive(secrets).pipe(
-      Effect.map((agentActivityPublishing) => ({
+    // Publishing opt-in, relay links, and Tasks action activation can resolve per request.
+    getDescriptor: Effect.all([
+      readAgentActivityPublishingActive(secrets),
+      readThreadTaskActionsEnabled,
+    ]).pipe(
+      Effect.map(([agentActivityPublishing, threadTaskActionsEnabled]) => ({
         ...descriptor,
-        capabilities: { ...descriptor.capabilities, agentActivityPublishing },
+        capabilities: {
+          ...descriptor.capabilities,
+          agentActivityPublishing,
+          ...(threadTaskActionsEnabled ? { threadTaskActionsV1: true as const } : {}),
+        },
       })),
     ),
   });

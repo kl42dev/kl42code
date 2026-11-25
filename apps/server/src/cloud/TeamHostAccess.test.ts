@@ -64,6 +64,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectHttp from "../project/http.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as TeamHostHttp from "./teamHostHttp.ts";
+import { teamHostLifecycle, teamHostServerConfig } from "./TeamHostView.ts";
 import { EnvironmentSigningKey } from "./environmentKeys.ts";
 import {
   layerTeamHostAuthFixture,
@@ -1373,6 +1374,103 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
             401,
           );
         }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "routes threadTasksV1 to all Team Host profiles and threadTaskActionsV1 only to trusted-operator in config and lifecycle descriptors",
+      () =>
+        Effect.sync(() => {
+          const baseEnv: ExecutionEnvironmentDescriptor = {
+            environmentId: EnvironmentId.make("env:team-host-caps"),
+            label: "Host",
+            serverVersion: "0.0.0-test",
+            platform: { os: "darwin", arch: "arm64" },
+            capabilities: {
+              repositoryIdentity: true,
+              threadTasksV1: true,
+              threadTaskActionsV1: true,
+            },
+          };
+          const auth = {
+            policy: "remote-reachable" as const,
+            bootstrapMethods: ["one-time-token" as const],
+            sessionMethods: ["bearer-access-token" as const],
+            sessionCookieName: "t3_session",
+          };
+          const serverTime = "2026-01-01T00:00:00.000Z";
+
+          const viewerConfig = teamHostServerConfig({
+            environment: baseEnv,
+            auth,
+            serverTime,
+            profile: "viewer",
+          });
+          assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
+          assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
+
+          const operatorConfig = teamHostServerConfig({
+            environment: baseEnv,
+            auth,
+            serverTime,
+            profile: "trusted-operator",
+          });
+          assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
+          assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
+
+          // When the host has not enabled threadTaskActionsV1, neither profile receives it.
+          const readOnlyEnv: ExecutionEnvironmentDescriptor = {
+            ...baseEnv,
+            capabilities: { repositoryIdentity: true, threadTasksV1: true },
+          };
+          const operatorWithoutActions = teamHostServerConfig({
+            environment: readOnlyEnv,
+            auth,
+            serverTime,
+            profile: "trusted-operator",
+          });
+          assert.isTrue(operatorWithoutActions.environment.capabilities.threadTasksV1);
+          assert.isUndefined(operatorWithoutActions.environment.capabilities.threadTaskActionsV1);
+
+          const welcomeEvent = {
+            version: 1 as const,
+            sequence: 1,
+            type: "welcome" as const,
+            payload: {
+              environment: baseEnv,
+              cwd: "/secret/path",
+              projectName: "secret",
+            },
+          };
+          const readyEvent = {
+            version: 1 as const,
+            sequence: 2,
+            type: "ready" as const,
+            payload: {
+              at: serverTime,
+              environment: baseEnv,
+            },
+          };
+
+          const viewerWelcome = teamHostLifecycle(welcomeEvent, "viewer");
+          const operatorWelcome = teamHostLifecycle(welcomeEvent, "trusted-operator");
+          const viewerReady = teamHostLifecycle(readyEvent, "viewer");
+          const operatorReady = teamHostLifecycle(readyEvent, "trusted-operator");
+
+          if (viewerWelcome.type !== "welcome" || operatorWelcome.type !== "welcome") {
+            return assert.fail("expected welcome");
+          }
+          if (viewerReady.type !== "ready" || operatorReady.type !== "ready") {
+            return assert.fail("expected ready");
+          }
+          assert.isTrue(viewerWelcome.payload.environment.capabilities.threadTasksV1);
+          assert.isUndefined(viewerWelcome.payload.environment.capabilities.threadTaskActionsV1);
+          assert.isTrue(operatorWelcome.payload.environment.capabilities.threadTasksV1);
+          assert.isTrue(operatorWelcome.payload.environment.capabilities.threadTaskActionsV1);
+          assert.isTrue(viewerReady.payload.environment.capabilities.threadTasksV1);
+          assert.isUndefined(viewerReady.payload.environment.capabilities.threadTaskActionsV1);
+          assert.isTrue(operatorReady.payload.environment.capabilities.threadTasksV1);
+          assert.isTrue(operatorReady.payload.environment.capabilities.threadTaskActionsV1);
+        }),
     );
   },
 );

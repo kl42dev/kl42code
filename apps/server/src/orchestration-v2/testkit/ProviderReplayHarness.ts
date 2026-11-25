@@ -19,7 +19,9 @@ import type { SqlError } from "effect/sql/SqlError";
 
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as AuthSessions from "../../persistence/AuthSessions.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../../persistence/TeamHostEnrollments.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../ThreadManagementService.ts";
@@ -70,6 +72,8 @@ import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 import * as RuntimeRequestService from "../RuntimeRequestService.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as ThreadForkService from "../ThreadForkService.ts";
+import * as ThreadTaskStopService from "../ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "../ThreadTaskStopStore.ts";
 import {
   runOrchestratorV2Scenario,
   type OrchestratorV2ScenarioStepError,
@@ -319,7 +323,13 @@ export function layerWithRegistry<Error>(
   | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | CommandOutputRecorder.CommandOutputRecorder
-  | ThreadCommandExecutor.ThreadCommandExecutor,
+  | ThreadCommandExecutor.ThreadCommandExecutor
+  | AuthSessions.AuthSessionRepository
+  | TeamHostEnrollments.TeamHostEnrollments
+  | ThreadTaskStopStore
+  | ThreadTaskStopService.ThreadTaskStopService
+  | ThreadTaskStopService.ThreadTaskStopWorker
+  | ManagedPolicy.ManagedPolicy,
   Error | MigrationError | PlatformError.PlatformError | SqlError
 > {
   const layerServerConfig = Layer.effect(
@@ -339,10 +349,11 @@ export function layerWithRegistry<Error>(
   const layerProvidedRegistry = registryLayer.pipe(
     Layer.provide(Layer.merge(layerContinuationRequests, McpProviderSessions.layer)),
   );
+  const layerManagedPolicy = ManagedPolicy.layerTest(options.managedPolicy).pipe(Layer.orDie);
   const layerServerSettings =
     options.serverSettingsLayer ??
     Layer.unwrap(
-      Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
+      Effect.map(ManagedPolicy.ManagedPolicy, (policy) =>
         ServerSettings.layerTest(
           {
             responseStreamingMode: "turn",
@@ -354,7 +365,7 @@ export function layerWithRegistry<Error>(
           policy.summary,
         ),
       ),
-    ).pipe(Layer.orDie);
+    ).pipe(Layer.provide(layerManagedPolicy), Layer.orDie);
   const wrapEffectOutbox = options.wrapEffectOutbox;
   const layerEffectOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
   const layerEffectOutboxProvided =
@@ -617,13 +628,50 @@ export function layerWithRegistry<Error>(
       ),
     ),
   );
+  const layerThreadTaskStopStoreProvided = ThreadTaskStopStore.layer.pipe(
+    Layer.provide(layerDatabase),
+  );
+  const layerAuthSessionsProvided = AuthSessions.layer.pipe(Layer.provide(layerDatabase));
+  const layerTeamHostEnrollmentsProvided = TeamHostEnrollments.layer.pipe(
+    Layer.provide(layerDatabase),
+  );
+  const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerThreadTaskStopStoreProvided,
+        layerAuthSessionsProvided,
+        layerTeamHostEnrollmentsProvided,
+        layerManagedPolicy,
+      ),
+    ),
+  );
+  const layerThreadTaskStopServiceProvided = ThreadTaskStopService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerThreadTaskStopStoreProvided,
+        layerAuthSessionsProvided,
+        layerTeamHostEnrollmentsProvided,
+        layerManagedPolicy,
+      ),
+    ),
+  );
   const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-    Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
+    Layer.provide(
+      Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
+    ),
   );
   const layerReplayRuntime = Layer.mergeAll(
+    layerManagedPolicy,
     layerEffectOutboxProvided,
     layerOrchestratorProvided,
     layerProviderSessionManagerProvided,
+    layerAuthSessionsProvided,
+    layerTeamHostEnrollmentsProvided,
+    layerThreadTaskStopStoreProvided,
+    layerThreadTaskStopWorkerProvided,
+    layerThreadTaskStopServiceProvided,
     layerEffectWorkerProvided,
     layerEventSinkProvided,
     layerStores,
@@ -656,6 +704,7 @@ export function layerWithRegistry<Error>(
               layerEventSinkProvided,
               IdAllocator.layer,
               layerServerSettings,
+              layerThreadTaskStopStoreProvided,
             ),
           ),
         )

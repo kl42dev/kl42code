@@ -1223,6 +1223,7 @@ export const findCausalQueueHolds = Effect.fn("PiDurableDeliveryStore.findCausal
     WHERE hold.thread_id = ${threadId} AND hold.predecessor_run_id = ${source.predecessorRunId}
       AND hold.predecessor_attempt_id = ${source.predecessorAttemptId} AND hold.stop_sequence = ${source.stopSequence}
       AND run.status = 'queued' AND json_extract(run.payload_json, '$.queueHeld') = 1
+      AND COALESCE(json_extract(run.payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
   `.pipe(NodeSqliteClient.readOnly);
     return rows.map((row) => RunId.make(row.run_id));
   },
@@ -1258,6 +1259,7 @@ export const findAutomaticLinkedStarts = Effect.fn(
       WHERE steer.thread_id = ${threadId} AND steer.operation = 'steer' AND steer.phase = 'terminal'
         AND queued.status = 'queued'
         AND json_extract(queued.payload_json, '$.queueHeld') = 1
+        AND COALESCE(json_extract(queued.payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
         AND link.predecessor_failed = 1 AND link.failure_code = 'turn_limit'
         AND link.readiness_reason IS NULL
         AND binding.status NOT IN ('error', 'closed', 'archived')

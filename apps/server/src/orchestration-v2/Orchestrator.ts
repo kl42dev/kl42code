@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Watch generation hashes command identity synchronously in pure reducers.
+import * as NodeCrypto from "node:crypto";
 import {
   piDurableLinkedStartKey,
   protectedSteerFingerprint,
@@ -12,12 +14,21 @@ import type {
   PiDurableQueuedFollowUp,
 } from "@t3tools/contracts/piDurableHost";
 import type {
+  EnvironmentId,
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
   OrchestrationV2ThreadHistoryPage,
   ProjectId,
+  RunAttemptId,
+  ThreadTaskGeneration,
+  ThreadTaskKey,
+  ThreadTaskOutcomeV1,
+  ThreadTaskQueueOrigin,
+  ThreadTaskRequestId,
+  ThreadTaskRowSelectionV1,
+  ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
 import {
   latestExecutedRun,
@@ -78,6 +89,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  isOrchestrationV2SubagentCancelledForRun,
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
   resolveContextPolicy,
@@ -187,8 +199,19 @@ import {
   providerContinuationNotice,
   planProtectedMailboxSettlement,
 } from "./NotificationMailbox.ts";
-import { EventSinkV2, type EventSinkV2Shape, type ProviderHostQueueResume } from "./EventSink.ts";
+import {
+  EventSinkV2,
+  EventSinkV2Error,
+  type EventSinkV2Shape,
+  type ProviderHostQueueResume,
+  type ThreadTaskPendingStartCancellation,
+} from "./EventSink.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
+import type { CompletionCohortFence, ThreadTaskRowFence } from "./ThreadTaskStopService.ts";
+import type {
+  RecordThreadTaskOutcomeInTxResult,
+  ThreadTaskStopTargetKind,
+} from "./ThreadTaskStopStore.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -452,6 +475,138 @@ export interface OrchestratorV2DispatchResult {
   readonly replayed?: true;
 }
 
+export interface ThreadTaskStopPlanTargetInput {
+  readonly ordinal: number;
+  readonly rowKey: ThreadTaskKey;
+  readonly targetAction: ThreadTaskStopTargetV1["action"];
+  readonly expectedGeneration?: ThreadTaskGeneration;
+  readonly disposition: "apply" | "hold";
+  readonly fence: ThreadTaskRowFence | CompletionCohortFence;
+  readonly coalesceKey: string | null;
+  readonly payloadJson: string | null;
+}
+
+interface ThreadTaskStopPlannedTargetOutcome {
+  readonly ordinal: number;
+  readonly rowKey: ThreadTaskKey;
+  readonly action: ThreadTaskStopTargetV1["action"];
+  readonly expectedGeneration?: ThreadTaskGeneration;
+  readonly targetKind: ThreadTaskStopTargetKind;
+  readonly outcome: ThreadTaskOutcomeV1;
+  readonly coalesceKey: string | null;
+  readonly payloadJson: string | null;
+}
+
+export type ThreadTaskStopBeforePlanDecision<Receipt> =
+  | { readonly kind: "short_circuit"; readonly receipt: Receipt }
+  | {
+      readonly kind: "resolve_missing_row";
+      readonly selection: ThreadTaskRowSelectionV1;
+      readonly rowKey: ThreadTaskKey;
+      readonly destinationEnvironmentId: EnvironmentId;
+      readonly matchesEndedWatch?: (watchGeneration: string) => boolean;
+      readonly matchesEndedQueue?: (fence: {
+        readonly runId: RunId;
+        readonly messageId: MessageId;
+        readonly attemptId: RunAttemptId | null;
+        readonly queueGeneration: string;
+        readonly origin: ThreadTaskQueueOrigin;
+      }) => boolean;
+      readonly matchesEndedInitialStart?: (fence: {
+        readonly runId: RunId;
+        readonly attemptId: RunAttemptId;
+        readonly effectId: string;
+      }) => boolean;
+    }
+  | {
+      readonly kind: "execute";
+      readonly selectionKind: "row" | "all";
+      readonly targets: ReadonlyArray<ThreadTaskStopPlanTargetInput>;
+    };
+
+type CommitThreadTaskStopPlanResult<Receipt> =
+  | { readonly status: "thread_deleted" }
+  | { readonly status: "short_circuited"; readonly receipt: Receipt }
+  | { readonly status: "committed"; readonly receipt: Receipt }
+  | { readonly status: "stale_refused"; readonly receipt: Receipt };
+
+type ExecuteLocalDelegateStopResult =
+  | {
+      readonly kind: "committed";
+      readonly outcome: ThreadTaskOutcomeV1;
+      readonly receiptCommit: RecordThreadTaskOutcomeInTxResult;
+    }
+  | { readonly kind: "outcome"; readonly outcome: ThreadTaskOutcomeV1 }
+  | { readonly kind: "issue_provider" };
+
+interface CommitThreadTaskStopPlanInput<Receipt, E> {
+  readonly threadId: ThreadId;
+  readonly requestId: ThreadTaskRequestId;
+  readonly getRunQueueGeneration: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }) => Effect.Effect<Option.Option<string>, E>;
+  readonly getRunStartEffectIds?: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }) => Effect.Effect<ReadonlyArray<string>, E>;
+  readonly beforePlan: Effect.Effect<ThreadTaskStopBeforePlanDecision<Receipt>, E>;
+  readonly writeReceipt: (input: {
+    readonly outcomes: ReadonlyArray<ThreadTaskStopPlannedTargetOutcome>;
+  }) => Effect.Effect<Receipt, E>;
+  readonly writeStaleRefusal: (input: {
+    readonly reason: "stale_generation" | "stale_action_set";
+  }) => Effect.Effect<Receipt, E>;
+  readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
+}
+
+interface ExecuteLocalDelegateStopInput<E> {
+  readonly parentThreadId: ThreadId;
+  readonly requestId: ThreadTaskRequestId;
+  readonly ordinal: number;
+  readonly fence: Extract<ThreadTaskRowFence, { readonly kind: "localDelegate" }>;
+  readonly authorize?: () => Effect.Effect<boolean, E>;
+  readonly getRunQueueGeneration: (input: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+  }) => Effect.Effect<Option.Option<string>, E>;
+  readonly commitReceiptInTx: (
+    outcome: ThreadTaskOutcomeV1,
+  ) => Effect.Effect<RecordThreadTaskOutcomeInTxResult, E>;
+  readonly afterCommit?: (receipt: RecordThreadTaskOutcomeInTxResult) => Effect.Effect<void>;
+}
+
+interface CommitLocalDelegateNativeOutcomeInput<E> {
+  readonly parentThreadId: ThreadId;
+  readonly childThreadId: ThreadId;
+  readonly requestId: ThreadTaskRequestId;
+  readonly ordinal: number;
+  readonly taskId: NodeId;
+  readonly runId: RunId;
+  readonly attemptId: RunAttemptId;
+  readonly outcome: Extract<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>;
+  readonly commitReceiptInTx: (
+    outcome: ThreadTaskOutcomeV1,
+  ) => Effect.Effect<RecordThreadTaskOutcomeInTxResult, E>;
+  readonly afterCommit?: (receipt: RecordThreadTaskOutcomeInTxResult) => Effect.Effect<void>;
+}
+
+type CommitLocalDelegateNativeOutcomeResult =
+  | {
+      readonly kind: "committed";
+      readonly outcome: ThreadTaskOutcomeV1;
+      readonly receiptCommit: RecordThreadTaskOutcomeInTxResult;
+    }
+  | { readonly kind: "thread_deleted" };
+
+class NativeDelegateAlreadySettledRollback {
+  readonly _tag = "NativeDelegateAlreadySettledRollback";
+  readonly receiptCommit: RecordThreadTaskOutcomeInTxResult;
+  constructor(receiptCommit: RecordThreadTaskOutcomeInTxResult) {
+    this.receiptCommit = receiptCommit;
+  }
+}
+
 export interface OrchestratorV2Shape {
   readonly commitProtectedSteer: (
     threadId: ThreadId,
@@ -462,6 +617,15 @@ export interface OrchestratorV2Shape {
     threadId: ThreadId,
     claim: PiDurableClaim,
   ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  readonly commitThreadTaskStopPlan: <Receipt, E>(
+    input: CommitThreadTaskStopPlanInput<Receipt, E>,
+  ) => Effect.Effect<CommitThreadTaskStopPlanResult<Receipt>, E | OrchestratorV2Error>;
+  readonly executeLocalDelegateStop: <E>(
+    input: ExecuteLocalDelegateStopInput<E>,
+  ) => Effect.Effect<ExecuteLocalDelegateStopResult, E | OrchestratorV2Error>;
+  readonly commitLocalDelegateNativeOutcome: <E>(
+    input: CommitLocalDelegateNativeOutcomeInput<E>,
+  ) => Effect.Effect<CommitLocalDelegateNativeOutcomeResult, E | OrchestratorV2Error>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly withProviderQueuesHeld: <A, E, R>(
     instanceId: ProviderInstanceId,
@@ -995,6 +1159,27 @@ function withPullRequestWatch(
   return ended === undefined ? rest : { ...rest, endedWatch: ended };
 }
 
+function watchGenerationForNewWatch(
+  commandId: CommandId,
+  key: { readonly host: string; readonly repository: string; readonly number: number },
+): string {
+  return NodeCrypto.createHash("sha256")
+    .update(`pr-watch:v1:${commandId}:${key.host}:${key.repository}:${key.number}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function pullRequestWatchMatchesIdentity(
+  current: ThreadPullRequestWatch | undefined,
+  expected: { readonly startedAt: string; readonly watchGeneration?: string | undefined },
+): boolean {
+  if (current === undefined || current.startedAt !== expected.startedAt) return false;
+  if (current.watchGeneration !== undefined) {
+    return expected.watchGeneration === current.watchGeneration;
+  }
+  return expected.watchGeneration === undefined;
+}
+
 function syncedPullRequestWatch(
   existing: ThreadPullRequestWatch | undefined,
   command: {
@@ -1004,7 +1189,11 @@ function syncedPullRequestWatch(
 ): ThreadPullRequestWatch | undefined {
   if (command.watch === null) return undefined;
   // Only the agent sets `until`, so a read in flight keeps what the watch has now.
-  const watch = withUntil(command.watch, existing?.until ?? "checks");
+  const base = withUntil(command.watch, existing?.until ?? "checks");
+  const watch =
+    existing?.watchGeneration !== undefined && base.watchGeneration !== existing.watchGeneration
+      ? { ...base, watchGeneration: existing.watchGeneration }
+      : base;
   // A push cleared the answer while this read was in flight, so its answer is the old head's.
   if (command.checksPendingBefore === undefined || existing?.checksPending !== undefined) {
     return watch;
@@ -1231,6 +1420,16 @@ function monitorPullRequestStamps(
   return [source.pullRequest, ...(source.otherPullRequests ?? [])];
 }
 
+function stampMatchesWatch(
+  watch: ThreadPullRequestWatch | undefined,
+  stamp: MonitorPullRequestStamp,
+): boolean {
+  return pullRequestWatchMatchesIdentity(watch, {
+    startedAt: stamp.watchStartedAt,
+    watchGeneration: stamp.watchGeneration,
+  });
+}
+
 function isStalePullRequestWatchStamp(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   stamp: MonitorPullRequestStamp,
@@ -1243,7 +1442,7 @@ function isStalePullRequestWatchStamp(
   if (stamp.watchEnded === true) {
     // The final notice outlives its watch, but a replacement watch supersedes it.
     const latestWatch = link.watch ?? link.endedWatch;
-    return latestWatch?.startedAt !== stamp.watchStartedAt;
+    return !stampMatchesWatch(latestWatch, stamp);
   }
   if (link.watch === undefined) {
     // A watch the server ended with a final notice still owes the wakes it queued before it.
@@ -1252,17 +1451,18 @@ function isStalePullRequestWatchStamp(
         (ending) =>
           ending.watchEnded === true &&
           ending.watchStartedAt === stamp.watchStartedAt &&
+          ending.watchGeneration === stamp.watchGeneration &&
           threadPullRequestKeysEqual(ending, stamp),
       ),
     );
     return (
       !endedWithNotice ||
-      link.endedWatch?.startedAt !== stamp.watchStartedAt ||
+      !stampMatchesWatch(link.endedWatch, stamp) ||
       pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
     );
   }
   return (
-    link.watch.startedAt !== stamp.watchStartedAt ||
+    !stampMatchesWatch(link.watch, stamp) ||
     (stamp.headSha !== null && link.watch.headSha !== stamp.headSha) ||
     pullRequestSnapshotEndsWatch(link.snapshot, link.watch.startedAt)
   );
@@ -3213,7 +3413,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let storedQueuedRun =
         selectedRunId === undefined
           ? nextEligibleRun()
-          : projection.runs.find((run) => run.id === selectedRunId && run.status === "queued");
+          : projection.runs.find(
+              (run) =>
+                run.id === selectedRunId && run.status === "queued" && !isExplicitQueueHold(run),
+            );
       while (storedQueuedRun !== undefined) {
         const run = storedQueuedRun;
         const continuation = run.providerContinuation;
@@ -3871,8 +4074,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               Effect.succeed(queuedMessage),
             )
           : undefined;
+      const { queueHoldReason: _clearedHoldReason, ...queuedRunBase } = queuedRun;
       const startingRun: OrchestrationV2Run = {
-        ...queuedRun,
+        ...queuedRunBase,
         ...(contextPolicy === undefined ? {} : { contextPolicy }),
         providerThreadId: queuedProviderThread.id,
         ordinal,
@@ -4253,23 +4457,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const isAutomaticQueueHold = (run: OrchestrationV2Run): boolean =>
+    run.queueHeld === true && (run.queueHoldReason ?? "automatic") === "automatic";
+
+  const isExplicitQueueHold = (run: OrchestrationV2Run): boolean =>
+    run.queueHeld === true && !isAutomaticQueueHold(run);
+
+  const withQueueHoldCleared = (run: OrchestrationV2Run): OrchestrationV2Run => {
+    const { queueHoldReason: _queueHoldReason, ...rest } = run;
+    return { ...rest, queueHeld: false };
+  };
+
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
-  // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
+  // the server or scheduled tasks, so a later completed run releases automatic holds unless it was
+  // stopped. Holds made by a Tasks stop wait for explicit Resume, user send, or start of that entry.
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
   ) {
-    const held = yield* projectionStore.getHeldQueuedRuns(threadId);
+    const held = (yield* projectionStore.getHeldQueuedRuns(threadId)).filter(isAutomaticQueueHold);
     if (held.length === 0) return;
-    const projection = yield* projectionStore.getThreadRecords(
-      threadId,
-      ["runs", "messages", "turnItems"],
-      {
-        messageIds: held.map((run) => run.userMessageId),
-        turnItemTypes: ["run_interrupt_request"],
-        turnItemRunIds: [completedRunId],
-      },
-    );
+    const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
+      runStatuses: [],
+      includeLatestExecutedRun: true,
+      messageIds: held.map((run) => run.userMessageId),
+    });
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
     const latest = latestExecutedRun(projection.runs);
@@ -4279,8 +4491,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.providerInstanceId,
         latest.providerInstanceId,
       )) ||
-      projection.turnItems.length > 0 ||
-      worktreeSetupPending(projection)
+      (yield* projectionStore.hasRunInterruptRequest(threadId, completedRunId)) ||
+      (projection.thread.worktreePath === null &&
+        (yield* projectionStore.hasFailedWorktreeSetup(threadId)))
     )
       return;
     const { messages } = projection;
@@ -4305,7 +4518,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: { ...run, queueHeld: false },
+        payload: withQueueHoldCleared(run),
       })),
     );
   });
@@ -5088,7 +5301,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pullRequestSnapshotEndsWatch(link?.snapshot ?? null, entry.startedAt),
       );
       if (
-        entries.some(({ entry, link }) => link?.watch?.startedAt !== entry.startedAt) ||
+        entries.some(({ entry, link }) => !pullRequestWatchMatchesIdentity(link?.watch, entry)) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
         (entries.length > 1 && outdated.some(Boolean))
@@ -5105,9 +5318,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (wake === undefined || outdated[0]) return;
       const { sections, ...wakeMessage } = wake;
-      const stamps = entries.map(({ entry, key }, index) => ({
+      const stamps = entries.map(({ entry, key, link }, index) => ({
         ...key,
         watchStartedAt: entry.startedAt,
+        ...(link?.watch?.watchGeneration !== undefined
+          ? { watchGeneration: link.watch.watchGeneration }
+          : entry.watchGeneration !== undefined
+            ? { watchGeneration: entry.watchGeneration }
+            : {}),
         headSha: entry.includesRemarks === true ? null : (entry.watch?.headSha ?? null),
         ...(entry.watch === null ? { watchEnded: true } : {}),
         ...(entries.length > 1 && sections?.[index] !== undefined
@@ -6296,13 +6514,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.pull-request-watch.checks-reopen": {
           const linked = threadPullRequestsOf(thread);
-          if (!linked.some((link) => link.watch?.checksPending !== undefined)) return thread;
+          const targets = command.watches?.map((entry) => ({
+            key: normalizeThreadPullRequestKey(entry),
+            startedAt: entry.startedAt,
+            watchGeneration: entry.watchGeneration,
+          }));
+          const shouldReopen = (link: ThreadPullRequestLink): boolean => {
+            if (link.watch?.checksPending === undefined) return false;
+            if (targets === undefined) {
+              // Tagged watches reject unstamped reopen commands; legacy untagged watches still reopen.
+              return link.watch.watchGeneration === undefined;
+            }
+            return targets.some(
+              (target) =>
+                threadPullRequestKeysEqual(link, target.key) &&
+                pullRequestWatchMatchesIdentity(link.watch, target),
+            );
+          };
+          if (!linked.some(shouldReopen)) return thread;
           return {
             ...thread,
             pullRequests: linked.map((link) =>
-              link.watch?.checksPending === undefined
-                ? link
-                : { ...link, watch: withoutChecksAnswer(link.watch) },
+              shouldReopen(link) && link.watch !== undefined
+                ? { ...link, watch: withoutChecksAnswer(link.watch) }
+                : link,
             ),
           };
         }
@@ -6341,7 +6576,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (existing === undefined) return thread;
           const watch =
             command.type === "thread.pull-request-watch.sync"
-              ? existing.watch?.startedAt === command.startedAt
+              ? pullRequestWatchMatchesIdentity(existing.watch, command)
                 ? syncedPullRequestWatch(existing.watch, command)
                 : existing.watch
               : !command.watching
@@ -6349,6 +6584,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : withUntil(
                     existing.watch ?? {
                       startedAt,
+                      watchGeneration: watchGenerationForNewWatch(command.commandId, key),
                       headSha: null,
                       failedChecks: [],
                       passed: false,
@@ -9520,7 +9756,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: held.id,
         providerInstanceId: held.providerInstanceId,
         occurredAt: releasedAt,
-        payload: { ...held, queueHeld: false },
+        payload: withQueueHoldCleared(held),
       });
     }
     if (shouldQueue) {
@@ -11831,14 +12067,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     if (run === undefined || run.delegatedTaskId !== undefined) return;
     // A wake continues the latest follow-up while it is open, as it continues the original task.
-    const latestFollowupId =
+    const childRuns =
       command.notification === undefined
-        ? undefined
+        ? []
         : (yield* projectionStore
             .getThreadRecords(command.threadId, ["runs"])
-            .pipe(mapDispatchError(command))).runs
-            .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
-            .toSorted((a, b) => b.ordinal - a.ordinal)[0]?.delegatedTaskId;
+            .pipe(mapDispatchError(command))).runs;
+    const latestFollowupRun = childRuns
+      .filter((row) => row.id !== run.id && row.delegatedTaskId !== undefined)
+      .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+    const latestFollowupId = latestFollowupRun?.delegatedTaskId;
     const parent = yield* projectionStore
       .getThreadRecords(parentThreadId, ["runs", "subagents"], {
         // Every run followUpOwnerRun can pick, so a long parent's history stays unread.
@@ -11857,14 +12095,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.id === (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : undefined),
     );
     if (original === undefined || original.result === null) return;
-    const openFollowup = parent.subagents.find(
-      (task) =>
-        task.id === latestFollowupId &&
-        task.origin === "app_owned" &&
-        task.childThreadId === child.id &&
-        task.cancelledRunId === undefined &&
-        task.result === null,
-    );
+    const openFollowup = parent.subagents.find((task) => {
+      if (
+        task.id !== latestFollowupId ||
+        task.origin !== "app_owned" ||
+        task.childThreadId !== child.id ||
+        task.result !== null
+      ) {
+        return false;
+      }
+      if (task.cancelledRunId === undefined) return true;
+      if (task.cancelledAttemptId === undefined) return false;
+      const cancelledTargetRun =
+        latestFollowupRun?.id === task.cancelledRunId
+          ? latestFollowupRun
+          : childRuns.find((candidate) => candidate.id === task.cancelledRunId);
+      return !isOrchestrationV2SubagentCancelledForRun(task, cancelledTargetRun);
+    });
     if (openFollowup !== undefined) {
       yield* emit(
         events,
@@ -11904,6 +12151,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       status: run.status === "queued" ? (run.queueHeld === true ? "idle" : "pending") : "running",
       progress: undefined,
       cancelledRunId: undefined,
+      cancelledAttemptId: undefined,
       result: null,
       startedAt: now,
       completedAt: null,
@@ -13530,6 +13778,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
     }
+    if (isExplicitQueueHold(queuedRun)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Queued run ${queuedRun.id} is held by a Tasks stop and must be resumed or started explicitly before steering.`,
+      });
+    }
     const slots = yield* eventSink
       .pendingPiDurableProtectedSteerSlots(command.threadId)
       .pipe(mapDispatchError(command));
@@ -14700,14 +14955,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // from a later run (a stop, say) is not this failure's to release.
     const failureOwnsQueue = latestExecutedRun(projection.runs)?.id === state.run.id;
     for (const run of projection.runs) {
-      if (!failureOwnsQueue || run.status !== "queued" || run.queueHeld !== true) continue;
+      if (!failureOwnsQueue || run.status !== "queued" || !isAutomaticQueueHold(run)) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: { ...run, queueHeld: false },
+        payload: withQueueHoldCleared(run),
       });
     }
   });
@@ -17040,7 +17295,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         delegatedTaskAwaitsWork(
           taskRuns,
-          options.task.cancelledRunId === undefined
+          !isOrchestrationV2SubagentCancelledForRun(options.task, childRun)
             ? childControls
             : { subagents: childControls.subagents, providerThreads: [] },
         )
@@ -17119,7 +17374,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       // A cancelled task's completed run ends it interrupted.
-      const cancelled = task.cancelledRunId === childRun.id;
+      const cancelled = isOrchestrationV2SubagentCancelledForRun(task, childRun);
       if (cancelled && terminalStatus === "completed") outcome = terminalStatus = "interrupted";
       // Every result the child sent is among its own transfers, far fewer than the parent's.
       const childTransfers = yield* projectionStore.getThreadRecords(childThreadId, [
@@ -17158,9 +17413,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(cancelled
           ? {
               cancelledRunId: childRun.id,
+              ...(task.cancelledAttemptId !== undefined
+                ? { cancelledAttemptId: task.cancelledAttemptId }
+                : {}),
               completionDelivery: { state: "disposed" as const, observedByRunId: null },
             }
-          : {}),
+          : task.cancelledRunId === childRun.id
+            ? { cancelledRunId: undefined, cancelledAttemptId: undefined }
+            : {}),
       };
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,
@@ -17312,7 +17572,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     for (const task of openTasks) {
       // A cancelled task does not wait for the work its cancel is stopping.
-      const cancelled = task.cancelledRunId !== undefined;
+      const cancelledTargetRun =
+        task.cancelledRunId === undefined
+          ? undefined
+          : progress.resultRun?.id === task.cancelledRunId
+            ? progress.resultRun
+            : childControls.runs.find((candidate) => candidate.id === task.cancelledRunId);
+      const cancelled =
+        task.cancelledRunId !== undefined &&
+        (task.cancelledAttemptId === undefined ||
+          isOrchestrationV2SubagentCancelledForRun(task, cancelledTargetRun));
       if (
         task.id === forkedFrom.nodeId &&
         (cancelled ? progress.state === "working" : progress.state !== "result_available")
@@ -17331,7 +17600,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const resultTaskId = resultRun?.delegatedTaskId ?? forkedFrom.nodeId;
     const resultTask = parent.subagents.find((task) => task.id === resultTaskId);
     const taskCancelled =
-      resultTask?.cancelledRunId !== undefined && resultTask.cancelledRunId === resultRun?.id;
+      resultTask !== undefined && isOrchestrationV2SubagentCancelledForRun(resultTask, resultRun);
     if (
       resultRun === undefined ||
       (taskCancelled ? progress.state === "working" : progress.state !== "result_available")
@@ -18035,7 +18304,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nextInstanceId,
         ).pipe(mapDispatchError(command));
         const queued = projection.runs.filter((run) => run.status === "queued");
-        for (const run of queued) {
+        const runsToRelease =
+          selectedRunId === undefined
+            ? queued
+            : queued.filter((run) => run.id === selectedRunId || !isExplicitQueueHold(run));
+        for (const run of runsToRelease) {
           const instanceId = queuedRunModelSelection(projection, run).instanceId;
           if (
             hostIsStopping(threadInstanceId, instanceId) ||
@@ -18053,10 +18326,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...run, queueHeld: false },
+            payload: withQueueHoldCleared(run),
           });
         }
-        if (queued.length === 0 || (yield* Ref.get(events)).length === 0) {
+        if ((yield* Ref.get(events)).length === 0) {
           yield* emit(
             events,
             command,
@@ -18772,7 +19045,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             if (run === undefined) return;
             const pending = projection.runs
               .filter(
-                (queued) => queued.status === "queued" && queued.steerWhenReadyRunId === run.id,
+                (queued) =>
+                  queued.status === "queued" &&
+                  queued.steerWhenReadyRunId === run.id &&
+                  !isExplicitQueueHold(queued),
               )
               .toSorted(
                 (left, right) =>
@@ -19160,7 +19436,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const now = yield* DateTime.now;
             const cancelledTask =
               task !== undefined && unsettled && cancelledRun !== undefined
-                ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
+                ? {
+                    ...task,
+                    cancelledRunId: cancelledRun.id,
+                    cancelledAttemptId: undefined,
+                    updatedAt: now,
+                  }
                 : undefined;
             // The marker, Stop receipt and interrupt outbox commit together under both locks.
             yield* dispatchWithReceiptEffect(command, [], cancelledTask);
@@ -19170,6 +19451,1858 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }),
     );
   });
+
+  const emptyTaskStopProjection = (
+    thread: OrchestrationV2AppThread,
+  ): OrchestrationV2ThreadProjection => ({
+    thread,
+    runs: [],
+    messages: [],
+    nodes: [],
+    attempts: [],
+    subagents: [],
+    providerThreads: [],
+    providerTurns: [],
+    turnItems: [],
+    providerSessions: [],
+    runtimeRequests: [],
+    checkpointScopes: [],
+    contextTransfers: [],
+    checkpoints: [],
+    plans: [],
+    contextHandoffs: [],
+    visibleTurnItems: [],
+    updatedAt: thread.updatedAt,
+  });
+
+  const loadTaskStopPlanProjection = Effect.fn("Orchestrator.loadTaskStopPlanProjection")(
+    function* (
+      threadId: ThreadId,
+      targets: ReadonlyArray<ThreadTaskStopPlanTargetInput>,
+      selectionKind: "row" | "all",
+    ): Effect.fn.Return<OrchestrationV2ThreadProjection, OrchestratorProjectionError> {
+      return yield* Effect.gen(function* () {
+        const runIds = new Set<RunId>();
+        const messageIds = new Set<MessageId>();
+        const attemptIds = new Set<RunAttemptId>();
+        const subagentRunIds = new Set<RunId>();
+        const providerTurnAttemptIds = new Set<RunAttemptId>();
+        const turnItemRunIds = new Set<RunId>();
+        const cohortDeliveryMessageIds = new Set<MessageId>();
+        const plannedCohortParents = new Set<RunId>();
+
+        for (const target of targets) {
+          switch (target.fence.kind) {
+            case "queue":
+              runIds.add(target.fence.runId);
+              if (target.disposition !== "hold") {
+                messageIds.add(target.fence.messageId);
+              }
+              if (target.fence.attemptId !== null) {
+                attemptIds.add(target.fence.attemptId);
+              }
+              break;
+            case "completionCohort":
+              runIds.add(target.fence.parentRunId);
+              subagentRunIds.add(target.fence.parentRunId);
+              plannedCohortParents.add(target.fence.parentRunId);
+              if (target.fence.deliveryMessageId !== null) {
+                cohortDeliveryMessageIds.add(target.fence.deliveryMessageId);
+              }
+              break;
+            case "initialStart":
+              runIds.add(target.fence.runId);
+              attemptIds.add(target.fence.attemptId);
+              providerTurnAttemptIds.add(target.fence.attemptId);
+              turnItemRunIds.add(target.fence.runId);
+              break;
+            case "watch":
+            case "provider":
+            case "force":
+            case "localDelegate":
+            case "remoteDelegate":
+            case "schedule":
+              break;
+          }
+        }
+
+        const pass1Fields: Array<ProjectionRecordField> = [];
+        let pass1Filter: ProjectionRecordFilter = {};
+        if (runIds.size > 0) {
+          pass1Fields.push("runs");
+          pass1Filter = { ...pass1Filter, runIds: [...runIds] };
+        }
+        if (messageIds.size > 0) {
+          pass1Fields.push("messages");
+          pass1Filter = { ...pass1Filter, messageIds: [...messageIds], messageRoles: ["user"] };
+        }
+        if (attemptIds.size > 0) {
+          pass1Fields.push("attempts");
+          pass1Filter = { ...pass1Filter, attemptIds: [...attemptIds] };
+        }
+        if (subagentRunIds.size > 0) {
+          pass1Fields.push("subagents");
+          pass1Filter = { ...pass1Filter, subagentRunIds: [...subagentRunIds] };
+        }
+        if (providerTurnAttemptIds.size > 0) {
+          pass1Fields.push("providerTurns");
+          pass1Filter = {
+            ...pass1Filter,
+            providerTurnAttemptIds: [...providerTurnAttemptIds],
+          };
+        }
+        if (turnItemRunIds.size > 0) {
+          pass1Fields.push("turnItems");
+          pass1Filter = {
+            ...pass1Filter,
+            turnItemRunIds: [...turnItemRunIds],
+            turnItemTypes: ["command_execution"],
+            turnItemStatuses: ["pending", "running"],
+          };
+        }
+
+        const baseRecords = yield* projectionStore.getThreadRecords(
+          threadId,
+          pass1Fields,
+          pass1Filter,
+        );
+
+        if (pass1Fields.length === 0) {
+          return emptyTaskStopProjection(baseRecords.thread);
+        }
+
+        const runs = [...(baseRecords.runs ?? [])];
+        const messages = [...(baseRecords.messages ?? [])];
+        const attempts = [...(baseRecords.attempts ?? [])];
+        const subagents = [...(baseRecords.subagents ?? [])];
+        const providerTurns = [...(baseRecords.providerTurns ?? [])];
+        const turnItems = [...(baseRecords.turnItems ?? [])];
+        const nodes: Array<OrchestrationV2ExecutionNode> = [];
+        const providerThreads: Array<OrchestrationV2ProviderThread> = [];
+
+        const nodeIds = new Set<NodeId>();
+        const providerThreadIds = new Set<OrchestrationV2ProviderThread["id"]>();
+        const extraRunIds = new Set<RunId>();
+        const extraSubagentRunIds = new Set<RunId>();
+        const extraAttemptIds = new Set<RunAttemptId>();
+        const loadedRunIds = new Set(runs.map((r) => r.id));
+        const loadedAttemptIds = new Set(attempts.map((a) => a.id));
+
+        for (const target of targets) {
+          const fence = target.fence;
+          if (fence.kind === "queue" && target.disposition !== "hold") {
+            const run = runs.find((r) => r.id === fence.runId);
+            if (run?.rootNodeId != null) nodeIds.add(run.rootNodeId);
+            if (run?.activeAttemptId != null && !loadedAttemptIds.has(run.activeAttemptId)) {
+              extraAttemptIds.add(run.activeAttemptId);
+            }
+            const msg = messages.find((m) => m.id === fence.messageId);
+            if (
+              msg?.delegatedCompletion !== undefined &&
+              (selectionKind === "row" ||
+                !plannedCohortParents.has(msg.delegatedCompletion.parentRunId))
+            ) {
+              const parentRunId = msg.delegatedCompletion.parentRunId;
+              if (!loadedRunIds.has(parentRunId)) extraRunIds.add(parentRunId);
+              if (!subagentRunIds.has(parentRunId)) extraSubagentRunIds.add(parentRunId);
+            }
+          } else if (fence.kind === "initialStart") {
+            const run = runs.find((r) => r.id === fence.runId);
+            if (run?.rootNodeId != null) nodeIds.add(run.rootNodeId);
+            if (run?.providerThreadId != null) providerThreadIds.add(run.providerThreadId);
+          }
+        }
+
+        const loadedDeliveryMsgIds = new Set(runs.map((r) => r.userMessageId));
+        const missingCohortDelivery = [...cohortDeliveryMessageIds].some(
+          (msgId) => !loadedDeliveryMsgIds.has(msgId),
+        );
+        if (missingCohortDelivery) {
+          const queuedOnly = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+            runStatuses: ["queued"],
+          });
+          for (const run of queuedOnly.runs) {
+            if (!cohortDeliveryMessageIds.has(run.userMessageId)) continue;
+            if (!loadedRunIds.has(run.id)) {
+              runs.push(run);
+              loadedRunIds.add(run.id);
+            }
+            if (run.rootNodeId != null) nodeIds.add(run.rootNodeId);
+            if (run.activeAttemptId != null && !loadedAttemptIds.has(run.activeAttemptId)) {
+              extraAttemptIds.add(run.activeAttemptId);
+            }
+          }
+        }
+
+        const pass2Fields: Array<ProjectionRecordField> = [];
+        let pass2Filter: ProjectionRecordFilter = {};
+        if (nodeIds.size > 0) {
+          pass2Fields.push("nodes");
+          pass2Filter = { ...pass2Filter, nodeIds: [...nodeIds] };
+        }
+        if (providerThreadIds.size > 0) {
+          pass2Fields.push("providerThreads");
+          pass2Filter = { ...pass2Filter, providerThreadIds: [...providerThreadIds] };
+        }
+        if (extraRunIds.size > 0) {
+          pass2Fields.push("runs");
+          pass2Filter = { ...pass2Filter, runIds: [...extraRunIds] };
+        }
+        if (extraSubagentRunIds.size > 0) {
+          pass2Fields.push("subagents");
+          pass2Filter = { ...pass2Filter, subagentRunIds: [...extraSubagentRunIds] };
+        }
+        if (extraAttemptIds.size > 0) {
+          pass2Fields.push("attempts");
+          pass2Filter = { ...pass2Filter, attemptIds: [...extraAttemptIds] };
+        }
+        if (pass2Fields.length > 0) {
+          const extraRecords = yield* projectionStore.getThreadRecords(
+            threadId,
+            pass2Fields,
+            pass2Filter,
+          );
+          nodes.push(...(extraRecords.nodes ?? []));
+          providerThreads.push(...(extraRecords.providerThreads ?? []));
+          runs.push(...(extraRecords.runs ?? []));
+          subagents.push(...(extraRecords.subagents ?? []));
+          attempts.push(...(extraRecords.attempts ?? []));
+        }
+
+        return {
+          ...emptyTaskStopProjection(baseRecords.thread),
+          runs,
+          messages,
+          nodes,
+          attempts,
+          subagents,
+          providerThreads,
+          providerTurns,
+          turnItems,
+        };
+      }).pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    },
+  );
+
+  const loadLocalDelegateChildProjection = Effect.fn(
+    "Orchestrator.loadLocalDelegateChildProjection",
+  )(function* (
+    childThreadId: ThreadId,
+    fence: Extract<ThreadTaskRowFence, { readonly kind: "localDelegate" }>,
+  ): Effect.fn.Return<OrchestrationV2ThreadProjection, OrchestratorProjectionError> {
+    const execution = fence.execution;
+    if (execution.kind === "provider") {
+      const records = yield* projectionStore
+        .getThreadRecords(childThreadId, ["runs", "providerTurns"], {
+          runIds: [fence.runId],
+          providerTurnIds: [execution.handle.providerTurnId],
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+          ),
+        );
+      return {
+        ...emptyTaskStopProjection(records.thread),
+        runs: records.runs,
+        providerTurns: records.providerTurns,
+      };
+    }
+
+    if (execution.kind === "queue") {
+      const pass1Fields: Array<ProjectionRecordField> =
+        execution.attemptId !== null ? ["runs", "attempts"] : ["runs"];
+      const pass1 = yield* projectionStore
+        .getThreadRecords(childThreadId, pass1Fields, {
+          runIds: [fence.runId],
+          ...(execution.attemptId !== null ? { attemptIds: [execution.attemptId] } : {}),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+          ),
+        );
+      const childRun = pass1.runs.find((candidate) => candidate.id === fence.runId);
+      const nodes =
+        childRun?.status === "queued" && childRun.rootNodeId !== null
+          ? (yield* projectionStore
+              .getThreadRecords(childThreadId, ["nodes"], { nodeIds: [childRun.rootNodeId] })
+              .pipe(
+                Effect.mapError(
+                  (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+                ),
+              )).nodes
+          : [];
+      return {
+        ...emptyTaskStopProjection(pass1.thread),
+        runs: pass1.runs ?? [],
+        attempts: pass1.attempts ?? [],
+        nodes,
+      };
+    }
+
+    // execution.kind === "initialStart"
+    const pass1 = yield* projectionStore
+      .getThreadRecords(childThreadId, ["runs", "attempts", "providerTurns", "turnItems"], {
+        runIds: [fence.runId],
+        attemptIds: [execution.attemptId],
+        providerTurnAttemptIds: [execution.attemptId],
+        turnItemRunIds: [fence.runId],
+        turnItemTypes: ["command_execution"],
+        turnItemStatuses: ["pending", "running"],
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+        ),
+      );
+    const childRun = pass1.runs.find((candidate) => candidate.id === fence.runId);
+    const pass2Fields: Array<ProjectionRecordField> = [];
+    let pass2Filter: ProjectionRecordFilter = {};
+    if (childRun?.status === "starting" && childRun.rootNodeId !== null) {
+      pass2Fields.push("nodes");
+      pass2Filter = { ...pass2Filter, nodeIds: [childRun.rootNodeId] };
+    }
+    if (childRun?.status === "starting" && childRun.providerThreadId !== null) {
+      pass2Fields.push("providerThreads");
+      pass2Filter = { ...pass2Filter, providerThreadIds: [childRun.providerThreadId] };
+    }
+    const pass2 =
+      pass2Fields.length > 0
+        ? yield* projectionStore
+            .getThreadRecords(childThreadId, pass2Fields, pass2Filter)
+            .pipe(
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: childThreadId, cause }),
+              ),
+            )
+        : null;
+    return {
+      ...emptyTaskStopProjection(pass1.thread),
+      runs: pass1.runs,
+      attempts: pass1.attempts,
+      providerTurns: pass1.providerTurns,
+      turnItems: pass1.turnItems,
+      nodes: pass2?.nodes ?? [],
+      providerThreads: pass2?.providerThreads ?? [],
+    };
+  });
+
+  const threadTaskQueueOriginForMessage = (
+    message: OrchestrationV2ConversationMessage | undefined,
+  ): ThreadTaskQueueOrigin =>
+    message?.delegatedCompletion !== undefined
+      ? "delegatedCompletion"
+      : message?.creationSource === "provider" && message.notification !== undefined
+        ? "providerNotification"
+        : message?.scheduledTaskId !== undefined
+          ? "scheduled"
+          : message?.createdBy === "agent"
+            ? "agent"
+            : message?.creationSource === "server"
+              ? "server"
+              : "human";
+
+  const terminalRunStatusOutcome = (
+    status: OrchestrationV2Run["status"],
+  ): ThreadTaskOutcomeV1 | null => {
+    switch (status) {
+      case "completed":
+      case "failed":
+      case "cancelled":
+      case "interrupted":
+        return { state: "ended", terminalStatus: status };
+      case "rolled_back":
+        return { state: "ended", terminalStatus: "cancelled" };
+      case "preparing":
+      case "queued":
+      case "starting":
+      case "running":
+      case "waiting":
+        return null;
+    }
+  };
+
+  const hasActiveWorkspacePreparation = (
+    turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+    runId: RunId,
+  ): boolean =>
+    turnItems.some(
+      (item) =>
+        item.runId === runId &&
+        item.type === "command_execution" &&
+        item.input === WORKSPACE_PREPARATION_INPUT &&
+        (item.status === "pending" || item.status === "running"),
+    );
+
+  const validateInitialStartFence = (
+    projection: Pick<
+      OrchestrationV2ThreadProjection,
+      "nodes" | "attempts" | "providerThreads" | "providerTurns" | "turnItems"
+    >,
+    run: OrchestrationV2Run,
+    attemptId: RunAttemptId,
+  ):
+    | {
+        readonly eligible: true;
+        readonly rootNode: OrchestrationV2ExecutionNode;
+        readonly attempt: OrchestrationV2RunAttempt;
+        readonly providerThread: OrchestrationV2ProviderThread;
+      }
+    | { readonly eligible: false } => {
+    const rootNode =
+      run.rootNodeId === null
+        ? undefined
+        : projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+    const attempt = projection.attempts.find(
+      (candidate) => candidate.id === attemptId && candidate.runId === run.id,
+    );
+    const providerThread =
+      run.providerThreadId === null
+        ? undefined
+        : projection.providerThreads.find((candidate) => candidate.id === run.providerThreadId);
+    const hasNativeTurn = projection.providerTurns.some((turn) => turn.runAttemptId === attemptId);
+    if (
+      run.status !== "starting" ||
+      run.activeAttemptId !== attemptId ||
+      rootNode === undefined ||
+      attempt === undefined ||
+      attempt.attemptOrdinal !== 1 ||
+      attempt.status !== "pending" ||
+      attempt.providerTurnId !== null ||
+      providerThread === undefined ||
+      hasNativeTurn ||
+      hasActiveWorkspacePreparation(projection.turnItems, run.id)
+    ) {
+      return { eligible: false };
+    }
+    return { eligible: true, rootNode, attempt, providerThread };
+  };
+
+  const emitPreStartInterruptEvents = Effect.fn("Orchestrator.emitPreStartInterruptEvents")(
+    function* (input: {
+      readonly command: OrchestrationV2ServerCommand;
+      readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
+      readonly projection: OrchestrationV2ThreadProjection;
+      readonly run: OrchestrationV2Run;
+      readonly rootNode: OrchestrationV2ExecutionNode;
+      readonly attempt: OrchestrationV2RunAttempt;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly now: DateTime.Utc;
+    }) {
+      const { command, events, projection, run, rootNode, attempt, providerThread, now } = input;
+      const emitEvent = emit(events, command);
+      const baseOrdinal = yield* nextTurnItemOrdinal(projection);
+      const interruptRequestItem: OrchestrationV2TurnItem = {
+        id: idAllocator.derive.runSignalTurnItem({
+          runId: run.id,
+          signal: "interrupt-request",
+        }),
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerThreadId: providerThread.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: baseOrdinal,
+        status: "completed",
+        title: "Interrupt requested",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "run_interrupt_request",
+        message: RunExecutionService.USER_STOP_REASON,
+      };
+      const interruptResultItem: OrchestrationV2TurnItem = {
+        id: idAllocator.derive.runSignalTurnItem({
+          runId: run.id,
+          signal: "interrupt-result",
+        }),
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerThreadId: providerThread.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: interruptRequestItem.id,
+        ordinal: baseOrdinal + 1,
+        status: "interrupted",
+        title: "Interrupted",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "run_interrupt_result",
+        message: "Run interrupted before provider start",
+      };
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: interruptRequestItem,
+      });
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: interruptResultItem,
+      });
+      yield* emitEvent({
+        type: "run-attempt.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: { ...attempt, status: "interrupted", completedAt: now },
+      });
+      yield* emitEvent({
+        type: "node.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: { ...rootNode, status: "interrupted", completedAt: now },
+      });
+      yield* emitEvent({
+        type: "run.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: { ...run, status: "interrupted", completedAt: now },
+      });
+    },
+  );
+
+  const isEventSinkError = Schema.is(EventSinkV2Error);
+  const mapTaskStopSinkError =
+    <E>(commandId: CommandId, commandType: OrchestrationV2ServerCommand["type"]) =>
+    (cause: E | EventSinkV2Error): E | OrchestratorDispatchError =>
+      isEventSinkError(cause)
+        ? new OrchestratorDispatchError({ commandId, commandType, cause })
+        : cause;
+
+  const commitThreadTaskStopPlan: OrchestratorV2Shape["commitThreadTaskStopPlan"] = <Receipt, E>(
+    input: CommitThreadTaskStopPlanInput<Receipt, E>,
+  ): Effect.Effect<CommitThreadTaskStopPlanResult<Receipt>, E | OrchestratorV2Error> =>
+    threadDispatch.withLock(
+      input.threadId,
+      Effect.gen(function* () {
+        const liveThread = yield* findThread(input.threadId);
+        if (liveThread === null || liveThread.deletedAt !== null) {
+          return { status: "thread_deleted" } as const;
+        }
+
+        const decision = yield* input.beforePlan;
+        if (decision.kind === "short_circuit") {
+          return { status: "short_circuited", receipt: decision.receipt } as const;
+        }
+
+        const commandId = CommandId.make(`command:tasks-stop:${input.requestId}`);
+        const syntheticCommand: Extract<
+          OrchestrationV2ServerCommand,
+          { readonly type: "thread.stop" }
+        > = {
+          type: "thread.stop",
+          commandId,
+          threadId: input.threadId,
+        };
+
+        if (decision.kind === "resolve_missing_row") {
+          const { selection, rowKey } = decision;
+          const locator = selection.locator;
+          let resolvedOutcome: ThreadTaskOutcomeV1 = {
+            state: "refused",
+            reason: "stale_generation",
+          };
+          switch (locator.kind) {
+            case "run": {
+              const targetRunId = locator.runId;
+              if (selection.action === "removeQueued" && decision.matchesEndedQueue !== undefined) {
+                const { runs } = yield* projectionStore
+                  .getThreadRecords(input.threadId, ["runs"], { runIds: [targetRunId] })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                    ),
+                  );
+                const run = runs.find((candidate) => candidate.id === targetRunId);
+                if (run === undefined) break;
+                const storedQueueGen = yield* input.getRunQueueGeneration({
+                  threadId: input.threadId,
+                  runId: run.id,
+                });
+                if (Option.isNone(storedQueueGen)) break;
+                const detailFields: Array<ProjectionRecordField> =
+                  run.activeAttemptId !== null ? ["messages", "attempts"] : ["messages"];
+                const details = yield* projectionStore
+                  .getThreadRecords(input.threadId, detailFields, {
+                    messageIds: [run.userMessageId],
+                    messageRoles: ["user"],
+                    ...(run.activeAttemptId !== null ? { attemptIds: [run.activeAttemptId] } : {}),
+                  })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                    ),
+                  );
+                const initialAttemptId =
+                  (details.attempts ?? []).find(
+                    (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                  )?.id ?? run.activeAttemptId;
+                const queuedMessage = (details.messages ?? []).find(
+                  (candidate) => candidate.id === run.userMessageId,
+                );
+                if (
+                  decision.matchesEndedQueue({
+                    runId: run.id,
+                    messageId: run.userMessageId,
+                    attemptId: initialAttemptId,
+                    queueGeneration: storedQueueGen.value,
+                    origin: threadTaskQueueOriginForMessage(queuedMessage),
+                  })
+                ) {
+                  const terminal = terminalRunStatusOutcome(run.status);
+                  if (terminal !== null) {
+                    resolvedOutcome = terminal;
+                  } else if (
+                    run.status === "preparing" ||
+                    run.status === "starting" ||
+                    run.status === "running" ||
+                    run.status === "waiting"
+                  ) {
+                    resolvedOutcome = { state: "ended", terminalStatus: "promoted" };
+                  }
+                }
+              } else if (
+                selection.action === "cancelStart" &&
+                decision.matchesEndedInitialStart !== undefined &&
+                input.getRunStartEffectIds !== undefined
+              ) {
+                const { runs } = yield* projectionStore
+                  .getThreadRecords(input.threadId, ["runs"], { runIds: [targetRunId] })
+                  .pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                    ),
+                  );
+                const run = runs.find((candidate) => candidate.id === targetRunId);
+                if (run === undefined) break;
+                const terminal = terminalRunStatusOutcome(run.status);
+                if (terminal !== null && run.activeAttemptId !== null) {
+                  const { attempts } = yield* projectionStore
+                    .getThreadRecords(input.threadId, ["attempts"], {
+                      attemptIds: [run.activeAttemptId],
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                      ),
+                    );
+                  const initialAttempt = attempts.find(
+                    (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                  );
+                  if (initialAttempt !== undefined) {
+                    const effectIds = yield* input.getRunStartEffectIds({
+                      threadId: input.threadId,
+                      runId: run.id,
+                    });
+                    if (
+                      effectIds.some((effectId) =>
+                        decision.matchesEndedInitialStart!({
+                          runId: run.id,
+                          attemptId: initialAttempt.id,
+                          effectId,
+                        }),
+                      )
+                    ) {
+                      resolvedOutcome = terminal;
+                    }
+                  }
+                }
+              }
+              break;
+            }
+            case "subagent": {
+              // Stored parent subagent records do not carry the observed child fence generation,
+              // so unproved missing-row lookups must stay refused with stale_generation.
+              break;
+            }
+            case "watch": {
+              const { thread } = yield* projectionStore
+                .getThreadRecords(input.threadId, [])
+                .pipe(
+                  Effect.mapError(
+                    (cause) => new OrchestratorProjectionError({ threadId: input.threadId, cause }),
+                  ),
+                );
+              const normalizedKey = normalizeThreadPullRequestKey(locator);
+              const link = (thread.pullRequests ?? []).find((candidate) =>
+                threadPullRequestKeysEqual(candidate, normalizedKey),
+              );
+              if (
+                link?.watch === undefined &&
+                link?.endedWatch?.watchGeneration !== undefined &&
+                decision.matchesEndedWatch?.(link.endedWatch.watchGeneration) === true
+              ) {
+                resolvedOutcome = { state: "ended", terminalStatus: "cancelled" };
+              }
+              break;
+            }
+            case "registration":
+            case "schedule":
+              break;
+          }
+
+          const committed = yield* eventSink
+            .commitThreadTaskStop({
+              threadId: input.threadId,
+              commandId,
+              events: [],
+              cancelPendingStarts: [],
+              writeReceipt: input.writeReceipt({
+                outcomes: [
+                  {
+                    ordinal: 0,
+                    rowKey,
+                    action: selection.action,
+                    expectedGeneration: selection.expectedGeneration,
+                    targetKind: "sync",
+                    outcome: resolvedOutcome,
+                    coalesceKey: null,
+                    payloadJson: null,
+                  },
+                ],
+              }),
+              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+            })
+            .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+          if (committed.status === "thread_deleted") {
+            return { status: "thread_deleted" } as const;
+          }
+          if (committed.status === "committed") {
+            return { status: "committed", receipt: committed.receipt } as const;
+          }
+          return { status: "thread_deleted" } as const;
+        }
+
+        const initialProjection = yield* loadTaskStopPlanProjection(
+          input.threadId,
+          decision.targets,
+          decision.selectionKind,
+        );
+        let currentProjection = initialProjection;
+        const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+        let appliedEventCount = 0;
+        const syncProjectionFromPending = Effect.fnUntraced(function* () {
+          const emitted = yield* Ref.get(eventsRef);
+          let next = currentProjection;
+          for (let index = appliedEventCount; index < emitted.length; index += 1) {
+            const event = emitted[index]!;
+            if (event.threadId === input.threadId) {
+              next = applyToProjection(next, event);
+            }
+          }
+          appliedEventCount = emitted.length;
+          currentProjection = next;
+        });
+
+        const now = yield* DateTime.now;
+        const emitEvent = emit(eventsRef, syntheticCommand);
+        const cancelPendingStarts: Array<ThreadTaskPendingStartCancellation> = [];
+        const outcomes: Array<ThreadTaskStopPlannedTargetOutcome> = [];
+        const cancelledRunIds = new Set<RunId>();
+        let preCommitAggregateStartMissed = false;
+        const plannedCohortParentRunIds = new Set<RunId>(
+          decision.targets.flatMap((target) =>
+            target.fence.kind === "completionCohort" ? [target.fence.parentRunId] : [],
+          ),
+        );
+
+        const commitStaleRefusal = Effect.fnUntraced(function* () {
+          const staleReason =
+            decision.selectionKind === "all" ? "stale_action_set" : "stale_generation";
+          const staleCommitted = yield* eventSink
+            .commitThreadTaskStop({
+              threadId: input.threadId,
+              commandId: CommandId.make(`command:tasks-stop:${input.requestId}:stale`),
+              events: [],
+              cancelPendingStarts: [],
+              writeReceipt: input.writeStaleRefusal({ reason: staleReason }),
+              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+            })
+            .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+          if (staleCommitted.status === "committed") {
+            return { status: "stale_refused", receipt: staleCommitted.receipt } as const;
+          }
+          return { status: "thread_deleted" } as const;
+        });
+
+        for (const target of decision.targets) {
+          const fence = target.fence;
+          switch (fence.kind) {
+            case "queue": {
+              const run = currentProjection.runs.find((candidate) => candidate.id === fence.runId);
+              if (run === undefined) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const storedQueueGen = yield* input.getRunQueueGeneration({
+                threadId: input.threadId,
+                runId: run.id,
+              });
+              const initialAttemptId =
+                currentProjection.attempts.find(
+                  (candidate) => candidate.runId === run.id && candidate.attemptOrdinal === 1,
+                )?.id ?? run.activeAttemptId;
+              if (
+                run.userMessageId !== fence.messageId ||
+                initialAttemptId !== fence.attemptId ||
+                Option.isNone(storedQueueGen) ||
+                storedQueueGen.value !== fence.queueGeneration
+              ) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const terminal = terminalRunStatusOutcome(run.status);
+              if (terminal !== null) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: terminal,
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              if (run.status !== "queued") {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "ended", terminalStatus: "promoted" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              if (run.activeAttemptId !== fence.attemptId) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+
+              if (target.disposition === "hold") {
+                if (
+                  run.queueHeld !== true ||
+                  run.queueHoldReason !== "tasks_stop" ||
+                  run.steerWhenReadyRunId !== undefined
+                ) {
+                  const { steerWhenReadyRunId: _steerWhenReadyRunId, ...runWithoutDeferredSteer } =
+                    run;
+                  yield* emitEvent({
+                    type: "run.updated",
+                    threadId: input.threadId,
+                    runId: run.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...runWithoutDeferredSteer,
+                      queueHeld: true,
+                      queueHoldReason: "tasks_stop",
+                    },
+                  });
+                  yield* syncProjectionFromPending();
+                }
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "confirmed", disposition: "held" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+
+              const queuedMessage = currentProjection.messages.find(
+                (candidate) => candidate.id === run.userMessageId,
+              );
+              if (
+                queuedMessage?.delegatedCompletion !== undefined &&
+                (decision.selectionKind === "row" ||
+                  !plannedCohortParentRunIds.has(queuedMessage.delegatedCompletion.parentRunId))
+              ) {
+                yield* disposeDelegatedCompletionCohort({
+                  command: syntheticCommand,
+                  events: eventsRef,
+                  projection: currentProjection,
+                  parentRunId: queuedMessage.delegatedCompletion.parentRunId,
+                  disposition: "disposed",
+                  now,
+                  cancelQueuedDelivery: false,
+                  interruptedWakeTaskIds: queuedMessage.delegatedCompletion.taskIds,
+                });
+                yield* syncProjectionFromPending();
+              }
+              yield* emitQueuedRunCancellation({
+                command: syntheticCommand,
+                events: eventsRef,
+                projection: currentProjection,
+                run,
+                now,
+              });
+              cancelledRunIds.add(run.id);
+              yield* syncProjectionFromPending();
+              const guest = queuedMessage?.context?.guest;
+              if (guest !== undefined) {
+                const updatedThread = guestShareAfterCancelledSend(
+                  currentProjection.thread,
+                  guest,
+                  now,
+                );
+                if (updatedThread !== currentProjection.thread) {
+                  yield* emitEvent({
+                    type: "thread.guest-share-updated",
+                    threadId: input.threadId,
+                    providerInstanceId: updatedThread.providerInstanceId,
+                    occurredAt: now,
+                    payload: updatedThread,
+                  });
+                  yield* syncProjectionFromPending();
+                }
+              }
+              outcomes.push({
+                ordinal: target.ordinal,
+                rowKey: target.rowKey,
+                action: target.targetAction,
+                ...(target.expectedGeneration !== undefined
+                  ? { expectedGeneration: target.expectedGeneration }
+                  : {}),
+                targetKind: "sync",
+                outcome: { state: "confirmed", disposition: "removed" },
+                coalesceKey: null,
+                payloadJson: null,
+              });
+              break;
+            }
+            case "completionCohort": {
+              const parentRun = initialProjection.runs.find(
+                (candidate) => candidate.id === fence.parentRunId,
+              );
+              const cohort = parentRun?.delegatedCompletion;
+              if (
+                cohort !== undefined &&
+                (cohort.disposition === "disposed" || cohort.disposition === "stopped")
+              ) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "ended", terminalStatus: "cancelled" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const actualMembers = initialProjection.subagents
+                .filter((task) => task.origin === "app_owned" && task.runId === fence.parentRunId)
+                .map((task) => ({
+                  taskId: task.id,
+                  state: task.completionDelivery?.state ?? ("pending" as const),
+                  observedByRunId: task.completionDelivery?.observedByRunId ?? null,
+                }))
+                .toSorted((a, b) => a.taskId.localeCompare(b.taskId));
+              const expectedMembers = [...fence.members].toSorted((a, b) =>
+                a.taskId.localeCompare(b.taskId),
+              );
+              const membersMatch =
+                actualMembers.length === expectedMembers.length &&
+                actualMembers.every(
+                  (member, index) =>
+                    member.taskId === expectedMembers[index]!.taskId &&
+                    member.state === expectedMembers[index]!.state &&
+                    member.observedByRunId === expectedMembers[index]!.observedByRunId,
+                );
+              if (
+                parentRun === undefined ||
+                cohort === undefined ||
+                cohort.disposition !== "open" ||
+                cohort.nextGeneration !== fence.nextGeneration ||
+                (cohort.delivery?.messageId ?? null) !== fence.deliveryMessageId ||
+                !membersMatch
+              ) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const deliveryRun =
+                cohort.delivery === null
+                  ? undefined
+                  : currentProjection.runs.find(
+                      (candidate) => candidate.userMessageId === cohort.delivery!.messageId,
+                    );
+              const cancelQueuedDelivery =
+                deliveryRun === undefined || !cancelledRunIds.has(deliveryRun.id);
+              yield* disposeDelegatedCompletionCohort({
+                command: syntheticCommand,
+                events: eventsRef,
+                projection: currentProjection,
+                parentRunId: fence.parentRunId,
+                disposition: "stopped",
+                now,
+                cancelQueuedDelivery,
+              });
+              if (cancelQueuedDelivery && deliveryRun?.status === "queued") {
+                cancelledRunIds.add(deliveryRun.id);
+              }
+              yield* syncProjectionFromPending();
+              outcomes.push({
+                ordinal: target.ordinal,
+                rowKey: target.rowKey,
+                action: target.targetAction,
+                ...(target.expectedGeneration !== undefined
+                  ? { expectedGeneration: target.expectedGeneration }
+                  : {}),
+                targetKind: "sync",
+                outcome: { state: "confirmed", disposition: "disposed" },
+                coalesceKey: null,
+                payloadJson: null,
+              });
+              break;
+            }
+            case "watch": {
+              const normalizedKey = normalizeThreadPullRequestKey(fence.key);
+              const pullRequests = currentProjection.thread.pullRequests ?? [];
+              const matchIndex = pullRequests.findIndex((link) =>
+                threadPullRequestKeysEqual(link, normalizedKey),
+              );
+              const matchedLink = matchIndex >= 0 ? pullRequests[matchIndex] : undefined;
+              if (matchedLink === undefined || matchedLink.watch === undefined) {
+                const endedSame =
+                  matchedLink?.endedWatch?.watchGeneration !== undefined &&
+                  matchedLink.endedWatch.watchGeneration === fence.watchGeneration;
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: endedSame
+                    ? { state: "ended", terminalStatus: "cancelled" }
+                    : { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              if (
+                matchedLink.watch.watchGeneration === undefined ||
+                matchedLink.watch.watchGeneration !== fence.watchGeneration
+              ) {
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const nextPullRequests = pullRequests.map((link, index) =>
+                index === matchIndex ? withPullRequestWatch(link, undefined) : link,
+              );
+              yield* emitEvent({
+                type: "thread.pull-request-synced",
+                threadId: input.threadId,
+                providerInstanceId: currentProjection.thread.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...currentProjection.thread,
+                  pullRequests: nextPullRequests,
+                },
+              });
+              yield* syncProjectionFromPending();
+              outcomes.push({
+                ordinal: target.ordinal,
+                rowKey: target.rowKey,
+                action: target.targetAction,
+                ...(target.expectedGeneration !== undefined
+                  ? { expectedGeneration: target.expectedGeneration }
+                  : {}),
+                targetKind: "sync",
+                outcome: { state: "confirmed", disposition: "unwatched" },
+                coalesceKey: null,
+                payloadJson: null,
+              });
+              break;
+            }
+            case "initialStart": {
+              const run = currentProjection.runs.find((candidate) => candidate.id === fence.runId);
+              if (run === undefined) {
+                if (decision.selectionKind === "all") {
+                  preCommitAggregateStartMissed = true;
+                  break;
+                }
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const terminal = terminalRunStatusOutcome(run.status);
+              if (terminal !== null) {
+                if (decision.selectionKind === "all") {
+                  preCommitAggregateStartMissed = true;
+                  break;
+                }
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: terminal,
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              const validated = validateInitialStartFence(currentProjection, run, fence.attemptId);
+              if (!validated.eligible) {
+                if (decision.selectionKind === "all") {
+                  preCommitAggregateStartMissed = true;
+                  break;
+                }
+                outcomes.push({
+                  ordinal: target.ordinal,
+                  rowKey: target.rowKey,
+                  action: target.targetAction,
+                  ...(target.expectedGeneration !== undefined
+                    ? { expectedGeneration: target.expectedGeneration }
+                    : {}),
+                  targetKind: "sync",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                  coalesceKey: null,
+                  payloadJson: null,
+                });
+                break;
+              }
+              cancelPendingStarts.push({
+                effectId: fence.effectId,
+                runId: fence.runId,
+                attemptId: fence.attemptId,
+                reason: `Run ${fence.runId} was cancelled before provider start.`,
+              });
+              yield* emitPreStartInterruptEvents({
+                command: syntheticCommand,
+                events: eventsRef,
+                projection: currentProjection,
+                run,
+                rootNode: validated.rootNode,
+                attempt: validated.attempt,
+                providerThread: validated.providerThread,
+                now,
+              });
+              yield* syncProjectionFromPending();
+              outcomes.push({
+                ordinal: target.ordinal,
+                rowKey: target.rowKey,
+                action: target.targetAction,
+                ...(target.expectedGeneration !== undefined
+                  ? { expectedGeneration: target.expectedGeneration }
+                  : {}),
+                targetKind: "sync",
+                outcome: { state: "confirmed", disposition: "cancelled" },
+                coalesceKey: null,
+                payloadJson: null,
+              });
+              break;
+            }
+            case "provider":
+            case "force":
+            case "localDelegate":
+            case "remoteDelegate": {
+              const targetKind: ThreadTaskStopTargetKind =
+                fence.kind === "provider"
+                  ? "provider"
+                  : fence.kind === "force"
+                    ? "force"
+                    : fence.kind === "localDelegate"
+                      ? "local_delegate"
+                      : "remote_delegate";
+              outcomes.push({
+                ordinal: target.ordinal,
+                rowKey: target.rowKey,
+                action: target.targetAction,
+                ...(target.expectedGeneration !== undefined
+                  ? { expectedGeneration: target.expectedGeneration }
+                  : {}),
+                targetKind,
+                outcome: { state: "accepted" },
+                coalesceKey: target.coalesceKey,
+                payloadJson: target.payloadJson,
+              });
+              break;
+            }
+            case "schedule": {
+              outcomes.push({
+                ordinal: target.ordinal,
+                rowKey: target.rowKey,
+                action: target.targetAction,
+                ...(target.expectedGeneration !== undefined
+                  ? { expectedGeneration: target.expectedGeneration }
+                  : {}),
+                targetKind: "sync",
+                outcome: { state: "unsupported", reason: "phase_unsupported" },
+                coalesceKey: null,
+                payloadJson: null,
+              });
+              break;
+            }
+          }
+          if (preCommitAggregateStartMissed) {
+            break;
+          }
+        }
+
+        // An observed initial start lost before the commit is the same aggregate miss as one lost
+        // in EventSink's CAS: discard staged mutations and write a single receipt-only refusal.
+        if (preCommitAggregateStartMissed) {
+          return yield* commitStaleRefusal();
+        }
+
+        const emittedEvents = yield* Ref.get(eventsRef);
+        const committed = yield* eventSink
+          .commitThreadTaskStop({
+            threadId: input.threadId,
+            commandId,
+            events: emittedEvents,
+            cancelPendingStarts,
+            writeReceipt: input.writeReceipt({ outcomes }),
+            ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+          })
+          .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+
+        if (committed.status === "committed") {
+          return { status: "committed", receipt: committed.receipt } as const;
+        }
+        if (committed.status === "thread_deleted") {
+          return { status: "thread_deleted" } as const;
+        }
+
+        // Start CAS missed: the attempted SQLite transaction rolled back completely.
+        // Still under the same thread lock, commit a receipt-only stale refusal under the original request ID.
+        return yield* commitStaleRefusal();
+      }),
+    );
+
+  const executeLocalDelegateStop: OrchestratorV2Shape["executeLocalDelegateStop"] = <E>(
+    input: ExecuteLocalDelegateStopInput<E>,
+  ): Effect.Effect<ExecuteLocalDelegateStopResult, E | OrchestratorV2Error> => {
+    const childThreadId = input.fence.child.threadId;
+    if (childThreadId === input.parentThreadId) {
+      return Effect.succeed({
+        kind: "outcome",
+        outcome: { state: "refused", reason: "ownership_mismatch" },
+      } as const);
+    }
+
+    // Lock order is strictly parent lock first, then child lock.
+    return threadDispatch.withLock(
+      input.parentThreadId,
+      Effect.gen(function* () {
+        const parentThread = yield* findThread(input.parentThreadId);
+        if (parentThread === null || parentThread.deletedAt !== null) {
+          return {
+            kind: "outcome",
+            outcome: { state: "refused", reason: "thread_deleted" },
+          } as const;
+        }
+        const parentRecords = yield* projectionStore
+          .getThreadRecords(input.parentThreadId, ["subagents"], {
+            subagentIds: [input.fence.taskId],
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: input.parentThreadId, cause }),
+            ),
+          );
+        const task = parentRecords.subagents.find(
+          (candidate) =>
+            candidate.id === input.fence.taskId &&
+            candidate.origin === "app_owned" &&
+            candidate.childThreadId === childThreadId,
+        );
+        if (task === undefined) {
+          return {
+            kind: "outcome",
+            outcome: { state: "refused", reason: "ownership_mismatch" },
+          } as const;
+        }
+        if (isTerminalDelegatedTaskStatus(task.status)) {
+          return {
+            kind: "outcome",
+            outcome: { state: "ended", terminalStatus: task.status },
+          } as const;
+        }
+
+        return yield* threadDispatch.withLock(
+          childThreadId,
+          Effect.gen(function* () {
+            const childThread = yield* findThread(childThreadId);
+            if (childThread === null || childThread.deletedAt !== null) {
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "thread_deleted" },
+              } as const;
+            }
+            if (input.authorize !== undefined && !(yield* input.authorize())) {
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "policy_denied" },
+              } as const;
+            }
+            const childProjection = yield* loadLocalDelegateChildProjection(
+              childThreadId,
+              input.fence,
+            );
+            const childRun = childProjection.runs.find(
+              (candidate) => candidate.id === input.fence.runId,
+            );
+            if (childRun === undefined) {
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "stale_generation" },
+              } as const;
+            }
+            const provesInitialLaunch =
+              childProjection.thread.forkedFrom?.type === "node" &&
+              childProjection.thread.forkedFrom.nodeId === input.fence.taskId &&
+              childRun.ordinal === 1 &&
+              childRun.delegatedTaskId === undefined;
+            const ownedByTask =
+              childRun.delegatedTaskId === input.fence.taskId || provesInitialLaunch;
+            if (!ownedByTask) {
+              const outcome: ThreadTaskOutcomeV1 =
+                childRun.delegatedTaskId !== undefined
+                  ? { state: "refused", reason: "ownership_mismatch" }
+                  : { state: "unsupported", reason: "unproven_binding" };
+              return { kind: "outcome", outcome } as const;
+            }
+            if (childRun.userMessageId !== input.fence.messageId) {
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "stale_generation" },
+              } as const;
+            }
+
+            const now = yield* DateTime.now;
+            const commandId = CommandId.make(
+              `command:tasks-stop:${input.requestId}:delegate:${input.ordinal}`,
+            );
+            const syntheticCommand: Extract<
+              OrchestrationV2ServerCommand,
+              { readonly type: "thread.stop" }
+            > = {
+              type: "thread.stop",
+              commandId,
+              threadId: childThreadId,
+            };
+
+            const execution = input.fence.execution;
+            if (execution.kind === "queue") {
+              const storedQueueGen = yield* input.getRunQueueGeneration({
+                threadId: childThreadId,
+                runId: childRun.id,
+              });
+              const initialAttemptId =
+                childProjection.attempts.find(
+                  (candidate) => candidate.runId === childRun.id && candidate.attemptOrdinal === 1,
+                )?.id ?? childRun.activeAttemptId;
+              if (
+                initialAttemptId !== execution.attemptId ||
+                Option.isNone(storedQueueGen) ||
+                storedQueueGen.value !== execution.queueGeneration
+              ) {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                } as const;
+              }
+              const terminal = terminalRunStatusOutcome(childRun.status);
+              if (terminal !== null) {
+                return { kind: "outcome", outcome: terminal } as const;
+              }
+              if (childRun.status !== "queued") {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "ended", terminalStatus: "promoted" },
+                } as const;
+              }
+              if (childRun.activeAttemptId !== execution.attemptId) {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                } as const;
+              }
+              const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+              yield* emitQueuedRunCancellation({
+                command: syntheticCommand,
+                events: eventsRef,
+                projection: childProjection,
+                run: childRun,
+                now,
+              });
+              yield* emit(
+                eventsRef,
+                syntheticCommand,
+              )({
+                type: "subagent.updated",
+                threadId: input.parentThreadId,
+                ...(task.runId === null ? {} : { runId: task.runId }),
+                nodeId: task.id,
+                driver: task.driver,
+                providerInstanceId: task.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...task,
+                  cancelledRunId: childRun.id,
+                  cancelledAttemptId: undefined,
+                  updatedAt: now,
+                },
+              });
+              const outcome: ThreadTaskOutcomeV1 = { state: "confirmed", disposition: "removed" };
+              const committed = yield* eventSink
+                .commitThreadTaskStop({
+                  threadId: childThreadId,
+                  commandId,
+                  events: yield* Ref.get(eventsRef),
+                  cancelPendingStarts: [],
+                  ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),
+                  writeReceipt: input.commitReceiptInTx(outcome),
+                  ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+                })
+                .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+              if (committed.status === "committed") {
+                return {
+                  kind: "committed",
+                  outcome,
+                  receiptCommit: committed.receipt,
+                } as const;
+              }
+              if (committed.status === "policy_denied") {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "policy_denied" },
+                } as const;
+              }
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "thread_deleted" },
+              } as const;
+            }
+
+            if (execution.kind === "initialStart") {
+              const terminal = terminalRunStatusOutcome(childRun.status);
+              if (terminal !== null) {
+                const initialAttemptId =
+                  childProjection.attempts.find(
+                    (candidate) =>
+                      candidate.runId === childRun.id && candidate.attemptOrdinal === 1,
+                  )?.id ?? childRun.activeAttemptId;
+                return {
+                  kind: "outcome",
+                  outcome:
+                    initialAttemptId === execution.attemptId
+                      ? terminal
+                      : ({ state: "refused", reason: "stale_generation" } as const),
+                } as const;
+              }
+              const validated = validateInitialStartFence(
+                childProjection,
+                childRun,
+                execution.attemptId,
+              );
+              if (!validated.eligible) {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                } as const;
+              }
+              const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+              yield* emitPreStartInterruptEvents({
+                command: syntheticCommand,
+                events: eventsRef,
+                projection: childProjection,
+                run: childRun,
+                rootNode: validated.rootNode,
+                attempt: validated.attempt,
+                providerThread: validated.providerThread,
+                now,
+              });
+              yield* emit(
+                eventsRef,
+                syntheticCommand,
+              )({
+                type: "subagent.updated",
+                threadId: input.parentThreadId,
+                ...(task.runId === null ? {} : { runId: task.runId }),
+                nodeId: task.id,
+                driver: task.driver,
+                providerInstanceId: task.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...task,
+                  cancelledRunId: childRun.id,
+                  cancelledAttemptId: undefined,
+                  updatedAt: now,
+                },
+              });
+              const outcome: ThreadTaskOutcomeV1 = { state: "confirmed", disposition: "cancelled" };
+              const committed = yield* eventSink
+                .commitThreadTaskStop({
+                  threadId: childThreadId,
+                  commandId,
+                  events: yield* Ref.get(eventsRef),
+                  cancelPendingStarts: [
+                    {
+                      effectId: execution.effectId,
+                      runId: childRun.id,
+                      attemptId: execution.attemptId,
+                      reason: `Delegated run ${childRun.id} was cancelled before provider start.`,
+                    },
+                  ],
+                  ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),
+                  writeReceipt: input.commitReceiptInTx(outcome),
+                  ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+                })
+                .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+              if (committed.status === "committed") {
+                return {
+                  kind: "committed",
+                  outcome,
+                  receiptCommit: committed.receipt,
+                } as const;
+              }
+              if (committed.status === "policy_denied") {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "policy_denied" },
+                } as const;
+              }
+              if (committed.status === "start_cas_missed") {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "stale_generation" },
+                } as const;
+              }
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "thread_deleted" },
+              } as const;
+            }
+
+            // execution.kind === "provider" (interruptDelegatedTurn): validate under both locks,
+            // then release both locks before issuing to the provider runtime.
+            const handle = execution.handle;
+            const terminal = terminalRunStatusOutcome(childRun.status);
+            if (terminal !== null) {
+              return {
+                kind: "outcome",
+                outcome:
+                  childRun.activeAttemptId === handle.attemptId
+                    ? terminal
+                    : ({ state: "refused", reason: "stale_generation" } as const),
+              } as const;
+            }
+            const providerTurn = childProjection.providerTurns.find(
+              (candidate) => candidate.id === handle.providerTurnId,
+            );
+            if (
+              childRun.status !== "running" ||
+              childRun.activeAttemptId !== handle.attemptId ||
+              providerTurn === undefined ||
+              providerTurn.runAttemptId !== handle.attemptId
+            ) {
+              return {
+                kind: "outcome",
+                outcome: { state: "refused", reason: "stale_generation" },
+              } as const;
+            }
+            if (providerTurn.status !== "pending" && providerTurn.status !== "running") {
+              const turnTerminal =
+                providerTurn.status === "completed" ||
+                providerTurn.status === "failed" ||
+                providerTurn.status === "interrupted" ||
+                providerTurn.status === "cancelled"
+                  ? providerTurn.status
+                  : undefined;
+              return {
+                kind: "outcome",
+                outcome: {
+                  state: "ended",
+                  ...(turnTerminal !== undefined ? { terminalStatus: turnTerminal } : {}),
+                },
+              } as const;
+            }
+            return { kind: "issue_provider" } as const;
+          }),
+        );
+      }),
+    );
+  };
+
+  const commitLocalDelegateNativeOutcome: OrchestratorV2Shape["commitLocalDelegateNativeOutcome"] =
+    <E>(
+      input: CommitLocalDelegateNativeOutcomeInput<E>,
+    ): Effect.Effect<CommitLocalDelegateNativeOutcomeResult, E | OrchestratorV2Error> =>
+      threadDispatch.withLock(
+        input.parentThreadId,
+        Effect.gen(function* () {
+          const parentThread = yield* findThread(input.parentThreadId);
+          if (parentThread === null || parentThread.deletedAt !== null) {
+            return { kind: "thread_deleted" } as const;
+          }
+          const withChildLock = <A, E2>(effect: Effect.Effect<A, E2>) =>
+            input.childThreadId === input.parentThreadId
+              ? effect
+              : threadDispatch.withLock(input.childThreadId, effect);
+
+          return yield* withChildLock(
+            Effect.gen(function* () {
+              const { subagents } = yield* projectionStore
+                .getThreadRecords(input.parentThreadId, ["subagents"], {
+                  subagentIds: [input.taskId],
+                })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestratorProjectionError({ threadId: input.parentThreadId, cause }),
+                  ),
+                );
+              const task = subagents.find(
+                (candidate) =>
+                  candidate.id === input.taskId &&
+                  candidate.origin === "app_owned" &&
+                  candidate.childThreadId === input.childThreadId,
+              );
+              let bindingMatches = false;
+              let matchedChildRun: OrchestrationV2Run | undefined;
+              if (task !== undefined) {
+                const childThread = yield* findThread(input.childThreadId);
+                if (childThread !== null && childThread.deletedAt === null) {
+                  const { runs: childRuns } = yield* projectionStore
+                    .getThreadRecords(input.childThreadId, ["runs"], {
+                      runIds: [input.runId],
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new OrchestratorProjectionError({ threadId: input.childThreadId, cause }),
+                      ),
+                    );
+                  const childRun = childRuns.find((candidate) => candidate.id === input.runId);
+                  if (childRun !== undefined) {
+                    const provesInitialLaunch =
+                      childThread.forkedFrom?.type === "node" &&
+                      childThread.forkedFrom.nodeId === input.taskId &&
+                      childRun.ordinal === 1 &&
+                      childRun.delegatedTaskId === undefined;
+                    const ownedByTask =
+                      childRun.delegatedTaskId === input.taskId || provesInitialLaunch;
+                    if (ownedByTask && childRun.activeAttemptId === input.attemptId) {
+                      bindingMatches = true;
+                      matchedChildRun = childRun;
+                    }
+                  }
+                }
+              }
+
+              const now = yield* DateTime.now;
+              const commandId = CommandId.make(
+                `command:tasks-stop:${input.requestId}:delegate-native:${input.ordinal}`,
+              );
+              const syntheticCommand: Extract<
+                OrchestrationV2ServerCommand,
+                { readonly type: "thread.stop" }
+              > = {
+                type: "thread.stop",
+                commandId,
+                threadId: input.parentThreadId,
+              };
+              const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+              let effectiveOutcome: ThreadTaskOutcomeV1 = input.outcome;
+              if (task !== undefined && bindingMatches && matchedChildRun !== undefined) {
+                const alreadyMarked = isOrchestrationV2SubagentCancelledForRun(
+                  task,
+                  matchedChildRun,
+                );
+                if (isTerminalDelegatedTaskStatus(task.status) && !alreadyMarked) {
+                  // Natural child result for this attempt already won the parent lock; preserve it
+                  // and report ended rather than overwriting the marker or recording confirmed.
+                  effectiveOutcome = { state: "ended", terminalStatus: task.status };
+                } else if (!isTerminalDelegatedTaskStatus(task.status) && !alreadyMarked) {
+                  yield* emit(
+                    eventsRef,
+                    syntheticCommand,
+                  )({
+                    type: "subagent.updated",
+                    threadId: input.parentThreadId,
+                    ...(task.runId === null ? {} : { runId: task.runId }),
+                    nodeId: task.id,
+                    driver: task.driver,
+                    providerInstanceId: task.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...task,
+                      cancelledRunId: input.runId,
+                      cancelledAttemptId: input.attemptId,
+                      updatedAt: now,
+                    },
+                  });
+                }
+              }
+              const events = yield* Ref.get(eventsRef);
+              const committed = yield* eventSink
+                .commitThreadTaskStop({
+                  threadId: input.parentThreadId,
+                  commandId,
+                  events,
+                  cancelPendingStarts: [],
+                  writeReceipt: input.commitReceiptInTx(effectiveOutcome).pipe(
+                    Effect.filterOrFail(
+                      (receiptCommit) =>
+                        !(
+                          events.length > 0 &&
+                          !receiptCommit.updated &&
+                          receiptCommit.currentOutcome.state !== "confirmed"
+                        ),
+                      (receiptCommit) => new NativeDelegateAlreadySettledRollback(receiptCommit),
+                    ),
+                  ),
+                  ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+                })
+                .pipe(
+                  Effect.catchIf(
+                    (error): error is NativeDelegateAlreadySettledRollback =>
+                      error instanceof NativeDelegateAlreadySettledRollback,
+                    (rollback) =>
+                      Effect.succeed({
+                        status: "already_settled" as const,
+                        receipt: rollback.receiptCommit,
+                      }),
+                  ),
+                  Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)),
+                );
+              if (committed.status === "already_settled") {
+                return {
+                  kind: "committed",
+                  outcome: committed.receipt.currentOutcome,
+                  receiptCommit: committed.receipt,
+                } as const;
+              }
+              if (committed.status === "committed") {
+                return {
+                  kind: "committed",
+                  outcome: effectiveOutcome,
+                  receiptCommit: committed.receipt,
+                } as const;
+              }
+              return { kind: "thread_deleted" } as const;
+            }),
+          );
+        }),
+      );
 
   const shellProjectionError = (cause: unknown) =>
     new OrchestratorProjectionError({ threadId: ThreadId.make("thread:shell"), cause });
@@ -19262,6 +21395,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   return OrchestratorV2.of({
     commitProtectedSteer,
     sealUnsentProtectedSteer,
+    commitThreadTaskStopPlan,
+    executeLocalDelegateStop,
+    commitLocalDelegateNativeOutcome,
     resumeQueuedRuns,
     withProviderQueuesHeld,
     recoverDelegatedTasks,

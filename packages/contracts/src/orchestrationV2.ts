@@ -848,6 +848,13 @@ const ProviderContinuationBinding = Schema.Struct({
   nativeThreadId: TrimmedNonEmptyString,
 });
 
+/**
+ * @public Closed set of queue hold reasons; absent means today's automatic hold.
+ * Later packages (context policy, tool switches) can add their own reasons here.
+ */
+export const OrchestrationV2QueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+export type OrchestrationV2QueueHoldReason = typeof OrchestrationV2QueueHoldReason.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -861,6 +868,7 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
+  queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
   contextPolicy: Schema.optionalKey(ContextPolicySnapshot),
@@ -1095,6 +1103,9 @@ export const OrchestrationV2Subagent = Schema.Struct({
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
+  // When set, narrows `cancelledRunId` to a single attempt so a same-run replacement attempt
+  // (such as `restart_active`) is not treated as cancelled by an earlier attempt's stop.
+  cancelledAttemptId: Schema.optional(RunAttemptId),
   status: Schema.Literals([
     "idle",
     "pending",
@@ -1121,6 +1132,15 @@ export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],
 ): boolean {
   return status === "pending" || status === "running" || status === "waiting";
+}
+
+export function isOrchestrationV2SubagentCancelledForRun(
+  task: Pick<OrchestrationV2Subagent, "cancelledRunId" | "cancelledAttemptId">,
+  run: Pick<OrchestrationV2Run, "id" | "activeAttemptId"> | undefined,
+): boolean {
+  if (task.cancelledRunId === undefined || run === undefined) return false;
+  if (task.cancelledRunId !== run.id) return false;
+  return task.cancelledAttemptId === undefined || task.cancelledAttemptId === run.activeAttemptId;
 }
 
 export const OrchestrationV2CheckpointScope = Schema.Struct({
@@ -1524,6 +1544,7 @@ const PullRequestWakeSection = Schema.Struct({
 const MonitorPullRequestStamp = Schema.Struct({
   ...ThreadPullRequestKey.fields,
   watchStartedAt: IsoDateTime,
+  watchGeneration: Schema.optional(TrimmedNonEmptyString),
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   watchEnded: Schema.optional(Schema.Boolean),
@@ -4008,6 +4029,15 @@ const OrchestrationV2InternalCommand = Schema.Union([
     type: Schema.Literal("thread.pull-request-watch.checks-reopen"),
     commandId: CommandId,
     threadId: ThreadId,
+    watches: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          ...ThreadPullRequestKey.fields,
+          startedAt: IsoDateTime,
+          watchGeneration: Schema.optional(TrimmedNonEmptyString),
+        }),
+      ),
+    ),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request-watch.sync"),
@@ -4015,6 +4045,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     ...ThreadPullRequestKey.fields,
     startedAt: IsoDateTime,
+    watchGeneration: Schema.optional(TrimmedNonEmptyString),
     watch: Schema.NullOr(ThreadPullRequestWatch),
     /**
      * The watch's `checksPending` when this read started. A push that clears it during the read
@@ -4029,6 +4060,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
         Schema.Struct({
           ...ThreadPullRequestKey.fields,
           startedAt: IsoDateTime,
+          watchGeneration: Schema.optional(TrimmedNonEmptyString),
           watch: Schema.NullOr(ThreadPullRequestWatch),
           checksPendingBefore: Schema.optional(Schema.Boolean),
           endedWatch: Schema.optional(ThreadPullRequestWatch),

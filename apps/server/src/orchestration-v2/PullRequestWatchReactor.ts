@@ -125,7 +125,8 @@ interface HeldWake {
   readonly reason?: WatchEndReason;
 }
 
-const watchKey = ({ thread, watch }: WatchTarget) => `${thread.id} ${watch.startedAt}`;
+const watchKey = ({ thread, watch }: WatchTarget) =>
+  `${thread.id} ${watch.startedAt} ${watch.watchGeneration ?? ""}`;
 
 type WatchEndReason =
   | "merged"
@@ -148,7 +149,7 @@ interface WatchLife {
 }
 
 const lifeKeyOf = (threadId: string, link: ThreadPullRequestLink, watch: ThreadPullRequestWatch) =>
-  `${threadId} ${threadPullRequestKeyOf(link)} ${watch.startedAt}`;
+  `${threadId} ${threadPullRequestKeyOf(link)} ${watch.startedAt} ${watch.watchGeneration ?? ""}`;
 const lifeKey = ({ thread, link, watch }: WatchTarget) => lifeKeyOf(thread.id, link, watch);
 
 const minutes = (ms: number) => Math.max(0, Math.round(ms / 60_000));
@@ -214,6 +215,7 @@ const checksPendingBeforeOf = ({ watch }: WatchTarget) =>
 function watchesEqual(left: ThreadPullRequestWatch, right: ThreadPullRequestWatch): boolean {
   return (
     left.startedAt === right.startedAt &&
+    left.watchGeneration === right.watchGeneration &&
     left.headSha === right.headSha &&
     left.failedChecks.join("\n") === right.failedChecks.join("\n") &&
     left.passed === right.passed &&
@@ -349,6 +351,9 @@ export const make = Effect.gen(function* () {
       threadId: target.thread.id,
       ...identityOf(target.link),
       startedAt: target.watch.startedAt,
+      ...(target.watch.watchGeneration === undefined
+        ? {}
+        : { watchGeneration: target.watch.watchGeneration }),
       watch: next,
       ...checksPendingBeforeOf(target),
       ...(endedWatch === undefined ? {} : { endedWatch }),
@@ -501,12 +506,18 @@ export const make = Effect.gen(function* () {
       threadId: first.target.thread.id,
       ...identityOf(first.target.link),
       startedAt: first.target.watch.startedAt,
+      ...(first.target.watch.watchGeneration === undefined
+        ? {}
+        : { watchGeneration: first.target.watch.watchGeneration }),
       watch: first.next,
       ...checksPendingBeforeOf(first.target),
       ...(first.endedWatch === undefined ? {} : { endedWatch: first.endedWatch }),
       others: rest.map((item) => ({
         ...identityOf(item.target.link),
         startedAt: item.target.watch.startedAt,
+        ...(item.target.watch.watchGeneration === undefined
+          ? {}
+          : { watchGeneration: item.target.watch.watchGeneration }),
         watch: item.next,
         ...checksPendingBeforeOf(item.target),
         ...(item.endedWatch === undefined ? {} : { endedWatch: item.endedWatch }),

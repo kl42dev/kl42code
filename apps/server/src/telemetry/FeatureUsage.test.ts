@@ -96,4 +96,29 @@ it("counts the owner's guest share actions, and only guest message sends", () =>
   expect(featureUsage(WS_METHODS.guestShareCreate, { threadId: "thread-private" })).toEqual({
     feature: "guest_share.create",
   });
+  expect(
+    featureUsage(ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction, {
+      threadId: "thread-private",
+      requestId: "00000000-0000-4000-8000-000000000001",
+      selection: { kind: "all", actionSetStamp: "a".repeat(64) },
+    }),
+  ).toEqual({
+    feature: "thread_tasks.action",
+    variant: "all",
+  });
+  expect(
+    featureUsage(ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction, {
+      threadId: "thread-private",
+      requestId: "00000000-0000-4000-8000-000000000002",
+      selection: {
+        kind: "row",
+        action: "removeQueued",
+        locator: { kind: "run", runId: "run-secret" },
+        expectedGeneration: "b".repeat(64),
+      },
+    }),
+  ).toEqual({
+    feature: "thread_tasks.action",
+    variant: "removeQueued",
+  });
 });

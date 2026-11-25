@@ -24,7 +24,9 @@ import {
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   ORCHESTRATION_V2_WS_METHODS,
+  DEFAULT_THREAD_TASKS_POLICY,
   type ApplyThreadTaskActionInputV1,
+  type ThreadTasksPolicy,
   resolveThreadTaskPermission,
   threadTaskPermissionClass,
   ThreadTasksError,
@@ -426,10 +428,18 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
   "thread.user-input.dismiss",
 ]);
 
-function teamHostAllowsRpc(profile: TeamHostProfile, method: string, payload: unknown) {
+function teamHostAllowsRpc(
+  profile: TeamHostProfile,
+  method: string,
+  payload: unknown,
+  tasksPolicy: ThreadTasksPolicy = DEFAULT_THREAD_TASKS_POLICY,
+) {
   if (method === ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction) {
     const { selection } = payload as ApplyThreadTaskActionInputV1;
-    return resolveThreadTaskPermission(profile, threadTaskPermissionClass(selection)) !== null;
+    return (
+      resolveThreadTaskPermission(profile, threadTaskPermissionClass(selection), tasksPolicy) !==
+      null
+    );
   }
   if (viewerMethods.has(method)) return true;
   if (profile !== "trusted-operator") return false;
@@ -457,12 +467,16 @@ export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
   teamHost?: { readonly profile: TeamHostProfile; readonly isActive: Effect.Effect<boolean> },
+  tasksPolicy: ThreadTasksPolicy = DEFAULT_THREAD_TASKS_POLICY,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
-    if (teamHost !== undefined && !teamHostAllowsRpc(teamHost.profile, rpc._tag, payload)) {
+    if (
+      teamHost !== undefined &&
+      !teamHostAllowsRpc(teamHost.profile, rpc._tag, payload, tasksPolicy)
+    ) {
       return Effect.fail(
         new EnvironmentAuthorizationError({
           message: "This RPC is outside the team host profile.",

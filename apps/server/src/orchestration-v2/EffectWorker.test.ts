@@ -35,6 +35,7 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { ThreadTaskStopWorker } from "./ThreadTaskStopService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -926,5 +927,146 @@ it.effect.each([3, 4])(
         yield* Ref.get(events),
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
+    }),
+);
+
+it.effect(
+  "serves Tasks stops without starving behind continuously claimable ordinary effects or a blocked peer target",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      let ordinarySeq = 0;
+      const makeOrdinaryEffect = (): EffectOutbox.OrchestrationEffectV2 => {
+        ordinarySeq += 1;
+        return {
+          id: `effect:ordinary:${ordinarySeq}`,
+          commandId: CommandId.make(`command:ordinary:${ordinarySeq}`),
+          threadId: ThreadId.make(`thread:unrelated:${ordinarySeq}`),
+          request: { type: "terminal.cleanup" },
+          status: "running",
+          attemptCount: 1,
+          availableAt: now,
+          leaseOwner: "test-worker",
+          createdAt: now,
+          updatedAt: now,
+          completedAt: null,
+          lastError: null,
+        };
+      };
+
+      // Part A: Repeated direct runOnce() fairly alternates so Tasks stops cannot starve
+      // behind continuously claimable ordinary outbox work.
+      const directStopRuns = yield* Ref.make(0);
+      const directOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        claimNext: () => Effect.sync(() => Option.some(makeOrdinaryEffect())),
+        get: () => Effect.succeedNone,
+        awaitCancellation: () => Effect.never,
+        clearCancellation: () => Effect.void,
+        succeed: () => Effect.succeed(true),
+      });
+      const directExecutor = Layer.succeed(
+        EffectWorker.OrchestrationEffectExecutorV2,
+        EffectWorker.OrchestrationEffectExecutorV2.of({ execute: () => Effect.void }),
+      );
+      const directStopWorker = Layer.succeed(
+        ThreadTaskStopWorker,
+        ThreadTaskStopWorker.of({
+          awaitWork: Effect.never,
+          runOnce: Ref.update(directStopRuns, (n) => n + 1).pipe(Effect.as(true)),
+          nextClaimableAt: Effect.succeedNone,
+          hasWorkForDrain: Effect.succeed(false),
+        }),
+      );
+      const directLayer = EffectWorker.layerWithOptions({ workerId: "fair-direct" }).pipe(
+        Layer.provide(Layer.mergeAll(directOutbox, directExecutor, directStopWorker)),
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        assert.isTrue(yield* worker.runOnce());
+        assert.isTrue(yield* worker.runOnce());
+      }).pipe(Effect.provide(directLayer));
+      assert.isAtLeast(yield* Ref.get(directStopRuns), 1);
+
+      // Part B: Daemon serves Tasks stops on dedicated bounded slots while all ordinary slots
+      // are continuously occupied by unrelated work AND while a peer stop target is blocked.
+      const ordinaryBusyCount = yield* Ref.make(0);
+      const bothOrdinaryOccupied = yield* Deferred.make<void>();
+      const releaseOrdinary = yield* Deferred.make<void>();
+      const peerStopStarted = yield* Deferred.make<void>();
+      const releasePeerStop = yield* Deferred.make<void>();
+      const localStopCompleted = yield* Deferred.make<void>();
+      let stopClaimIndex = 0;
+
+      const daemonOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        claimNext: () => Effect.sync(() => Option.some(makeOrdinaryEffect())),
+        get: () => Effect.succeedNone,
+        awaitCancellation: () => Effect.never,
+        clearCancellation: () => Effect.void,
+        succeed: () => Effect.succeed(true),
+        awaitAvailable: Effect.never,
+        nextClaimableAt: () => Effect.succeedNone,
+      });
+      const daemonExecutor = Layer.succeed(
+        EffectWorker.OrchestrationEffectExecutorV2,
+        EffectWorker.OrchestrationEffectExecutorV2.of({
+          execute: () =>
+            Effect.gen(function* () {
+              const occupied = yield* Ref.updateAndGet(ordinaryBusyCount, (n) => n + 1);
+              if (occupied >= 2) {
+                yield* Deferred.succeed(bothOrdinaryOccupied, undefined);
+              }
+              yield* Deferred.await(releaseOrdinary);
+            }),
+        }),
+      );
+      const daemonStopWorker = Layer.succeed(
+        ThreadTaskStopWorker,
+        ThreadTaskStopWorker.of({
+          awaitWork: Effect.never,
+          nextClaimableAt: Effect.succeedNone,
+          hasWorkForDrain: Effect.succeed(false),
+          runOnce: Effect.suspend(() => {
+            stopClaimIndex += 1;
+            if (stopClaimIndex === 1) {
+              // First target: a peer stop blocked waiting on remote transport.
+              return Deferred.succeed(peerStopStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releasePeerStop)),
+                Effect.as(true),
+              );
+            }
+            if (stopClaimIndex === 2) {
+              // Second target: a local delegate stop that MUST still make progress!
+              return Deferred.succeed(localStopCompleted, undefined).pipe(Effect.as(true));
+            }
+            return Effect.succeed(false);
+          }),
+        }),
+      );
+      const daemonLayer = EffectWorker.layerWithOptions({ workerId: "fair-daemon" }).pipe(
+        Layer.provide(Layer.mergeAll(daemonOutbox, daemonExecutor, daemonStopWorker)),
+      );
+
+      const daemon = yield* EffectWorker.runDaemonWithOptions({ concurrency: 2 }).pipe(
+        Effect.provide(daemonLayer),
+        Effect.forkChild,
+      );
+
+      yield* Deferred.await(bothOrdinaryOccupied);
+
+      // Advance TestClock by 5s (well below the 30s slot wait) and prove BOTH the peer stop
+      // started AND the second local stop completed while all ordinary slots stayed occupied.
+      const waitProgress = Effect.all([
+        Deferred.await(peerStopStarted),
+        Deferred.await(localStopCompleted),
+      ]).pipe(Effect.timeoutOption(Duration.seconds(5)), Effect.forkChild);
+      const waitFiber = yield* waitProgress;
+      yield* TestClock.adjust(Duration.seconds(5));
+      const completed = yield* Fiber.join(waitFiber);
+
+      yield* Deferred.succeed(releasePeerStop, undefined);
+      yield* Deferred.succeed(releaseOrdinary, undefined);
+      yield* Fiber.interrupt(daemon);
+
+      assert.isTrue(Option.isSome(completed));
     }),
 );

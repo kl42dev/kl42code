@@ -118,8 +118,10 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
-const layerPlatformTest = Layer.merge(
-  Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+const layerPlatformTest = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  ManagedPolicy.layerTest().pipe(Layer.orDie),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
   }),
@@ -4825,6 +4827,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: recorded,
       });
       assert.deepEqual(yield* watchOf, recorded);
@@ -4938,6 +4941,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: { ...readBefore, headSha: "abc123", checksPending: false },
       });
       assert.equal((yield* watchOf)?.until, "merged");
@@ -6337,10 +6341,29 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.deepEqual(yield* summaries, []);
         assert.isTrue(yield* checksPending);
         const reopen = (id: string) =>
-          orchestrator.dispatch({
-            type: "thread.pull-request-watch.checks-reopen",
-            commandId: CommandId.make(`pr-watch-quiet-${id}`),
-            threadId,
+          Effect.gen(function* () {
+            const shell = yield* orchestrator.getThreadShell(threadId);
+            const watches = (shell?.pullRequests ?? []).flatMap((link) =>
+              link.watch === undefined
+                ? []
+                : [
+                    {
+                      host: link.host,
+                      repository: link.repository,
+                      number: link.number,
+                      startedAt: link.watch.startedAt,
+                      ...(link.watch.watchGeneration === undefined
+                        ? {}
+                        : { watchGeneration: link.watch.watchGeneration }),
+                    },
+                  ],
+            );
+            return yield* orchestrator.dispatch({
+              type: "thread.pull-request-watch.checks-reopen",
+              commandId: CommandId.make(`pr-watch-quiet-${id}`),
+              threadId,
+              watches,
+            });
           });
         // A push forgets a running answer too, so a read begun before it cannot settle it.
         yield* reopen("push-pending");
@@ -6572,6 +6595,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: {
           ...started,
           headSha: "abc1234def",
@@ -7380,6 +7404,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: { ...started, headSha: "abc1234def", passed: true, passedChecks: ["lint"] },
       });
       yield* orchestrator.dispatch({
@@ -7722,6 +7747,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: watch.startedAt,
+        watchGeneration: watch.watchGeneration,
         watch: null,
       });
       yield* TestClock.adjust("1 millis");
@@ -7787,6 +7813,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: watch.startedAt,
+        watchGeneration: watch.watchGeneration,
         watch: finalNotice ? null : recordedWatch,
         wake: {
           messageId: wakeMessageId,
@@ -7851,6 +7878,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             threadId,
             ...key,
             startedAt: restarted.startedAt,
+            watchGeneration: restarted.watchGeneration,
             watch: { ...restarted, headSha: recordedWatch.headSha },
           });
         }
@@ -7901,6 +7929,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          watchGeneration: watch.watchGeneration,
           watch: null,
           endedWatch: recordedWatch,
           wake: {
@@ -7921,6 +7950,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          watchGeneration: watch.watchGeneration,
           watch: { ...recordedWatch, headSha: "def456" },
         });
       }
@@ -8010,6 +8040,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          watchGeneration: watch.watchGeneration,
           watch: mode === "closed notice" ? null : { ...watch, headSha: "abc123", wakes: 1 },
           wake: {
             messageId: wakeMessageId,
@@ -8032,6 +8063,212 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           after.messages.map((message) => message.id),
           deliverable ? [wakeMessageId] : [],
         );
+      }),
+  );
+
+  it.effect(
+    "stamps watchGeneration on new watches, rejects unstamped/mismatched sync and checks-reopen, and invalidates same-millisecond replacement wakes",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const { threadId, key, watch: firstWatch } = yield* createWatchedThread("watch-gen", false);
+        assert.isDefined(firstWatch.watchGeneration);
+
+        // Unstamped sync on a tagged watch is rejected.
+        const unstampedSync = yield* orchestrator
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-unstamped-sync`),
+            threadId,
+            ...key,
+            startedAt: firstWatch.startedAt,
+            watch: { ...firstWatch, headSha: "bad1" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(unstampedSync._tag, "OrchestratorDispatchError");
+
+        // Mismatched watchGeneration sync is rejected.
+        const wrongGenSync = yield* orchestrator
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-wrong-gen-sync`),
+            threadId,
+            ...key,
+            startedAt: firstWatch.startedAt,
+            watchGeneration: "wrong-generation",
+            watch: { ...firstWatch, headSha: "bad2" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(wrongGenSync._tag, "OrchestratorDispatchError");
+
+        // Matching sync sets checksPending: false and preserves watchGeneration.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`${threadId}-good-sync`),
+          threadId,
+          ...key,
+          startedAt: firstWatch.startedAt,
+          watchGeneration: firstWatch.watchGeneration,
+          watch: { ...firstWatch, headSha: "abc123", checksPending: false },
+        });
+        assert.strictEqual(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.checksPending,
+          false,
+        );
+
+        // Unstamped and mismatched checks-reopen do not clear checksPending on a tagged watch.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${threadId}-unstamped-reopen`),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${threadId}-wrong-gen-reopen`),
+          threadId,
+          watches: [{ ...key, startedAt: firstWatch.startedAt, watchGeneration: "wrong" }],
+        });
+        assert.strictEqual(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.checksPending,
+          false,
+        );
+
+        // Stamped matching checks-reopen clears checksPending.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${threadId}-good-reopen`),
+          threadId,
+          watches: [
+            {
+              ...key,
+              startedAt: firstWatch.startedAt,
+              watchGeneration: firstWatch.watchGeneration,
+            },
+          ],
+        });
+        assert.isUndefined(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.checksPending,
+        );
+
+        // Queue a wake under firstWatch while an active run is starting, then replace the watch
+        // at the exact same TestClock timestamp (identical startedAt) and verify the old wake is invalidated.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-active`),
+          threadId,
+          messageId: MessageId.make(`${threadId}-active`),
+          text: "Active work",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const wakeMessageId = MessageId.make(`${threadId}-old-wake`);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`${threadId}-old-wake-sync`),
+          threadId,
+          ...key,
+          startedAt: firstWatch.startedAt,
+          watchGeneration: firstWatch.watchGeneration,
+          watch: { ...firstWatch, headSha: "abc123", wakes: 1 },
+          wake: {
+            messageId: wakeMessageId,
+            text: "Old watch wake",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "#7: checks failed",
+            },
+          },
+        });
+        const userMessageId = MessageId.make(`${threadId}-user-follow-up`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-user-follow-up`),
+          threadId,
+          messageId: userMessageId,
+          text: "User follow-up",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+
+        // Unwatch and re-watch without advancing TestClock (same startedAt, new watchGeneration).
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`${threadId}-unwatch`),
+          threadId,
+          ...key,
+          watching: false,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`${threadId}-rewatch-same-ms`),
+          threadId,
+          ...key,
+          watching: true,
+        });
+        const secondWatch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]
+          ?.watch;
+        assert.isDefined(secondWatch);
+        assert.strictEqual(secondWatch.startedAt, firstWatch.startedAt);
+        assert.isDefined(secondWatch.watchGeneration);
+        assert.notStrictEqual(secondWatch.watchGeneration, firstWatch.watchGeneration);
+
+        // Late sync from the old watch generation is rejected even though startedAt matches.
+        const staleLateSync = yield* orchestrator
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-late-first-watch`),
+            threadId,
+            ...key,
+            startedAt: firstWatch.startedAt,
+            watchGeneration: firstWatch.watchGeneration,
+            watch: { ...firstWatch, headSha: "stale" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleLateSync._tag, "OrchestratorDispatchError");
+
+        // Completing active run drops the old watch's queued wake and promotes the user message.
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const activeRun = before.runs.find((run) => run.status === "starting");
+        const wakeRun = before.runs.find((run) => run.userMessageId === wakeMessageId);
+        const userRun = before.runs.find((run) => run.userMessageId === userMessageId);
+        assert.isDefined(activeRun);
+        assert.isDefined(wakeRun);
+        assert.isDefined(userRun);
+        const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+        const completedAt = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}-completed`),
+              type: "run.updated",
+              threadId,
+              runId: activeRun.id,
+              ...(activeRun.rootNodeId === null ? {} : { nodeId: activeRun.rootNodeId }),
+              providerInstanceId: activeRun.providerInstanceId,
+              occurredAt: completedAt,
+              payload: { ...activeRun, status: "completed", completedAt },
+            },
+          ],
+        });
+        yield* eventSink.stream({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.strictEqual(after.runs.find((run) => run.id === wakeRun.id)?.status, "cancelled");
+        assert.strictEqual(after.runs.find((run) => run.id === userRun.id)?.status, "starting");
       }),
   );
 
