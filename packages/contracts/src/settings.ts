@@ -1458,12 +1458,17 @@ export const CloudSpeechCredentials = Schema.Struct({
   openrouter: CloudSpeechCredential,
 });
 
+export const WsurfPreviewHostAccess = Schema.Literals(["control", "development", "developer"]);
+export type WsurfPreviewHostAccess = typeof WsurfPreviewHostAccess.Type;
+
 /** Agent preview tools drive a WSurf Agent Micro Window over WSurf's local host bridge. */
 export const WsurfPreviewHostSettings = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Empty uses WSURF_HOST_BRIDGE_SOCKET, then /tmp/wsurf-mcp-<uid>/host-bridge.sock. */
   socketPath: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   pairingToken: SettingsSecretValue.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  /** The WSurf tier T3 asks for: evaluate needs developer, set_appearance development. */
+  access: WsurfPreviewHostAccess.pipe(Schema.withDecodingDefault(Effect.succeed("control"))),
 });
 export type WsurfPreviewHostSettings = typeof WsurfPreviewHostSettings.Type;
 
@@ -1504,7 +1509,12 @@ export const ServerSettings = Schema.Struct({
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   wsurfPreviewHost: WsurfPreviewHostSettings.pipe(
     Schema.withDecodingDefault(
-      Effect.succeed({ enabled: false, socketPath: "", pairingToken: "" }),
+      Effect.succeed({
+        enabled: false,
+        socketPath: "",
+        pairingToken: "",
+        access: "control" as const,
+      }),
     ),
   ),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
@@ -1985,6 +1995,7 @@ export const ServerSettingsPatch = Schema.Struct({
       enabled: Schema.optionalKey(Schema.Boolean),
       socketPath: Schema.optionalKey(TrimmedString),
       pairingToken: Schema.optionalKey(SettingsSecretValue),
+      access: Schema.optionalKey(WsurfPreviewHostAccess),
     }),
   ),
   cloudSpeechCredentials: Schema.optionalKey(

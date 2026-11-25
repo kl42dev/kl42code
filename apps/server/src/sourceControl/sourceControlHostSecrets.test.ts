@@ -182,7 +182,12 @@ it.effect("reads a collected reference again once it is invalidated", () =>
         textGenerators: {},
         easDeviceHosts,
         simlockDeviceHosts,
-        wsurfPreviewHost: { enabled: true, socketPath: "", pairingToken: source("wsurf#token") },
+        wsurfPreviewHost: {
+          enabled: true,
+          socketPath: "",
+          pairingToken: source("wsurf#token"),
+          access: "control",
+        },
       }),
     );
     assert.isFalse(cache.has("cliproxy#key"));
