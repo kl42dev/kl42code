@@ -1,6 +1,7 @@
 import {
   initialThreadTasksState,
   reduceThreadTasksFixture,
+  resolveThreadTaskReceiptOutcome,
   selectThreadTasks,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -93,6 +94,41 @@ vi.mock("../../state/threadTasks", () => ({
   useThreadTaskActionPermission: () => mocks.canApplyTaskAction,
   useThreadTaskActionPending: () => mocks.taskPending,
   useApplyThreadTaskAction: () => mocks.applyTaskAction,
+  useResolveThreadTaskReceiptOutcome:
+    () =>
+    async (input: {
+      readonly receipt: Parameters<typeof resolveThreadTaskReceiptOutcome>[0]["receipt"];
+      readonly row: Parameters<typeof resolveThreadTaskReceiptOutcome>[0]["row"];
+      readonly selection?: Parameters<typeof resolveThreadTaskReceiptOutcome>[0]["selection"];
+    }) =>
+      resolveThreadTaskReceiptOutcome({
+        receipt: input.receipt,
+        row: input.row,
+        ...(input.selection === undefined ? {} : { selection: input.selection }),
+        isAuthorityCurrent: () => true,
+        fetchTargets: async (operationId) => ({
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId,
+            revision: input.receipt.revision,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: "0".repeat(64),
+                action:
+                  input.selection?.kind === "row" ? input.selection.action : "stopNativeChild",
+                expectedGeneration:
+                  input.selection?.kind === "row"
+                    ? input.selection.expectedGeneration
+                    : "a".repeat(64),
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        }),
+      }),
 }));
 
 import { SubagentStopButton } from "./SubagentStopButton";
@@ -529,5 +565,42 @@ describe("SubagentStopButton", () => {
       environmentId: EnvironmentId.make("env-local"),
       input: { threadId: ThreadId.make("thread"), subagentId: NodeId.make("claude-wf-legacy") },
     });
+  });
+
+  it("resolves typed receipt target reason in retained agent stop alerts (P2-2)", async () => {
+    const localOwner = EnvironmentId.make("local-owner");
+    const opId = "94b1a75a-b872-4f90-ad16-88773835ae6e";
+    mocks.applyTaskAction.mockResolvedValue({
+      kind: "receipt",
+      authorityKey: "auth-1",
+      receipt: {
+        operationId: opId,
+        revision: 1,
+        selectionKind: "row",
+        settled: true,
+        requestedAt: DateTime.makeUnsafe("2026-10-22T00:00:05.000Z"),
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 0,
+          ended: 0,
+          refused: 1,
+          unsupported: 0,
+          failed: 0,
+        },
+      },
+    });
+    const subagent = makeSubagent({ id: NodeId.make("omp-native-child") });
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={subagent}
+          provenGeneration={OMP_GEN}
+        />,
+      ),
+    );
+    await act(async () => container.querySelector("button")!.click());
+    expect(mocks.alert).toHaveBeenCalledWith("Agent stop update", "Changed before stop could run");
   });
 });

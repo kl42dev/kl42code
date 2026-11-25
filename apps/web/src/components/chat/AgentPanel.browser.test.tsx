@@ -33,6 +33,7 @@ import {
   type ServerConfig,
   type ThreadTaskSelectionV1,
   type ThreadTaskStopPageV1,
+  type ThreadTaskStopSummaryV1,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
@@ -879,7 +880,7 @@ it("resets Recent stops history, target details, and Stop all feedback on access
           readonly _tag: "Success";
           readonly value: {
             readonly version: 1;
-            readonly receipt: (typeof threadTaskStopReceiptFixtures.history.receipts)[number];
+            readonly receipt: ThreadTaskStopSummaryV1;
           };
         }
       | { readonly _tag: "Failure"; readonly error: unknown },
@@ -1006,24 +1007,25 @@ it("resets Recent stops history, target details, and Stop all feedback on access
   expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
 
   // Resolve the late in-flight row Stop and history page from the old operator identity after revocation.
+  const lateRowReceipt: ThreadTaskStopSummaryV1 = {
+    ...threadTaskStopReceiptFixtures.history.receipts[0],
+    operationId: "33333333-3333-4333-8333-333333333333",
+    selectionKind: "row",
+    totals: {
+      accepted: 0,
+      outstanding: 0,
+      confirmed: 9,
+      ended: 0,
+      refused: 0,
+      unsupported: 0,
+      failed: 0,
+    },
+  };
   resolveLateRowStop({
     _tag: "Success",
     value: {
       version: 1,
-      receipt: {
-        ...threadTaskStopReceiptFixtures.history.receipts[0],
-        operationId: "33333333-3333-4333-8333-333333333333",
-        selectionKind: "row",
-        totals: {
-          accepted: 0,
-          outstanding: 0,
-          confirmed: 9,
-          ended: 0,
-          refused: 0,
-          unsupported: 0,
-          failed: 0,
-        },
-      },
+      receipt: lateRowReceipt,
     },
   });
   resolveLateHistory({
@@ -1589,7 +1591,7 @@ it("preserves captured selection across generation and Stop all stamp changes an
         ),
       };
     }
-    if (frame.kind === "stopAll" && frame.stopAll !== null) {
+    if (frame.kind === "ready" && frame.stopAll !== undefined) {
       return {
         ...frame,
         stopAll: { ...frame.stopAll, actionSetStamp: stampB },
@@ -1607,7 +1609,7 @@ it("preserves captured selection across generation and Stop all stamp changes an
       revision: stateB.cut!.revision + 1,
       kind: "reset",
       ownerAvailability: "complete",
-      totalCount: stateB.cut!.totalCount,
+      totalCount: stateB.cut!.rows.size,
     },
   });
 
@@ -1738,4 +1740,246 @@ it("preserves captured selection across generation and Stop all stamp changes an
   expect(retryRowCall!.selection.kind === "row" && retryRowCall!.selection.expectedGeneration).toBe(
     genA,
   );
+});
+
+it("reports hold-only Stop all disposition, refreshes expanded receipt targets on revision update, and ignores mismatched row.stop operationId (P2-2)", async () => {
+  setup();
+  const localEnv = EnvironmentId.make("local-owner");
+  const localThread = ThreadId.make("thread");
+  const opStopAll = "11111111-1111-4111-8111-111111111111";
+  const opOldRow = "22222222-2222-4222-8222-222222222222";
+  const opNewRow = "33333333-3333-4333-8333-333333333333";
+
+  const baseState = buildStateFromFixture(threadTasksFixtures.local);
+  const baseReceipt = [...baseState.cut!.receipts.values()].find(
+    (receipt) => receipt.totals.outstanding > 0,
+  );
+  if (!baseReceipt) throw new Error("missing outstanding receipt in local fixture");
+  const opReceipt = baseReceipt.operationId;
+  const queuedRow = [...baseState.cut!.rows.values()].find(
+    (r) => r.kind === "queue" && r.control.kind === "row",
+  );
+  if (!queuedRow || queuedRow.control.kind !== "row") throw new Error("missing queued row");
+
+  const makeCutWithReceiptRev = (rev: number, confirmed: number, outstanding: number) =>
+    buildStateFromFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) => {
+        if (frame.kind !== "rows") return frame;
+        return {
+          ...frame,
+          entries: frame.entries.map((entry) => {
+            if (entry.kind === "row" && entry.row.key === queuedRow.key) {
+              return {
+                ...entry,
+                row: {
+                  ...entry.row,
+                  // Existing row.stop belongs to an OLDER operation (opOldRow), NOT opNewRow!
+                  stop: {
+                    operationId: opOldRow,
+                    outcome: { state: "confirmed", disposition: "held" },
+                  },
+                },
+              };
+            }
+            if (entry.kind === "receipt" && entry.receipt.operationId === opReceipt) {
+              return {
+                ...entry,
+                receipt: {
+                  ...entry.receipt,
+                  revision: rev,
+                  settled: outstanding === 0,
+                  totals: {
+                    accepted: 0,
+                    outstanding,
+                    confirmed,
+                    ended: 0,
+                    refused: 0,
+                    unsupported: 0,
+                    failed: 0,
+                  },
+                },
+              };
+            }
+            return entry;
+          }),
+        };
+      }),
+    });
+
+  let targetRevision = baseReceipt.revision + 1;
+  const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({ request }) => {
+    if (request.page.kind === "targets") {
+      if (request.page.operationId === opStopAll) {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: opStopAll,
+            revision: 1,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: queuedRow.key,
+                action: "removeQueued",
+                expectedGeneration:
+                  queuedRow.control.kind === "row"
+                    ? queuedRow.control.expectedGeneration
+                    : "a".repeat(64),
+                outcome: { state: "confirmed", disposition: "held" },
+              },
+            ],
+          },
+        };
+      }
+      if (request.page.operationId === opNewRow) {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: opNewRow,
+            revision: 1,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: queuedRow.key,
+                action: "removeQueued",
+                expectedGeneration:
+                  queuedRow.control.kind === "row"
+                    ? queuedRow.control.expectedGeneration
+                    : "a".repeat(64),
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        };
+      }
+      const value: ThreadTaskStopPageV1 = {
+        version: 1,
+        kind: "targets",
+        operationId: request.page.operationId,
+        revision: targetRevision,
+        targets: [
+          {
+            ordinal: 0,
+            rowKey: queuedRow.key,
+            action: "stopNativeChild",
+            expectedGeneration: "a".repeat(64),
+            outcome:
+              targetRevision === baseReceipt.revision + 1
+                ? {
+                    state: "outstanding",
+                    reason: "awaiting_provider",
+                    canSend: false,
+                    canSettle: false,
+                  }
+                : { state: "confirmed", disposition: "held" },
+          },
+        ],
+      };
+      return { _tag: "Success", value };
+    }
+    return { _tag: "Success", value: threadTaskStopReceiptFixtures.history };
+  };
+
+  const renderState = (tasksState: ThreadTasksState) => (
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider
+        value={{
+          getDirectState: () => tasksState,
+          isActionAllowed: () => true,
+          dispatchAction: async (input) => {
+            if (input.selection.kind === "all") {
+              return {
+                _tag: "Success",
+                value: {
+                  version: 1,
+                  receipt: {
+                    ...threadTaskStopReceiptFixtures.history.receipts[0],
+                    operationId: opStopAll,
+                    revision: 1,
+                    selectionKind: "all",
+                    settled: true,
+                    totals: {
+                      accepted: 0,
+                      outstanding: 0,
+                      confirmed: 1,
+                      ended: 0,
+                      refused: 0,
+                      unsupported: 0,
+                      failed: 0,
+                    },
+                  },
+                },
+              };
+            }
+            return {
+              _tag: "Success",
+              value: {
+                version: 1,
+                receipt: {
+                  ...threadTaskStopReceiptFixtures.history.receipts[0],
+                  operationId: opNewRow,
+                  revision: 1,
+                  selectionKind: "row",
+                  settled: true,
+                  totals: {
+                    accepted: 0,
+                    outstanding: 0,
+                    confirmed: 0,
+                    ended: 0,
+                    refused: 1,
+                    unsupported: 0,
+                    failed: 0,
+                  },
+                },
+              },
+            };
+          },
+          fetchStopPage,
+        }}
+      >
+        <AgentPanel
+          threadRef={scopeThreadRef(localEnv, localThread)}
+          config={null}
+          projectPath={null}
+          environmentLabel="Local"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>
+  );
+
+  await using screen = await render(
+    renderState(makeCutWithReceiptRev(baseReceipt.revision + 1, 0, 1)),
+  );
+
+  // 1. Hold-only Stop all reports "1 held" instead of generic "1 confirmed".
+  await screen.getByRole("button", { name: "Stop all", exact: true }).click();
+  await expect.element(screen.getByText(/Stop all: 1 held/)).toBeVisible();
+
+  // 2. Row Remove receipt opNewRow MUST NOT read earlier row.stop (opOldRow: "Held"); it must resolve opNewRow's stale refusal.
+  await screen.getByRole("button", { name: "Remove", exact: true }).click();
+  await expect
+    .element(screen.getByText("Task changed before stopping. Refresh and try again."))
+    .toBeVisible();
+
+  // 3. Expanded receipt automatically refreshes targets when receipt revision advances.
+  await screen.getByRole("button", { name: /Recent stops/ }).click();
+  await screen
+    .getByRole("listitem")
+    .filter({ hasText: "1 waiting" })
+    .first()
+    .getByRole("button", { name: "Details", exact: true })
+    .click();
+  await expect.element(screen.getByText("Waiting for the agent")).toBeVisible();
+
+  targetRevision = baseReceipt.revision + 2;
+  await screen.rerender(renderState(makeCutWithReceiptRev(baseReceipt.revision + 2, 1, 0)));
+  await expect.element(screen.getByText("Held in queue")).toBeVisible();
+  expect(screen.getByText("Waiting for the agent").query()).toBeNull();
 });

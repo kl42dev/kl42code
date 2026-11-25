@@ -71,6 +71,7 @@ import {
   resolveExactSubagentTaskAction,
   resolveLatestThreadTaskReceipt,
   resolveThreadTaskFeedbackReceipt,
+  resolveThreadTaskReceiptOutcome,
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTaskReceiptTargetOutcome,
@@ -3351,7 +3352,7 @@ describe("Thread Tasks environment atoms", () => {
             rowKey: queuedRow.key,
             action: selectionA.action,
             expectedGeneration: selectionA.expectedGeneration,
-            outcome: { state: "failed", reason: "internal_error", retryable: false },
+            outcome: { state: "failed", reason: "execution_failed", retryable: false },
           },
         ],
       }),
@@ -3371,7 +3372,7 @@ describe("Thread Tasks environment atoms", () => {
             rowKey: queuedRow.key,
             action: selectionA.action,
             expectedGeneration: selectionA.expectedGeneration,
-            outcome: { state: "failed", reason: "unavailable", retryable: true },
+            outcome: { state: "failed", reason: "execution_failed", retryable: true },
           },
         ],
       }),
@@ -3385,7 +3386,7 @@ describe("Thread Tasks environment atoms", () => {
         feedback: { kind: "receipt", receipt: failedReceipt, selection: selectionA },
         rowStop: {
           operationId: opB,
-          outcome: { state: "failed", reason: "unavailable", retryable: true },
+          outcome: { state: "failed", reason: "execution_failed", retryable: true },
         },
         rowSelection: selectionB,
         receiptTargets: null,
@@ -3425,5 +3426,126 @@ describe("Thread Tasks environment atoms", () => {
         rowSelection: selectionA,
       }),
     ).toBeNull();
+  });
+
+  it("matches receipt outcomes strictly by operationId, revision, and current authority (P2-2)", async () => {
+    const localState = reduceThreadTasksFixture(fixtures.local);
+    const queuedRow = selectThreadTasks(localState).rows.find(
+      (row) => row.kind === "queue" && row.control.kind === "row",
+    );
+    if (!queuedRow || queuedRow.control.kind !== "row") throw new Error("expected queued row");
+    const queuedControl = queuedRow.control;
+    const opOld = "11111111-1111-4111-8111-111111111111" as ThreadTaskRequestId;
+    const opNew = "22222222-2222-4222-8222-222222222222" as ThreadTaskRequestId;
+    const receiptRev2 = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      operationId: opNew,
+      revision: 2,
+      selectionKind: "row" as const,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 1,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    const rowWithOldStop: ThreadTasksRowV1 = {
+      ...queuedRow,
+      stop: {
+        operationId: opOld,
+        outcome: { state: "confirmed", disposition: "held" },
+      },
+    };
+
+    // 1. Mismatched row.stop.operationId is ignored; stale target page revision < receipt.revision is rejected.
+    const staleResult = await resolveThreadTaskReceiptOutcome({
+      receipt: receiptRev2,
+      row: rowWithOldStop,
+      selection: queuedControl,
+      isAuthorityCurrent: () => true,
+      fetchTargets: async () => ({
+        _tag: "Success",
+        value: {
+          version: 1,
+          kind: "targets",
+          operationId: opNew,
+          revision: 1,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: queuedRow.key,
+              action: queuedControl.action,
+              expectedGeneration: queuedControl.expectedGeneration,
+              outcome: { state: "refused", reason: "stale_generation" },
+            },
+          ],
+        },
+      }),
+    });
+    expect(staleResult).toEqual({ kind: "none" });
+
+    // 2. Matching operationId and revision >= receipt.revision resolves the typed target outcome.
+    const matchedResult = await resolveThreadTaskReceiptOutcome({
+      receipt: receiptRev2,
+      row: rowWithOldStop,
+      selection: queuedControl,
+      isAuthorityCurrent: () => true,
+      fetchTargets: async () => ({
+        _tag: "Success",
+        value: {
+          version: 1,
+          kind: "targets",
+          operationId: opNew,
+          revision: 2,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: queuedRow.key,
+              action: queuedControl.action,
+              expectedGeneration: queuedControl.expectedGeneration,
+              outcome: { state: "refused", reason: "stale_generation" },
+            },
+          ],
+        },
+      }),
+    });
+    expect(matchedResult.kind).toBe("outcome");
+    if (matchedResult.kind === "outcome") {
+      expect(matchedResult.outcome).toEqual({ state: "refused", reason: "stale_generation" });
+    }
+
+    // 3. Authority drop during fetch discards the outcome.
+    let current = true;
+    const discardedResult = await resolveThreadTaskReceiptOutcome({
+      receipt: receiptRev2,
+      row: null,
+      selection: queuedControl,
+      isAuthorityCurrent: () => current,
+      fetchTargets: async () => {
+        current = false;
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: opNew,
+            revision: 2,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: queuedRow.key,
+                action: queuedControl.action,
+                expectedGeneration: queuedControl.expectedGeneration,
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        };
+      },
+    });
+    expect(discardedResult).toEqual({ kind: "discarded" });
   });
 });

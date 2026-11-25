@@ -51,6 +51,7 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     receiptPages: [] as Array<unknown>,
     activeReceiptQueries: [] as Array<unknown>,
     receiptResponse: null as ThreadTaskStopPageV1 | null,
+    receiptResponseByOperation: null as ReadonlyMap<string, ThreadTaskStopPageV1> | null,
     inspectedSubagentIds: [] as Array<string>,
     directTasksRenderCount: 0,
     linkedTasksRenderCount: 0,
@@ -276,8 +277,23 @@ vi.mock("../../state/query", () => ({
   useEnvironmentQuery: (atom: { page?: unknown; revision?: number } | null) => {
     mocks.activeReceiptQueries.push(atom ?? null);
     if (atom !== null) mocks.receiptPages.push(atom.page);
+    const opId =
+      atom !== null &&
+      typeof atom.page === "object" &&
+      atom.page !== null &&
+      "kind" in atom.page &&
+      (atom.page as { kind?: unknown }).kind === "targets" &&
+      "operationId" in atom.page
+        ? String((atom.page as { operationId?: unknown }).operationId)
+        : null;
+    const data =
+      atom === null
+        ? null
+        : opId !== null && mocks.receiptResponseByOperation?.has(opId)
+          ? (mocks.receiptResponseByOperation.get(opId) ?? null)
+          : mocks.receiptResponse;
     return {
-      data: atom === null ? null : mocks.receiptResponse,
+      data,
       error: null,
       isPending: false,
       refresh: vi.fn(),
@@ -367,6 +383,7 @@ beforeEach(() => {
   mocks.receiptPages.length = 0;
   mocks.activeReceiptQueries.length = 0;
   mocks.receiptResponse = null;
+  mocks.receiptResponseByOperation = null;
   mocks.inspectedSubagentIds.length = 0;
   mocks.directTasksRenderCount = 0;
   mocks.linkedTasksRenderCount = 0;
@@ -1527,7 +1544,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
                         operationId: opB as never,
                         outcome: {
                           state: "failed" as const,
-                          reason: "unavailable" as const,
+                          reason: "execution_failed" as const,
                           retryable: true,
                         },
                       },
@@ -1632,12 +1649,208 @@ describe("AgentTasksSection fixtures and interactions", () => {
         revision: initialState.cut!.revision + 1,
         kind: "reset",
         ownerAvailability: "complete",
-        totalCount: initialState.cut!.totalCount,
+        totalCount: initialState.cut!.rows.size,
       },
     });
     act(() => registry.set(directStateAtom, receivingPartial));
     expect(buttonByLabel(`Try again for ${queuedTitle}`)).toBeUndefined();
     expect(buttonByLabel("Try Stop all again")).toBeUndefined();
+  });
+
+  it("isolates crossed Stop all A (held) and vanished Remove B (removed) target pages and ignores mismatched row.stop operationId (P2-2)", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const initialState = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const queuedRow = selectThreadTasks(initialState).rows.find(
+      (row) => row.kind === "queue" && row.control.kind === "row",
+    );
+    if (!queuedRow || queuedRow.control.kind !== "row") throw new Error("missing queued row");
+    const queuedTitle = queuedRow.title ?? "Scheduled message";
+    const opA = "aaaa0000-1111-4111-8111-111111111111";
+    const opB = "bbbb0000-2222-4222-8222-222222222222";
+    const opC = "cccc0000-3333-4333-8333-333333333333";
+
+    const stopAllReceiptA = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      operationId: opA,
+      revision: 1,
+      selectionKind: "all" as const,
+      settled: true,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 1,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    const removeReceiptBRev1 = {
+      ...stopAllReceiptA,
+      operationId: opB,
+      revision: 1,
+      selectionKind: "row" as const,
+      settled: false,
+      totals: {
+        accepted: 1,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    const removeReceiptBRev2 = {
+      ...stopAllReceiptA,
+      operationId: opB,
+      revision: 2,
+      selectionKind: "row" as const,
+      settled: true,
+    };
+
+    const targetsByOp = new Map<string, ThreadTaskStopPageV1>([
+      [
+        opA,
+        {
+          version: 1,
+          kind: "targets",
+          operationId: opA,
+          revision: 1,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: queuedRow.key,
+              action: "removeQueued",
+              expectedGeneration: queuedRow.control.expectedGeneration,
+              outcome: { state: "confirmed", disposition: "held" },
+            },
+          ],
+        },
+      ],
+      [
+        opB,
+        {
+          version: 1,
+          kind: "targets",
+          operationId: opB,
+          revision: 2,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: queuedRow.key,
+              action: "removeQueued",
+              expectedGeneration: queuedRow.control.expectedGeneration,
+              outcome: { state: "confirmed", disposition: "removed" },
+            },
+          ],
+        },
+      ],
+    ]);
+    mocks.receiptResponseByOperation = targetsByOp;
+
+    mocks.applyTaskAction
+      .mockImplementationOnce(async (input) => {
+        const key = threadTaskSelectionPendingKey(
+          input.environmentId,
+          input.threadId,
+          input.selection,
+        );
+        registry.set(
+          feedbackByKeyAtom,
+          new Map([
+            [key, { kind: "receipt", receipt: stopAllReceiptA, selection: input.selection }],
+          ]),
+        );
+        return { kind: "receipt", receipt: stopAllReceiptA };
+      })
+      .mockImplementationOnce(async (input) => {
+        const key = threadTaskSelectionPendingKey(
+          input.environmentId,
+          input.threadId,
+          input.selection,
+        );
+        const next = new Map(registry.get(feedbackByKeyAtom));
+        next.set(key, { kind: "receipt", receipt: removeReceiptBRev1, selection: input.selection });
+        registry.set(feedbackByKeyAtom, next);
+        return { kind: "receipt", receipt: removeReceiptBRev1 };
+      });
+
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    // 1. Submit Stop all A (1 held target -> "Queue paused").
+    await act(async () => buttonByLabel("Stop all")!.click());
+    expect(container.textContent).toContain("Queue paused");
+
+    // 2. Submit Remove B (1 removed target) while A's feedback persists; update row with unrelated opC outcome first.
+    mocks.announceForAccessibility.mockClear();
+    await act(async () => buttonByLabel(`Remove ${queuedTitle}`)!.click());
+    const stateWithOtherOpC = reduceThreadTasksFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) => {
+        if (frame.kind !== "rows") return frame;
+        return {
+          ...frame,
+          entries: frame.entries.map((entry) =>
+            entry.kind === "row" && entry.row.key === queuedRow.key
+              ? {
+                  ...entry,
+                  row: {
+                    ...entry.row,
+                    stop: {
+                      operationId: opC as never,
+                      outcome: { state: "refused" as const, reason: "policy_denied" as const },
+                    },
+                  },
+                }
+              : entry,
+          ),
+        };
+      }),
+    });
+    act(() => registry.set(directStateAtom, stateWithOtherOpC));
+    // Must NOT announce unrelated opC's refusal as opB!
+    expect(mocks.announceForAccessibility).not.toHaveBeenCalledWith(
+      expect.stringContaining("Not allowed"),
+    );
+
+    // 3. Now let row B vanish while Stop all A's held feedback persists: B MUST announce "Removed", NOT "Held"!
+    mocks.announceForAccessibility.mockClear();
+    const stateWithoutQueued = reduceThreadTasksFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) => {
+        if (frame.kind === "reset") {
+          return { ...frame, totalCount: frame.totalCount - 1 };
+        }
+        if (frame.kind === "ready") {
+          return { ...frame, totalCount: frame.totalCount - 1 };
+        }
+        if (frame.kind !== "rows") return frame;
+        return {
+          ...frame,
+          entries: [
+            ...frame.entries.filter(
+              (entry) => !(entry.kind === "row" && entry.row.key === queuedRow.key),
+            ),
+            { kind: "receipt" as const, receipt: removeReceiptBRev2 },
+          ],
+        };
+      }),
+    });
+    act(() => registry.set(directStateAtom, stateWithoutQueued));
+    expect(container.textContent).toContain(`${queuedTitle}: Removed`);
+    expect(container.textContent).not.toContain(`${queuedTitle}: Queue paused`);
+    expect(mocks.announceForAccessibility).toHaveBeenCalledWith(`${queuedTitle}: Removed`);
   });
 });
 

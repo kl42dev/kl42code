@@ -25,6 +25,7 @@ import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentScope } from "../../state/session";
 import {
   useApplyThreadTaskAction,
+  useResolveThreadTaskReceiptOutcome,
   useTargetedThreadTasks,
   useThreadTaskActionPending,
   useThreadTaskActionPermission,
@@ -37,6 +38,7 @@ import {
 } from "./threadAgentsPresentation";
 import {
   threadTaskFeedbackMessage,
+  threadTaskOutcomeLabel,
   threadTaskReceiptSummaryLabel,
 } from "./threadTasksPresentation";
 
@@ -115,6 +117,7 @@ export function SubagentStopButton(props: {
       : threadTaskSelectionPendingKey(props.environmentId, props.subagent.threadId, taskSelection);
   const taskPending = useThreadTaskActionPending(taskPendingKey);
   const applyTaskAction = useApplyThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
 
   // Legacy path when exact Stop is unavailable or lacks generation proof.
   const legacyTarget = useExactStop ? null : resolveSubagentStopTarget(props.subagent);
@@ -180,9 +183,22 @@ export function SubagentStopButton(props: {
       } else if (outcome.kind === "receipt") {
         const status = classifyThreadTaskStopSummary(outcome.receipt);
         if (status !== "confirmed" && status !== "accepted") {
+          const resolved = await resolveReceiptOutcome({
+            environmentId: props.environmentId,
+            threadId: props.subagent.threadId,
+            receipt: outcome.receipt,
+            row: taskAction?.row ?? null,
+            selection: taskSelection,
+            expectedAccessKey: outcome.authorityKey,
+          });
+          if (resolved.kind === "discarded") return;
           Dialog.alert(
             workflow ? gt("Workflow stop update") : gt("Agent stop update"),
-            threadTaskReceiptSummaryLabel(outcome.receipt, messages),
+            resolved.kind === "outcome"
+              ? threadTaskOutcomeLabel(resolved.outcome, messages)
+              : threadTaskReceiptSummaryLabel(outcome.receipt, messages, {
+                  action: taskSelection.action,
+                }),
           );
         }
       }

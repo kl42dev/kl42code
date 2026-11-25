@@ -1,6 +1,7 @@
 import {
   initialThreadTasksState,
   reduceThreadTasksFixture,
+  resolveThreadTaskReceiptOutcome,
   selectThreadTasks,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -204,6 +205,40 @@ vi.mock("../../state/threadTasks", () => ({
   useThreadTaskActionPermission: () => mocks.canForceStopTasks,
   useThreadTaskActionPending: () => mocks.forceTaskPending,
   useApplyThreadTaskAction: () => mocks.applyTaskAction,
+  useResolveThreadTaskReceiptOutcome:
+    () =>
+    async (input: {
+      readonly receipt: Parameters<typeof resolveThreadTaskReceiptOutcome>[0]["receipt"];
+      readonly row: Parameters<typeof resolveThreadTaskReceiptOutcome>[0]["row"];
+      readonly selection?: Parameters<typeof resolveThreadTaskReceiptOutcome>[0]["selection"];
+    }) =>
+      resolveThreadTaskReceiptOutcome({
+        receipt: input.receipt,
+        row: input.row,
+        ...(input.selection === undefined ? {} : { selection: input.selection }),
+        isAuthorityCurrent: () => true,
+        fetchTargets: async (operationId) => ({
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId,
+            revision: input.receipt.revision,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: "0".repeat(64),
+                action: input.selection?.kind === "row" ? input.selection.action : "forceStop",
+                expectedGeneration:
+                  input.selection?.kind === "row"
+                    ? input.selection.expectedGeneration
+                    : "2".repeat(64),
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        }),
+      }),
 }));
 vi.mock("./ThreadFeed", () => ({
   ThreadFeed: (props: { statusLines?: typeof mocks.capturedStatusLines }) => {
@@ -584,7 +619,7 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
       }),
     });
     expect(mocks.forceStopLegacy).not.toHaveBeenCalled();
-    expect(mocks.alert).toHaveBeenCalledTimes(1);
+    expect(mocks.alert).toHaveBeenCalledWith("Force stop update", "Changed before stop could run");
   });
 
   it("requires runId on older servers and dispatches legacy Force stop immediately without confirm", async () => {

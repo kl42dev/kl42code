@@ -188,12 +188,14 @@ import {
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
   useApplyThreadTaskAction,
+  useResolveThreadTaskReceiptOutcome,
   useTargetedThreadTasks,
   useThreadTaskActionPending,
   useThreadTaskActionPermission,
 } from "../../state/threadTasks";
 import {
   threadTaskFeedbackMessage,
+  threadTaskOutcomeLabel,
   threadTaskReceiptSummaryLabel,
 } from "./threadTasksPresentation";
 import { orchestrationEnvironment } from "../../state/orchestration";
@@ -655,6 +657,7 @@ function ThreadDetailBody(
       : threadTaskSelectionPendingKey(props.environmentId, props.selectedThread.id, forceSelection);
   const forceTaskPending = useThreadTaskActionPending(forcePendingKey);
   const applyTaskAction = useApplyThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
 
   const forceStopThread = useAtomCommand(orchestrationEnvironment.forceStopThread, {
     reportFailure: false,
@@ -694,9 +697,22 @@ function ThreadDetailBody(
       } else if (outcome.kind === "receipt") {
         const status = classifyThreadTaskStopSummary(outcome.receipt);
         if (status !== "confirmed" && status !== "accepted") {
+          const resolved = await resolveReceiptOutcome({
+            environmentId: props.environmentId,
+            threadId: props.selectedThread.id,
+            receipt: outcome.receipt,
+            row: forceTaskAction?.row ?? null,
+            selection: forceSelection,
+            expectedAccessKey: outcome.authorityKey,
+          });
+          if (resolved.kind === "discarded") return;
           Dialog.alert(
             gt("Force stop update"),
-            threadTaskReceiptSummaryLabel(outcome.receipt, messages),
+            resolved.kind === "outcome"
+              ? threadTaskOutcomeLabel(resolved.outcome, messages)
+              : threadTaskReceiptSummaryLabel(outcome.receipt, messages, {
+                  action: forceSelection.action,
+                }),
           );
         }
       }

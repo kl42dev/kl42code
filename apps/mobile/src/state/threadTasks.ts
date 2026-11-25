@@ -3,9 +3,11 @@ import {
   createThreadTasksEnvironmentAtoms,
   executeThreadTaskAction,
   initialThreadTasksState,
+  resolveThreadTaskReceiptOutcome,
   selectThreadTasks,
   sharedThreadTaskPendingStore,
   type ExecuteThreadTaskActionOutcome,
+  type ResolvedThreadTaskTargetOutcome,
   type ThreadTaskActionFeedback,
   type ThreadTasksState,
   type ThreadTasksView,
@@ -20,6 +22,8 @@ import {
   type ThreadId,
   type ThreadTaskLocator,
   type ThreadTaskSelectionV1,
+  type ThreadTaskStopSummaryV1,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { useContext } from "react";
@@ -142,4 +146,44 @@ export function useApplyThreadTaskAction() {
         return { _tag: "Failure", error: squashAtomCommandFailure(result) };
       },
     });
+}
+
+export function useResolveThreadTaskReceiptOutcome() {
+  const registry = useContext(RegistryContext);
+  return async (input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly receipt: ThreadTaskStopSummaryV1;
+    readonly row: ThreadTasksRowV1 | null;
+    readonly selection?: ThreadTaskSelectionV1 | null;
+    readonly expectedAccessKey?: string | null;
+  }): Promise<ResolvedThreadTaskTargetOutcome> => {
+    const isAuthorityCurrent = () => {
+      if (input.expectedAccessKey === undefined) return true;
+      if (input.expectedAccessKey === null) return false;
+      const current = registry.get(threadTasksEnvironment.readAccessAtom(input.environmentId));
+      return current.readable && current.accessKey === input.expectedAccessKey;
+    };
+    return resolveThreadTaskReceiptOutcome({
+      receipt: input.receipt,
+      row: input.row,
+      ...(input.selection === undefined ? {} : { selection: input.selection }),
+      isAuthorityCurrent,
+      fetchTargets: async (operationId) => {
+        const result = await threadTasksEnvironment.fetchReceiptPage(registry, {
+          environmentId: input.environmentId,
+          ...(input.expectedAccessKey === undefined
+            ? {}
+            : { expectedAccessKey: input.expectedAccessKey }),
+          input: {
+            threadId: input.threadId,
+            page: { kind: "targets", operationId },
+          },
+        });
+        return result._tag === "Success"
+          ? { _tag: "Success", value: result.value }
+          : { _tag: "Failure" };
+      },
+    });
+  };
 }

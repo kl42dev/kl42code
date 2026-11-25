@@ -688,6 +688,9 @@ export function presentThreadTasksStopAll(
 export function presentThreadTaskStopSummary(
   receipt: ThreadTaskStopSummaryV1,
   resolve: MessageResolver,
+  options?: {
+    readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
+  },
 ): {
   readonly title: string;
   readonly counts: string;
@@ -696,7 +699,58 @@ export function presentThreadTaskStopSummary(
     receipt.selectionKind === "all" ? resolve(msg("Stop all")) : resolve(msg("Task stop"));
   const parts: string[] = [];
   if (receipt.totals.confirmed > 0) {
-    parts.push(resolve(msg("{count} confirmed", { count: receipt.totals.confirmed })));
+    const confirmedTargets =
+      options?.targets?.filter((target) => target.outcome.state === "confirmed") ?? [];
+    if (confirmedTargets.length > 0) {
+      let stopped = 0;
+      let held = 0;
+      let removed = 0;
+      let paused = 0;
+      let resumed = 0;
+      let unwatched = 0;
+      let detached = 0;
+      for (const target of confirmedTargets) {
+        if (target.outcome.state !== "confirmed") continue;
+        switch (target.outcome.disposition) {
+          case "held":
+            held += 1;
+            break;
+          case "removed":
+            removed += 1;
+            break;
+          case "paused":
+            paused += 1;
+            break;
+          case "resumed":
+            resumed += 1;
+            break;
+          case "unwatched":
+            unwatched += 1;
+            break;
+          case "detached":
+            detached += 1;
+            break;
+          case "interrupted":
+          case "cancelled":
+          case "disposed":
+            stopped += 1;
+            break;
+        }
+      }
+      if (stopped > 0) parts.push(resolve(msg("{count} stopped", { count: stopped })));
+      if (held > 0) parts.push(resolve(msg("{count} held", { count: held })));
+      if (removed > 0) parts.push(resolve(msg("{count} removed", { count: removed })));
+      if (paused > 0) parts.push(resolve(msg("{count} paused", { count: paused })));
+      if (resumed > 0) parts.push(resolve(msg("{count} resumed", { count: resumed })));
+      if (unwatched > 0) parts.push(resolve(msg("{count} unwatched", { count: unwatched })));
+      if (detached > 0) parts.push(resolve(msg("{count} detached", { count: detached })));
+      const unpagedConfirmed = receipt.totals.confirmed - confirmedTargets.length;
+      if (unpagedConfirmed > 0) {
+        parts.push(resolve(msg("{count} confirmed", { count: unpagedConfirmed })));
+      }
+    } else {
+      parts.push(resolve(msg("{count} confirmed", { count: receipt.totals.confirmed })));
+    }
   }
   if (receipt.totals.accepted > 0) {
     parts.push(resolve(msg("{count} requested", { count: receipt.totals.accepted })));

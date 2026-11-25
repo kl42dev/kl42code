@@ -77,7 +77,7 @@ vi.mock("../../components/ui/Button", () => ({
 }));
 vi.mock("../../state/entities", () => ({
   useEnvironmentServerConfig: () => ({
-    environment: { capabilities: mocks.capabilities },
+    environment: { capabilities: {} },
   }),
 }));
 vi.mock("../../state/orchestration", () => ({

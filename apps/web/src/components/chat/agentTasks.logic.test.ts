@@ -29,6 +29,7 @@ import {
   presentThreadTaskOutcome,
   presentThreadTaskReadOnlyReason,
   presentThreadTaskRow,
+  presentThreadTaskStopSummary,
   presentThreadTasksStopAll,
   resolveTasksFocusFallback,
   selectThreadTasksUnavailableReason,
@@ -299,5 +300,31 @@ describe("agentTasks.logic", () => {
         receiptCount: 0,
       }),
     ).toBe(true);
+  });
+
+  it("reports specific confirmed dispositions such as held in Stop all summaries (P2-2)", () => {
+    const heldReceipt = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      selectionKind: "all" as const,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 1,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    const heldTarget = {
+      ordinal: 0,
+      rowKey: "a".repeat(64),
+      action: "removeQueued" as const,
+      expectedGeneration: "b".repeat(64),
+      outcome: { state: "confirmed" as const, disposition: "held" as const },
+    };
+    expect(presentThreadTaskStopSummary(heldReceipt, m, { targets: [heldTarget] }).counts).toBe(
+      "1 held",
+    );
   });
 });

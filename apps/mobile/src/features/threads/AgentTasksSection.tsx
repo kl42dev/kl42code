@@ -318,34 +318,54 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     (lastRowFeedback?.kind === "receipt"
       ? resolveLatestThreadTaskReceipt(view.receipts, lastRowFeedback.receipt)
       : null);
-  const immediateReceiptForTargets =
-    stopAllFeedback?.kind === "receipt"
-      ? stopAllFeedback.receipt
-      : lastRowVanished
-        ? vanishedRowReceipt
-        : null;
-  const immediateTargetsPage = useEnvironmentQuery(
+  const stopAllReceiptForTargets =
+    stopAllFeedback?.kind === "receipt" ? stopAllFeedback.receipt : null;
+  const stopAllTargetsPage = useEnvironmentQuery(
     props.mode === "direct" &&
       canPageHistory &&
       readAuthorityKey !== null &&
-      immediateReceiptForTargets !== null
+      stopAllReceiptForTargets !== null
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
           authorityKey: readAuthorityKey,
-          revision: immediateReceiptForTargets.revision,
+          revision: stopAllReceiptForTargets.revision,
           input: {
             threadId: props.threadId,
-            page: { kind: "targets", operationId: immediateReceiptForTargets.operationId },
+            page: { kind: "targets", operationId: stopAllReceiptForTargets.operationId },
           },
         })
       : null,
   );
-  const immediateTargets =
-    immediateTargetsPage.data?.kind === "targets" &&
-    immediateReceiptForTargets !== null &&
-    immediateTargetsPage.data.operationId === immediateReceiptForTargets.operationId &&
-    immediateTargetsPage.data.revision >= immediateReceiptForTargets.revision
-      ? immediateTargetsPage.data.targets
+  const stopAllTargets =
+    stopAllTargetsPage.data?.kind === "targets" &&
+    stopAllReceiptForTargets !== null &&
+    stopAllTargetsPage.data.operationId === stopAllReceiptForTargets.operationId &&
+    stopAllTargetsPage.data.revision >= stopAllReceiptForTargets.revision
+      ? stopAllTargetsPage.data.targets
+      : undefined;
+  const vanishedRowReceiptForTargets = lastRowVanished ? vanishedRowReceipt : null;
+  const vanishedRowTargetsPage = useEnvironmentQuery(
+    props.mode === "direct" &&
+      canPageHistory &&
+      readAuthorityKey !== null &&
+      vanishedRowReceiptForTargets !== null
+      ? threadTasksEnvironment.receiptPage({
+          environmentId: props.environmentId,
+          authorityKey: readAuthorityKey,
+          revision: vanishedRowReceiptForTargets.revision,
+          input: {
+            threadId: props.threadId,
+            page: { kind: "targets", operationId: vanishedRowReceiptForTargets.operationId },
+          },
+        })
+      : null,
+  );
+  const vanishedRowTargets =
+    vanishedRowTargetsPage.data?.kind === "targets" &&
+    vanishedRowReceiptForTargets !== null &&
+    vanishedRowTargetsPage.data.operationId === vanishedRowReceiptForTargets.operationId &&
+    vanishedRowTargetsPage.data.revision >= vanishedRowReceiptForTargets.revision
+      ? vanishedRowTargetsPage.data.targets
       : undefined;
   const stopAllRetry = resolveThreadTaskRetryAction({
     ready: cutReady,
@@ -353,11 +373,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     feedback: stopAllFeedback,
     rowStop: null,
     rowSelection: null,
-    receiptTargets:
-      stopAllFeedback?.kind === "receipt" &&
-      immediateReceiptForTargets?.operationId === stopAllFeedback.receipt.operationId
-        ? (immediateTargets ?? null)
-        : null,
+    receiptTargets: stopAllTargets ?? null,
   });
   const canRetryStopAll = useThreadTaskActionPermission(
     props.mode === "direct" ? props.environmentId : null,
@@ -400,10 +416,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       : threadTaskFeedbackMessage(
           stopAllFeedback,
           messages,
-          stopAllFeedback.kind === "receipt" &&
-            immediateReceiptForTargets?.operationId === stopAllFeedback.receipt.operationId &&
-            immediateTargets !== undefined
-            ? { targets: immediateTargets }
+          stopAllFeedback.kind === "receipt" && stopAllTargets !== undefined
+            ? { targets: stopAllTargets }
             : undefined,
         );
   const vanishedRowFeedbackText =
@@ -414,17 +428,26 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
             messages,
             {
               action: activeLastRowAction.selection.action,
-              ...(immediateTargets !== undefined ? { targets: immediateTargets } : {}),
+              ...(vanishedRowTargets !== undefined ? { targets: vanishedRowTargets } : {}),
             },
           )}`
         : lastRowFeedback !== null
           ? `${activeLastRowAction.title}: ${threadTaskFeedbackMessage(lastRowFeedback, messages)}`
           : null
       : null;
+  const submittedRowOperationId =
+    activeLastRowAction?.receipt?.operationId ??
+    (lastRowFeedback?.kind === "receipt" ? lastRowFeedback.receipt.operationId : null);
   const submittedRowAnnouncementText = (() => {
     if (activeLastRowAction === null) return null;
     if (vanishedRowFeedbackText !== null) return vanishedRowFeedbackText;
-    const outcome = matchingSubmittedItem?.row.stop?.outcome ?? null;
+    const matchingRowStop = matchingSubmittedItem?.row.stop ?? null;
+    const outcome =
+      matchingRowStop !== null &&
+      submittedRowOperationId !== null &&
+      matchingRowStop.operationId === submittedRowOperationId
+        ? matchingRowStop.outcome
+        : null;
     if (outcome !== null) {
       return `${activeLastRowAction.title}: ${threadTaskOutcomeLabel(outcome, messages)}`;
     }
@@ -921,7 +944,23 @@ function TaskRow(props: {
       ? threadTaskReadOnlyReasonLabel(row.control.reason, messages)
       : null;
 
-  const outcome = row.stop?.outcome ?? null;
+  const capturedSelectionForRetry =
+    currentFeedback !== null
+      ? selection
+      : lastSubmittedMatchesAuthority && lastFeedback !== null
+        ? lastSubmitted.selection
+        : selection;
+  const outcome =
+    row.stop !== undefined &&
+    (localFeedback?.kind === "receipt"
+      ? row.stop.operationId === localFeedback.receipt.operationId
+      : localFeedback?.kind === "ambiguous"
+        ? row.stop.operationId === localFeedback.request.requestId
+        : localFeedback?.kind === "error"
+          ? false
+          : capturedSelectionForRetry === selection)
+      ? row.stop.outcome
+      : null;
   const outcomeText =
     outcome !== null
       ? threadTaskOutcomeLabel(outcome, messages)
@@ -937,12 +976,6 @@ function TaskRow(props: {
             (classifyThreadTaskStopSummary(localFeedback.receipt) === "failed" ||
               classifyThreadTaskStopSummary(localFeedback.receipt) === "refused" ||
               classifyThreadTaskStopSummary(localFeedback.receipt) === "unsupported")));
-  const capturedSelectionForRetry =
-    currentFeedback !== null
-      ? selection
-      : lastSubmittedMatchesAuthority && lastFeedback !== null
-        ? lastSubmitted.selection
-        : selection;
   const retryAction = resolveThreadTaskRetryAction({
     ready: props.ready,
     capturedSelection: capturedSelectionForRetry,

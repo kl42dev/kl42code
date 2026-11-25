@@ -9,8 +9,7 @@ import {
   createThreadTasksEnvironmentAtoms,
   executeThreadTaskAction,
   initialThreadTasksState,
-  receiptNeedsTargetDetail,
-  selectThreadTaskReceiptTargetOutcome,
+  resolveThreadTaskReceiptOutcome,
   sharedThreadTaskPendingStore,
   threadTaskSelectionPendingKey,
   type ExecuteThreadTaskActionOutcome,
@@ -496,44 +495,32 @@ export function useResolveThreadTaskReceiptOutcome() {
     readonly sourceLabel?: string | undefined;
     readonly resolve: MessageResolver;
   }): Promise<ResolvedThreadTaskReceiptOutcome> => {
-    if (!matchesAuthority(input.environmentId, input.expectedAccessKey)) {
-      return { kind: "discarded" };
-    }
-    if (input.row?.stop) {
-      return {
-        kind: "outcome",
-        outcome: presentThreadTaskOutcome(input.row.stop.outcome, input.resolve, input.sourceLabel),
-      };
-    }
-    if (!receiptNeedsTargetDetail(input.receipt)) {
-      return { kind: "none" };
-    }
-    const page = await fetchStopPage({
-      environmentId: input.environmentId,
-      ...(input.expectedAccessKey === undefined
-        ? {}
-        : { expectedAccessKey: input.expectedAccessKey }),
-      request: {
-        threadId: input.threadId,
-        page: { kind: "targets", operationId: input.receipt.operationId },
+    const resolved = await resolveThreadTaskReceiptOutcome({
+      receipt: input.receipt,
+      row: input.row,
+      ...(input.selection === undefined ? {} : { selection: input.selection }),
+      isAuthorityCurrent: () => matchesAuthority(input.environmentId, input.expectedAccessKey),
+      fetchTargets: async (operationId) => {
+        const page = await fetchStopPage({
+          environmentId: input.environmentId,
+          ...(input.expectedAccessKey === undefined
+            ? {}
+            : { expectedAccessKey: input.expectedAccessKey }),
+          request: {
+            threadId: input.threadId,
+            page: { kind: "targets", operationId },
+          },
+        });
+        return page._tag === "Success"
+          ? { _tag: "Success", value: page.value }
+          : { _tag: "Failure" };
       },
     });
-    if (!matchesAuthority(input.environmentId, input.expectedAccessKey)) {
-      return { kind: "discarded" };
-    }
-    if (page._tag !== "Success" || page.value.kind !== "targets") {
-      return { kind: "none" };
-    }
-    const targetOutcome = selectThreadTaskReceiptTargetOutcome({
-      targets: page.value.targets,
-      ...(input.selection === undefined ? {} : { selection: input.selection }),
-    });
-    return targetOutcome === null
-      ? { kind: "none" }
-      : {
-          kind: "outcome",
-          outcome: presentThreadTaskOutcome(targetOutcome, input.resolve, input.sourceLabel),
-          targets: page.value.targets,
-        };
+    if (resolved.kind !== "outcome") return resolved;
+    return {
+      kind: "outcome",
+      outcome: presentThreadTaskOutcome(resolved.outcome, input.resolve, input.sourceLabel),
+      ...(resolved.targets === undefined ? {} : { targets: resolved.targets }),
+    };
   };
 }

@@ -4,6 +4,8 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import {
   flattenThreadTaskRows,
   nativeChildInspectionTaskId,
+  receiptNeedsTargetDetail,
+  resolveLatestThreadTaskReceipt,
   resolveThreadTaskFeedbackReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTasks,
@@ -135,6 +137,9 @@ function focusTaskRowElement(container: HTMLElement | null, key: ThreadTaskKey):
 
 interface ReceiptDetailsState {
   readonly loading: boolean;
+  readonly revision: number;
+  readonly requestedRevision: number;
+  readonly requestSeq: number;
   readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
   readonly cursor: string | null;
   readonly error: string | null;
@@ -151,6 +156,7 @@ function RecentStopsDisclosure(props: {
   const resolve = useMessages();
   const fetchStopPage = useFetchThreadTaskStopPage();
   const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
   const [olderReceipts, setOlderReceipts] = useState<ReadonlyArray<ThreadTaskStopSummaryV1>>([]);
   const [historyCursor, setHistoryCursor] = useState<string | null | undefined>(undefined);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -176,18 +182,29 @@ function RecentStopsDisclosure(props: {
     }
   }
 
-  const loadTargets = async (operationId: ThreadTaskRequestId, cursor?: string) => {
+  const loadTargets = async (
+    operationId: ThreadTaskRequestId,
+    cursor?: string,
+    targetRevision = 0,
+  ) => {
     if (props.mode === "linked") return;
-    const existing = detailsByOperation[operationId];
-    setDetailsByOperation((current) => ({
-      ...current,
-      [operationId]: {
-        loading: true,
-        targets: cursor ? (current[operationId]?.targets ?? []) : [],
-        cursor: existing?.cursor ?? null,
-        error: null,
-      },
-    }));
+    requestSeqRef.current += 1;
+    const seq = requestSeqRef.current;
+    setDetailsByOperation((current) => {
+      const existing = current[operationId];
+      return {
+        ...current,
+        [operationId]: {
+          loading: true,
+          revision: cursor ? (existing?.revision ?? 0) : 0,
+          requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
+          requestSeq: seq,
+          targets: cursor ? (existing?.targets ?? []) : [],
+          cursor: cursor ? (existing?.cursor ?? null) : null,
+          error: null,
+        },
+      };
+    });
     const result = await fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: props.accessKey,
@@ -202,40 +219,88 @@ function RecentStopsDisclosure(props: {
     });
     if (!mountedRef.current) return;
     setDetailsByOperation((current) => {
-      const prior = current[operationId]?.targets ?? [];
+      const existing = current[operationId];
+      if (existing !== undefined && existing.requestSeq !== seq) {
+        return current;
+      }
+      const prior = existing?.targets ?? [];
       if (result._tag === "Failure") {
         return {
           ...current,
           [operationId]: {
             loading: false,
+            revision: existing?.revision ?? 0,
+            requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
+            requestSeq: seq,
             targets: prior,
-            cursor: current[operationId]?.cursor ?? null,
+            cursor: existing?.cursor ?? null,
             error: result.message,
           },
         };
       }
-      if (result.value.kind !== "targets") {
+      if (result.value.kind !== "targets" || result.value.operationId !== operationId) {
         return {
           ...current,
           [operationId]: {
             loading: false,
+            revision: existing?.revision ?? 0,
+            requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
+            requestSeq: seq,
             targets: prior,
             cursor: null,
             error: gt("Unexpected receipt page."),
           },
         };
       }
+      if (
+        cursor !== undefined &&
+        existing !== undefined &&
+        result.value.revision < existing.revision
+      ) {
+        return current;
+      }
+      const resetForNewerRevision =
+        cursor !== undefined &&
+        existing !== undefined &&
+        existing.revision > 0 &&
+        result.value.revision > existing.revision;
       return {
         ...current,
         [operationId]: {
           loading: false,
-          targets: cursor ? [...prior, ...result.value.targets] : result.value.targets,
+          revision: result.value.revision,
+          requestedRevision: Math.max(
+            existing?.requestedRevision ?? 0,
+            targetRevision,
+            result.value.revision,
+          ),
+          requestSeq: seq,
+          targets:
+            cursor && !resetForNewerRevision
+              ? [...prior, ...result.value.targets]
+              : result.value.targets,
           cursor: result.value.cursor ?? null,
           error: null,
         },
       };
     });
   };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- automatically reloads target outcomes for an expanded receipt when the live cut advances its revision
+  useEffect(() => {
+    if (props.mode === "linked") return;
+    for (const receipt of props.receipts) {
+      const detail = detailsByOperation[receipt.operationId];
+      if (
+        detail !== undefined &&
+        !detail.loading &&
+        receipt.revision > detail.revision &&
+        receipt.revision > detail.requestedRevision
+      ) {
+        void loadTargets(receipt.operationId, undefined, receipt.revision);
+      }
+    }
+  });
 
   const loadHistoryPage = async (cursor?: string) => {
     if (props.mode === "linked" || historyLoading) return;
@@ -275,8 +340,14 @@ function RecentStopsDisclosure(props: {
       ) : (
         <ul className="m-0 list-none space-y-2 p-0">
           {allReceipts.map((receipt) => {
-            const summary = presentThreadTaskStopSummary(receipt, resolve);
             const detail = detailsByOperation[receipt.operationId];
+            const detailMatchesRevision =
+              detail !== undefined && detail.revision >= receipt.revision;
+            const summary = presentThreadTaskStopSummary(
+              receipt,
+              resolve,
+              detailMatchesRevision ? { targets: detail.targets } : undefined,
+            );
             return (
               <li
                 key={receipt.operationId}
@@ -299,7 +370,9 @@ function RecentStopsDisclosure(props: {
                         variant="ghost"
                         size="xs"
                         disabled={detail?.loading === true}
-                        onClick={() => void loadTargets(receipt.operationId)}
+                        onClick={() =>
+                          void loadTargets(receipt.operationId, undefined, receipt.revision)
+                        }
                       >
                         {detail ? gt("Refresh") : gt("Details")}
                       </Button>
@@ -312,7 +385,8 @@ function RecentStopsDisclosure(props: {
                       <p role="alert" className="text-destructive-foreground">
                         {detail.error}
                       </p>
-                    ) : detail.loading && detail.targets.length === 0 ? (
+                    ) : !detailMatchesRevision ||
+                      (detail.loading && detail.targets.length === 0) ? (
                       <p className="text-muted-foreground">{gt("Loading outcomes…")}</p>
                     ) : (
                       <ul className="m-0 list-none space-y-1 p-0">
@@ -334,13 +408,15 @@ function RecentStopsDisclosure(props: {
                         })}
                       </ul>
                     )}
-                    {detail.cursor ? (
+                    {detailMatchesRevision && detail.cursor ? (
                       <Button
                         type="button"
                         variant="ghost"
                         size="xs"
                         disabled={detail.loading}
-                        onClick={() => void loadTargets(receipt.operationId, detail.cursor!)}
+                        onClick={() =>
+                          void loadTargets(receipt.operationId, detail.cursor!, receipt.revision)
+                        }
                       >
                         {gt("Load more outcomes")}
                       </Button>
@@ -396,6 +472,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly mode: "direct" | "linked" | "targeted";
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
+  readonly receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>;
   readonly sourceLabel: string | undefined;
   readonly canEditSchedules: boolean;
   readonly nested: boolean;
@@ -453,10 +530,19 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const [resolvedTargetOutcome, setResolvedTargetOutcome] = useState<{
     readonly scopeKey: string;
     readonly operationId: ThreadTaskRequestId;
+    readonly revision: number;
     readonly outcome: ReturnType<typeof presentThreadTaskOutcome>;
     readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
   } | null>(null);
-  const feedbackReceipt = storeFeedback?.kind === "receipt" ? storeFeedback.receipt : null;
+  const targetRefreshKeyRef = useRef<string | null>(null);
+  const feedbackReceipt =
+    storeFeedback?.kind === "receipt"
+      ? resolveLatestThreadTaskReceipt(props.receipts, storeFeedback.receipt)
+      : null;
+  const effectiveStoreFeedback =
+    storeFeedback?.kind === "receipt" && feedbackReceipt !== null
+      ? { ...storeFeedback, receipt: feedbackReceipt }
+      : storeFeedback;
   const feedbackError =
     storeFeedback?.kind === "ambiguous" || storeFeedback?.kind === "error"
       ? (storeFeedback.errorMessage ?? gt("Could not stop task."))
@@ -465,13 +551,14 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
     resolvedTargetOutcome !== null &&
     resolvedTargetOutcome.scopeKey === scopeKey &&
     feedbackReceipt !== null &&
-    resolvedTargetOutcome.operationId === feedbackReceipt.operationId
+    resolvedTargetOutcome.operationId === feedbackReceipt.operationId &&
+    resolvedTargetOutcome.revision >= feedbackReceipt.revision
       ? resolvedTargetOutcome
       : null;
   const retryAction = resolveThreadTaskRetryAction({
     ready,
     capturedSelection,
-    feedback: storeFeedback,
+    feedback: effectiveStoreFeedback,
     rowStop: row.stop ?? null,
     rowSelection: selection,
     receiptTargets: scopedTargetOutcome?.targets ?? null,
@@ -485,9 +572,84 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const threadNav = row.navigation?.kind === "thread" ? row.navigation : null;
   const watchNav = row.navigation?.kind === "watch" ? row.navigation : null;
   const requestNav = row.navigation?.kind === "request" ? row.navigation : null;
-  const outcomeView = row.stop
-    ? presentThreadTaskOutcome(row.stop.outcome, resolve, props.sourceLabel)
-    : (scopedTargetOutcome?.outcome ?? null);
+  const matchingRowStopOutcome =
+    row.stop !== undefined &&
+    (feedbackReceipt !== null
+      ? row.stop.operationId === feedbackReceipt.operationId
+      : storeFeedback?.kind === "ambiguous"
+        ? row.stop.operationId === storeFeedback.request.requestId
+        : storeFeedback?.kind === "error"
+          ? false
+          : capturedSelection === selection)
+      ? row.stop.outcome
+      : null;
+  const outcomeView =
+    matchingRowStopOutcome !== null
+      ? presentThreadTaskOutcome(matchingRowStopOutcome, resolve, props.sourceLabel)
+      : (scopedTargetOutcome?.outcome ?? null);
+  const targetRefreshKey =
+    props.mode !== "linked" &&
+    authorityKey !== null &&
+    feedbackReceipt !== null &&
+    matchingRowStopOutcome === null &&
+    scopedTargetOutcome === null &&
+    receiptNeedsTargetDetail(feedbackReceipt)
+      ? `${scopeKey}:${feedbackReceipt.operationId}:${feedbackReceipt.revision}`
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes target outcome for a submitted row receipt when a newer revision arrives without a matching row.stop
+  useEffect(() => {
+    if (targetRefreshKey === null) {
+      targetRefreshKeyRef.current = null;
+      return;
+    }
+    if (
+      feedbackReceipt === null ||
+      authorityKey === null ||
+      targetRefreshKeyRef.current === targetRefreshKey
+    ) {
+      return;
+    }
+    let cancelled = false;
+    targetRefreshKeyRef.current = targetRefreshKey;
+    const capturedScopeKey = scopeKey;
+    const capturedReceipt = feedbackReceipt;
+    void resolveReceiptOutcome({
+      environmentId,
+      threadId,
+      receipt: capturedReceipt,
+      row,
+      selection: capturedSelection,
+      expectedAccessKey: authorityKey,
+      sourceLabel: props.sourceLabel,
+      resolve,
+    }).then((resolved) => {
+      if (cancelled || resolved.kind !== "outcome") return;
+      setResolvedTargetOutcome({
+        scopeKey: capturedScopeKey,
+        operationId: capturedReceipt.operationId,
+        revision: capturedReceipt.revision,
+        outcome: resolved.outcome,
+        ...(resolved.targets === undefined ? {} : { targets: resolved.targets }),
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authorityKey,
+    capturedSelection,
+    environmentId,
+    feedbackReceipt,
+    props.sourceLabel,
+    resolve,
+    resolveReceiptOutcome,
+    row,
+    scopeKey,
+    targetRefreshKey,
+    threadId,
+  ]);
+
   const readOnlyNote =
     row.control.kind === "readOnly"
       ? presentThreadTaskReadOnlyReason(row.control.reason, row, resolve)
@@ -520,6 +682,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       return;
     }
     if (result.kind !== "receipt") return;
+    targetRefreshKeyRef.current = `${capturedScopeKey}:${result.receipt.operationId}:${result.receipt.revision}`;
     const resolved = await resolveReceiptOutcome({
       environmentId,
       threadId,
@@ -534,6 +697,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       setResolvedTargetOutcome({
         scopeKey: capturedScopeKey,
         operationId: result.receipt.operationId,
+        revision: result.receipt.revision,
         outcome: resolved.outcome,
         ...(resolved.targets === undefined ? {} : { targets: resolved.targets }),
       });
@@ -782,6 +946,93 @@ function AgentTasksSectionBody(props: {
         ? lastStopAllSelection
         : stopAllSelection;
   const stopAllReceipt = resolveThreadTaskFeedbackReceipt(props.state, stopAllStoreFeedback);
+  const fetchStopPage = useFetchThreadTaskStopPage();
+  const [stopAllTargetsState, setStopAllTargetsState] = useState<{
+    readonly scopeKey: string;
+    readonly operationId: ThreadTaskRequestId;
+    readonly revision: number;
+    readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
+  } | null>(null);
+  const stopAllTargetFetchKeyRef = useRef<string | null>(null);
+  const stopAllNeedsTargets =
+    props.state.mode !== "linked" &&
+    authorityKey !== null &&
+    stopAllReceipt !== null &&
+    (stopAllReceipt.totals.confirmed > 0 || receiptNeedsTargetDetail(stopAllReceipt));
+  const stopAllTargetFetchKey = stopAllNeedsTargets
+    ? `${scopeKey}:${stopAllReceipt.operationId}:${stopAllReceipt.revision}`
+    : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads confirmed dispositions and typed retryability for the active Stop all receipt matching operationId and revision
+  useEffect(() => {
+    if (stopAllTargetFetchKey === null) {
+      stopAllTargetFetchKeyRef.current = null;
+      return;
+    }
+    if (
+      stopAllReceipt === null ||
+      authorityKey === null ||
+      stopAllTargetFetchKeyRef.current === stopAllTargetFetchKey
+    ) {
+      return;
+    }
+    let cancelled = false;
+    stopAllTargetFetchKeyRef.current = stopAllTargetFetchKey;
+    const capturedScopeKey = scopeKey;
+    const capturedOpId = stopAllReceipt.operationId;
+    const capturedMinRevision = stopAllReceipt.revision;
+    void fetchStopPage({
+      environmentId: props.environmentId,
+      expectedAccessKey: authorityKey,
+      request: {
+        threadId: props.threadId,
+        page: { kind: "targets", operationId: capturedOpId },
+      },
+    }).then((result) => {
+      if (cancelled) return;
+      if (
+        result._tag === "Success" &&
+        result.value.kind === "targets" &&
+        result.value.operationId === capturedOpId &&
+        result.value.revision >= capturedMinRevision
+      ) {
+        setStopAllTargetsState({
+          scopeKey: capturedScopeKey,
+          operationId: result.value.operationId,
+          revision: result.value.revision,
+          targets: result.value.targets,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authorityKey,
+    fetchStopPage,
+    props.environmentId,
+    props.threadId,
+    scopeKey,
+    stopAllReceipt,
+    stopAllTargetFetchKey,
+  ]);
+
+  const matchingStopAllTargets =
+    stopAllReceipt !== null &&
+    stopAllTargetsState !== null &&
+    stopAllTargetsState.scopeKey === scopeKey &&
+    stopAllTargetsState.operationId === stopAllReceipt.operationId &&
+    stopAllTargetsState.revision >= stopAllReceipt.revision
+      ? stopAllTargetsState.targets
+      : undefined;
+  const stopAllSummary =
+    stopAllReceipt !== null
+      ? presentThreadTaskStopSummary(
+          stopAllReceipt,
+          resolve,
+          matchingStopAllTargets === undefined ? undefined : { targets: matchingStopAllTargets },
+        )
+      : null;
   const stopAllError =
     stopAllReceipt !== null
       ? null
@@ -794,6 +1045,7 @@ function AgentTasksSectionBody(props: {
     feedback: stopAllStoreFeedback,
     rowStop: null,
     rowSelection: null,
+    receiptTargets: matchingStopAllTargets ?? null,
   });
   const canStopAll = useThreadTaskActionPermission(props.environmentId, stopAllSelection);
   const canRetryStopAll = useThreadTaskActionPermission(
@@ -937,6 +1189,7 @@ function AgentTasksSectionBody(props: {
     readable: props.readAccess.readable,
     accessKey: props.readAccess.accessKey,
     mode: props.state.mode,
+    receipts: selected.receipts,
     canEditSchedules,
     onOpenThread: props.onOpenThread,
     onOpenPullRequest: props.onOpenPullRequest,
@@ -1005,11 +1258,10 @@ function AgentTasksSectionBody(props: {
         </div>
       ) : null}
 
-      {stopAllReceipt ? (
+      {stopAllSummary ? (
         <div className="flex flex-wrap items-center gap-1.5">
           <p role="status" className="text-2xs text-muted-foreground">
-            {presentThreadTaskStopSummary(stopAllReceipt, resolve).title}:{" "}
-            {presentThreadTaskStopSummary(stopAllReceipt, resolve).counts}
+            {stopAllSummary.title}: {stopAllSummary.counts}
           </p>
           {props.state.mode !== "linked" &&
           cutReady &&
@@ -1163,6 +1415,7 @@ function AgentTasksSectionBody(props: {
                 mode={props.state.mode}
                 row={item.row}
                 selection={item.selection}
+                receipts={selected.receipts}
                 sourceLabel={item.sourceLabel}
                 canEditSchedules={canEditSchedules}
                 nested={item.nested}

@@ -47,7 +47,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { RpcClientError } from "effect/rpc";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { ConnectionBlockedError, type PreparedConnection } from "../connection/model.ts";
-import type { EnvironmentRegistry } from "../connection/registry.ts";
+import type { EnvironmentNotRegisteredError, EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   EnvironmentRpcUnavailableError,
@@ -1540,6 +1540,67 @@ export function resolveLatestThreadTaskReceipt(
   return live !== undefined && live.revision > localReceipt.revision ? live : localReceipt;
 }
 
+/** @public Result of resolving a receipt's typed outcome against a matching row stop or target page. */
+export type ResolvedThreadTaskTargetOutcome =
+  | {
+      readonly kind: "outcome";
+      readonly outcome: ThreadTaskOutcomeV1;
+      readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
+    }
+  | { readonly kind: "none" }
+  | { readonly kind: "discarded" };
+
+/**
+ * @public Resolves a typed outcome for one receipt using only a matching `row.stop.operationId`
+ * or a matching target page (`operationId` and `revision >= receipt.revision`) while the admitting
+ * read authority stays current.
+ */
+export async function resolveThreadTaskReceiptOutcome(input: {
+  readonly receipt: ThreadTaskStopSummaryV1;
+  readonly row: ThreadTasksRowV1 | null;
+  readonly selection?: ThreadTaskSelectionV1 | null;
+  readonly isAuthorityCurrent: () => boolean;
+  readonly fetchTargets: (
+    operationId: ThreadTaskRequestId,
+  ) => Promise<
+    | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
+    | { readonly _tag: "Failure" }
+  >;
+}): Promise<ResolvedThreadTaskTargetOutcome> {
+  if (!input.isAuthorityCurrent()) {
+    return { kind: "discarded" };
+  }
+  if (input.row?.stop && input.row.stop.operationId === input.receipt.operationId) {
+    return { kind: "outcome", outcome: input.row.stop.outcome };
+  }
+  if (!receiptNeedsTargetDetail(input.receipt)) {
+    return { kind: "none" };
+  }
+  const page = await input.fetchTargets(input.receipt.operationId);
+  if (!input.isAuthorityCurrent()) {
+    return { kind: "discarded" };
+  }
+  if (
+    page._tag !== "Success" ||
+    page.value.kind !== "targets" ||
+    page.value.operationId !== input.receipt.operationId ||
+    page.value.revision < input.receipt.revision
+  ) {
+    return { kind: "none" };
+  }
+  const targetOutcome = selectThreadTaskReceiptTargetOutcome({
+    targets: page.value.targets,
+    ...(input.selection === undefined ? {} : { selection: input.selection }),
+  });
+  return targetOutcome === null
+    ? { kind: "none" }
+    : {
+        kind: "outcome",
+        outcome: targetOutcome,
+        targets: page.value.targets,
+      };
+}
+
 /** @public */
 export function reduceThreadTasksFixture(
   fixture: {
@@ -2108,15 +2169,20 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
     ((environmentId: EnvironmentId) => defaultSessions!.socketSessionStateAtom(environmentId));
   const hasExplicitSessionState = options?.socketSessionStateAtom !== undefined;
   const applyAction = createThreadTaskActionCommand(runtime);
-  const executeReplay =
-    options?.replayAction ??
-    ((
-      registry: AtomRegistry.AtomRegistry,
-      target: {
-        readonly environmentId: EnvironmentId;
-        readonly input: ApplyThreadTaskActionInputV1;
-      },
-    ) => applyAction.run(registry, target));
+  const executeReplay = (
+    registry: AtomRegistry.AtomRegistry,
+    target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: ApplyThreadTaskActionInputV1;
+    },
+    session: RpcSession,
+  ): Effect.Effect<
+    ApplyThreadTaskActionResultV1,
+    E | ThreadTaskReplayError | EnvironmentNotRegisteredError
+  > =>
+    options?.replayAction
+      ? options.replayAction(registry, target, session)
+      : applyAction.run(registry, target);
 
   const connections = Atom.family((environmentId: EnvironmentId) =>
     runtime
