@@ -28,7 +28,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
-import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
@@ -108,8 +108,8 @@ export class PeerLinks extends Context.Service<
   {
     /** Whether the Linked environments beta (Settings → Labs) is on here. */
     readonly enabled: Effect.Effect<boolean>;
-    /** Fires when a peer link is created/replaced/unlinked or Linked environments toggles. */
-    readonly changes: Stream.Stream<void>;
+    /** Fires only when the link for `environmentId` changes or Linked environments toggles. */
+    readonly watchGrantChanges: (environmentId: EnvironmentId) => Stream.Stream<void>;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
     /**
      * Links like `link`, except that a machine whose link has not expired is
@@ -275,11 +275,56 @@ const make = Effect.gen(function* () {
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
   );
-  const linkChangesPubSub = yield* PubSub.unbounded<void>();
-  const changes: Stream.Stream<void> = Stream.merge(
-    Stream.fromPubSub(linkChangesPubSub),
-    serverSettings.streamChanges.pipe(Stream.map(() => undefined)),
+  const grantWatchers = new Map<EnvironmentId, Set<Queue.Queue<void>>>();
+  const notifyPeerGrant = (environmentId: EnvironmentId) =>
+    Effect.suspend(() => {
+      const watchers = grantWatchers.get(environmentId);
+      if (watchers === undefined || watchers.size === 0) return Effect.void;
+      return Effect.forEach([...watchers], (q) => Queue.offer(q, undefined), { discard: true });
+    });
+  const notifyAllPeerGrants = Effect.suspend(() => {
+    const all: Array<Queue.Queue<void>> = [];
+    for (const watchers of grantWatchers.values()) {
+      for (const q of watchers) all.push(q);
+    }
+    if (all.length === 0) return Effect.void;
+    return Effect.forEach(all, (q) => Queue.offer(q, undefined), { discard: true });
+  });
+  let lastLinkedEnabled = yield* enabled;
+  yield* Effect.forkScoped(
+    serverSettings.streamChanges.pipe(
+      Stream.runForEach((settings) => {
+        if (settings.linkedEnvironmentsEnabled === lastLinkedEnabled) {
+          return Effect.void;
+        }
+        lastLinkedEnabled = settings.linkedEnvironmentsEnabled;
+        return notifyAllPeerGrants;
+      }),
+    ),
+    { startImmediately: true },
   );
+  const watchGrantChanges: PeerLinks["Service"]["watchGrantChanges"] = (environmentId) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const dirty = yield* Queue.dropping<void>(1);
+        let watchers = grantWatchers.get(environmentId);
+        if (watchers === undefined) {
+          watchers = new Set();
+          grantWatchers.set(environmentId, watchers);
+        }
+        watchers.add(dirty);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            const current = grantWatchers.get(environmentId);
+            if (current !== undefined) {
+              current.delete(dirty);
+              if (current.size === 0) grantWatchers.delete(environmentId);
+            }
+          }).pipe(Effect.andThen(Queue.shutdown(dirty))),
+        );
+        return Stream.fromQueue(dirty);
+      }),
+    );
 
   /** A fresh name for one link's token; the row records it. */
   const newSecretName = random.randomBytes(16).pipe(
@@ -656,7 +701,7 @@ const make = Effect.gen(function* () {
     if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
       yield* secrets.remove(previous.value.secret_name).pipe(Effect.ignore);
     }
-    yield* PubSub.publish(linkChangesPubSub, undefined);
+    yield* notifyPeerGrant(peer.environmentId);
     return { link: linked, alreadyLinked: false };
   });
 
@@ -731,7 +776,7 @@ const make = Effect.gen(function* () {
         yield* secrets.remove(row.secret_name).pipe(Effect.catch(failStorage));
       }
       if (deleted.length > 0) {
-        yield* PubSub.publish(linkChangesPubSub, undefined);
+        yield* notifyPeerGrant(environmentId);
       }
       return deleted.length > 0;
     },
@@ -833,7 +878,7 @@ const make = Effect.gen(function* () {
 
   return PeerLinks.of({
     enabled,
-    changes,
+    watchGrantChanges,
     exportTransfer,
     link,
     linkUnlessLinked,

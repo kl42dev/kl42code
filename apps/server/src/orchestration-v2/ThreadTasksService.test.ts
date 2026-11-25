@@ -218,7 +218,11 @@ function makeHarness(options?: {
         list: () => Effect.succeed({ tasks: [] }),
         subscribeList: () => Stream.empty,
         listForThread: (threadId) => Ref.get(ref).pipe(Effect.map((m) => m.get(threadId) ?? [])),
-        threadChanges: Stream.fromPubSub(changes),
+        watchThreadChanges: (threadId) =>
+          Stream.fromPubSub(changes).pipe(
+            Stream.filter((id) => id === "*" || id === threadId),
+            Stream.as(undefined),
+          ),
         upsert: () => Effect.die("unused"),
         setEnabled: () => Effect.die("unused"),
         delete: () => Effect.die("unused"),
@@ -2427,10 +2431,15 @@ describe("ThreadTasksService", () => {
             }
             return cut;
           });
-          const hintStatus = (cut: ReadonlyArray<ThreadTasksFrameV1>) =>
-            cut
-              .flatMap((f) => (f.kind === "rows" ? f.entries : f.kind === "patch" ? f.upserts : []))
-              .find((e) => e.kind === "row" && e.row.kind === "background")?.row.status;
+          const hintStatus = (cut: ReadonlyArray<ThreadTasksFrameV1>) => {
+            for (const f of cut) {
+              const entries = f.kind === "rows" ? f.entries : f.kind === "patch" ? f.upserts : [];
+              for (const e of entries) {
+                if (e.kind === "row" && e.row.kind === "background") return e.row.status;
+              }
+            }
+            return undefined;
+          };
 
           assert.strictEqual(hintStatus(yield* nextCut), "lastReported");
 

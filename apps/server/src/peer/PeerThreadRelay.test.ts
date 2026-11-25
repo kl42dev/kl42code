@@ -1083,3 +1083,65 @@ it.effect(
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );
+
+it.effect("scopes peer grant watchers by environment and ignores unrelated settings changes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox;
+      const otherEnv = descriptorOf("env-other-peer", "OtherPeer", {
+        linkThreadStream: true,
+        linkThreadTasksReadV1: true,
+      });
+      const otherHttpCtx = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+      const otherPeer = yield* servePeer(otherEnv, Layer.empty, Layer.empty).pipe(
+        Effect.provide(otherHttpCtx),
+      );
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "read-only");
+
+      let boxLinkLookups = 0;
+      const countedLinks = PeerLinks.PeerLinks.of({
+        ...a.links,
+        get: (envId) =>
+          Effect.sync(() => {
+            if (envId === box.environmentId) boxLinkLookups += 1;
+          }).pipe(Effect.andThen(a.links.get(envId))),
+      });
+      const relayCtx = yield* Layer.build(
+        PeerThreadRelay.layer.pipe(
+          Layer.provide(Layer.succeed(PeerLinks.PeerLinks, countedLinks)),
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      );
+      const relay = Context.get(relayCtx, PeerThreadRelay.PeerThreadRelay);
+
+      const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+      const tasksExit = yield* Deferred.make<unknown>();
+      const fiber = yield* relay.subscribeTasks(input).pipe(
+        Stream.runForEach((frame) => Queue.offer(frames, frame)),
+        Effect.catch((err) => Deferred.succeed(tasksExit, err).pipe(Effect.asVoid)),
+        Effect.forkScoped,
+      );
+      expect((yield* Queue.take(frames)).kind).toBe("reset");
+      expect((yield* Queue.take(frames)).kind).toBe("rows");
+      expect((yield* Queue.take(frames)).kind).toBe("ready");
+
+      const lookupsAfterOpen = boxLinkLookups;
+
+      // 1. An unrelated server setting change must NOT wake box's grant watcher or query SQLite.
+      yield* a.settings.updateSettings({ defaultThreadEnvMode: "worktree" });
+      // 2. Linking and unlinking an UNRELATED peer must NOT wake box's grant watcher or query SQLite.
+      yield* linkTo(a.links, otherPeer, "read-only");
+      yield* a.links.unlink(otherEnv.environmentId);
+
+      // 3. Downstream barrier: toggling Linked environments off cancels box's stream on the same
+      //    grant-watch channel without querying box's row (enabled check exits early).
+      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+      expect(yield* Deferred.await(tasksExit)).toMatchObject({ reason: "disabled" });
+      yield* Deferred.await(b.tasksClosed);
+
+      expect(boxLinkLookups).toBe(lookupsAfterOpen);
+      yield* Fiber.interrupt(fiber);
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);

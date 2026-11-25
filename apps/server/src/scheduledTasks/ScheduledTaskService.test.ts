@@ -1268,13 +1268,22 @@ it.effect(
       );
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const changes = yield* Queue.unbounded<ThreadId | "*">();
-        const sub = yield* Effect.forkScoped(
-          service.threadChanges.pipe(Stream.runForEach((id) => Queue.offer(changes, id))),
+        const threadAChanges = yield* Queue.unbounded<void>();
+        const threadBChanges = yield* Queue.unbounded<void>();
+        const subA = yield* Effect.forkScoped(
+          service
+            .watchThreadChanges(threadA)
+            .pipe(Stream.runForEach(() => Queue.offer(threadAChanges, undefined))),
+          { startImmediately: true },
+        );
+        const subB = yield* Effect.forkScoped(
+          service
+            .watchThreadChanges(threadB)
+            .pipe(Stream.runForEach(() => Queue.offer(threadBChanges, undefined))),
           { startImmediately: true },
         );
 
-        // 1. Create on threadB -> notifies threadB only (never wildcard or threadA)
+        // 1. Create on threadB -> wakes ONLY threadB's watcher (zero wakeups on threadA)
         yield* service.upsert({
           id: taskId,
           title: "On B",
@@ -1288,11 +1297,10 @@ it.effect(
           runtimeMode: "full-access",
           interactionMode: "default",
         });
-        const createdThread = yield* Queue.take(changes);
-        const extraCreate = yield* Queue.clear(changes);
-        assert.deepStrictEqual([createdThread, ...extraCreate], [threadB]);
+        yield* Queue.take(threadBChanges);
+        assert.deepStrictEqual(yield* Queue.clear(threadAChanges), []);
 
-        // 2. Move from threadB to threadA -> notifies BOTH old and new bound thread IDs
+        // 2. Move from threadB to threadA -> wakes BOTH old (threadB) and new (threadA) watchers
         yield* service.upsert({
           id: taskId,
           title: "Moved to A",
@@ -1306,31 +1314,24 @@ it.effect(
           runtimeMode: "full-access",
           interactionMode: "default",
         });
-        const movedFirst = yield* Queue.take(changes);
-        const movedSecond = yield* Queue.take(changes);
-        const extraMove = yield* Queue.clear(changes);
-        const movedAll = [movedFirst, movedSecond, ...extraMove];
-        assert.isFalse(movedAll.includes("*"));
-        assert.isTrue(movedAll.includes(threadB), "old bound threadB must wake on move");
-        assert.isTrue(movedAll.includes(threadA), "new bound threadA must wake on move");
+        yield* Queue.take(threadBChanges);
+        yield* Queue.take(threadAChanges);
+        yield* Queue.clear(threadBChanges);
+        yield* Queue.clear(threadAChanges);
 
-        // 3. Dispatch on threadA -> notifies threadA on dispatch marker and completion (never wildcard or threadB)
+        // 3. Dispatch on threadA -> wakes ONLY threadA (zero wakeups on threadB)
         yield* service.runNow({ id: taskId });
-        const dispatchStart = yield* Queue.take(changes);
-        const dispatchDone = yield* Queue.take(changes);
-        const extraDispatch = yield* Queue.clear(changes);
-        const dispatchAll = [dispatchStart, dispatchDone, ...extraDispatch];
-        assert.isFalse(dispatchAll.includes("*"));
-        assert.isFalse(dispatchAll.includes(threadB));
-        assert.isTrue(dispatchAll.every((id) => id === threadA));
+        yield* Queue.take(threadAChanges);
+        assert.deepStrictEqual(yield* Queue.clear(threadBChanges), []);
+        yield* Queue.clear(threadAChanges);
 
-        // 4. Delete -> notifies previously bound threadA (never wildcard)
+        // 4. Delete -> wakes previously bound threadA only (zero wakeups on threadB)
         yield* service.delete({ id: taskId });
-        const deletedThread = yield* Queue.take(changes);
-        const extraDelete = yield* Queue.clear(changes);
-        assert.deepStrictEqual([deletedThread, ...extraDelete], [threadA]);
+        yield* Queue.take(threadAChanges);
+        assert.deepStrictEqual(yield* Queue.clear(threadBChanges), []);
 
-        yield* Fiber.interrupt(sub);
+        yield* Fiber.interrupt(subA);
+        yield* Fiber.interrupt(subB);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

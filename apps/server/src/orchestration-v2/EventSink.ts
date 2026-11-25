@@ -116,7 +116,6 @@ function isTasksRelevantTurnItemType(type: OrchestrationV2TurnItem["type"]): boo
     case "file_change":
     case "file_search":
     case "web_search":
-    case "image_generation":
     case "compaction":
     case "subagent":
     case "link_request":
@@ -214,7 +213,7 @@ function collectTasksInvalidationTargets(
       case "turn-item.updated":
         if (isTasksRelevantTurnItemType(event.payload.type)) {
           threadIds.add(event.threadId);
-          if (event.payload.providerThreadId !== null) {
+          if (event.payload.providerThreadId != null) {
             providerThreadIds.add(event.payload.providerThreadId);
           }
         }

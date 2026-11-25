@@ -42,6 +42,7 @@ import * as Metric from "effect/Metric";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -276,8 +277,8 @@ export class ScheduledTaskService extends Context.Service<
     readonly listForThread: (
       threadId: ThreadId,
     ) => Effect.Effect<ReadonlyArray<BoundThreadScheduleSummary>, ScheduledTaskError>;
-    /** Lightweight change signal for thread-scoped readers; "*" means recheck any bound thread. */
-    readonly threadChanges: Stream.Stream<ThreadId | "*">;
+    /** Scoped dirty signal: wakes only when a scheduled task affecting `threadId` changes. */
+    readonly watchThreadChanges: (threadId: ThreadId) => Stream.Stream<void>;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
@@ -534,11 +535,33 @@ export const layer = Layer.effect(
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
-    const threadChangesPubSub = yield* PubSub.unbounded<ThreadId | "*">();
+    const threadWatchers = new Map<ThreadId, Set<Queue.Queue<void>>>();
+    const watchThreadChanges: ScheduledTaskService["Service"]["watchThreadChanges"] = (threadId) =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const dirty = yield* Queue.dropping<void>(1);
+          let watchers = threadWatchers.get(threadId);
+          if (watchers === undefined) {
+            watchers = new Set();
+            threadWatchers.set(threadId, watchers);
+          }
+          watchers.add(dirty);
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              const current = threadWatchers.get(threadId);
+              if (current !== undefined) {
+                current.delete(dirty);
+                if (current.size === 0) threadWatchers.delete(threadId);
+              }
+            }).pipe(Effect.andThen(Queue.shutdown(dirty))),
+          );
+          return Stream.fromQueue(dirty);
+        }),
+      );
     const dueTasks = DueHint.make();
     const pendingWebhooks = DueHint.make();
     // Every scheduled_tasks write that can change next_run_at, enabled, binding or run state notifies
-    // the full-list stream and ONLY the exact affected bound thread IDs (never wildcard).
+    // the full-list stream and ONLY the exact mounted watchers for affected bound thread IDs.
     const notifyChanged = (affectedThreads: ReadonlyArray<string | null | undefined> = []) => {
       const uniqueThreads = [
         ...new Set(affectedThreads.filter((id): id is string => id != null && id.length > 0)),
@@ -546,11 +569,16 @@ export const layer = Layer.effect(
       return dueTasks.invalidate.pipe(
         Effect.andThen(PubSub.publish(changesPubSub, undefined)),
         Effect.andThen(
-          Effect.forEach(
-            uniqueThreads,
-            (threadId) => PubSub.publish(threadChangesPubSub, ThreadId.make(threadId)),
-            { discard: true },
-          ),
+          Effect.suspend(() => {
+            const queues: Array<Queue.Queue<void>> = [];
+            for (const rawId of uniqueThreads) {
+              const watchers = threadWatchers.get(ThreadId.make(rawId));
+              if (watchers === undefined) continue;
+              for (const q of watchers) queues.push(q);
+            }
+            if (queues.length === 0) return Effect.void;
+            return Effect.forEach(queues, (q) => Queue.offer(q, undefined), { discard: true });
+          }),
         ),
         Effect.asVoid,
       );
@@ -2787,7 +2815,7 @@ export const layer = Layer.effect(
       list,
       subscribeList,
       listForThread,
-      threadChanges: Stream.fromPubSub(threadChangesPubSub),
+      watchThreadChanges,
       upsert,
       setEnabled,
       delete: deleteTask,

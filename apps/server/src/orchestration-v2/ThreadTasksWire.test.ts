@@ -23,7 +23,6 @@ import {
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2AppThread,
-  type OrchestrationV2StoredEvent,
   type ThreadTasksFrameV1 as ThreadTasksFrameV1Type,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -107,14 +106,14 @@ function makeThread(threadId: ThreadId, now: DateTime.Utc): OrchestrationV2AppTh
 
 function makeWireLayer(options?: {
   readonly dbPath?: string;
-  readonly gatePublication?: (
-    events: ReadonlyArray<OrchestrationV2StoredEvent>,
-  ) => Effect.Effect<void>;
+  readonly gatePublication?: (events: ReadonlyArray<unknown>) => Effect.Effect<void>;
   readonly onActiveWorkRead?: (threadId: ThreadId) => void;
   readonly scheduleThreadChanges?: Stream.Stream<ThreadId | "*">;
 }) {
   const layerDb =
-    options?.dbPath === undefined ? Sqlite.layerMemory : Sqlite.layerFromPath(options.dbPath);
+    options?.dbPath === undefined
+      ? Sqlite.layerMemory
+      : Sqlite.layerFromPath(options.dbPath).pipe(Layer.provide(NodeServices.layer));
   const layerInfra = Layer.mergeAll(
     OrchestrationEventStore.layer,
     OrchestrationCommandReceipts.layer,
@@ -199,7 +198,11 @@ function makeWireLayer(options?: {
       list: () => Effect.succeed({ tasks: [] }),
       subscribeList: () => Stream.empty,
       listForThread: () => Effect.succeed([]),
-      threadChanges: options?.scheduleThreadChanges ?? Stream.empty,
+      watchThreadChanges: (threadId) =>
+        (options?.scheduleThreadChanges ?? Stream.empty).pipe(
+          Stream.filter((id) => id === "*" || id === threadId),
+          Stream.as(undefined),
+        ),
       upsert: () => Effect.die("unused"),
       setEnabled: () => Effect.die("unused"),
       delete: () => Effect.die("unused"),
@@ -842,13 +845,10 @@ describe("ThreadTasksWire", () => {
               },
               {
                 id: EventId.make("e:sem:visit"),
-                type: "thread.visit-recorded",
+                type: "thread.settled",
                 threadId,
                 occurredAt: now,
-                payload: {
-                  threadId,
-                  visitedAt: now,
-                },
+                payload: makeThread(threadId, now),
               },
             ],
           });
@@ -1134,7 +1134,10 @@ describe("ThreadTasksWire", () => {
               .flatMap((frame) =>
                 frame.kind === "rows" ? frame.entries : frame.kind === "patch" ? frame.upserts : [],
               )
-              .find((entry) => entry.kind === "row" && entry.row.kind === "background")?.row.title;
+              .find(
+                (entry): entry is Extract<typeof entry, { readonly kind: "row" }> =>
+                  entry.kind === "row" && entry.row.kind === "background",
+              )?.row.title;
 
           assert.strictEqual(titleOfCut(yield* nextCut), "state A");
 
@@ -1178,7 +1181,14 @@ describe("ThreadTasksWire", () => {
             makeWireLayer({
               dbPath,
               gatePublication: (events) =>
-                events.some((stored) => stored.event.id === "e:aba:b")
+                events.some(
+                  (stored) =>
+                    typeof stored === "object" &&
+                    stored !== null &&
+                    "event" in stored &&
+                    (stored as { readonly event?: { readonly id?: string } }).event?.id ===
+                      "e:aba:b",
+                )
                   ? Deferred.succeed(publishEntered, undefined).pipe(
                       Effect.andThen(Deferred.await(allowFirstPublish)),
                     )
@@ -1281,7 +1291,10 @@ describe("ThreadTasksWire", () => {
               .flatMap((frame) =>
                 frame.kind === "rows" ? frame.entries : frame.kind === "patch" ? frame.upserts : [],
               )
-              .find((entry) => entry.kind === "row" && entry.row.kind === "background")?.row.title;
+              .find(
+                (entry): entry is Extract<typeof entry, { readonly kind: "row" }> =>
+                  entry.kind === "row" && entry.row.kind === "background",
+              )?.row.title;
 
           assert.strictEqual(titleOfCut(yield* nextCut), "state A");
 

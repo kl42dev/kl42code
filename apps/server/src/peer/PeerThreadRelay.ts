@@ -246,7 +246,10 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     openedLink: PeerLink,
   ): Effect.Effect<PeerLinkThreadReadError> =>
-    Stream.merge(Stream.succeed(undefined), links.changes ?? Stream.empty).pipe(
+    Stream.merge(
+      Stream.succeed(undefined),
+      links.watchGrantChanges?.(environmentId) ?? Stream.empty,
+    ).pipe(
       Stream.mapEffect(() => checkIntermediaryGrant(environmentId, openedLink)),
       Stream.filterMap((opt) => (Option.isSome(opt) ? Result.succeed(opt.value) : Result.failVoid)),
       Stream.runHead,
@@ -572,7 +575,10 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
           });
 
           const waitForLinkStateChange = (baseline: string) =>
-            Stream.merge(Stream.succeed(undefined), links.changes ?? Stream.empty).pipe(
+            Stream.merge(
+              Stream.succeed(undefined),
+              links.watchGrantChanges?.(peerEnvironmentId) ?? Stream.empty,
+            ).pipe(
               Stream.mapEffect(() => snapshotLinkState),
               Stream.filter((current) => current !== baseline),
               Stream.runHead,

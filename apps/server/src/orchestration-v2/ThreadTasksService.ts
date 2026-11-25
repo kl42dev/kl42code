@@ -1834,10 +1834,9 @@ const make = Effect.gen(function* () {
         );
         if (!isTeamHostAudience(input.authority.audience)) {
           yield* Effect.forkScoped(
-            scheduledTasks.threadChanges.pipe(
-              Stream.filter((threadId) => threadId === "*" || threadId === input.owner.threadId),
-              Stream.runForEach(() => markDirty),
-            ),
+            scheduledTasks
+              .watchThreadChanges(input.owner.threadId)
+              .pipe(Stream.runForEach(() => markDirty)),
             { startImmediately: true },
           );
         }
