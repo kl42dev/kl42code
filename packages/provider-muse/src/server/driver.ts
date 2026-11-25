@@ -72,7 +72,7 @@ export const MuseDriver: ProviderDriver<
   configSchema: MuseSettings,
   defaultConfig: () => decodeMuseSettings({}),
   getStaticCapabilities: () => museStaticCapabilities,
-  // Muse publishes a correlated lower-bound floor for display; automatic policy requires exact readings.
+  // Muse session context usage is display-only; automatic policy requires exact retained-window provenance.
   assessNativeThreadContextPolicy: () => undefined,
   create: Effect.fn("MuseDriver.create")(function* ({
     instanceId,

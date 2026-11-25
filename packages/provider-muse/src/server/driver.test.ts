@@ -251,7 +251,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
         supportsConversationRollback: false,
       }) as const;
 
-    // Muse only produces a correlated lower-bound floor; automatic policy acts on exact readings only.
+    // Muse session context usage is display-only; automatic policy stays withheld for every version.
     expect(
       assess!({ snapshot: makeSnapshot("ready", "1.4.4-R2198.1"), declaration: expected }),
     ).toBeUndefined();
