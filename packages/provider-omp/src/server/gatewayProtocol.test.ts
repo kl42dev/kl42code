@@ -648,6 +648,9 @@ it("enforces monotonic credentialGeneration and legal account state transitions"
 
 it("verifies every contract rule maps to an existing enforcing test or child-only obligation", () => {
   const repoRoot = NodePath.resolve(import.meta.dirname, "../../../..");
+  const contractPath =
+    process.env.OMP_GATEWAY_CONTRACT_PATH ??
+    NodePath.join(import.meta.dirname, "fixtures", "gateway-pipe-contract.md");
   const contractRules = (
     fixture as unknown as {
       readonly contractRules?: {
@@ -664,9 +667,77 @@ it("verifies every contract rule maps to an existing enforcing test or child-onl
   expect(contractRules).toBeDefined();
   if (contractRules === undefined) return;
 
+  // Match exact bracketed whole rule IDs so prefix substrings like [R-FRAME-10] cannot satisfy R-FRAME-1.
+  const hasWholeRuleTag = (source: string, ruleId: string): boolean =>
+    source.includes(`[${ruleId}]`);
+  expect(hasWholeRuleTag("// Enforces: [R-FRAME-10]", "R-FRAME-1")).toBe(false);
+  expect(
+    hasWholeRuleTag("// Enforces: [R-DEADLINE-10] [R-DEADLINE-11] [R-DEADLINE-12]", "R-DEADLINE-1"),
+  ).toBe(false);
+  expect(hasWholeRuleTag("// Enforces: [R-FRAME-1] [R-FRAME-10]", "R-FRAME-1")).toBe(true);
+
+  // Read the versioned contract markdown file itself and verify every rule ID matches contractRules.
+  expect(
+    NodeFS.existsSync(contractPath),
+    `Versioned pipe contract markdown missing at ${contractPath}`,
+  ).toBe(true);
+  const contractMarkdown = NodeFS.readFileSync(contractPath, "utf8");
+  const section9Start = contractMarkdown.indexOf("## 9.");
+  expect(section9Start).toBeGreaterThan(0);
+  const normativeBody = contractMarkdown.slice(0, section9Start);
+
+  const contractDefinedRules = new Set<string>();
+  for (const match of normativeBody.matchAll(/^\|\s*`(R-[A-Z]+-\d+)`\s*\|/gm)) {
+    contractDefinedRules.add(match[1]!);
+  }
+  for (const match of normativeBody.matchAll(/^-\s+\*\*`(R-[A-Z]+-\d+)`/gm)) {
+    contractDefinedRules.add(match[1]!);
+  }
+
   const allRuleSet = new Set(contractRules.allRules);
   expect(allRuleSet.size).toBe(contractRules.allRules.length);
   expect(allRuleSet.size).toBeGreaterThan(0);
+  expect([...contractDefinedRules].toSorted()).toEqual([...allRuleSet].toSorted());
+
+  // Every R-*-* rule reference anywhere in the contract must belong to the defined rule set.
+  for (const match of contractMarkdown.matchAll(/\bR-[A-Z]+-\d+\b/g)) {
+    expect(
+      contractDefinedRules.has(match[0]),
+      `Contract references undefined rule id ${match[0]}`,
+    ).toBe(true);
+  }
+
+  // Verify §9.1 and §9.2 tables in the contract match contractRules exactly (preventing table rot).
+  const section91Start = contractMarkdown.indexOf("### 9.1");
+  const section92Start = contractMarkdown.indexOf("### 9.2");
+  const appendixStart = contractMarkdown.indexOf("## Appendix A");
+  expect(section91Start).toBeGreaterThan(section9Start);
+  expect(section92Start).toBeGreaterThan(section91Start);
+  expect(appendixStart).toBeGreaterThan(section92Start);
+
+  const section91Text = contractMarkdown.slice(section91Start, section92Start);
+  const section92Text = contractMarkdown.slice(section92Start, appendixStart);
+  const contractT3Rows: Array<string> = [];
+  for (const match of section91Text.matchAll(
+    /^\|\s*`(R-[A-Z]+-\d+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|$/gm,
+  )) {
+    contractT3Rows.push(`${match[1]!}|${match[2]!}|${match[3]!}`);
+  }
+  const fixtureT3Rows: Array<string> = [];
+  for (const ruleId of contractRules.allRules) {
+    for (const entry of contractRules.t3Enforced[ruleId] ?? []) {
+      fixtureT3Rows.push(`${ruleId}|${entry.file}|${entry.test}`);
+    }
+  }
+  expect(contractT3Rows).toEqual(fixtureT3Rows);
+
+  const contractChildOnlyRules: Array<string> = [];
+  for (const match of section92Text.matchAll(/^\|\s*`(R-[A-Z]+-\d+)`\s*\|/gm)) {
+    contractChildOnlyRules.push(match[1]!);
+  }
+  expect(contractChildOnlyRules).toEqual(
+    contractRules.allRules.filter((ruleId) => contractRules.childOnly[ruleId] !== undefined),
+  );
 
   for (const ruleId of Object.keys(contractRules.t3Enforced)) {
     expect(allRuleSet.has(ruleId)).toBe(true);
@@ -724,9 +795,9 @@ it("verifies every contract rule maps to an existing enforcing test or child-onl
           `Rule ${ruleId} references missing test "${entry.test}" in ${entry.file}`,
         ).toBeDefined();
         expect(
-          body,
-          `Test "${entry.test}" in ${entry.file} does not reference rule id ${ruleId}`,
-        ).toContain(ruleId);
+          body !== undefined && hasWholeRuleTag(body, ruleId),
+          `Test "${entry.test}" in ${entry.file} does not reference whole rule tag [${ruleId}]`,
+        ).toBe(true);
       }
     }
   }
