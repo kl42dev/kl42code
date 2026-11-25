@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 import {
   v2Projection,
@@ -13,19 +14,16 @@ import {
 } from "../../client-runtime/src/state/threadToolsFixtures.ts";
 import {
   ExecutionEnvironmentCapabilities,
-  ForwardCompatibleOptional,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ThreadShellJson,
   THREAD_TOOLS_READ_METHOD,
   ThreadId,
   ThreadToolsGroupId,
   ThreadToolsProviderName,
-  ThreadToolsReadCapabilities,
   ThreadToolsReadError,
   ThreadToolsReadInput,
   ThreadToolsSnapshot,
   ThreadToolsToolName,
-  ToolkitPolicySummary,
 } from "./index.ts";
 
 const browserStatus = {
@@ -266,13 +264,12 @@ describe("thread Tools read contract", () => {
   });
 
   it("keeps the read capability optional for an older server and invisible to an older client", () => {
-    const NewCapabilities = Schema.Struct({
-      ...ExecutionEnvironmentCapabilities.fields,
-      ...ThreadToolsReadCapabilities.fields,
-    });
-    const decodeBefore = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
-    const decodeAfter = Schema.decodeUnknownSync(NewCapabilities);
-    const encodeAfter = Schema.encodeSync(NewCapabilities);
+    const OldCapabilities = ExecutionEnvironmentCapabilities.mapFields(
+      Struct.omit(["threadToolsReadVersion"]),
+    );
+    const decodeBefore = Schema.decodeUnknownSync(OldCapabilities);
+    const decodeAfter = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
+    const encodeAfter = Schema.encodeSync(ExecutionEnvironmentCapabilities);
     const old = { repositoryIdentity: false, threadForceStop: true };
     const current = { ...old, threadToolsReadVersion: 1 };
 
@@ -286,14 +283,13 @@ describe("thread Tools read contract", () => {
   });
 
   it("keeps the optional summary compatible with the existing shell decoder", () => {
-    const ShellWithTools = Schema.Struct({
-      ...OrchestrationV2ThreadShellJson.fields,
-      toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
-    });
-    const encodeBefore = Schema.encodeSync(OrchestrationV2ThreadShellJson);
-    const decodeBefore = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
-    const decodeAfter = Schema.decodeUnknownSync(ShellWithTools);
-    const encodeAfter = Schema.encodeSync(ShellWithTools);
+    const OldShell = OrchestrationV2ThreadShellJson.mapFields(
+      Struct.omit(["toolkitPolicySummary"]),
+    );
+    const encodeBefore = Schema.encodeSync(OldShell);
+    const decodeBefore = Schema.decodeUnknownSync(OldShell);
+    const decodeAfter = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
+    const encodeAfter = Schema.encodeSync(OrchestrationV2ThreadShellJson);
     const old = encodeBefore(decodeBefore(encodeBefore(v2ThreadShell)));
     const current = { ...old, toolkitPolicySummary: summary };
 
@@ -310,13 +306,12 @@ describe("thread Tools read contract", () => {
   });
 
   it("keeps the optional summary compatible with the existing linked thread decoder", () => {
-    const LinkedThreadWithTools = Schema.Struct({
-      ...OrchestrationV2AppThreadJson.fields,
-      toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
-    });
-    const encodeBefore = Schema.encodeSync(OrchestrationV2AppThreadJson);
-    const decodeBefore = Schema.decodeUnknownSync(OrchestrationV2AppThreadJson);
-    const decodeAfter = Schema.decodeUnknownSync(LinkedThreadWithTools);
+    const OldLinkedThread = OrchestrationV2AppThreadJson.mapFields(
+      Struct.omit(["toolkitPolicySummary"]),
+    );
+    const encodeBefore = Schema.encodeSync(OldLinkedThread);
+    const decodeBefore = Schema.decodeUnknownSync(OldLinkedThread);
+    const decodeAfter = Schema.decodeUnknownSync(OrchestrationV2AppThreadJson);
     const olderPeer = encodeBefore(v2Projection.thread);
     const current = { ...olderPeer, toolkitPolicySummary: summary };
 

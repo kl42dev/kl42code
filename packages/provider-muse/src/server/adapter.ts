@@ -354,6 +354,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
     instanceId: options.instanceId,
     driver: MUSE_PROVIDER,
     readInstructionOverrides,
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("MuseAdapter.getCapabilities")(function () {
       return Effect.succeed(MuseProviderCapabilitiesV2);
     }),
@@ -2062,6 +2063,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
+          input.observeThreadTools?.({
+            threadId: args.threadId,
+            cwd: args.runtimePolicy.cwd,
+            facts:
+              config === undefined
+                ? { attachment: "unattached" }
+                : { attachment: "unknown", delivery: "muse_config" },
+          });
           session = {
             ...session,
             model: result.session.modelId ?? args.modelSelection.model,

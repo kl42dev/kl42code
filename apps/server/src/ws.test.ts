@@ -156,6 +156,7 @@ import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.t
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import * as IssueService from "./issue/IssueService.ts";
@@ -1111,6 +1112,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProviderLatestVersions.ProviderLatestVersions)({}),
   Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
   Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+  Layer.mock(ThreadToolsService.ThreadToolsService)({}),
   Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService.PullRequestService)({}),
   Layer.mock(IssueService.IssueService)({}),
@@ -1621,6 +1623,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
                   repositoryIdentity: true,
                   threadInstructionsRead: true,
                   threadContextFilesList: true,
+                  threadToolsReadVersion: 1,
                 },
               }),
             }),
@@ -1799,6 +1802,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostLinkApproval", 1);
+      assert.nestedPropertyVal(config, "value.environment.capabilities.threadToolsReadVersion", 1);
       assert.notNestedProperty(config, "value.environment.capabilities.threadInstructionsRead");
       assert.notNestedProperty(config, "value.environment.capabilities.threadContextFilesList");
       assert.notNestedProperty(config, "value.directEndpoints");

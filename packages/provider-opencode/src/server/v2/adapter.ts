@@ -4513,6 +4513,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
+      input.observeThreadTools?.({
+        threadId: turnInput.threadId,
+        providerThreadId: turnInput.providerThread.id,
+        cwd: turnInput.runtimePolicy.cwd,
+        facts:
+          wanted === undefined
+            ? { attachment: "unattached" }
+            : { attachment: mcpAvailable ? "attached" : "unknown", delivery: "opencode_managed" },
+      });
       state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
       const instructions = buildOpenCode2Instructions({
         hasT3Mcp: mcpAvailable,
@@ -4574,6 +4583,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* emitProviderTurn(state, turn, providerTurn);
       state.providerThread = {
         ...state.providerThread,
+        id: turnInput.providerThread.id,
         status: "active",
         firstRunOrdinal: state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
         lastRunOrdinal: turnInput.runOrdinal,
@@ -5576,7 +5586,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           });
           const createdAt = yield* DateTime.now;
           const providerThread: OrchestrationV2ProviderThread = {
-            id: idAllocator.derive.providerThread({ driver, nativeThreadId: forked.id }),
+            id:
+              forkInput.targetProviderThreadId ??
+              idAllocator.derive.providerThread({ driver, nativeThreadId: forked.id }),
             driver,
             providerInstanceId: instanceId,
             providerSessionId: input.providerSessionId,
@@ -5630,6 +5642,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId,
     driver,
+    publishedBackgroundWait: OpenCode2ProviderCapabilities.tools.supportsBackgroundWait === true,
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed({
         ...OpenCode2ProviderCapabilities,

@@ -1,4 +1,5 @@
 import { isModelGatewayInstanceId } from "@t3tools/contracts";
+import type { ProviderThreadToolsFacts } from "@t3tools/provider-core/server/ProviderAdapter";
 import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabilityInventory";
 import {
   activePromptCatalogCopyScope,
@@ -8,6 +9,7 @@ import {
   isProviderWorkspaceSnapshotPending,
   ProviderDriverKind,
   type ProviderInstanceId,
+  type ThreadId,
   type ProviderCapabilityInventory,
   type SecretReference,
   type ServerProvider,
@@ -155,6 +157,18 @@ export class ProviderRegistry extends Context.Service<
       skillsFolder: string,
     ) => Effect.Effect<ReadonlySet<ProviderInstanceId>>;
 
+    readonly peekThreadToolsProvider: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly configuredCwd?: string | undefined;
+      readonly threadId: ThreadId;
+    }) => Effect.Effect<
+      | {
+          readonly driver: ProviderDriverKind;
+          readonly backgroundWait?: boolean | undefined;
+          readonly configured?: ProviderThreadToolsFacts | undefined;
+        }
+      | undefined
+    >;
     readonly readCapabilityInventory: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
@@ -1508,6 +1522,28 @@ export const layer = Layer.effect(
         Effect.map(([, nextProviders]) => nextProviders),
       );
 
+    const peekThreadToolsProvider: ProviderRegistry["Service"]["peekThreadToolsProvider"] =
+      Effect.fn("ProviderRegistry.peekThreadToolsProvider")(function* ({
+        instanceId,
+        configuredCwd,
+        threadId,
+      }) {
+        const instance = yield* instanceRegistry.getInstance(instanceId);
+        if (instance === undefined) return undefined;
+        const { driverKind: driver, orchestrationAdapter: adapter } = instance;
+        const backgroundWait = instance.enabled ? adapter.publishedBackgroundWait : false;
+        const configured =
+          instance.enabled &&
+          (driver === "codex" || driver === "claudeAgent" || driver === "omp") &&
+          configuredCwd !== undefined &&
+          adapter.peekThreadToolsConfigured !== undefined
+            ? yield* adapter.peekThreadToolsConfigured(configuredCwd, threadId)
+            : undefined;
+        return (yield* instanceRegistry.getInstance(instanceId)) === instance
+          ? { driver, backgroundWait, configured }
+          : undefined;
+      });
+
     const readCapabilityInventory = Effect.fn("ProviderRegistry.readCapabilityInventory")(
       function* (input: { readonly instanceId: ProviderInstanceId; readonly cwd: string }) {
         const instance = yield* instanceRegistry.getInstance(input.instanceId);
@@ -2036,6 +2072,7 @@ export const layer = Layer.effect(
           Effect.catchCause(recoverRefreshFailure),
           Effect.flatMap(withManagedHosts),
         ),
+      peekThreadToolsProvider,
       readCapabilityInventory,
       refreshWorkspaceSnapshot: (input) =>
         refreshWorkspaceSnapshot(input).pipe(

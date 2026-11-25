@@ -14,7 +14,8 @@ import {
   ProviderInstanceId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2DomainEvent,
+  OrchestrationV2AppThread,
+  OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
@@ -34,7 +35,11 @@ import {
   projectTurnItemForDetail,
   projectDomainEventForWire,
   projectStoredEventForWire,
+  mapAppThreadEvent,
+  projectGuestThreadForWire,
+  threadStreamEventItem,
 } from "./WireProjection.ts";
+import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { threadShellFromProjection } from "./ProjectionStore.ts";
 import { MAX_TOOL_OUTPUT_IMAGES, toolOutputImages } from "@t3tools/shared/toolOutput";
 
@@ -63,6 +68,63 @@ const base = {
 };
 
 describe("orchestration V2 wire projection", () => {
+  it("projects every AppThread event tag without changing the shared event or its nested DTOs", () => {
+    const summary = {
+      version: 1,
+      revision: 3,
+      off: ["browser"],
+      unknownOffCount: 0,
+      restrictedWork: "active",
+    } as const;
+    const thread = idleThreadProjection(liveThreadShell(base.threadId)).thread;
+    const payload = {
+      ...thread,
+      toolkitPolicySummary: { ...summary, savedDisabledIds: ["private-policy"] },
+      providerInventory: ["private-provider"],
+      lineage: { ...thread.lineage, toolkitFloor: ["private-nested"] },
+    };
+    const tags = OrchestrationV2DomainEvent.members.flatMap((member) => {
+      if (member.fields.payload !== OrchestrationV2AppThread) return [];
+      const tag = member.fields.type;
+      return "literal" in tag ? [tag.literal] : tag.literals;
+    });
+    expect(tags).toHaveLength(25);
+    for (const type of tags) {
+      const event = {
+        type,
+        id: EventId.make(type),
+        occurredAt: base.updatedAt,
+        threadId: base.threadId,
+        payload,
+      };
+      const stored = projectStoredEventForWire({
+        commandId: null,
+        sequence: 1,
+        event: event as OrchestrationV2DomainEvent,
+      });
+      const shared = threadStreamEventItem(stored);
+      const guest = mapAppThreadEvent(shared.event, projectGuestThreadForWire);
+      expect(guest).not.toBe(shared.event);
+      expect(guest.payload).not.toBe(shared.event.payload);
+      expect(guest.payload).toMatchObject({ id: thread.id, lineage: thread.lineage });
+      expect(JSON.stringify(guest)).not.toMatch(
+        /toolkitPolicySummary|private-provider|private-nested/,
+      );
+      expect(shared.event.payload).toMatchObject({ toolkitPolicySummary: summary });
+      expect(JSON.stringify(shared.event)).not.toContain("private-policy");
+      expect(threadStreamEventItem(stored)).toBe(shared);
+      expect(payload.toolkitPolicySummary.savedDisabledIds).toEqual(["private-policy"]);
+    }
+    const visit = {
+      type: "thread.visit-recorded" as const,
+      id: EventId.make("visit"),
+      occurredAt: base.updatedAt,
+      threadId: base.threadId,
+      payload: { lastVisitedAt: base.updatedAt },
+    };
+    expect(mapAppThreadEvent(visit, projectGuestThreadForWire)).toBe(visit);
+  });
+
   it("keeps copied handoff transcripts out of activity items and live events", () => {
     const item = {
       ...base,

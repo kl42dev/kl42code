@@ -287,6 +287,7 @@ import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
+import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
@@ -1522,6 +1523,7 @@ export const layerWsRpc = (
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const threadInstructions = yield* ThreadInstructions.ThreadInstructions;
+      const threadTools = yield* ThreadToolsService.ThreadToolsService;
       const threadContextFiles = yield* ThreadContextFiles.ThreadContextFiles;
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
@@ -2300,6 +2302,10 @@ export const layerWsRpc = (
                 includeHostEntries: currentSession.scopes.includes(AuthFilesystemReadScope),
               }),
             ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(threadTools.read(input, currentSession)),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -3947,6 +3953,7 @@ const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerializ
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
+    const threadTools = yield* ThreadToolsService.ThreadToolsService;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
     const npmRelease = yield* NpmRelease.NpmRelease;
     const pullRequests = yield* PullRequestService.PullRequestService;
@@ -4052,6 +4059,7 @@ export const layer = Layer.unwrap(
               Layer.provideMerge(
                 teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
               ),
+              Layer.provide(Layer.succeed(ThreadToolsService.ThreadToolsService, threadTools)),
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),

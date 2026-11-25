@@ -476,12 +476,16 @@ describe("MuseAdapterV2", () => {
           environment: { PATH: "/fake/bin" },
           createHost: async () => fake.host,
         });
+        const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
         const runtime = yield* adapter.openSession({
           threadId: THREAD_ID,
           providerSessionId: ProviderSessionId.make(`missing-${kind}`),
           modelSelection: modelSelection(),
           runtimePolicy,
           initialNativeThreadId: "missing-session",
+          observeThreadTools: (sample) => {
+            toolObservations.push(sample);
+          },
         });
         fake.queueResponse(
           "session/resume",
@@ -513,6 +517,13 @@ describe("MuseAdapterV2", () => {
         assert.strictEqual(fresh.id, allocated.id);
         assert.notStrictEqual(fresh.nativeThreadRef?.nativeId, "missing-session");
         assert.strictEqual(fake.closeCount(), 0);
+        assert.deepEqual(toolObservations, [
+          {
+            threadId: THREAD_ID,
+            cwd: runtimePolicy.cwd,
+            facts: { attachment: "unattached" },
+          },
+        ]);
         yield* runtime.startTurn(yield* turnInput(fresh));
         const admitted = yield* fake.takeCall("turn/start");
         assert.strictEqual(admitted.params.reasoningEffort, "max");

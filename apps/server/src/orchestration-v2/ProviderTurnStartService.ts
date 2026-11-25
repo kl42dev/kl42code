@@ -1790,6 +1790,7 @@ export const layer: Layer.Layer<
                     turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId),
                 ),
                 targetThreadId: projection.thread.id,
+                targetProviderThreadId: providerThread.id,
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 ...contextPolicy,

@@ -344,6 +344,7 @@ const resumed = (
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     readonly fileSystem?: FileSystem.FileSystem;
     readonly onPrompt?: (input: unknown) => void;
+    readonly observeThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
   },
 ) =>
   Effect.gen(function* () {
@@ -381,6 +382,9 @@ const resumed = (
         ...(options?.borrowers === undefined ? {} : { borrowers: options.borrowers }),
         ...(options?.fileSystem === undefined ? {} : { fileSystem: options.fileSystem }),
         ...(options?.onPrompt === undefined ? {} : { onPrompt: options.onPrompt }),
+        ...(options?.observeThreadTools === undefined
+          ? {}
+          : { observeThreadTools: options.observeThreadTools }),
         ...(options?.external === undefined ? {} : { external: options.external }),
         ...(options?.processExit === undefined ? {} : { processExit: options.processExit }),
         ...(options?.beforeResponse === undefined
@@ -5454,6 +5458,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         event("session.execution.succeeded", { sessionID: SESSION }),
       ];
       const prompts: Array<unknown> = [];
+      const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
       // Idle Location eviction drops OpenCode's runtime MCP servers without a reconnect.
       const { runtime, thread } = yield* resumed(
         [
@@ -5472,7 +5477,12 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           out("mcp.remove", { server, "location[directory]": WORK }),
           reply("mcp.remove", null),
         ],
-        { onPrompt: (input) => prompts.push(input) },
+        {
+          onPrompt: (input) => prompts.push(input),
+          observeThreadTools: (sample) => {
+            toolObservations.push(sample);
+          },
+        },
       );
       for (let index = 0; index < 2; index++) {
         const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
@@ -5490,6 +5500,20 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           { openCodeGeneration: "v2", mcpUnavailable: index === 1 },
         );
       }
+      assert.deepEqual(toolObservations, [
+        {
+          threadId,
+          providerThreadId: thread.id,
+          cwd: WORK,
+          facts: { attachment: "attached", delivery: "opencode_managed" },
+        },
+        {
+          threadId,
+          providerThreadId: thread.id,
+          cwd: WORK,
+          facts: { attachment: "unknown", delivery: "opencode_managed" },
+        },
+      ]);
     }),
   );
 

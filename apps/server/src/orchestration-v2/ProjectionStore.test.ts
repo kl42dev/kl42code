@@ -6945,8 +6945,28 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             updatedAt: now,
           },
         });
+        yield* projectionStore.apply({
+          id: EventId.make(`event:bounded-provider-scope:attach:${threadId}`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...makeThread(threadId), activeProviderThreadId: providerThreadId },
+        });
       }
 
+      const context = yield* projectionStore.findThreadToolsContext(targetThreadId);
+      assert.equal(context?.instanceId, providerInstanceId);
+      assert.equal(
+        context?.providerSessionId,
+        ProviderSessionId.make(`provider-session:${targetThreadId}`),
+      );
+      assert.equal(
+        context?.providerThreadId,
+        ProviderThreadId.make(`provider-thread:${targetThreadId}`),
+      );
+      assert.isNull(
+        yield* projectionStore.findThreadToolsContext(ThreadId.make("thread:missing-tools")),
+      );
       const snapshot = yield* projectionStore.getThreadSnapshotWindow(targetThreadId, {
         rowLimit: 10,
       });
@@ -6960,6 +6980,212 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         [ProviderThreadId.make(`provider-thread:${targetThreadId}`)],
       );
     }),
+  );
+
+  it.effect(
+    "resolves bound provider sessions for thread tools before provider-thread.updated commits",
+    () =>
+      Effect.gen(function* () {
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const projectId = ProjectId.make("project:tools-startup-binding");
+        const threadId = ThreadId.make("thread:tools-startup-binding");
+        const firstSessionId = ProviderSessionId.make("provider-session:tools-startup:1");
+        const otherInstanceSessionId = ProviderSessionId.make(
+          "provider-session:tools-startup:other",
+        );
+        const reopenedSessionId = ProviderSessionId.make("provider-session:tools-startup:2");
+        const newerReopenedSessionId = ProviderSessionId.make("provider-session:tools-startup:3");
+        const providerThreadId = ProviderThreadId.make("provider-thread:tools-startup:1");
+        const otherInstanceId = ProviderInstanceId.make("other-provider-instance");
+        const makeThread = (activeProviderThreadId: ProviderThreadId | null) => ({
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId,
+          title: "Startup binding",
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: "/workspace/tools-startup",
+          activeProviderThreadId,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        });
+        const attachSession = (
+          id: ProviderSessionId,
+          instanceId: ProviderInstanceId,
+          updatedAt: DateTime.Utc,
+          extensionStatuses?: ReadonlyArray<{ readonly key: string; readonly text: string }>,
+        ) =>
+          projectionStore.apply({
+            id: EventId.make(`event:tools-startup:attach:${id}`),
+            type: "provider-session.attached",
+            threadId,
+            driver,
+            occurredAt: updatedAt,
+            payload: {
+              id,
+              driver,
+              providerInstanceId: instanceId,
+              status: "running",
+              cwd: "/workspace/tools-startup",
+              model: modelSelection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              ...(extensionStatuses === undefined ? {} : { extensionStatuses }),
+              createdAt: updatedAt,
+              updatedAt,
+              lastError: null,
+            },
+          });
+        const updateSessionStatus = (
+          id: ProviderSessionId,
+          status: "stopped" | "error",
+          updatedAt: DateTime.Utc,
+        ) =>
+          projectionStore.apply({
+            id: EventId.make(`event:tools-startup:update:${id}:${status}`),
+            type: "provider-session.updated",
+            threadId,
+            driver,
+            occurredAt: updatedAt,
+            payload: {
+              id,
+              driver,
+              providerInstanceId,
+              status,
+              cwd: "/workspace/tools-startup",
+              model: modelSelection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt,
+              lastError: status === "error" ? "runtime failed" : null,
+            },
+          });
+
+        yield* projectionStore.apply({
+          id: EventId.make("event:tools-startup:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: makeThread(null),
+        });
+        // First-turn startup: provider-session.attached committed, active_provider_thread_id is still NULL.
+        yield* attachSession(firstSessionId, providerInstanceId, now);
+        const starting = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(starting?.providerThreadId, null);
+        assert.equal(starting?.providerSessionId, firstSessionId);
+
+        // Steady state after provider-thread.updated commits, then whole-session release marks S1
+        // stopped without detaching its binding.
+        yield* projectionStore.apply({
+          id: EventId.make("event:tools-startup:provider-thread"),
+          type: "provider-thread.updated",
+          threadId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId,
+            providerSessionId: firstSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "active",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* projectionStore.apply({
+          id: EventId.make("event:tools-startup:thread-active"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: makeThread(providerThreadId),
+        });
+        const stoppedAt = DateTime.add(now, { seconds: 1 });
+        yield* updateSessionStatus(firstSessionId, "stopped", stoppedAt);
+        // A bound session for another provider instance must not satisfy the fallback.
+        yield* attachSession(otherInstanceSessionId, otherInstanceId, stoppedAt);
+        const stoppedOnly = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(stoppedOnly?.providerThreadId, providerThreadId);
+        assert.equal(stoppedOnly?.providerSessionId, null);
+
+        // Live replacement S2 attaches while S1's stopped binding is still present and
+        // n.provider_session_id still points to S1.
+        const reopenedAt = DateTime.add(now, { seconds: 2 });
+        yield* attachSession(reopenedSessionId, providerInstanceId, reopenedAt, [
+          { key: "ext", text: "ready" },
+        ]);
+        const liveBesideStopped = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(liveBesideStopped?.providerThreadId, providerThreadId);
+        assert.equal(liveBesideStopped?.providerSessionId, reopenedSessionId);
+        assert.equal(liveBesideStopped?.extensionActivityCount, 1);
+
+        // An errored binding with a newer timestamp must not win over a live replacement.
+        const newerAt = DateTime.add(now, { seconds: 3 });
+        yield* attachSession(newerReopenedSessionId, providerInstanceId, newerAt);
+        const latest = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(latest?.providerSessionId, newerReopenedSessionId);
+        assert.equal(latest?.extensionActivityCount, null);
+
+        const erroredAt = DateTime.add(now, { seconds: 4 });
+        yield* updateSessionStatus(newerReopenedSessionId, "error", erroredAt);
+        const liveBesideErrored = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(liveBesideErrored?.providerSessionId, reopenedSessionId);
+        assert.equal(liveBesideErrored?.extensionActivityCount, 1);
+
+        // Explicit detach of S1 leaves live S2 selected and keeps the query indexed.
+        yield* projectionStore.apply({
+          id: EventId.make("event:tools-startup:detach:1"),
+          type: "provider-session.detached",
+          threadId,
+          driver,
+          occurredAt: erroredAt,
+          payload: { providerSessionId: firstSessionId, detachedAt: erroredAt },
+        });
+        const afterDetach = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(afterDetach?.providerSessionId, reopenedSessionId);
+
+        // Verify fallback stays indexed with no full table scan on sessions or bindings.
+        const { statements, tracer } = traceSqlStatements();
+        yield* projectionStore.findThreadToolsContext(threadId).pipe(Effect.withTracer(tracer));
+        const statement = statements.find((query) =>
+          query.includes("FROM orchestration_v2_projection_threads"),
+        );
+        assert.isDefined(statement);
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${statement}`,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          plan.some((detail) => detail.includes("SCAN ")),
+          plan.join("\n"),
+        );
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes(
+              "orchestration_v2_projection_provider_session_bindings_thread_idx (thread_id=?)",
+            ),
+          ),
+          plan.join("\n"),
+        );
+      }),
   );
 
   it.effect("projects root provider owners into the shell in first-use order", () =>

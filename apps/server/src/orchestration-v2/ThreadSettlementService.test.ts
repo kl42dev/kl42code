@@ -676,6 +676,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     getSettings: Ref.update(settingsReadCount, (count) => count + 1).pipe(
       Effect.andThen(Ref.get(settings)),
     ),
+    peekAgentToolSettings: () => Effect.undefined,
     updateSettings,
     updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
     updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),

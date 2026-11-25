@@ -1,3 +1,4 @@
+import { ThreadToolsReadError } from "./threadTools.ts";
 import {
   ThreadContextFilesListError,
   ThreadContextFilesListInput,
@@ -2487,6 +2488,12 @@ const WsOrchestrationV2GetThreadProjectionRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2ReadThreadToolsRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.readThreadTools, {
+  payload: OrchestrationV2RpcSchemas.readThreadTools.input,
+  success: OrchestrationV2RpcSchemas.readThreadTools.output,
+  error: Schema.Union([ThreadToolsReadError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.stopWorkflow, {
   payload: OrchestrationV2RpcSchemas.stopWorkflow.input,
   success: OrchestrationV2RpcSchemas.stopWorkflow.output,
@@ -2997,6 +3004,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetWorktreeThreadIdsRpc,
   WsOrchestrationV2GetOlderSettledThreadsRpc,
   WsOrchestrationV2GetThreadProjectionRpc,
+  WsOrchestrationV2ReadThreadToolsRpc,
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,

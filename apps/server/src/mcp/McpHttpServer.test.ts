@@ -58,6 +58,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import * as McpCatalogEvidence from "./McpCatalogEvidence.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -2415,9 +2416,21 @@ it.effect("lists and loads browser and device tools only for credentials that gr
           }),
         ),
       );
-      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
-        Layer.build,
-      );
+      const running = yield* Layer.merge(
+        HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }),
+        McpCatalogEvidence.layer,
+      ).pipe(Layer.build);
+      const catalog = Context.get(running, McpCatalogEvidence.McpCatalogEvidence);
+      const sample = () =>
+        catalog.read({
+          credentialId: "allowed",
+          threadId: scopes.get("allowed")!.thread.threadId,
+          instanceId: invocation.thread.providerInstanceId,
+          delegated: false,
+          links: false,
+          forge: undefined,
+        });
+      expect(sample().catalog.provenance).toBe("unknown");
       const browserTools = [
         "preview_act",
         "preview_dialog",
@@ -2439,6 +2452,12 @@ it.effect("lists and loads browser and device tools only for credentials that gr
       const plainTools = ["delegate_task", "schedule_task"];
       const deferring = yield* openToolSearchSession("allowed", true);
       expect(yield* deferring.listed).toEqual(directTools);
+      expect(sample().catalog).toMatchObject({
+        mode: "server_deferred",
+        provenance: "server_list",
+      });
+      expect(sample().evidence("delegate_task")).toBe("included");
+      expect(sample().evidence("preview_open")).toBe("omitted");
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
@@ -2446,6 +2465,7 @@ it.effect("lists and loads browser and device tools only for credentials that gr
       const groups = [browserTools.slice(0, 7), browserTools.slice(7), deviceTools];
       for (const names of groups) {
         const found = yield* deferring.search(names.join(" "));
+        expect(sample().evidence("preview_open")).toBe("unknown");
         expect(found.names.slice(0, names.length).sort()).toEqual(names);
       }
       expect(yield* deferring.listed).toEqual(
@@ -2461,6 +2481,10 @@ it.effect("lists and loads browser and device tools only for credentials that gr
           .soft(yield* plain.listed, `${token} plain list`)
           .toEqual([...plainTools, ...tools].sort());
       }
+
+      expect(sample().catalog.mode).toBe("mixed");
+      expect(sample().evidence("tool_search")).toBe("mixed");
+      expect(sample().evidence("preview_open")).toBe("included");
 
       const restrictedPlain = yield* openToolSearchSession("restrictedPlain");
       const restrictedDeferred = yield* openToolSearchSession("restrictedDeferred", true);

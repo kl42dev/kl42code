@@ -33,6 +33,7 @@ import {
   type ProviderInstanceId,
   type ProviderRequestKind,
   type ProviderSessionId,
+  type ProviderThreadId,
   type RuntimeRequestId,
   type ThreadId,
   settingsSecretLiteral,
@@ -910,6 +911,7 @@ function taskSessionId(part: ToolPart): string | null {
 
 function makeProviderThread(input: {
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly id?: ProviderThreadId;
   readonly providerInstanceId: ProviderInstanceId;
   readonly providerSessionId: OrchestrationV2ProviderThread["providerSessionId"];
   readonly appThreadId: OrchestrationV2ProviderThread["appThreadId"];
@@ -920,10 +922,12 @@ function makeProviderThread(input: {
 }): OrchestrationV2ProviderThread {
   const createdAt = dateTimeFromEpoch(input.nativeSession.time.created, input.now);
   return {
-    id: input.idAllocator.derive.providerThread({
-      driver: OPENCODE_PROVIDER,
-      nativeThreadId: input.nativeSession.id,
-    }),
+    id:
+      input.id ??
+      input.idAllocator.derive.providerThread({
+        driver: OPENCODE_PROVIDER,
+        nativeThreadId: input.nativeSession.id,
+      }),
     driver: OPENCODE_PROVIDER,
     providerInstanceId: input.providerInstanceId,
     providerSessionId: input.providerSessionId,
@@ -1114,6 +1118,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
     instanceId: options.instanceId,
     driver: OPENCODE_PROVIDER,
     checksVersionAtHandshake: true,
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed(OpenCodeProviderCapabilitiesV2);
     }),
@@ -1174,6 +1179,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           );
         }
 
+        input.observeThreadTools?.({
+          threadId: input.threadId,
+          cwd: input.runtimePolicy.cwd,
+          facts: hasT3Mcp
+            ? { attachment: "attached", delivery: "opencode_managed" }
+            : { attachment: "unattached" },
+        });
         const now = yield* DateTime.now;
         let sessionEntity: OrchestrationV2ProviderSession = {
           id: input.providerSessionId,
@@ -1874,23 +1886,64 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             | "completedAt"
             | "updatedAt"
           >;
-          const input = toolInput(part);
+          const argumentsValue = toolInput(part);
           const output = toolOutput(part);
           const isNativeTool = part.tool === "code_search" || part.tool === "apply_patch";
+          const matchesPart = (name: string) =>
+            !isNativeTool && part.tool.startsWith(`${name.replace(/[^a-zA-Z0-9_-]/g, "_")}_`);
           if (!isNativeTool && part.tool.includes("_") && turn.mcpServerNames === undefined) {
             const serverNames = yield* OpenCodeRuntime.runOpenCodeSdk("mcp.status", (signal) =>
               client.mcp.status(undefined, { signal, throwOnError: true }),
             ).pipe(
               Effect.timeout("1 second"),
-              Effect.map((response) => Object.keys(response.data ?? {})),
+              Effect.map((response) => {
+                const names = Object.keys(response.data ?? {});
+                if (
+                  input.observeThreadTools !== undefined &&
+                  names.length <= 200 &&
+                  turn.threadId === input.threadId
+                ) {
+                  const matches = names.filter(matchesPart);
+                  const name = matches.length === 1 ? matches[0] : undefined;
+                  if (name !== undefined) {
+                    const status = response.data?.[name]?.status;
+                    input.observeThreadTools({
+                      threadId: turn.threadId,
+                      providerThreadId: turn.providerThreadId,
+                      cwd: input.runtimePolicy.cwd,
+                      facts: {
+                        attachment: hasT3Mcp ? "attached" : "unattached",
+                        ...(hasT3Mcp ? { delivery: "opencode_managed" } : {}),
+                        mcp: {
+                          coverage: "partial",
+                          observedAt: DateTime.toEpochMillis(now),
+                          servers: [
+                            {
+                              ordinal: 1,
+                              state:
+                                status === "connected"
+                                  ? "ready"
+                                  : status === "needs_auth"
+                                    ? "needs_sign_in"
+                                    : status === "failed"
+                                      ? "failed"
+                                      : "unknown",
+                              source: hasT3Mcp && name === "t3-code" ? "managed" : "unknown",
+                              ...(hasT3Mcp && name === "t3-code" ? { name: "t3-code" } : {}),
+                            },
+                          ],
+                        },
+                      },
+                    });
+                  }
+                }
+                return names;
+              }),
               Effect.catch(() => Effect.void),
             );
             if (serverNames !== undefined) turn.mcpServerNames = serverNames;
           }
-          const matchingServers = turn.mcpServerNames?.filter(
-            (name) =>
-              !isNativeTool && part.tool.startsWith(`${name.replace(/[^a-zA-Z0-9_-]/g, "_")}_`),
-          );
+          const matchingServers = turn.mcpServerNames?.filter(matchesPart);
           const serverName = matchingServers?.length === 1 ? matchingServers[0] : undefined;
           const presentation =
             serverName === undefined
@@ -1910,14 +1963,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 type: "dynamic_tool",
                 ...presentation,
                 toolName: part.tool,
-                input,
+                input: argumentsValue,
                 ...(output === undefined && !files?.length
                   ? {}
                   : { output: openCodeToolOutput(output, files) }),
               }
             : openCodeToolTurnItem(base, {
                 name: part.tool,
-                input,
+                input: argumentsValue,
                 output,
                 files,
                 completedMetadata:
@@ -3935,6 +3988,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       state.providerTurns.set(String(providerTurnId), providerTurn);
                       yield* emitProviderTurn(state, turn, "running", null);
                       yield* updateProviderThread(state, {
+                        id: turnInput.providerThread.id,
                         status: "active",
                         firstRunOrdinal:
                           state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
@@ -4513,6 +4567,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const forkedAt = yield* DateTime.now;
               const providerThread = makeProviderThread({
                 idAllocator,
+                ...(forkInput.targetProviderThreadId === undefined
+                  ? {}
+                  : { id: forkInput.targetProviderThreadId }),
                 providerInstanceId: options.instanceId,
                 providerSessionId: input.providerSessionId,
                 appThreadId: forkInput.targetThreadId,

@@ -224,6 +224,7 @@ function makeRegistry(
           })),
         );
       },
+      peekThreadToolsProvider: () => Effect.undefined,
       readCapabilityInventory: () => Effect.succeed(null),
       refreshWorkspaceSnapshot: () => Ref.get(providersRef),
       invalidateModelCaches: () => Effect.void,

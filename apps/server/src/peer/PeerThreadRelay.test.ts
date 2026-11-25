@@ -48,7 +48,17 @@ const boxItem = TurnItemId.make("item:box");
 const input = { environmentId: box.environmentId, threadId: boxThread };
 
 const boxShell = { ...liveThreadShell(boxThread, { activeRunId: null }), title: "On the box" };
-const boxProjection = idleThreadProjection(boxShell);
+const boxToolkitSummary = {
+  version: 1,
+  revision: 1,
+  off: ["browser"],
+  unknownOffCount: 0,
+  restrictedWork: "active",
+} as const;
+const boxProjection = idleThreadProjection({
+  ...boxShell,
+  toolkitPolicySummary: boxToolkitSummary,
+});
 
 const archived = (sequence: number): OrchestrationV2StoredEvent => ({
   sequence,
@@ -163,7 +173,7 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
         kind: "snapshot",
         snapshotSequence: 7,
         projection: {
-          thread: { id: boxThread, title: "On the box" },
+          thread: { id: boxThread, title: "On the box", toolkitPolicySummary: boxToolkitSummary },
           effectiveContextPolicy,
         },
       });
@@ -172,7 +182,11 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
       expect(yield* Queue.take(received)).toMatchObject({
         kind: "event",
         sequence: 8,
-        event: { type: "thread.archived", threadId: boxThread },
+        event: {
+          type: "thread.archived",
+          threadId: boxThread,
+          payload: { toolkitPolicySummary: boxToolkitSummary },
+        },
       });
       const metadata = archived(9);
       yield* Queue.offer(b.live, {
@@ -350,8 +364,9 @@ it.effect("tells a client why a linked environment's thread cannot be read", () 
 it.effect("leaves out what a newer linked environment sends that this one cannot pass on", () =>
   Effect.scoped(
     Effect.gen(function* () {
+      const legacyProjection = idleThreadProjection(boxShell);
       const frames = [
-        encodeStreamItem({ kind: "snapshot", snapshotSequence: 7, projection: boxProjection }),
+        encodeStreamItem({ kind: "snapshot", snapshotSequence: 7, projection: legacyProjection }),
         // An event type added after this version, which its schema reads but never writes.
         JSON.stringify({ kind: "event", sequence: 8, event: { type: "thread.teleported" } }),
         encodeStreamItem({ kind: "event", ...archived(9) }),
@@ -383,6 +398,10 @@ it.effect("leaves out what a newer linked environment sends that this one cannot
           ["snapshot", null],
           ["event", 9],
         ],
+      );
+      const opening = relayed[0];
+      expect(opening?.kind === "snapshot" && opening.projection.thread).not.toHaveProperty(
+        "toolkitPolicySummary",
       );
       // Each one goes on to this environment's client in the same encoding.
       expect(relayed.map((item) => encodeStreamItem(item))).toHaveLength(2);

@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { McpSchema } from "effect/ai";
 
-import type { McpCapability, McpThreadInvocationScope } from "./McpInvocationContext.ts";
+import type { McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import { DeviceScreenshotTool, DeviceStandardToolkit } from "./toolkits/device/tools.ts";
 import { PreviewSnapshotTool, PreviewStandardToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -17,6 +17,8 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   TOOL_SEARCH,
 ]);
 
+export const isDirectTool = (name: string): boolean => DIRECT_TOOLS.has(name);
+
 const previewTools = new Set([
   ...Object.keys(PreviewStandardToolkit.tools),
   PreviewSnapshotTool.name,
@@ -29,7 +31,7 @@ const deviceTools = new Set([
 
 export const hasDiscoveryCapability = (
   name: string,
-  capabilities: ReadonlySet<McpCapability> | undefined,
+  capabilities: ReadonlySet<string> | undefined,
 ): boolean =>
   (!previewTools.has(name) || capabilities?.has("preview") === true) &&
   (!deviceTools.has(name) || capabilities?.has("device") === true);
@@ -74,6 +76,7 @@ export const make = (
     readonly annotations: Context.Context<never>;
   }>,
   announceListChanged: () => Effect.Effect<void>,
+  onExposureChanged?: (id: string, tools: ReadonlySet<string> | undefined) => void,
 ) => {
   const loaded = new Map<string, Set<string>>();
   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
@@ -81,9 +84,11 @@ export const make = (
     loaded.delete(providerSessionId);
     loaded.set(providerSessionId, listed);
     for (const name of names) listed.add(name);
+    onExposureChanged?.(providerSessionId, listed);
     for (const oldest of loaded.keys()) {
       if (loaded.size <= MAX_SESSIONS) break;
       loaded.delete(oldest);
+      onExposureChanged?.(oldest, undefined);
     }
   };
   return McpToolExposure.of({
@@ -121,6 +126,6 @@ export const make = (
       return found;
     }),
     isListed: (providerSessionId, tool) =>
-      DIRECT_TOOLS.has(tool) || loaded.get(providerSessionId)?.has(tool) === true,
+      isDirectTool(tool) || loaded.get(providerSessionId)?.has(tool) === true,
   });
 };

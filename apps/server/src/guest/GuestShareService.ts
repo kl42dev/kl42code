@@ -51,6 +51,8 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { coalesceThreadLiveStream } from "../orchestration-v2/ThreadLiveEventCoalescer.ts";
 import { buildBoundedThreadStreamSnapshot } from "../orchestration-v2/ThreadStream.ts";
 import {
+  mapAppThreadEvent,
+  projectGuestThreadForWire,
   projectTurnItemForDetail,
   projectTurnItemForWire,
   threadStreamEventItem,
@@ -568,10 +570,12 @@ const make = Effect.gen(function* () {
           if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
           const updated = threadOf(item.event);
           const view = updated === null ? null : viewOf(updated);
+          const event = mapAppThreadEvent(item.event, projectGuestThreadForWire);
+          const outgoing = event === item.event ? item : { ...item, event };
           return view === null
-            ? [{ type: "thread", item }]
+            ? [{ type: "thread", item: outgoing }]
             : [
-                { type: "thread", item },
+                { type: "thread", item: outgoing },
                 { type: "view", view },
               ];
         }),
@@ -585,7 +589,10 @@ const make = Effect.gen(function* () {
     );
     const openingSnapshot = buildBoundedThreadStreamSnapshot({
       snapshotSequence: snapshot.snapshotSequence,
-      projection: snapshot.projection,
+      projection: {
+        ...snapshot.projection,
+        thread: projectGuestThreadForWire(snapshot.projection.thread),
+      },
     });
     const opening: ReadonlyArray<GuestStreamEvent> = [
       { type: "view", view: initialView },

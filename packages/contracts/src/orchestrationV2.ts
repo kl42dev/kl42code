@@ -15,6 +15,7 @@ import {
   ContextHandoffId,
   ContextTransferId,
   EventId,
+  ForwardCompatibleOptional,
   GuestMessageId,
   GuestShareId,
   IsoDateTime,
@@ -41,6 +42,12 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import {
+  THREAD_TOOLS_READ_METHOD,
+  ThreadToolsReadInput,
+  ThreadToolsSnapshot,
+  ToolkitPolicySummary,
+} from "./threadTools.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import {
@@ -598,6 +605,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
       }),
     ),
   ),
+  toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
@@ -2565,6 +2573,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
     ),
   ),
   lastTitleRegeneration: Schema.optional(Schema.NullOr(OrchestrationV2LastTitleRegeneration)),
+  toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2ThreadShell = typeof OrchestrationV2ThreadShell.Type;
@@ -4222,6 +4231,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
+  readThreadTools: THREAD_TOOLS_READ_METHOD,
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   steerNativeChild: "orchestration.steerNativeChild",
@@ -4949,6 +4959,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetThreadProjectionInput,
     output: OrchestrationV2ThreadProjection,
   },
+  readThreadTools: { input: ThreadToolsReadInput, output: ThreadToolsSnapshot },
   stopWorkflow: {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,

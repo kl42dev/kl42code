@@ -27,6 +27,9 @@ import {
   capabilityName,
   readCapabilityMetadata,
   unknownCapabilityInventory,
+  configuredThreadToolFacts,
+  threadToolsName,
+  trustedThreadToolsMcp,
 } from "@t3tools/provider-core/server/capabilityInventory";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
@@ -6560,7 +6563,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
   const inventories = new Map<
     string,
-    { identity: string; inventory: ProviderCapabilityInventory }
+    {
+      identity: string;
+      inventory: ProviderCapabilityInventory;
+      tools?: {
+        readonly threadId: ThreadId;
+        readonly read: ProviderAdapter.ReadWarmThreadTools;
+      };
+    }
   >();
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
@@ -6584,6 +6594,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       const entry = inventories.get(cwd);
       return entry?.identity === identity ? entry.inventory : unknownCapabilityInventory();
     }),
+    peekThreadToolsConfigured: Effect.fn("ClaudeAdapterV2.peekThreadToolsConfigured")(function* (
+      cwd: string,
+      threadId?: ThreadId,
+    ) {
+      const identity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
+      const entry = inventories.get(cwd);
+      return entry?.identity === identity && entry.tools?.threadId === threadId
+        ? entry.tools?.read()
+        : undefined;
+    }),
+    publishedBackgroundWait: ClaudeProviderCapabilitiesV2.tools.supportsBackgroundWait === true,
     getCapabilities: Effect.fn("ClaudeAdapterV2.getCapabilities")(function () {
       return Effect.succeed(ClaudeProviderCapabilitiesV2);
     }),
@@ -14796,6 +14817,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const resolvedTurnCwd = yield* fileSystem
             .realPath(turnInput.runtimePolicy.cwd ?? ".")
             .pipe(Effect.orElseSucceed(() => turnInput.runtimePolicy.cwd));
+          const observationCwd = turnInput.runtimePolicy.cwd;
+          input.observeThreadTools?.({
+            threadId: turnInput.threadId,
+            cwd: observationCwd,
+            facts: undefined,
+          });
+          let trustedPlugins: ProviderCapabilityInventory["plugins"] | undefined;
           const openQueryRuntime = queryRunner.open({
             threadId: turnInput.threadId,
             providerSessionId: input.providerSessionId,
@@ -14806,6 +14834,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 const cwd = turnInput.runtimePolicy.cwd;
                 if (!cwd) return;
                 const cached = inventories.get(cwd);
+                if (kind === "plugins") trustedPlugins = observation;
                 const current =
                   cached?.identity === inventoryIdentity
                     ? cached.inventory
@@ -14814,6 +14843,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 inventories.set(cwd, {
                   identity: inventoryIdentity,
                   inventory: { ...current, [kind]: observation },
+                  ...(cached?.identity !== inventoryIdentity || cached.tools === undefined
+                    ? {}
+                    : { tools: cached.tools }),
                 });
                 if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
               }),
@@ -14945,6 +14977,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Stream.runForEach((message) =>
               sdkMessageLock.withPermits(1)(
                 Effect.suspend(() => {
+                  let observeInit = Effect.void;
                   let firstInit = false;
                   if (
                     message.type === "system" &&
@@ -14957,6 +14990,116 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     context.receivedInit = true;
                     context.capabilities = new Set(message.capabilities ?? []);
                     context.claudeCodeVersion = message.claude_code_version;
+                    if (input.observeThreadTools !== undefined) {
+                      const configured = mcpOverrides.mcpServers;
+                      const trustedNames = configured === undefined ? {} : configured;
+                      const hasT3Config = Object.hasOwn(trustedNames, "t3-code");
+                      const servers = message.mcp_servers;
+                      const tools = message.tools;
+                      observeInit = DateTime.now.pipe(
+                        Effect.map((now) => {
+                          const observedAt = DateTime.toEpochMillis(now);
+                          const configuredFacts = {
+                            mcp: trustedThreadToolsMcp(configured, "managed", observedAt),
+                            extensions: configuredThreadToolFacts({
+                              ...unknownCapabilityInventory(),
+                              ...(trustedPlugins === undefined ? {} : { plugins: trustedPlugins }),
+                            }).extensions,
+                          };
+                          if (
+                            observationCwd !== null &&
+                            CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent
+                          ) {
+                            const read = input.observeConfiguredThreadTools?.({
+                              cwd: observationCwd,
+                              facts: configuredFacts,
+                            });
+                            const cached = inventories.get(observationCwd);
+                            inventories.delete(observationCwd);
+                            inventories.set(observationCwd, {
+                              identity: inventoryIdentity,
+                              inventory:
+                                cached?.identity === inventoryIdentity
+                                  ? cached.inventory
+                                  : unknownCapabilityInventory(),
+                              ...(read === undefined
+                                ? {}
+                                : { tools: { threadId: turnInput.threadId, read } }),
+                            });
+                            if (inventories.size > 32)
+                              inventories.delete(inventories.keys().next().value!);
+                          }
+                          const observedTools = new Set(tools?.slice(0, 200));
+                          const t3Connected =
+                            servers
+                              ?.slice(0, 200)
+                              .some(
+                                (server) =>
+                                  server.name === "t3-code" && server.status === "connected",
+                              ) === true;
+                          const facts: ProviderAdapter.ProviderThreadToolsFacts = {
+                            attachment: t3Connected
+                              ? "attached"
+                              : hasT3Config
+                                ? "unknown"
+                                : "unattached",
+                            ...(hasT3Config ? { delivery: "claude_search" } : {}),
+                            ...(tools === undefined
+                              ? {}
+                              : {
+                                  native: {
+                                    coverage: "partial",
+                                    observedAt,
+                                    count: Math.min(200, tools.length),
+                                    ...(tools.length > 200 ? { truncated: true } : {}),
+                                    knownNames: (
+                                      [
+                                        ["Read", "read"],
+                                        ["Glob", "glob"],
+                                        ["Grep", "grep"],
+                                        ["Bash", "bash"],
+                                      ] as const
+                                    ).flatMap(([sdkName, name]) =>
+                                      observedTools.has(sdkName) ? [name] : [],
+                                    ),
+                                  },
+                                }),
+                            mcp:
+                              servers === undefined
+                                ? configuredFacts.mcp
+                                : {
+                                    coverage: "observed",
+                                    observedAt,
+                                    ...(servers.length > 32 ? { truncated: true } : {}),
+                                    servers: servers.slice(0, 32).map((server, index) => ({
+                                      ordinal: index + 1,
+                                      state:
+                                        server.status === "connected"
+                                          ? "ready"
+                                          : server.status === "needs-auth"
+                                            ? "needs_sign_in"
+                                            : server.status === "failed"
+                                              ? "failed"
+                                              : "unknown",
+                                      source: Object.hasOwn(trustedNames, server.name)
+                                        ? "managed"
+                                        : "unknown",
+                                      ...(Object.hasOwn(trustedNames, server.name)
+                                        ? threadToolsName(server.name)
+                                        : {}),
+                                    })),
+                                  },
+                            extensions: configuredFacts.extensions,
+                          };
+                          input.observeThreadTools?.({
+                            threadId: turnInput.threadId,
+                            providerThreadId: turnInput.providerThread.id,
+                            cwd: observationCwd,
+                            facts,
+                          });
+                        }),
+                      );
+                    }
                   }
                   if (message.type === "system" && message.subtype === "init") {
                     // Recorded frames from older CLIs can omit the list.
@@ -15010,7 +15153,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       (message.type === "assistant" && message.error !== undefined))
                       ? redactDiagnostics(message)
                       : message;
-                  const handled = handleSdkMessage({ query: querySession, message: safeMessage });
+                  const handle = handleSdkMessage({ query: querySession, message: safeMessage });
+                  const handled = firstInit ? observeInit.pipe(Effect.andThen(handle)) : handle;
                   const reportedCwd = turnInput.runtimePolicy.cwd;
                   if (!firstInit || reportedCwd === null || !adapterOptions.onSessionInit) {
                     return handled;

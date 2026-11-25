@@ -1,3 +1,4 @@
+import { ThreadToolsReadCapabilities } from "./threadTools.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -85,6 +86,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   piDurableDevelopment: Schema.optionalKey(Schema.Boolean),
+  ...ThreadToolsReadCapabilities.fields,
   teamHostAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostLinkApproval: Schema.optionalKey(Schema.Literal(1)),
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),

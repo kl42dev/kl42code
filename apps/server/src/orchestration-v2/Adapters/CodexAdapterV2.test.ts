@@ -586,6 +586,10 @@ describe("CodexAdapterV2 Library projection", () => {
         providerSessionId: ProviderSessionId.make("provider-session-library"),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: libraryPolicy("k1"),
+        observeConfiguredThreadTools:
+          ({ facts }) =>
+          () =>
+            facts,
       });
       yield* runtime.ensureThread({
         threadId: libraryThread,
@@ -607,7 +611,13 @@ describe("CodexAdapterV2 Library projection", () => {
         (yield* adapter.readCapabilityInventory!("/another-cwd")).mcp.coverage,
         "unknown",
       );
+      const cwd = CODEX_TEST_RUNTIME_POLICY.cwd!;
+      assert.deepEqual((yield* adapter.peekThreadToolsConfigured!(cwd))?.mcp?.servers, [
+        { ordinal: 1, state: "configured", source: "unknown", name: "user-server" },
+      ]);
+      assert.isUndefined(yield* adapter.peekThreadToolsConfigured!("/another-cwd"));
       account = "account-b";
+      assert.isUndefined(yield* adapter.peekThreadToolsConfigured!(cwd));
       assert.equal(
         (yield* adapter.readCapabilityInventory!(CODEX_TEST_RUNTIME_POLICY.cwd!)).mcp.coverage,
         "unknown",
@@ -3826,12 +3836,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }),
       });
       const threadId = ThreadId.make(`thread-${transcript.scenario}`);
+      const toolObservations: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
       const runtime = yield* adapter.openSession({
         threadId,
         providerSessionId: ProviderSessionId.make(`provider-session-${transcript.scenario}`),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
         promptSuggestions,
+        observeThreadTools: (sample) => {
+          toolObservations.push(sample);
+        },
       });
       const providerThread = yield* runtime.ensureThread({
         threadId,
@@ -3880,6 +3894,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         runtime,
         providerThread,
         threadId,
+        toolObservations,
         serverConfig,
         events,
         continuationRequests,
@@ -6994,6 +7009,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.equal(resumed.status, "idle");
       assert.equal(DateTime.toEpochMillis(resumed.updatedAt), 1782622450000);
       assert.deepEqual(resumeThreadEnvs, [harness.threadId, undefined, explicitThreadId]);
+      assert.deepEqual(
+        harness.toolObservations.map(({ threadId, providerThreadId }) => ({
+          threadId,
+          providerThreadId,
+        })),
+        [
+          { threadId: harness.threadId, providerThreadId: undefined },
+          { threadId: harness.threadId, providerThreadId: undefined },
+          { threadId: explicitThreadId, providerThreadId: undefined },
+        ],
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -13549,6 +13575,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
       assert.equal(forkedProviderThread.nativeThreadRef?.nativeId, forkThreadId);
       assert.equal(forkedProviderThread.forkedFrom?.providerTurnId, firstTurn.id);
+      assert.deepEqual(
+        harness.toolObservations.map(({ threadId, providerThreadId, facts }) => ({
+          threadId,
+          providerThreadId,
+          facts,
+        })),
+        [
+          {
+            threadId: harness.threadId,
+            providerThreadId: undefined,
+            facts: { attachment: "unattached" },
+          },
+          {
+            threadId: ThreadId.make("thread-archived-fork-target"),
+            providerThreadId: undefined,
+            facts: { attachment: "unattached" },
+          },
+        ],
+      );
     }).pipe(
       Effect.scoped,
       Effect.provide(
