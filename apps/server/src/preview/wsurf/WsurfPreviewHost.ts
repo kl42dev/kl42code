@@ -25,6 +25,7 @@ import {
 import { WsurfPreviewAdapter } from "./WsurfPreviewAdapter.ts";
 
 const RECONNECT_DELAY = "1 second";
+const CLOSE_DEADLINE = "15 seconds";
 
 /** Routes agent preview tools to WSurf Agent Micro Windows while the user selects WSurf as the host. */
 export class WsurfPreviewHost extends Context.Reference<{
@@ -140,8 +141,15 @@ const make = Effect.gen(function* () {
   );
 
   return {
+    // Only a selected WSurf host can be asked, and answer, about a tab.
     ownsTab: (threadId: string, tabId: string) =>
-      Effect.promise(() => adapter.ownsTab(threadId, tabId)),
+      settings.getSettings.pipe(
+        Effect.map((value) => value.wsurfPreviewHost.enabled),
+        Effect.orElseSucceed(() => false),
+        Effect.flatMap((enabled) =>
+          enabled ? Effect.promise(() => adapter.ownsTab(threadId, tabId)) : Effect.succeed(false),
+        ),
+      ),
     // Runs even after WSurf is turned off: its windows outlive the setting.
     closeThread: Effect.fn("WsurfPreviewHost.closeThread")(function* (threadId: string) {
       yield* Effect.tryPromise({
@@ -150,7 +158,13 @@ const make = Effect.gen(function* () {
           isHostBridgeError(cause)
             ? cause
             : bridgeError("internalError", "The WSurf window could not be closed."),
-      });
+      }).pipe(
+        // Bounds the token read and socket checks too, so cleanup never waits on a stuck step.
+        Effect.timeoutOrElse({
+          duration: CLOSE_DEADLINE,
+          orElse: () => Effect.fail(bridgeError("timedOut", "Closing the WSurf window timed out.")),
+        }),
+      );
     }),
   } satisfies typeof WsurfPreviewHost.Service;
 });

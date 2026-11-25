@@ -113,6 +113,9 @@ export class WsurfPreviewAdapter {
   private readonly controls = new Map<string, WsurfThreadControl>();
   private connection: HostBridgeConnection | null = null;
   private connecting: Promise<HostBridgeConnection> | null = null;
+  private connectAbort: AbortController | null = null;
+  /** Windows WSurf reported closed; a reply still in flight for one must not bring it back. */
+  private readonly closedWindows = new Set<string>();
   /** Read with the connection; changing it in Settings resets the adapter. */
   private access: WsurfPreviewHostAccess = "control";
   private epoch = 0;
@@ -136,7 +139,8 @@ export class WsurfPreviewAdapter {
       );
       this.learnTabs(threadId, readTabs(listed.tabs));
     } catch {
-      return false;
+      // Unknown, not absent: let the request reach WSurf so its own error is what the agent sees.
+      return true;
     }
     return known();
   }
@@ -145,6 +149,9 @@ export class WsurfPreviewAdapter {
   reset(): void {
     this.epoch++;
     this.connecting = null;
+    this.connectAbort?.abort();
+    this.connectAbort = null;
+    this.closedWindows.clear();
     const connection = this.connection;
     this.connection = null;
     this.controls.clear();
@@ -183,25 +190,39 @@ export class WsurfPreviewAdapter {
     const capabilities = toHostCapabilities(connection.capabilities, undefined);
     const explicitTabId = request.tabIdExplicit === true ? request.tabId : undefined;
     const input = (request.input ?? {}) as Record<string, unknown>;
+    const invoke = toInvokePreview(operation, input, this.access);
     // WSurf's open always reuses the window's active tab, so a named tab is loaded and read directly.
     if (operation === "open" && explicitTabId !== undefined) {
-      if (input.url !== undefined) {
-        await this.invoke(connection, request, "navigate", { url: input.url }, explicitTabId);
+      if (input.open === true || input.show === true) {
+        throw new WsurfUnsupportedInput({
+          message:
+            "WSurf Micro Window shows its window only when opening without a tabId. Omit tabId to show it, or omit open.",
+        });
       }
-      return this.status(connection, request, explicitTabId, capabilities);
+      const navigated =
+        input.url === undefined
+          ? null
+          : await this.invoke(connection, request, "navigate", { url: input.url }, explicitTabId);
+      // An internal read: the agent has not looked at the page yet.
+      return this.status(
+        connection,
+        { ...request, background: true },
+        explicitTabId,
+        capabilities,
+        navigated,
+      );
     }
-    const invoke = toInvokePreview(operation, input, this.access);
     const result = await this.invoke(connection, request, invoke.operation, invoke.params);
     if (result === null) return emptyStatus(capabilities);
     if (operation === "close") {
-      if (result.windowClosed === true) this.controls.delete(threadId);
+      if (result.windowClosed === true) this.forgetWindow(threadId);
       return toToolResult(operation, result, input);
     }
     if (!STATUS_SHAPED.has(operation)) return toToolResult(operation, result, input);
     if (operation === "navigate" || operation === "dialog") {
       // These replies are partial; a status read completes them without re-syncing the agent.
       const tabId = typeof result.tabId === "string" ? result.tabId : undefined;
-      return this.status(connection, { ...request, background: true }, tabId, capabilities);
+      return this.status(connection, { ...request, background: true }, tabId, capabilities, result);
     }
     return toStatus(
       result,
@@ -210,13 +231,20 @@ export class WsurfPreviewAdapter {
     );
   }
 
+  /** `applied` is an action that already ran; a failed read then reports it instead of failing. */
   private async status(
     connection: HostBridgeConnection,
     request: PreviewAutomationRequest,
     tabId: string | undefined,
     capabilities: ReturnType<typeof toHostCapabilities>,
+    applied: HostBridgeResult | null = null,
   ) {
-    const result = await this.invoke(connection, request, "status", {}, tabId, "status");
+    const result = await this.invoke(connection, request, "status", {}, tabId, "status").catch(
+      (cause: unknown) => {
+        if (applied === null) throw cause;
+        return applied;
+      },
+    );
     if (result === null) return emptyStatus(capabilities);
     return toStatus(
       result,
@@ -239,6 +267,15 @@ export class WsurfPreviewAdapter {
     const control = this.controls.get(threadId);
     if (!observing && control?.owner === "human") {
       throw bridgeError("humanControl", "Window is under human control.");
+    }
+    // Opening creates or reuses the window itself, and closing uses no page refs.
+    const usesRefs = !observing && t3Operation !== "close" && t3Operation !== "open";
+    if (usesRefs && control === undefined) {
+      // After a restart or reconnect to a new pairing T3 has no generation to guard refs with.
+      throw bridgeError(
+        "staleGeneration",
+        "T3 has not seen this WSurf window yet. Take a preview_snapshot before acting.",
+      );
     }
     if (!observing && control?.owner === "unclaimed") {
       throw bridgeError(
@@ -276,38 +313,59 @@ export class WsurfPreviewAdapter {
           result = await call(undefined);
         } catch (retryCause) {
           if (!isNotFound(retryCause) || operation !== "status") throw retryCause;
-          this.controls.delete(threadId);
+          this.forgetWindow(threadId);
           return null;
         }
       } else if (tabId === undefined && operation === "status") {
-        this.controls.delete(threadId);
+        this.forgetWindow(threadId);
         return null;
       } else {
         throw cause;
       }
     }
-    this.learn(threadId, result, observing && request.background !== true);
+    // The agent sees an open's reply as its status, so it counts as a look.
+    this.learn(
+      threadId,
+      result,
+      (observing || t3Operation === "open") && request.background !== true,
+    );
     return result;
+  }
+
+  private forgetWindow(threadId: string) {
+    const windowId = this.controls.get(threadId)?.windowId;
+    if (windowId) this.closedWindows.add(windowId);
+    this.controls.delete(threadId);
   }
 
   private learn(threadId: string, result: HostBridgeResult, observed: boolean) {
     const previous = this.controls.get(threadId);
-    const windowId = typeof result.windowId === "string" ? result.windowId : previous?.windowId;
     const reported = typeof result.generation === "number" ? result.generation : undefined;
-    if (windowId === undefined || (reported === undefined && previous === undefined)) return;
-    const sameWindow = previous?.windowId === windowId;
+    const replyWindow = typeof result.windowId === "string" ? result.windowId : undefined;
+    if (replyWindow !== undefined && this.closedWindows.has(replyWindow)) return;
+    if (reported === undefined && previous === undefined) return;
+    // Snapshot and action replies name no window; they come from the thread's current one.
+    const sameWindow =
+      previous !== undefined &&
+      (replyWindow === undefined ||
+        previous.windowId === null ||
+        previous.windowId === replyWindow);
     // A reply sent before a newer ownerChanged must not roll the owner back.
-    const current =
-      sameWindow && reported !== undefined && reported < previous.generation ? undefined : reported;
-    const generation = current ?? previous!.generation;
+    const newer = reported !== undefined && (!sameWindow || reported >= previous.generation);
+    const generation = newer ? reported : previous!.generation;
     this.controls.set(threadId, {
-      windowId,
+      windowId: replyWindow ?? previous?.windowId ?? null,
       tabId: typeof result.tabId === "string" ? result.tabId : (previous?.tabId ?? null),
       owner:
-        (current !== undefined ? readOwner(result.owner) : undefined) ??
-        (sameWindow ? previous.owner : "agent"),
+        (newer ? readOwner(result.owner) : undefined) ?? (sameWindow ? previous.owner : "agent"),
       generation,
-      observedGeneration: observed || !sameWindow ? generation : previous.observedGeneration,
+      // Only what the agent was shown counts: an older reply leaves it behind, so it re-reads.
+      observedGeneration:
+        observed && reported !== undefined
+          ? reported
+          : sameWindow
+            ? previous.observedGeneration
+            : generation - 1,
       tabs: sameWindow ? previous.tabs : [],
     });
   }
@@ -320,6 +378,7 @@ export class WsurfPreviewAdapter {
       return;
     }
     if (!first?.windowId || typeof first.generation !== "number") return;
+    if (this.closedWindows.has(first.windowId)) return;
     // Learned without the agent looking, so its first action re-reads before acting.
     this.controls.set(threadId, {
       windowId: first.windowId,
@@ -337,7 +396,10 @@ export class WsurfPreviewAdapter {
     const previous = this.controls.get(threadId);
     switch (event.event) {
       case "ownerChanged": {
-        const sameWindow = previous?.windowId === event.payload.windowId;
+        if (this.closedWindows.has(event.payload.windowId)) return;
+        const sameWindow =
+          previous !== undefined &&
+          (previous.windowId === null || previous.windowId === event.payload.windowId);
         if (sameWindow && event.payload.generation < previous.generation) return;
         this.controls.set(threadId, {
           windowId: event.payload.windowId,
@@ -355,6 +417,7 @@ export class WsurfPreviewAdapter {
         this.learnTabs(threadId, event.payload.tabs);
         return;
       case "windowClosed":
+        this.closedWindows.add(event.payload.windowId);
         if (previous?.windowId === event.payload.windowId) this.controls.delete(threadId);
         return;
     }
@@ -364,6 +427,8 @@ export class WsurfPreviewAdapter {
     if (this.connection && !this.connection.closed) return Promise.resolve(this.connection);
     if (this.connecting) return this.connecting;
     const epoch = this.epoch;
+    const abort = new AbortController();
+    this.connectAbort = abort;
     const stale = () => bridgeError("closed", "The WSurf preview host was reconfigured.");
     const connecting = this.options.config().then((config) => {
       // A settings change while the token was read must not open the old socket.
@@ -373,6 +438,7 @@ export class WsurfPreviewAdapter {
         socketPath: config.socketPath,
         token: config.token,
         host: "t3-code",
+        signal: abort.signal,
         ...(this.options.handshakeTimeoutMs === undefined
           ? {}
           : { handshakeTimeoutMs: this.options.handshakeTimeoutMs }),

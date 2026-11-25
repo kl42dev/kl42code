@@ -10,7 +10,8 @@ import type { HostBridgeCapabilities, HostBridgeOwner, HostBridgeTab } from "./H
 
 /** What T3 last learned about one thread's Agent Micro Window. WSurf stays the authority. */
 export interface WsurfThreadControl {
-  readonly windowId: string;
+  /** Null until a reply or event names it; snapshot and action replies do not. */
+  readonly windowId: string | null;
   readonly tabId: string | null;
   readonly owner: HostBridgeOwner;
   /** WSurf's current window generation, from replies and `ownerChanged`. */

@@ -766,6 +766,96 @@ describe("WsurfPreviewHost", () => {
     ),
   );
 
+  it.live("counts only what the agent was shown as its last look", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        const unseen = yield* step(bridge, [])("preview_act", { action: "click", locator: "e3" });
+        expect(unseen.sent).toEqual([]);
+        expect(unseen.result).toMatchObject({ reason: "interrupted" });
+
+        yield* step(bridge, [opened()])("preview_open", {});
+        for (const [owner, generation] of [
+          ["human", 2],
+          ["agent", 3],
+        ] as const) {
+          bridge.push("ownerChanged", {
+            windowId: WINDOW,
+            tabId: TAB,
+            threadId,
+            owner,
+            generation,
+          });
+        }
+        yield* processedEvents(bridge);
+        // A snapshot taken before the handoff shows generation-1 refs.
+        yield* step(bridge, [{ result: { tabId: TAB, page: "", generation: 1, viewport: {} } }])(
+          "preview_snapshot",
+          {},
+        );
+        // preview_open with a port target reads the named tab internally before navigating.
+        const portOpen = yield* step(bridge, [
+          statusReply("agent", 3),
+          { result: { tabId: TAB, generation: 3 } },
+        ])("preview_open", {
+          tabId: TAB,
+          target: { kind: "environment-port", port: 3000 },
+        });
+        expect(portOpen.sent[1]?.params).toMatchObject({
+          operation: "navigate",
+          expectedGeneration: 1,
+        });
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("keeps a closed window closed and reports an applied navigation", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        yield* step(bridge, [opened()])("preview_open", {});
+        const navigated = yield* step(bridge, [
+          { result: { tabId: TAB, url: "https://example.com/", generation: 1 } },
+          { drop: true },
+        ])("preview_navigate", { url: "https://example.com" });
+        expect(navigated.result).toMatchObject({ tabId: TAB, url: "https://example.com/" });
+
+        const shown = yield* step(bridge, [])("preview_open", { tabId: TAB, open: true });
+        expect(shown.sent).toEqual([]);
+        expect(String(shown.result.message)).toContain("Omit tabId to show it");
+
+        bridge.push("windowClosed", { windowId: WINDOW, threadId });
+        // A status answered before the close must not bring the window back.
+        yield* step(bridge, [statusReply("agent", 1)])("preview_status", {});
+        const after = yield* step(bridge, [])("preview_act", { action: "click", locator: "e3" });
+        expect(after.sent).toEqual([]);
+        bridge.reply({ result: { tabs: [] } });
+        expect(yield* (yield* WsurfPreviewHost.WsurfPreviewHost).ownsTab(threadId, TAB)).toBe(
+          false,
+        );
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("sends a close for a tab it cannot look up to WSurf instead of reporting success", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        bridge.reply({ drop: true });
+        expect(yield* (yield* WsurfPreviewHost.WsurfPreviewHost).ownsTab(threadId, TAB)).toBe(true);
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
   it.live("reports an unpaired WSurf without falling back to another host", () =>
     withBridge(
       (bridge) =>

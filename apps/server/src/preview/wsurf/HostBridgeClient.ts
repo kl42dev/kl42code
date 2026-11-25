@@ -108,6 +108,8 @@ export interface HostBridgeConnectOptions {
   readonly handshakeTimeoutMs?: number;
   readonly onEvent?: (event: HostBridgeEvent) => void;
   readonly onClose?: (error: HostBridgeError) => void;
+  /** Aborting before the hello is written means the token is never sent. */
+  readonly signal?: AbortSignal;
 }
 
 export interface HostBridgeRequestOptions {
@@ -262,6 +264,8 @@ export class HostBridgeConnection {
 
   static async connect(options: HostBridgeConnectOptions): Promise<HostBridgeConnection> {
     await assertTrustedSocket(options.socketPath);
+    const aborted = () => bridgeError("closed", "The host bridge connection was cancelled.");
+    if (options.signal?.aborted) throw aborted();
     return new Promise((resolve, reject) => {
       const socket = NodeNet.createConnection({ path: options.socketPath });
       let buffer = "";
@@ -276,11 +280,14 @@ export class HostBridgeConnection {
         reject(error);
       };
       const timer = setTimeout(
-        () => fail(bridgeError("unavailable", "WSurf did not answer the host bridge handshake.")),
+        () => fail(bridgeError("timedOut", "WSurf did not answer the host bridge handshake.")),
         options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
       );
+      const onAbort = () => fail(aborted());
+      options.signal?.addEventListener("abort", onAbort, { once: true });
       socket.setEncoding("utf8");
       socket.once("connect", () => {
+        if (options.signal?.aborted) return fail(aborted());
         socket.write(
           `${JSON.stringify({
             wsurf: "host-hello",
@@ -341,6 +348,7 @@ export class HostBridgeConnection {
           }
           settled = true;
           clearTimeout(timer);
+          options.signal?.removeEventListener("abort", onAbort);
           connection = new HostBridgeConnection(
             socket,
             readCapabilities(message.capabilities),
