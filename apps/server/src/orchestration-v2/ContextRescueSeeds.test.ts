@@ -47,6 +47,7 @@ import { AcpRegistryOrchestratorReplayHarness } from "./Adapters/AcpRegistryAdap
 import { ClaudeOrchestratorReplayHarness } from "./Adapters/ClaudeAdapterV2.testkit.ts";
 import { CodexOrchestratorReplayHarness } from "./Adapters/CodexAdapterV2.testkit.ts";
 import { CursorOrchestratorReplayHarness } from "./Adapters/CursorAdapterV2.testkit.ts";
+import { GrokOrchestratorReplayHarness } from "./Adapters/GrokAdapterV2.testkit.ts";
 import { KiroOrchestratorReplayHarness } from "./Adapters/KiroAdapterV2.testkit.ts";
 import {
   materializeMuseReplayWorkspace,
@@ -68,8 +69,10 @@ import {
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
 import { runOrchestratorV2Scenario } from "./testkit/OrchestratorScenario.ts";
+import { GROK_PROMPT_ERROR_PROMPT } from "./testkit/fixtures/grok_prompt_error/input.ts";
 import { messageRestartInput } from "./testkit/fixtures/message_steering/input.ts";
 import {
+  MESSAGE_STEERING_INITIAL_PROMPT,
   MESSAGE_STEERING_STEER_PROMPT,
   MULTI_TURN_FIRST_PROMPT,
   MULTI_TURN_SECOND_PROMPT,
@@ -79,6 +82,7 @@ import {
   THREAD_ROLLBACK_AFTER_PROMPT,
   THREAD_ROLLBACK_FIRST_PROMPT,
   THREAD_ROLLBACK_SECOND_PROMPT,
+  TURN_INTERRUPT_PROMPT,
   materializeFixtureInput,
   projectionFor,
   type OrchestratorFixtureInput,
@@ -99,6 +103,26 @@ const instanceId = ProviderInstanceId.make("fixture");
 const threadId = ThreadId.make("thread");
 const providerThreadId = ProviderThreadId.make("provider-thread");
 const decodeOmpSettings = Schema.decodeSync(OmpSettings);
+const hasReplayRequestId = Schema.is(Schema.Struct({ id: Schema.Number }));
+const isCodexTurnCompleted = Schema.is(
+  Schema.Struct({
+    method: Schema.Literal("turn/completed"),
+    params: Schema.Struct({ turn: Schema.Struct({ id: Schema.String }) }),
+  }),
+);
+const isPiUserMessageStart = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("message_start"),
+    message: Schema.Struct({ role: Schema.Literal("user") }),
+  }),
+);
+const isPiQueuedPromptReply = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("response"),
+    command: Schema.Literal("prompt"),
+    data: Schema.Struct({ disposition: Schema.Literal("queued") }),
+  }),
+);
 
 function record(
   id: string,
@@ -448,6 +472,159 @@ function runRealAdapterHistory<
 }
 
 describe("real-adapter rescue history ingestion", () => {
+  effectIt.effect("excludes the refused Grok prompt even though the adapter created a turn", () =>
+    Effect.gen(function* () {
+      const { projection, history } = yield* runRealAdapterHistory({
+        fixtureName: "grok_prompt_error",
+        driver: "grok",
+        harness: GrokOrchestratorReplayHarness,
+      });
+      expect(projection.runs.map(({ status }) => status)).toEqual(["failed", "completed"]);
+      expect(history?.filter(({ role }) => role === "user")).toHaveLength(1);
+      expect(history?.map(({ text }) => text)).not.toContain(GROK_PROMPT_ERROR_PROMPT);
+    }),
+  );
+
+  effectIt.effect.each([
+    {
+      reply: "acknowledged",
+      expected: [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT],
+    },
+    { reply: "wrong turn", expected: [MESSAGE_STEERING_INITIAL_PROMPT] },
+  ] as const)(
+    "uses only the matching Codex steer acknowledgement ($reply)",
+    ({ reply, expected }) =>
+      Effect.gen(function* () {
+        const { projection, history } = yield* runRealAdapterHistory({
+          fixtureName: "message_steering",
+          driver: "codex",
+          harness: CodexOrchestratorReplayHarness,
+          materializeWorkspace: (transcript, workspace) => {
+            const materialized = materializeReplayTranscriptWorkspace(transcript, workspace);
+            return Effect.succeed({
+              ...materialized,
+              entries: materialized.entries.map((entry) => {
+                if (
+                  reply === "acknowledged" ||
+                  entry.type !== "emit_inbound" ||
+                  entry.label !== "turn/steer" ||
+                  !hasReplayRequestId(entry.frame)
+                )
+                  return entry;
+                return {
+                  ...entry,
+                  frame: { id: entry.frame.id, result: { turnId: "unrelated-turn" } },
+                };
+              }),
+            });
+          },
+        });
+        expect(projection.runs.map(({ status }) => status)).toEqual(["completed"]);
+        expect(projection.messages.some(({ text }) => text === MESSAGE_STEERING_STEER_PROMPT)).toBe(
+          true,
+        );
+        expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(
+          expected,
+        );
+      }),
+  );
+
+  effectIt.effect("keeps the admitted Codex prompt when its turn is interrupted", () =>
+    Effect.gen(function* () {
+      const { projection, history } = yield* runRealAdapterHistory({
+        fixtureName: "turn_interrupt",
+        driver: "codex",
+        harness: CodexOrchestratorReplayHarness,
+        materializeWorkspace: (transcript, workspace) =>
+          Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+      });
+      expect(projection.runs.map(({ status }) => status)).toEqual(["interrupted"]);
+      expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual([
+        TURN_INTERRUPT_PROMPT,
+      ]);
+    }),
+  );
+
+  effectIt.effect.each(["read", "queued", "refused"] as const)(
+    "uses native Pi evidence for a %s steer",
+    (delivery) =>
+      Effect.gen(function* () {
+        const { projection, history } = yield* runRealAdapterHistory({
+          fixtureName: "message_steering",
+          driver: "pi",
+          harness: PiOrchestratorReplayHarness,
+          materializeWorkspace: (transcript) => {
+            if (delivery === "read") return Effect.succeed(transcript);
+            let userStarts = 0;
+            return Effect.succeed({
+              ...transcript,
+              entries: transcript.entries.flatMap<ProviderReplayTranscript["entries"][number]>(
+                (entry) => {
+                  if (entry.type !== "emit_inbound") return [entry];
+                  if (isPiUserMessageStart(entry.frame) && ++userStarts === 2) return [];
+                  if (delivery !== "refused" || !isPiQueuedPromptReply(entry.frame)) return [entry];
+                  return [
+                    {
+                      ...entry,
+                      frame: {
+                        ...entry.frame,
+                        success: false,
+                        error: "Fixture rejected the steer",
+                      },
+                    },
+                  ];
+                },
+              ),
+            });
+          },
+        });
+        expect(projection.runs.map(({ status }) => status)).toEqual(["completed"]);
+        expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(
+          delivery === "read"
+            ? [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT]
+            : [MESSAGE_STEERING_INITIAL_PROMPT],
+        );
+      }),
+  );
+
+  effectIt.effect("keeps the admitted Codex prompt when its turn later fails", () =>
+    Effect.gen(function* () {
+      const { projection, history } = yield* runRealAdapterHistory({
+        fixtureName: "simple",
+        driver: "codex",
+        harness: CodexOrchestratorReplayHarness,
+        materializeWorkspace: (transcript, workspace) => {
+          const materialized = materializeReplayTranscriptWorkspace(transcript, workspace);
+          return Effect.succeed({
+            ...materialized,
+            entries: materialized.entries.map((entry) =>
+              entry.type !== "emit_inbound" || !isCodexTurnCompleted(entry.frame)
+                ? entry
+                : {
+                    ...entry,
+                    frame: {
+                      ...entry.frame,
+                      params: {
+                        ...entry.frame.params,
+                        turn: {
+                          ...entry.frame.params.turn,
+                          status: "failed",
+                          error: { message: "Fixture failed after prompt admission." },
+                        },
+                      },
+                    },
+                  },
+            ),
+          });
+        },
+      });
+      expect(projection.runs.map(({ status }) => status)).toEqual(["failed"]);
+      expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual([
+        SIMPLE_PROMPT,
+      ]);
+    }),
+  );
+
   effectIt.effect.each([
     {
       label: "Claude Code multi-turn (weak terminal ref)",

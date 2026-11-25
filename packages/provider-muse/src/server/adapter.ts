@@ -2256,6 +2256,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               );
               return yield* protocolError("Muse admitted the turn under an unexpected identity");
             }
+            if (nativeSessionId !== undefined) {
+              yield* emit(
+                ProviderAdapter.userInputAccepted(turnInput, providerTurn.id, nativeSessionId),
+              );
+            }
             if (sendActivePrompts !== undefined) activePromptsSent = sendActivePrompts;
           }
         }).pipe(

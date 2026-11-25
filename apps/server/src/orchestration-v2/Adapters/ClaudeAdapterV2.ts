@@ -5529,6 +5529,7 @@ interface ActiveClaudeTurnContext {
   readonly subagentsByTaskId: Map<string, ActiveClaudeSubagent>;
   readonly subagentsByToolUseId: Map<string, ActiveClaudeSubagent>;
   readonly promptUuid: string | null;
+  inputReceiptEmitted?: true;
   promptEcho: "pending" | "confirmed";
   // MCP app notes this turn's prompt carries, recorded as delivered only if the turn completes.
   appContextOffered?: ReadonlyMap<string, string> | undefined;
@@ -9883,6 +9884,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             // Claude now answers this steer, and that answer's result ends the turn.
             absorbHeldResult(context);
             yield* emitSteerStatus(context, steer.messageId, "completed");
+            const nativeThreadId = context.input.providerThread.nativeThreadRef?.nativeId;
+            if (nativeThreadId != null) {
+              yield* emitProviderEvent({
+                ...ProviderAdapter.userInputAccepted(
+                  context.input,
+                  context.providerTurnId,
+                  nativeThreadId,
+                ),
+                messageId: steer.messageId,
+              });
+            }
           }
           // Claude removed the steer before reading it. Its item stays pending, so the orchestrator
           // sends it as the next turn once this run ends.
@@ -11829,6 +11841,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (message.parent_tool_use_id === null) {
               // CLI notices and API errors arrive as assistant messages from "<synthetic>".
               if (message.message.model && message.message.model !== "<synthetic>") {
+                yield* recordInputReceipt(context, liveQuery.nativeThreadId);
                 context.rootModels.add(message.message.model);
                 context.executedModel = resolveClaudeReportedModelSlug(
                   modelCatalog,
@@ -13016,6 +13029,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
           );
 
+        const recordInputReceipt = Effect.fnUntraced(function* (
+          context: ActiveClaudeTurnContext,
+          nativeThreadId: string,
+        ) {
+          if (context.inputReceiptEmitted || context.promptUuid === null) return;
+          context.inputReceiptEmitted = true;
+          yield* emitProviderEvent(
+            ProviderAdapter.userInputAccepted(
+              context.input,
+              context.providerTurnId,
+              nativeThreadId,
+            ),
+          );
+        });
+
         const releaseHeldRootFrames = Effect.fnUntraced(function* (
           context: ActiveClaudeTurnContext,
         ) {
@@ -13071,6 +13099,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return;
           }
           if (claudeEchoedPromptUuids(message).includes(context.promptUuid)) {
+            yield* recordInputReceipt(context, liveQuery.nativeThreadId);
             if (
               liveQuery.promptEchoMode === "unknown" ||
               liveQuery.promptEchoMode === "acknowledged"
@@ -13091,6 +13120,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             if (lifecycle.state === "started") {
               context.promptStarted = true;
+              yield* recordInputReceipt(context, liveQuery.nativeThreadId);
             }
             // Previously recorded prompt uuids complete without starting a turn.
             if (lifecycle.state === "completed" && !context.promptStarted) {

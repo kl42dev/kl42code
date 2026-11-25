@@ -30,6 +30,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+import { contextRescueDigest } from "./ContextRescueRecord.ts";
 
 const MAX_RESCUE_RECORDS = 512;
 const MAX_RESCUE_HISTORY_BYTES = 1_048_576;
@@ -98,7 +99,10 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       JOIN orchestration_v2_projection_run_attempts AS attempt
         ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
       JOIN orchestration_v2_projection_messages AS message
-        ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+        ON message.message_id = CASE WHEN item.type = 'user_message'
+          THEN json_extract(item.payload_json, '$.messageId')
+          ELSE json_extract(run.payload_json, '$.userMessageId')
+        END
       WHERE item.thread_id = ${input.threadId}
         AND item.type NOT IN (
           'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'
@@ -122,6 +126,7 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
         AND lower(ltrim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT LIKE '/goal %'
         AND attempt.thread_id = item.thread_id AND attempt.run_id = run.run_id
         AND attempt.provider_thread_id = item.provider_thread_id
+        AND json_extract(attempt.payload_json, '$.providerInstanceId') = ${input.instanceId}
         AND attempt.status IN ('completed', 'interrupted', 'failed')
         AND json_extract(attempt.payload_json, '$.nativeThreadId') = ${input.nativeThreadId}
         AND (
@@ -155,14 +160,11 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
           OR
           (item.type = 'user_message'
            AND item.node_id = attempt.root_node_id
+           AND message.node_id = item.node_id
            AND (
-             json_extract(item.payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn')
-             OR (
-               json_extract(attempt.payload_json, '$.reason') = 'steering_restart'
-               AND json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
-             )
+             (item.provider_turn_id IS NULL AND message.message_id = json_extract(run.payload_json, '$.userMessageId'))
+             OR json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
            )
-           AND message.message_id = json_extract(item.payload_json, '$.messageId')
            AND lower(trim(json_extract(item.payload_json, '$.text'))) NOT IN ('/compact', '/logout', '/goal')
            AND lower(ltrim(json_extract(item.payload_json, '$.text'))) NOT LIKE '/goal %'
            AND EXISTS (
@@ -177,6 +179,17 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
                AND length(json_extract(turn.payload_json, '$.nativeTurnRef.nativeId')) > 0
                AND (json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') IS NULL
                     OR json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId})
+               AND (
+                 (turn.provider_turn_id = json_extract(item.payload_json, '$.nativeInputReceipt.providerTurnId')
+                  AND json_extract(item.payload_json, '$.nativeInputReceipt.nativeThreadDigest') = ${contextRescueDigest(input.nativeThreadId)}
+                  AND (item.provider_turn_id IS NULL OR item.provider_turn_id = turn.provider_turn_id))
+                 OR
+                 (json_extract(item.payload_json, '$.nativeInputReceipt') IS NULL
+                  AND item.provider_turn_id IS NULL
+                  AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
+                  AND json_extract(turn.payload_json, '$.nativeTurnRef.strength') = 'strong'
+                  AND json_extract(turn.payload_json, '$.nativeTurnRef.driver') IN ('codex', 'cursor', 'omp', 'pi'))
+               )
            ))
         )
         AND length(json_extract(item.payload_json, '$.text')) > 0

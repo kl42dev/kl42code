@@ -194,6 +194,7 @@ it("accounts for media handling on every adapter event kind", () => {
     "subagent.updated": "conversation and native metadata",
     "turn_item.updated": "scrub provider tool content and display fields by producer",
     "turn.terminal": "scrub provider failure or stop reason",
+    "user_input.accepted": "store the owning native attachment digest with the user message",
   } satisfies Record<ProviderAdapter.ProviderAdapterV2Event["type"], string>;
 
   const kinds = ProviderAdapter.ProviderAdapterV2Event.members.map(

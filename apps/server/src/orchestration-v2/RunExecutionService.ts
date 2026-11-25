@@ -550,6 +550,14 @@ export function routeProviderEvent(
       return [ownsRun(event.message.runId) || ownsChildThread(event.message.threadId), state];
     case "steer.updated":
       return [ownsRun(event.runId), state];
+    case "user_input.accepted":
+      return [
+        event.threadId === input.threadId &&
+          event.runId === input.runId &&
+          event.providerThreadId === input.providerThreadId &&
+          state.ownedProviderTurns.get(event.providerTurnId) === input.providerThreadId,
+        state,
+      ];
     case "turn_item.updated": {
       if (
         ownsRun(event.turnItem.runId) ||

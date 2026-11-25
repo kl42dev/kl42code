@@ -2518,6 +2518,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const readSteer = role === "user" ? turn?.unreadSteers.shift() : undefined;
             if (turn !== null && readSteer !== undefined) {
               yield* emitSteerStatus(turn, readSteer, "completed");
+              const nativeThreadId = turn.providerTurn.nativeThreadRef?.nativeId;
+              if (nativeThreadId != null) {
+                yield* emit({
+                  ...ProviderAdapter.userInputAccepted(
+                    turn.turnInput,
+                    turn.providerTurn.id,
+                    nativeThreadId,
+                  ),
+                  messageId: readSteer,
+                });
+              }
             }
             return;
           }

@@ -49,6 +49,7 @@ import {
 } from "./toolOutputImageBytes.ts";
 import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
+import { contextRescueDigest } from "./ContextRescueRecord.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -680,6 +681,7 @@ export const layer: Layer.Layer<
               ];
             }
             case "background_work.updated":
+            case "user_input.accepted":
               return [];
             case "command_output.delta":
             case "prompt_suggestion.updated":
@@ -772,6 +774,73 @@ export const layer: Layer.Layer<
         /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
         Effect.fnUntraced(
           function* (input) {
+            if (input.event.type === "user_input.accepted") {
+              const ack = input.event;
+              const nativeThreadDigest = contextRescueDigest(ack.nativeThreadId);
+              const item = yield* projections
+                .getTurnItem({
+                  threadId: ack.threadId,
+                  itemId: idAllocator.derive.userTurnItem({ messageId: ack.messageId }),
+                })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderEventNormalizeError({
+                        providerSessionId: input.providerSessionId,
+                        threadId: input.threadId,
+                        eventType: ack.type,
+                        cause,
+                      }),
+                  ),
+                );
+              if (
+                item?.type !== "user_message" ||
+                item.runId !== ack.runId ||
+                item.messageId !== ack.messageId ||
+                item.providerThreadId !== ack.providerThreadId ||
+                (item.providerTurnId !== null && item.providerTurnId !== ack.providerTurnId) ||
+                (item.nativeInputReceipt?.providerTurnId === ack.providerTurnId &&
+                  item.nativeInputReceipt.nativeThreadDigest === nativeThreadDigest)
+              )
+                return [];
+              const event = yield* makeDomainEvent(input, {
+                type: "turn-item.updated",
+                threadId: item.threadId,
+                payload: {
+                  ...item,
+                  nativeInputReceipt: {
+                    providerTurnId: ack.providerTurnId,
+                    nativeThreadDigest,
+                  },
+                },
+                runId: item.runId,
+                nodeId: item.nodeId,
+              }).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderEventNormalizeError({
+                      providerSessionId: input.providerSessionId,
+                      threadId: input.threadId,
+                      eventType: ack.type,
+                      cause,
+                    }),
+                ),
+              );
+              return yield* eventSink
+                .writeIfTurnItemUnchanged({ expected: item, events: [event] })
+                .pipe(
+                  retryLockTimeout,
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderEventPublishError({
+                        providerSessionId: input.providerSessionId,
+                        eventCount: 1,
+                        cause,
+                      }),
+                  ),
+                  Effect.map((result) => result.storedEvents),
+                );
+            }
             const events = yield* normalize(input);
             if (events.length === 0) {
               return [];

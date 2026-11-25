@@ -8541,7 +8541,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unsentNotes = (turnInput.appContext ?? []).filter(
                 (entry) => sentContext?.[entry.key]?.value !== entry.text,
               );
-              yield* client.request("turn/steer", {
+              const reply = yield* client.request("turn/steer", {
                 expectedTurnId: activeTurn.nativeTurnId,
                 input: [
                   ...unsentNotes.map((entry) => ({
@@ -8552,6 +8552,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ],
                 threadId,
               });
+              if (reply.turnId === activeTurn.nativeTurnId) {
+                yield* emitProviderEvent(
+                  ProviderAdapter.userInputAccepted(turnInput, activeTurn.providerTurnId, threadId),
+                );
+              }
               if (unsentNotes.length > 0) {
                 yield* Ref.update(additionalContextByThread, (current) => {
                   const next = new Map(current);
