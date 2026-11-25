@@ -1,4 +1,7 @@
-import { managedHostPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import {
+  managedHostPresentation,
+  showsPiDurableInstance,
+} from "@t3tools/client-runtime/managed-provider-host";
 import type {
   ServerProvider,
   ServerProviderVersionAdvisory,
@@ -53,10 +56,28 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
   );
 }
 
+function managedHostStatusKey(host: NonNullable<ServerProvider["managedHost"]>): ProviderStatusKey {
+  if (
+    host.recovery?.state === "blocked" ||
+    host.phase === "recovery-required" ||
+    host.phase === "unavailable"
+  ) {
+    return "error";
+  }
+  return "warning";
+}
+
 export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
-  if (provider && !provider.enabled) return "disabled";
-  if (provider?.status === "ready" && provider.startAvailability === "unavailable")
-    return "warning";
+  if (provider && !provider.enabled) {
+    return showsPiDurableInstance(false, provider) && provider.managedHost !== undefined
+      ? managedHostStatusKey(provider.managedHost)
+      : "disabled";
+  }
+  if (provider?.status === "ready" && provider.startAvailability === "unavailable") {
+    return provider.managedHost !== undefined
+      ? managedHostStatusKey(provider.managedHost)
+      : "warning";
+  }
   if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
   return provider?.status ?? "warning";
 }
@@ -74,6 +95,13 @@ export function getProviderSummary(
     };
   }
   if (!provider.enabled || provider.status === "disabled") {
+    if (showsPiDurableInstance(false, provider) && provider.managedHost !== undefined) {
+      const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
+      return {
+        headline: host.status,
+        detail: host.reason ?? host.queue ?? provider.message ?? null,
+      };
+    }
     return {
       headline: resolve(msg("Disabled", { $context: "provider status" })),
       detail:
@@ -92,7 +120,14 @@ export function getProviderSummary(
   // A managed host has no CLI to find; it says itself why it cannot run.
   if (!provider.installed && provider.managedHost !== undefined) {
     const host = managedHostPresentation(provider.managedHost, provider.enabled, resolve);
-    return { headline: host.status, detail: provider.message ?? host.reason };
+    const preferHostDetail =
+      provider.managedHost.recovery !== undefined || provider.managedHost.queueHeld === true;
+    return {
+      headline: host.status,
+      detail: preferHostDetail
+        ? (host.reason ?? host.queue ?? provider.message ?? null)
+        : (provider.message ?? host.reason ?? host.queue),
+    };
   }
   if (!provider.installed) {
     return {
