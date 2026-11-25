@@ -57,6 +57,7 @@ const boxContextDefaults = {
   contextRescueOrder: ["promotion", "shake", "handoff", "snapcompact", "soft"],
 } as const;
 const boxThread = ThreadId.make("thread:box-auto");
+const boxSupervisedThread = ThreadId.make("thread:box-supervised");
 const boxRun = RunId.make("run:box-auto");
 
 /** What B's thread service was asked to do. */
@@ -101,6 +102,16 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       linkOrigin: { sessionId, label: "T3 Code · Laptop" },
     })),
   );
+  const linkedSupervised = Ref.get(linkSession).pipe(
+    Effect.map((sessionId) => ({
+      ...liveThreadShell(boxSupervisedThread, {
+        runtimeMode: "approval-required",
+        activeRunId: null,
+      }),
+      projectId: boxProject,
+      linkOrigin: { sessionId, label: "T3 Code · Laptop" },
+    })),
+  );
   const users = { ...liveThreadShell(usersThread, { runtimeMode: "auto" }), projectId: boxProject };
   const run = (status: OrchestrationV2Run["status"]) =>
     ({
@@ -113,7 +124,11 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       completedAt: null,
     }) as unknown as OrchestrationV2Run;
   const shellOf = (threadId: ThreadId): Effect.Effect<OrchestrationV2ThreadShell | null> =>
-    threadId === boxThread ? linked : Effect.succeed(threadId === usersThread ? users : null);
+    threadId === boxThread
+      ? linked
+      : threadId === boxSupervisedThread
+        ? linkedSupervised
+        : Effect.succeed(threadId === usersThread ? users : null);
   const projectionOf = (threadId: ThreadId) =>
     shellOf(threadId).pipe(
       Effect.map(
@@ -370,7 +385,9 @@ const makeLaptop = Effect.gen(function* () {
                   threadId,
                   threadId === ThreadId.make("thread:laptop-plan")
                     ? { runtimeMode: "full-access", interactionMode: "plan" }
-                    : { runtimeMode: "full-access" },
+                    : threadId === ThreadId.make("thread:laptop-ended")
+                      ? { runtimeMode: "full-access", activeRunId: null }
+                      : { runtimeMode: "full-access" },
                 ),
           ),
         getProjectThreadRecords: ({ threadId }) =>
@@ -421,22 +438,24 @@ const makeLaptop = Effect.gen(function* () {
     capabilities,
     issuedAt: 1,
   });
+  const callWithScope = (
+    scope: McpInvocationContext.McpInvocationScope,
+    name: string,
+    args: Record<string, unknown>,
+  ) =>
+    server
+      .callTool({ name, arguments: args })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, mcpClient),
+      );
   const call = (
     caller: string,
     name: string,
     args: Record<string, unknown>,
     capabilities?: ReadonlySet<McpInvocationContext.McpCapability>,
-  ) =>
-    server
-      .callTool({ name, arguments: args })
-      .pipe(
-        Effect.provideService(
-          McpInvocationContext.McpInvocationContext,
-          scopeOf(caller, capabilities),
-        ),
-        Effect.provideService(McpSchema.McpServerClient, mcpClient),
-      );
-  return { links: Context.get(linking, PeerLinks.PeerLinks), call };
+  ) => callWithScope(scopeOf(caller, capabilities), name, args);
+  return { links: Context.get(linking, PeerLinks.PeerLinks), call, callWithScope };
 });
 
 const failureOf = (result: McpSchema.CallToolResult) => {
@@ -1327,6 +1346,76 @@ it.effect(
           contextPolicy: null,
         });
         expect(failureOf(planDenied)).toMatchObject({ code: "interaction_mode_escalation_denied" });
+
+        // Sender-side write preflight composes with destination editability on forwarded reads:
+        // a live writable caller sees editable: true on a link-owned approval-required thread, while
+        // a read-only client or ended caller thread on the sender sees editable: false over the
+        // same writable link, matching local write refusal.
+        const liveRead = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxSupervisedThread,
+        });
+        expect(liveRead.isError).toBe(false);
+        expect(liveRead.structuredContent).toMatchObject({
+          threadId: boxSupervisedThread,
+          contextPolicyState: { editable: true },
+        });
+
+        const readOnlyClientScope: McpInvocationContext.McpInvocationScope = {
+          environmentId: laptop.environmentId,
+          requestNamespace: "client:laptop-readonly",
+          thread: undefined,
+          client: {
+            sessionId: "client-readonly",
+            label: "Read-only MCP client",
+            access: "read-only",
+          },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const readOnlyClientRead = yield* a.callWithScope(
+          readOnlyClientScope,
+          "t3_thread_configure",
+          {
+            environmentId: capableDesc.environmentId,
+            threadId: boxSupervisedThread,
+          },
+        );
+        expect(readOnlyClientRead.isError).toBe(false);
+        expect(readOnlyClientRead.structuredContent).toMatchObject({
+          threadId: boxSupervisedThread,
+          contextPolicyState: { editable: false },
+        });
+        yield* Ref.set(capablePeer.bearers, []);
+        const readOnlyClientWrite = yield* a.callWithScope(
+          readOnlyClientScope,
+          "t3_thread_configure",
+          {
+            environmentId: capableDesc.environmentId,
+            threadId: boxSupervisedThread,
+            contextPolicy: { mode: "providerDefaults" },
+          },
+        );
+        expect(failureOf(readOnlyClientWrite)).toMatchObject({ code: "capability_denied" });
+        expect(yield* Ref.get(capablePeer.bearers)).toEqual([]);
+
+        const endedCallerRead = yield* a.call("thread:laptop-ended", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxSupervisedThread,
+        });
+        expect(endedCallerRead.isError).toBe(false);
+        expect(endedCallerRead.structuredContent).toMatchObject({
+          threadId: boxSupervisedThread,
+          contextPolicyState: { editable: false },
+        });
+        yield* Ref.set(capablePeer.bearers, []);
+        const endedCallerWrite = yield* a.call("thread:laptop-ended", "t3_thread_configure", {
+          environmentId: capableDesc.environmentId,
+          threadId: boxSupervisedThread,
+          contextPolicy: { mode: "providerDefaults" },
+        });
+        expect(failureOf(endedCallerWrite)).toMatchObject({ code: "parent_not_active" });
+        expect(yield* Ref.get(capablePeer.bearers)).toEqual([]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

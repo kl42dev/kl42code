@@ -580,178 +580,193 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         }),
     ),
   ),
-  t3_thread_configure: McpToolAccess.either(
-    (input) =>
-      input.modelSelection === undefined &&
-      input.activePromptSkills === undefined &&
-      input.contextPolicy === undefined,
-    McpToolAccess.reads((input) =>
-      Effect.gen(function* () {
-        const readContext = yield* readThread(input.threadId, [
-          "providerThreads",
-          "providerSessions",
-        ]);
-        const { threads, projection } = readContext;
-        const { thread } = projection;
-        const nativeSubagent =
-          thread.lineage !== undefined && isProviderNativeSubagentThread(thread);
-        const contextPolicyState = nativeSubagent
-          ? undefined
-          : yield* readThreadContextPolicyState({
-              ...projection,
-              threads,
-              thread,
-              editable: yield* canEditThreadContextPolicy(readContext, thread),
-            });
-        return {
-          threadId: thread.id,
-          modelSelection: thread.modelSelection,
-          runtimeMode: thread.runtimeMode,
-          interactionMode: thread.interactionMode,
-          // [] is an explicit off, distinct from an absent override that inherits defaults.
-          ...(thread.activePromptSkills !== undefined
-            ? { activePromptSkills: thread.activePromptSkills }
-            : {}),
-          ...(contextPolicyState === undefined
-            ? {}
-            : {
-                contextPolicy: thread.contextPolicy ?? null,
-                contextPolicyState,
-              }),
-        };
-      }),
-    ),
-    writesThread((input) =>
-      Effect.gen(function* () {
-        if (input.contextPolicy !== undefined) {
-          if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message:
-                "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
-            });
-          }
-          const { threads, projection } = yield* readThread(input.threadId, [
+  t3_thread_configure: McpToolAccess.afterForwarding(
+    McpToolAccess.either(
+      (input) =>
+        input.modelSelection === undefined &&
+        input.activePromptSkills === undefined &&
+        input.contextPolicy === undefined,
+      McpToolAccess.reads((input) =>
+        Effect.gen(function* () {
+          const readContext = yield* readThread(input.threadId, [
             "providerThreads",
             "providerSessions",
           ]);
+          const { threads, projection } = readContext;
           const { thread } = projection;
-          if (thread.lineage?.relationshipToParent === "subagent") {
-            return yield* new OrchestratorMcpFailure({
-              code: "invalid_request",
-              message: "Context policy cannot be edited on a subagent thread.",
-            });
-          }
-          const commandId = yield* newCommandId();
-          const result = yield* threads
-            .dispatch({
-              type: "thread.context-policy.set",
-              threadId: thread.id,
-              commandId,
-              contextPolicy: input.contextPolicy,
-            })
-            .pipe(Effect.mapError(dispatchFailure));
-          let nextThread: OrchestrationV2AppThread | undefined;
-          for (const stored of result.storedEvents ?? []) {
-            if (
-              stored.event.type === "thread.metadata-updated" &&
-              stored.event.threadId === thread.id &&
-              Equal.equals(stored.event.payload.contextPolicy ?? null, input.contextPolicy)
-            ) {
-              nextThread = stored.event.payload;
-              break;
+          const nativeSubagent =
+            thread.lineage !== undefined && isProviderNativeSubagentThread(thread);
+          const contextPolicyState = nativeSubagent
+            ? undefined
+            : yield* readThreadContextPolicyState({
+                ...projection,
+                threads,
+                thread,
+                editable: yield* canEditThreadContextPolicy(readContext, thread),
+              });
+          return {
+            threadId: thread.id,
+            modelSelection: thread.modelSelection,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            // [] is an explicit off, distinct from an absent override that inherits defaults.
+            ...(thread.activePromptSkills !== undefined
+              ? { activePromptSkills: thread.activePromptSkills }
+              : {}),
+            ...(contextPolicyState === undefined
+              ? {}
+              : {
+                  contextPolicy: thread.contextPolicy ?? null,
+                  contextPolicyState,
+                }),
+          };
+        }),
+      ),
+      writesThread((input) =>
+        Effect.gen(function* () {
+          if (input.contextPolicy !== undefined) {
+            if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message:
+                  "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
+              });
             }
-          }
-          if (
-            nextThread === undefined &&
-            result.unchangedThread !== undefined &&
-            result.unchangedThread.id === thread.id &&
-            Equal.equals(result.unchangedThread.contextPolicy ?? null, input.contextPolicy)
-          ) {
-            nextThread = result.unchangedThread;
-          }
-          if (
-            nextThread === undefined ||
-            (nextThread.contextPolicy !== undefined &&
-              nextThread.contextPolicyRevision === undefined)
-          ) {
-            return yield* new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: `Thread "${thread.id}" accepted the context policy command (sequence ${result.sequence}), but its committed revision could not be verified, so the outcome is unconfirmed. Call \`t3_thread_configure\` without write arguments to read the thread's current policy.`,
-            });
-          }
-          const state = yield* Effect.option(
-            readThreadContextPolicyState({
-              ...projection,
-              threads,
-              thread: nextThread,
-              editable: true,
-            }),
-          );
-          const effectiveStatus = Option.isSome(state)
-            ? state.value.effectiveStatus
-            : ({ status: "unavailable" } as const);
-          if (
-            nextThread.contextPolicy !== undefined &&
-            nextThread.contextPolicyRevision !== undefined
-          ) {
+            const { threads, projection } = yield* readThread(input.threadId, [
+              "providerThreads",
+              "providerSessions",
+            ]);
+            const { thread } = projection;
+            if (thread.lineage?.relationshipToParent === "subagent") {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: "Context policy cannot be edited on a subagent thread.",
+              });
+            }
+            const commandId = yield* newCommandId();
+            const result = yield* threads
+              .dispatch({
+                type: "thread.context-policy.set",
+                threadId: thread.id,
+                commandId,
+                contextPolicy: input.contextPolicy,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            let nextThread: OrchestrationV2AppThread | undefined;
+            for (const stored of result.storedEvents ?? []) {
+              if (
+                stored.event.type === "thread.metadata-updated" &&
+                stored.event.threadId === thread.id &&
+                Equal.equals(stored.event.payload.contextPolicy ?? null, input.contextPolicy)
+              ) {
+                nextThread = stored.event.payload;
+                break;
+              }
+            }
+            if (
+              nextThread === undefined &&
+              result.unchangedThread !== undefined &&
+              result.unchangedThread.id === thread.id &&
+              Equal.equals(result.unchangedThread.contextPolicy ?? null, input.contextPolicy)
+            ) {
+              nextThread = result.unchangedThread;
+            }
+            if (
+              nextThread === undefined ||
+              (nextThread.contextPolicy !== undefined &&
+                nextThread.contextPolicyRevision === undefined)
+            ) {
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: `Thread "${thread.id}" accepted the context policy command (sequence ${result.sequence}), but its committed revision could not be verified, so the outcome is unconfirmed. Call \`t3_thread_configure\` without write arguments to read the thread's current policy.`,
+              });
+            }
+            const state = yield* Effect.option(
+              readThreadContextPolicyState({
+                ...projection,
+                threads,
+                thread: nextThread,
+                editable: true,
+              }),
+            );
+            const effectiveStatus = Option.isSome(state)
+              ? state.value.effectiveStatus
+              : ({ status: "unavailable" } as const);
+            if (
+              nextThread.contextPolicy !== undefined &&
+              nextThread.contextPolicyRevision !== undefined
+            ) {
+              return {
+                sequence: result.sequence,
+                contextPolicyAck: {
+                  threadId: nextThread.id,
+                  contextPolicy: nextThread.contextPolicy,
+                  revision: nextThread.contextPolicyRevision,
+                  effectiveSource: "thread" as const,
+                  effectiveStatus,
+                },
+              };
+            }
             return {
               sequence: result.sequence,
               contextPolicyAck: {
                 threadId: nextThread.id,
-                contextPolicy: nextThread.contextPolicy,
-                revision: nextThread.contextPolicyRevision,
-                effectiveSource: "thread" as const,
+                contextPolicy: null,
+                revision: nextThread.contextPolicyRevision ?? null,
+                effectiveSource:
+                  Option.isSome(state) && state.value.effectiveSource !== "thread"
+                    ? state.value.effectiveSource
+                    : ("unavailable" as const),
                 effectiveStatus,
               },
             };
           }
-          return {
-            sequence: result.sequence,
-            contextPolicyAck: {
-              threadId: nextThread.id,
-              contextPolicy: null,
-              revision: nextThread.contextPolicyRevision ?? null,
-              effectiveSource:
-                Option.isSome(state) && state.value.effectiveSource !== "thread"
-                  ? state.value.effectiveSource
-                  : ("unavailable" as const),
-              effectiveStatus,
-            },
-          };
-        }
-        const {
-          threads,
-          projection: { thread },
-        } = yield* readThread(input.threadId);
-        let sequence = 0;
-        if (input.activePromptSkills !== undefined) {
-          const result = yield* threads
-            .dispatch({
-              type: "thread.active-prompts.set",
-              threadId: thread.id,
-              commandId: yield* newCommandId(),
-              skillNames: input.activePromptSkills,
-            })
-            .pipe(Effect.mapError(dispatchFailure));
-          sequence = result.sequence;
-        }
-        if (input.modelSelection !== undefined) {
-          const modelSelection = input.modelSelection;
-          const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
-          const result = yield* threads
-            .dispatch({
-              type,
-              threadId: thread.id,
-              commandId: yield* newCommandId(),
-              modelSelection,
-            })
-            .pipe(Effect.mapError(dispatchFailure));
-          sequence = result.sequence;
-        }
-        return { sequence };
-      }),
+          const {
+            threads,
+            projection: { thread },
+          } = yield* readThread(input.threadId);
+          let sequence = 0;
+          if (input.activePromptSkills !== undefined) {
+            const result = yield* threads
+              .dispatch({
+                type: "thread.active-prompts.set",
+                threadId: thread.id,
+                commandId: yield* newCommandId(),
+                skillNames: input.activePromptSkills,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            sequence = result.sequence;
+          }
+          if (input.modelSelection !== undefined) {
+            const modelSelection = input.modelSelection;
+            const type = modelSelectionCommandType(thread.providerInstanceId, modelSelection);
+            const result = yield* threads
+              .dispatch({
+                type,
+                threadId: thread.id,
+                commandId: yield* newCommandId(),
+                modelSelection,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            sequence = result.sequence;
+          }
+          return { sequence };
+        }),
+      ),
     ),
+    (_input, _environmentId, result) =>
+      "contextPolicyState" in result && result.contextPolicyState?.editable === true
+        ? McpToolAccess.canForwardThreadWrite.pipe(
+            Effect.map((senderCanWrite) =>
+              senderCanWrite
+                ? result
+                : {
+                    ...result,
+                    contextPolicyState: { ...result.contextPolicyState!, editable: false },
+                  },
+            ),
+          )
+        : Effect.succeed(result),
   ),
   t3_pending_request: McpToolAccess.either(
     (input) => input.action === "list" || input.action === "read",
