@@ -73,6 +73,20 @@ class ModelGatewayBodyError extends Schema.TaggedError<
   }
 }
 
+class ModelGatewayCallbackPortError extends Schema.TaggedError<
+  ModelGatewayCallbackPortError,
+  { readonly brand: unique symbol }
+>()("ModelGatewayCallbackPortError", {
+  port: Schema.Int,
+  reason: Schema.Literals(["invalid-port", "already-reserved", "closed"]),
+}) {
+  override get message() {
+    return this.reason === "already-reserved"
+      ? `Port ${this.port} is already reserved by an active model gateway flow.`
+      : `Could not reserve model gateway callback port ${this.port}.`;
+  }
+}
+
 interface GrantSelection {
   readonly instanceId: ProviderInstanceId;
   readonly protocol: Protocol;
@@ -130,6 +144,15 @@ export class ModelGateway extends Context.Service<
     readonly revokeInstance: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
     readonly revokeRoutes: (routeIds: readonly RouteId[]) => Effect.Effect<void>;
     readonly boundPort: () => number | undefined;
+    readonly reserveCallbackPort: (port: number) => Effect.Effect<
+      {
+        readonly port: number;
+        readonly release: Effect.Effect<void>;
+      },
+      ModelGatewayCallbackPortError,
+      Scope.Scope
+    >;
+    readonly reservedCallbackPorts: () => ReadonlySet<number>;
   }
 >()("t3/gateway/ModelGateway") {}
 
@@ -344,6 +367,9 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     { headerDeadline: AbortController | undefined; admitted: boolean }
   >();
   const grants = new Set<GrantRecord>();
+  const emptyReservedCallbackPorts: ReadonlySet<number> = new Set();
+  const callbackReservations = new Map<number, symbol>();
+  const reservedCallbackPortSet = new Set<number>();
   let unadmittedConnections = 0;
   let authority: string | undefined;
   let closing = false;
@@ -504,6 +530,8 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       closing = true;
+      callbackReservations.clear();
+      reservedCallbackPortSet.clear();
       yield* Deferred.succeed(stopping, undefined);
       for (const grant of grants) endGrant(grant);
       for (const socket of sockets.keys()) socket.destroy();
@@ -612,7 +640,53 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     return address !== null && typeof address !== "string" ? address.port : undefined;
   };
 
-  return ModelGateway.of({ acquireGrant, revokeInstance, revokeRoutes, boundPort });
+  const reserveCallbackPort = Effect.fn("ModelGateway.reserveCallbackPort")(function* (
+    port: number,
+  ) {
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      return yield* new ModelGatewayCallbackPortError({
+        port: Number.isInteger(port) ? port : 0,
+        reason: "invalid-port",
+      });
+    }
+    const scope = yield* Effect.scope;
+    return yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (closing || scope.state._tag === "Closed") {
+          return yield* new ModelGatewayCallbackPortError({ port, reason: "closed" });
+        }
+        if (boundPort() === port || callbackReservations.has(port)) {
+          return yield* new ModelGatewayCallbackPortError({ port, reason: "already-reserved" });
+        }
+        const lease = Symbol("callback-port");
+        callbackReservations.set(port, lease);
+        reservedCallbackPortSet.add(port);
+        // Lease identity prevents stale cleanup from clearing a newer flow's reservation.
+        const release = Effect.sync(() => {
+          if (callbackReservations.get(port) !== lease) return;
+          callbackReservations.delete(port);
+          reservedCallbackPortSet.delete(port);
+        });
+        yield* Scope.addFinalizer(scope, release);
+        if (callbackReservations.get(port) !== lease) {
+          return yield* new ModelGatewayCallbackPortError({ port, reason: "closed" });
+        }
+        return { port, release };
+      }),
+    );
+  });
+
+  const reservedCallbackPorts = (): ReadonlySet<number> =>
+    reservedCallbackPortSet.size === 0 ? emptyReservedCallbackPorts : reservedCallbackPortSet;
+
+  return ModelGateway.of({
+    acquireGrant,
+    revokeInstance,
+    revokeRoutes,
+    boundPort,
+    reserveCallbackPort,
+    reservedCallbackPorts,
+  });
 });
 
 export const layerWith = (options: ListenerOptions) => Layer.effect(ModelGateway, make(options));

@@ -180,6 +180,7 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
 import * as ModelGatewayPreviewTunnel from "./gateway/ModelGatewayPreviewTunnel.ts";
+import * as OmpGatewaySignIn from "./gateway/OmpGatewaySignIn.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
 import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
 import * as RelayDeliveryProof from "./scheduledTasks/RelayDeliveryProof.ts";
@@ -786,6 +787,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ProviderInstallation.layer,
   ReplayMarkers.layer,
   PiDurableProviderManagement.layer,
+  OmpGatewaySignIn.layer,
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
 ).pipe(
   Layer.provideMerge(layerOrchestrationApplication),

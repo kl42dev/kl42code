@@ -12,6 +12,8 @@ interface InstanceGate {
 }
 
 const ROOM_PERMITS = Number.MAX_SAFE_INTEGER;
+const instanceGateKey = (instanceId: ProviderInstanceId) => `instance:${instanceId}`;
+const sharedRootGateKey = (rootKey: string) => `root:${rootKey}`;
 
 export class ProviderInstallationGate extends Context.Service<
   ProviderInstallationGate,
@@ -21,53 +23,110 @@ export class ProviderInstallationGate extends Context.Service<
       instanceId: ProviderInstanceId,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    /** Runs shared-root work once no maintenance of that runtime root is running or waiting. */
+    readonly executeSharedRoot: <A, E, R>(
+      rootKey: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
     /** Runs an installation update after the instances' in-flight work, excluding new work. */
     readonly update: <A, E, R>(
       instanceIds: ReadonlyArray<ProviderInstanceId>,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+    /** Runs maintenance at a shared runtime root alongside zero or more sharing instances. */
+    readonly updateSharedRoot: <A, E, R>(
+      input: {
+        readonly rootKey: string;
+        readonly instanceIds: ReadonlyArray<ProviderInstanceId>;
+      },
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
   }
 >()("t3/provider/ProviderInstallationGate") {}
 
 export const layer = Layer.sync(ProviderInstallationGate, () => {
-  // Instances are few and configured, so their gates are kept for the server's lifetime.
-  const gates = new Map<ProviderInstanceId, InstanceGate>();
-  const gateFor = (instanceId: ProviderInstanceId) =>
+  // Instances and shared roots are few and configured, so their gates stay for the server's lifetime.
+  const gates = new Map<string, InstanceGate>();
+  const gateFor = (key: string) =>
     Effect.sync(() => {
-      const existing = gates.get(instanceId);
+      const existing = gates.get(key);
       if (existing) return existing;
       const gate = {
         turnstile: Semaphore.makeUnsafe(1),
         room: Semaphore.makeUnsafe(ROOM_PERMITS),
       };
-      gates.set(instanceId, gate);
+      gates.set(key, gate);
       return gate;
     });
+
+  const executeKey = Effect.fn("ProviderInstallationGate.executeKey")(function* <A, E, R>(
+    key: string,
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    const gate = yield* gateFor(key);
+    yield* gate.turnstile.withPermits(1)(Effect.void);
+    return yield* gate.room.withPermits(1)(effect);
+  });
+
+  const updateKeys = Effect.fn("ProviderInstallationGate.updateKeys")(function* <A, E, R>(
+    keys: ReadonlyArray<string>,
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    // A stable order keeps concurrent updates sharing roots or instances from deadlocking.
+    const orderedGates = yield* Effect.forEach(Array.from(new Set(keys)).sort(), gateFor);
+    const drained = orderedGates.reduceRight(
+      (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
+      effect,
+    );
+    return yield* orderedGates.reduceRight(
+      (inner, gate) => gate.turnstile.withPermits(1)(inner),
+      drained,
+    );
+  });
 
   const execute = Effect.fn("ProviderInstallationGate.execute")(function* <A, E, R>(
     instanceId: ProviderInstanceId,
     effect: Effect.Effect<A, E, R>,
   ) {
-    const gate = yield* gateFor(instanceId);
-    yield* gate.turnstile.withPermits(1)(Effect.void);
-    return yield* gate.room.withPermits(1)(effect);
+    return yield* executeKey(instanceGateKey(instanceId), effect);
+  });
+
+  const executeSharedRoot = Effect.fn("ProviderInstallationGate.executeSharedRoot")(function* <
+    A,
+    E,
+    R,
+  >(rootKey: string, effect: Effect.Effect<A, E, R>) {
+    return yield* executeKey(sharedRootGateKey(rootKey), effect);
   });
 
   const update = Effect.fn("ProviderInstallationGate.update")(function* <A, E, R>(
     instanceIds: ReadonlyArray<ProviderInstanceId>,
     effect: Effect.Effect<A, E, R>,
   ) {
-    // A stable order keeps two updates that share instances from deadlocking.
-    const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
-    const drained = instanceGates.reduceRight(
-      (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
+    return yield* updateKeys(instanceIds.map(instanceGateKey), effect);
+  });
+
+  const updateSharedRoot = Effect.fn("ProviderInstallationGate.updateSharedRoot")(function* <
+    A,
+    E,
+    R,
+  >(
+    input: {
+      readonly rootKey: string;
+      readonly instanceIds: ReadonlyArray<ProviderInstanceId>;
+    },
+    effect: Effect.Effect<A, E, R>,
+  ) {
+    return yield* updateKeys(
+      [sharedRootGateKey(input.rootKey), ...input.instanceIds.map(instanceGateKey)],
       effect,
-    );
-    return yield* instanceGates.reduceRight(
-      (inner, gate) => gate.turnstile.withPermits(1)(inner),
-      drained,
     );
   });
 
-  return ProviderInstallationGate.of({ execute, update });
+  return ProviderInstallationGate.of({
+    execute,
+    executeSharedRoot,
+    update,
+    updateSharedRoot,
+  });
 });

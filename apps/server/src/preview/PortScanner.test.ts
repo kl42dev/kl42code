@@ -159,10 +159,14 @@ effectIt.effect("skips new and cached configured URLs for the gateway's bound po
   const ordinaryUrl = `http://localhost:${LSOF_TEST_PORT}/docs`;
   const requests: string[] = [];
   let listening = false;
+  let callbackReserved = false;
+  const callbackPort = 54_545;
+  const callbackUrl = `http://localhost:${callbackPort}/callback`;
   const layer = layerLsofScanner({
     pid: () => 1234,
     gateway: Layer.mock(ModelGateway.ModelGateway, {
       boundPort: () => (listening ? reservedPort : undefined),
+      reservedCallbackPorts: () => (callbackReserved ? new Set([callbackPort]) : new Set()),
     }),
     fetch: (input) => {
       requests.push(String(input));
@@ -173,9 +177,13 @@ effectIt.effect("skips new and cached configured URLs for the gateway's bound po
     const scanner = yield* PortScanner.PortDiscovery;
     expect(yield* scanner.scan([cachedUrl])).toMatchObject([{ url: cachedUrl }]);
     listening = true;
-    const servers = yield* scanner.scan([cachedUrl, reservedUrl, ordinaryUrl]);
+    callbackReserved = true;
+    const servers = yield* scanner.scan([cachedUrl, reservedUrl, callbackUrl, ordinaryUrl]);
     expect(requests).toEqual([cachedUrl, ordinaryUrl]);
     expect(servers.map((server) => server.url)).toEqual([ordinaryUrl]);
+    callbackReserved = false;
+    const afterRelease = yield* scanner.scan([callbackUrl]);
+    expect(afterRelease.map((server) => server.url)).toEqual([callbackUrl]);
   }).pipe(Effect.provide(layer));
 });
 

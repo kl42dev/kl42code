@@ -202,6 +202,7 @@ const withGatewaySettingsFixture = <A, E, R>(
           Layer.mock(ModelGateway, {
             revokeRoutes: () => options.onRevoke ?? Effect.void,
             boundPort: () => undefined,
+            reservedCallbackPorts: () => new Set(),
           }),
           GatewayCredentials.layer,
           ServerSettingsModule.layer,

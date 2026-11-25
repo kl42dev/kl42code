@@ -67,6 +67,30 @@ it.live("refuses a server preview of the reserved loopback port before publishin
     });
     expect(yield* collector.drain).toEqual([]);
     expect((yield* manager.list({ threadId })).sessions).toEqual([]);
+
+    const callbackPort = 54_545;
+    const reservation = yield* gateway.reserveCallbackPort(callbackPort);
+    const callbackRefused = yield* manager
+      .open({
+        threadId,
+        url: `http://127.0.0.1:${callbackPort}/callback`,
+        runtime: "server",
+      })
+      .pipe(Effect.result);
+    expect(callbackRefused).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "PreviewInvalidUrlError",
+        message: `Port ${callbackPort} is this T3 Code server's own port.`,
+      },
+    });
+    yield* reservation.release;
+    const openedAfterRelease = yield* manager.open({
+      threadId,
+      url: `http://127.0.0.1:${callbackPort}/callback`,
+      runtime: "server",
+    });
+    expect(openedAfterRelease.navStatus._tag).toBe("Loading");
   }).pipe(Effect.provide(layer)),
 );
 
