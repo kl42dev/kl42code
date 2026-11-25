@@ -1279,7 +1279,17 @@ it.live(
             ? (fixture.childFrames as Record<string, unknown>)[entry]
             : entry;
 
-        // Positive transcripts: JSON, SSE, and streaming error after headers.
+        // Positive transcripts: JSON, SSE (completed/incomplete/failed final event -> matching
+        // exchange.end), and streaming error after headers with no synthetic Responses error event.
+        expect(Object.keys(fixture.transcripts.positive)).toEqual(
+          expect.arrayContaining([
+            "jsonExchange",
+            "sseExchange",
+            "sseExchangeIncomplete",
+            "sseExchangeFailed",
+            "streamingErrorAfterHeaders",
+          ]),
+        );
         for (const [name, spec] of Object.entries(fixture.transcripts.positive)) {
           const lines = spec.childFrames.map((item) => JSON.stringify(resolveFixtureFrame(item)));
           yield* Effect.scoped(
@@ -1314,12 +1324,51 @@ it.live(
                 expect(reply.kind).toBe("sse");
                 if (reply.kind === "sse") {
                   const collected = yield* Stream.runCollect(reply.stream);
-                  expect(collected.map((i) => i.kind)).toEqual(["sse", "end"]);
+                  expect(collected.map((i) => i.kind)).toEqual(["sse", "sse", "end"]);
+                  expect(collected[1]).toMatchObject({ kind: "sse", event: "response.completed" });
+                  expect(collected[2]).toMatchObject({
+                    kind: "end",
+                    terminal: { status: "completed", stopReason: "end-turn" },
+                  });
+                }
+              } else if (name === "sseExchangeIncomplete") {
+                expect(reply.kind).toBe("sse");
+                if (reply.kind === "sse") {
+                  const collected = yield* Stream.runCollect(reply.stream);
+                  expect(collected.map((i) => i.kind)).toEqual(["sse", "sse", "end"]);
+                  expect(collected[1]).toMatchObject({
+                    kind: "sse",
+                    event: "response.incomplete",
+                  });
+                  expect(collected[2]).toMatchObject({
+                    kind: "end",
+                    terminal: { status: "incomplete", stopReason: "max-output-tokens" },
+                  });
+                }
+              } else if (name === "sseExchangeFailed") {
+                expect(reply.kind).toBe("sse");
+                if (reply.kind === "sse") {
+                  const collected = yield* Stream.runCollect(reply.stream);
+                  expect(collected.map((i) => i.kind)).toEqual(["sse", "sse", "end"]);
+                  expect(collected[1]).toMatchObject({ kind: "sse", event: "response.failed" });
+                  expect(collected[2]).toMatchObject({
+                    kind: "end",
+                    terminal: { status: "failed", stopReason: "error" },
+                  });
                 }
               } else if (name === "streamingErrorAfterHeaders") {
                 expect(reply.kind).toBe("sse");
                 if (reply.kind === "sse") {
-                  const err = yield* Stream.runCollect(reply.stream).pipe(Effect.flip);
+                  const seenEvents: Array<string> = [];
+                  const err = yield* reply.stream.pipe(
+                    Stream.runForEach((item) =>
+                      Effect.sync(() => {
+                        if (item.kind === "sse") seenEvents.push(item.event);
+                      }),
+                    ),
+                    Effect.flip,
+                  );
+                  expect(seenEvents).toEqual(["response.output_text.delta"]);
                   expect(err).toBeInstanceOf(OmpGatewayExchangeError);
                   expect(err).toMatchObject({
                     phase: "streaming",

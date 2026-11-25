@@ -498,10 +498,146 @@
         "childFrames": ["exchangeHeadersJson", "exchangeJson"]
       },
       "sseExchange": {
-        "description": "Matched SSE exchange.headers -> exchange.sse -> exchange.end",
+        "description": "Matched SSE exchange.headers -> exchange.sse (delta + response.completed) -> exchange.end",
         "stream": true,
         "exchangeId": "ex-sse-1",
-        "childFrames": ["exchangeHeadersSse", "exchangeSseDelta", "exchangeEnd"]
+        "childFrames": [
+          "exchangeHeadersSse",
+          "exchangeSseDelta",
+          {
+            "type": "exchange.sse",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-1",
+            "seq": 1,
+            "event": "response.completed",
+            "data": {
+              "type": "response.completed",
+              "sequence_number": 1,
+              "response": {
+                "id": "resp_fixture_1",
+                "object": "response",
+                "status": "completed",
+                "model": "anthropic/claude-opus-5-5"
+              }
+            }
+          },
+          "exchangeEnd"
+        ]
+      },
+      "sseExchangeIncomplete": {
+        "description": "Matched SSE exchange ending with response.incomplete followed by exchange.end (incomplete/max-output-tokens)",
+        "stream": true,
+        "exchangeId": "ex-sse-inc-1",
+        "childFrames": [
+          {
+            "type": "exchange.headers",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-inc-1",
+            "status": 200,
+            "contentType": "text/event-stream",
+            "attestedModel": "anthropic/claude-opus-5-5",
+            "credentialGeneration": 2
+          },
+          {
+            "type": "exchange.sse",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-inc-1",
+            "seq": 0,
+            "event": "response.output_text.delta",
+            "data": {
+              "type": "response.output_text.delta",
+              "output_index": 0,
+              "content_index": 0,
+              "delta": "partial",
+              "sequence_number": 0
+            }
+          },
+          {
+            "type": "exchange.sse",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-inc-1",
+            "seq": 1,
+            "event": "response.incomplete",
+            "data": {
+              "type": "response.incomplete",
+              "sequence_number": 1,
+              "response": {
+                "id": "resp_fixture_inc_1",
+                "object": "response",
+                "status": "incomplete",
+                "incomplete_details": { "reason": "max_output_tokens" },
+                "model": "anthropic/claude-opus-5-5"
+              }
+            }
+          },
+          {
+            "type": "exchange.end",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-inc-1",
+            "attestedModel": "anthropic/claude-opus-5-5",
+            "terminal": {
+              "status": "incomplete",
+              "stopReason": "max-output-tokens"
+            }
+          }
+        ]
+      },
+      "sseExchangeFailed": {
+        "description": "Matched SSE exchange ending with response.failed followed by exchange.end (failed/error)",
+        "stream": true,
+        "exchangeId": "ex-sse-fail-1",
+        "childFrames": [
+          {
+            "type": "exchange.headers",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-fail-1",
+            "status": 200,
+            "contentType": "text/event-stream",
+            "attestedModel": "anthropic/claude-opus-5-5",
+            "credentialGeneration": 2
+          },
+          {
+            "type": "exchange.sse",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-fail-1",
+            "seq": 0,
+            "event": "response.output_text.delta",
+            "data": {
+              "type": "response.output_text.delta",
+              "output_index": 0,
+              "content_index": 0,
+              "delta": "partial",
+              "sequence_number": 0
+            }
+          },
+          {
+            "type": "exchange.sse",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-fail-1",
+            "seq": 1,
+            "event": "response.failed",
+            "data": {
+              "type": "response.failed",
+              "sequence_number": 1,
+              "response": {
+                "id": "resp_fixture_fail_1",
+                "object": "response",
+                "status": "failed",
+                "model": "anthropic/claude-opus-5-5"
+              }
+            }
+          },
+          {
+            "type": "exchange.end",
+            "childGeneration": 1,
+            "exchangeId": "ex-sse-fail-1",
+            "attestedModel": "anthropic/claude-opus-5-5",
+            "terminal": {
+              "status": "failed",
+              "stopReason": "error"
+            }
+          }
+        ]
       },
       "streamingErrorAfterHeaders": {
         "description": "SSE headers followed by delta then streaming exchange.error",
@@ -1207,7 +1343,7 @@
       "R-EXCH-4": "Child pauses SSE writes and idleDeadlineMs while remainingCredits === 0 until exchange.pull replenishes credits or exchange.cancel arrives.",
       "R-EXCH-5": "Child suppresses thinking/reasoning blocks, omits usage when upstream reports none (never fabricating zeroes), forbids reasoningTokens/cacheCreationTokens, and runs credential reflection filtering returning reflection-blocked.",
       "R-EXCH-7": "Child emits exactly one terminal frame (exchange.error { code: \"cancelled\" } or already-settled exchange.json/exchange.end) within 15_000 ms of reading exchange.cancel (independent of any parent configuration), holds the concurrency slot until that terminal frame is written, rejects a 5th concurrent exchange with exchange.error { phase: \"pre-headers\", code: \"rate-limited\" } without disturbing active exchanges, ignores late exchange.pull/exchange.cancel for terminated exchanges, and selects the normative OmpGatewayExchangeErrorCode for each failure condition.",
-      "R-EXCH-8": "Child routes exchange.start.body as an OpenAI Responses API (POST /v1/responses) request through OMP's managed /v1/responses handler (rejecting unsupported modalities/features with unsupported-input and malformed fields with invalid-request), returns the handler's Responses JSON object in exchange.json.body or exactly one Responses SSE event per exchange.sse frame (event + data object), does not clamp a valid positive integer max_output_tokens to 16_384 (C2 owns that ceiling upstream of the pipe), and does not tokenize or enforce a 200_000-token context cap locally (bounded by maxExchangeRequestBytes = 4 MiB; upstream context errors surface as upstream-rejected or incomplete/context-length).",
+      "R-EXCH-8": "Child routes exchange.start.body as an OpenAI Responses API (POST /v1/responses) request through OMP's managed /v1/responses handler (rejecting unsupported modalities/features with unsupported-input and malformed fields with invalid-request), returns the handler's Responses JSON object in exchange.json.body or exactly one Responses SSE event per exchange.sse frame (event + data object), sends the final Responses event (response.completed, response.incomplete, or response.failed) as an exchange.sse frame followed by exactly one exchange.end whose terminal matches it (and reports failures that prevent a final Responses event only as exchange.error { phase: \"streaming\" } with no synthetic Responses error event), does not clamp a valid positive integer max_output_tokens to 16_384 (C2 owns that ceiling upstream of the pipe), and does not tokenize or enforce a 200_000-token context cap locally (bounded by maxExchangeRequestBytes = 4 MiB; upstream context errors surface as upstream-rejected or incomplete/context-length).",
       "R-DRAIN-1": "Child stops admitting new work on drain, replies to every control it read before drain before writing drain.ack (and answers any control read after drain before drain.ack if it can, otherwise leaving it unanswered), aborts any active uncommitted sign-in (closing any callback listener and emitting auth.failed { code: \"cancelled\", listenerClosed: true }), terminates every active exchange with a terminal frame before drain.ack, awaits in-flight refresh persistence, closes auth.sqlite, releases profile.lock, writes truthful drain.ack, emits zero further frames or trailing bytes, closes stdout cleanly, and exits with OS code 0."
     }
   }
