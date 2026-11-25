@@ -1165,18 +1165,11 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     }
   });
 
-  // Distinguish stdin pipe failure from real OS exit: NodeChildProcessSpawner fails exitCode
-  // immediately on stdin EPIPE even while the child process is still running.
+  // R-LIFE-2 is enforced by the stdin writer fiber below, which breaks the channel on EPIPE
+  // while leaving exitDeferred pending until the OS process actually exits here.
   yield* child.exitCode.pipe(
     Effect.matchEffect({
       onFailure: Effect.fnUntraced(function* (cause) {
-        if (yield* isChildRunning) {
-          yield* breakChannel(
-            new OmpGatewayProcessError({ reason: "channel-closed", cause }),
-            false,
-          );
-          yield* terminateAndReap.pipe(Effect.ignore);
-        }
         childExited = true;
         yield* removePidRecord;
         yield* Deferred.fail(

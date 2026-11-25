@@ -1734,13 +1734,10 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     if (inspection.kind === "ready" && priorFence !== "sign-out-pending-cleanup") {
       const childExit = yield* ensureReadyChild(presetId, undefined, true).pipe(Effect.exit);
       if (Exit.isSuccess(childExit)) {
-        const prevAccount = yield* childExit.value.process.currentAccount;
+        // Pipe-layer auth.sign_out_result validation enforces state === "signed-out" and monotonic
+        // credentialGeneration via validateAccountTransition before resolving signOut().
         const signedOutExit = yield* childExit.value.process.signOut().pipe(Effect.exit);
-        if (
-          Exit.isSuccess(signedOutExit) &&
-          signedOutExit.value.state === "signed-out" &&
-          validateAccountTransition(prevAccount, signedOutExit.value, "auth.sign_out_result")
-        ) {
+        if (Exit.isSuccess(signedOutExit)) {
           yield* stateLock.withPermit(
             Effect.gen(function* () {
               yield* writeProfileFence(presetId, priorFence === "disabled" ? "disabled" : null);
