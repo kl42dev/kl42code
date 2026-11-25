@@ -109,6 +109,9 @@ function PiDurableProviderRow({
     instanceId !== undefined &&
     isManagedSettingPath(environment.serverConfig.managedPolicy, `providerInstances.${instanceId}`);
   const canStop = useAtomValue(serverEnvironment.stopProviderHost.permissionAtom(environmentId));
+  const canRetry = useAtomValue(
+    serverEnvironment.retryProviderHostRecovery.permissionAtom(environmentId),
+  );
   const stop = useAtomCommand(serverEnvironment.stopProviderHost, { reportFailure: false });
   const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance, { reportFailure: false });
   const [editing, setEditing] = useState(false);
@@ -117,7 +120,8 @@ function PiDurableProviderRow({
   const [stopState, setStopState] = useState<ManagedHostStopState>();
   const host = provider?.managedHost;
   const hostEpoch = host?.epoch;
-  const retryTarget = host === undefined ? undefined : managedHostRecoveryTarget(host);
+  const retryTarget =
+    host === undefined ? undefined : managedHostRecoveryTarget(host, { retryAllowed: canRetry });
   const hostRetryTarget =
     retryTarget !== undefined && instanceId !== undefined
       ? { ...retryTarget, instanceId }

@@ -40,6 +40,9 @@ export function ManagedProviderHostSettings({
   const gt = useGT();
   const m = useMessages();
   const allowed = useAtomValue(serverEnvironment.stopProviderHost.permissionAtom(environmentId));
+  const retryAllowed = useAtomValue(
+    serverEnvironment.retryProviderHostRecovery.permissionAtom(environmentId),
+  );
   const stop = useAtomCommand(serverEnvironment.stopProviderHost, { reportFailure: false });
   const [stopState, setStopState] = useState<ManagedHostStopState>();
   const error =
@@ -50,7 +53,7 @@ export function ManagedProviderHostSettings({
     enabled,
     m,
   );
-  const retryTarget = managedHostRecoveryTarget(host);
+  const retryTarget = managedHostRecoveryTarget(host, { retryAllowed, readOnly });
   const showStop = canStopManagedHost(host);
   const hasDetails = Boolean(
     display.reason ||

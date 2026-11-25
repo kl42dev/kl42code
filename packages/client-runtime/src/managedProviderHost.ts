@@ -92,7 +92,14 @@ export function canRemoveManagedProvider(provider: ServerProvider | undefined) {
   );
 }
 
-export function managedHostRecoveryTarget(host: ManagedProviderHost) {
+export function managedHostRecoveryTarget(
+  host: ManagedProviderHost,
+  options?: {
+    readonly retryAllowed?: boolean;
+    readonly readOnly?: boolean;
+  },
+) {
+  if (options?.readOnly === true || options?.retryAllowed === false) return undefined;
   return host.recovery?.state === "blocked" && host.queueHeld !== true
     ? host.retryTarget
     : undefined;

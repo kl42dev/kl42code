@@ -156,7 +156,7 @@ it("ignores a pending or acknowledged Stop for a replaced epoch", () => {
   );
 });
 
-it("only offers recovery retry for the advertised attempt outside a Stop hold", () => {
+it("only offers recovery retry for the advertised attempt outside a Stop hold when permitted", () => {
   const target = {
     threadId: ThreadId.make("recovery-thread"),
     runId: RunId.make("recovery-run"),
@@ -169,7 +169,11 @@ it("only offers recovery retry for the advertised attempt outside a Stop hold", 
     recovery: { state: "blocked", blocker: "credential-unavailable" },
     retryTarget: target,
   } as const satisfies ManagedProviderHost;
+  expect(canStopManagedHost(host)).toBe(false);
   expect(managedHostRecoveryTarget(host)).toEqual(target);
+  expect(managedHostRecoveryTarget(host, { retryAllowed: true, readOnly: false })).toEqual(target);
+  expect(managedHostRecoveryTarget(host, { retryAllowed: false })).toBeUndefined();
+  expect(managedHostRecoveryTarget(host, { retryAllowed: true, readOnly: true })).toBeUndefined();
   expect(managedHostRecoveryTarget({ ...host, recovery: { state: "recovering" } })).toBeUndefined();
   expect(managedHostRecoveryTarget({ ...host, queueHeld: true })).toBeUndefined();
 });
