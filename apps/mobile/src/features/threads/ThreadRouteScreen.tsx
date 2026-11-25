@@ -1280,7 +1280,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
     active: mode,
     resetKeys: [routeThreadIdentity, cwd],
     panes: [
-      ...(mode === "preview" ? [{ key: "preview", render: renderPreview }] : []),
+      ...(mode === "preview" ? [{ key: "preview", render: renderPreview, columnOnly: true }] : []),
       ...(mode === "agent" ? [{ key: "agent", render: renderAgent }] : []),
       { key: "files", render: renderFiles, prewarm: true },
       { key: "git", render: renderGit, prewarm: true },

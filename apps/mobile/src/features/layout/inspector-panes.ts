@@ -5,6 +5,8 @@ export interface InspectorPane {
   readonly render: () => ReactNode;
   /** Opening one of these panes soon mounts the others too, so switching between them is instant. */
   readonly prewarm?: boolean;
+  /** Renders only inside a side column; never opens the narrow inspector sheet. */
+  readonly columnOnly?: boolean;
 }
 
 /** What a route shows in the workspace's inspector: its panes and the one on screen. */
@@ -15,8 +17,12 @@ export interface InspectorContent {
   readonly resetKeys?: ReadonlyArray<unknown>;
 }
 
+function activeInspectorPane(content: InspectorContent | undefined): InspectorPane | undefined {
+  return content?.panes.find((pane) => pane.key === content.active);
+}
+
 export function hasActiveInspectorPane(content: InspectorContent | undefined): boolean {
-  return content !== undefined && content.panes.some((pane) => pane.key === content.active);
+  return activeInspectorPane(content) !== undefined;
 }
 
 /**
@@ -32,7 +38,7 @@ export function nextInspectorSheetRoute(input: {
 
 /**
  * Only opens the narrow inspector sheet when the layout has no column, the top workspace route
- * requested it, and the registered inspector actually supplies the active pane.
+ * requested it, and the registered inspector actually supplies a sheet-capable active pane.
  */
 export function resolveInspectorSheetOpen(input: {
   readonly columnSupported: boolean;
@@ -42,13 +48,15 @@ export function resolveInspectorSheetOpen(input: {
   readonly inspectorRouteKey: string | undefined;
   readonly content: InspectorContent | undefined;
 }): boolean {
+  const activePane = activeInspectorPane(input.content);
   return (
     !input.columnSupported &&
     !input.workspacePage &&
     input.sheetRoute !== null &&
     input.inspectorActive &&
     input.inspectorRouteKey === input.sheetRoute &&
-    hasActiveInspectorPane(input.content)
+    activePane !== undefined &&
+    activePane.columnOnly !== true
   );
 }
 

@@ -32,6 +32,14 @@ const missingActiveContent: InspectorContent = {
   ],
 };
 
+const columnOnlyPreviewContent: InspectorContent = {
+  active: "preview",
+  panes: [
+    { key: "preview", render: () => null, columnOnly: true },
+    { key: "files", render: () => null, prewarm: true },
+  ],
+};
+
 const otherThreadContent: InspectorContent = {
   active: "agent",
   resetKeys: ["env:thread-2"],
@@ -97,6 +105,18 @@ describe("inspector-panes presentation rules", () => {
           inspectorActive: true,
           inspectorRouteKey: "Thread-1",
           content: missingActiveContent,
+        },
+        expected: false,
+      },
+      {
+        label: "column-only preview requested while width is lost never opens an empty sheet",
+        input: {
+          columnSupported: false,
+          workspacePage: false,
+          sheetRoute: "Thread-1",
+          inspectorActive: true,
+          inspectorRouteKey: "Thread-1",
+          content: columnOnlyPreviewContent,
         },
         expected: false,
       },
