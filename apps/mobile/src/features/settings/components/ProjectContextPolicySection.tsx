@@ -468,7 +468,7 @@ export function ProjectContextPolicySection(props: {
 
   return (
     <SettingsSection
-      title={gt("Context")}
+      title={gt("Default compaction policy")}
       footer={gt(
         "Default for threads in this project. Whether a saved policy applies depends on each thread's provider, model, and version; threads can override or bypass it in the Agent inspector. Current: {summary}.",
         { summary },

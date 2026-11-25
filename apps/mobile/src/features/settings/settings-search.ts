@@ -140,6 +140,11 @@ const SETTINGS_SEARCH_TERMS = {
     msg("usage limits", { $context: "settings search keyword" }),
     msg("auto-resume", { $context: "settings search keyword" }),
     msg("thread behavior", { $context: "settings search keyword" }),
+    msg("default compaction policy", { $context: "settings search keyword" }),
+    msg("compaction policy", { $context: "settings search keyword" }),
+    msg("context policy", { $context: "settings search keyword" }),
+    msg("compaction threshold", { $context: "settings search keyword" }),
+    msg("auto-compact", { $context: "settings search keyword" }),
   ],
   SettingsFollowUp: [
     msg("follow-ups", { $context: "settings search keyword" }),

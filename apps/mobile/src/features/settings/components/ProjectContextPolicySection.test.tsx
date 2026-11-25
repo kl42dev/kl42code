@@ -306,6 +306,7 @@ describe("ProjectContextPolicySection scope boundaries", () => {
     });
     expect(container.textContent).toContain("Compact at 80% of window");
     expect(container.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(container.querySelector("h2")?.textContent).toBe("Default compaction policy");
     expect(container.querySelector("input")).toBeNull();
     expect(container.querySelectorAll("button")).toHaveLength(0);
   });
