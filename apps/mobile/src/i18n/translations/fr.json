@@ -6385,6 +6385,8 @@
   "f25265bbed0423e5": "Mixte selon les checkouts",
   "f3a99dc212e33f5e": "Politique de compactage par défaut mise à jour : {summary}.",
   "cf2daa5558ef0c61": "Valeur par défaut pour les fils de ce projet. L’application d’une politique enregistrée dépend du fournisseur, du modèle et de la version de chaque fil ; les fils peuvent la remplacer ou l’ignorer dans l’inspecteur de l’agent. Actuel : {summary}.",
+  "054d11f689658874": "Un checkout ({checkouts}) comporte une politique de contexte modifiée manuellement dans les paramètres sans révision, que les fils ignorent donc. Enregistrer ici ne la modifie pas ; sélectionnez ce checkout pour la vérifier, l’activer ou la supprimer.",
+  "575d6de74174a0fe": "Un checkout de ce projet comporte une politique de contexte modifiée manuellement dans les paramètres sans révision, que les fils ignorent donc. Enregistrer ici ne la modifie pas ; sélectionnez ce checkout pour la vérifier, l’activer ou la supprimer.",
   "5ac8cd26ca72eba6": "Ce projet comporte une politique de contexte modifiée manuellement dans les paramètres sans révision, que les fils ignorent donc. Enregistrez ci-dessous pour l’activer ou réinitialisez pour la supprimer.",
   "0499bed517241c5a": "Certains checkouts de ce projet utilisent un serveur plus ancien qui ne prend pas en charge les politiques de contexte de projet ; les modifications ne s’appliquent qu’aux environnements mis à jour.",
   "2716ed2a307a4d8f": "La sélection a été modifiée ailleurs. Affichez un nouvel aperçu avant d’enregistrer.",

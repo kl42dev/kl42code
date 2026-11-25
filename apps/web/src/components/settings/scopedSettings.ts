@@ -510,6 +510,8 @@ export function planProjectOverridesClear(
 export interface ScopedProjectContextPolicyState {
   readonly supportedCount: number;
   readonly totalConnectedCount: number;
+  readonly isAggregate: boolean;
+  readonly writableCount: number;
   readonly anySupported: boolean;
   readonly allSupported: boolean;
   readonly effective: ContextPolicy | undefined;
@@ -518,6 +520,7 @@ export interface ScopedProjectContextPolicyState {
   readonly hasAnyEffective: boolean;
   readonly hasUnstampedRaw: boolean;
   readonly unstampedRaw: ContextPolicy | undefined;
+  readonly unstampedCheckoutLabels: readonly string[];
 }
 
 export function readScopedProjectContextPolicy(
@@ -528,6 +531,8 @@ export function readScopedProjectContextPolicy(
     return {
       supportedCount: 0,
       totalConnectedCount: 0,
+      isAggregate: false,
+      writableCount: 0,
       anySupported: false,
       allSupported: false,
       effective: undefined,
@@ -536,40 +541,59 @@ export function readScopedProjectContextPolicy(
       hasAnyEffective: false,
       hasUnstampedRaw: false,
       unstampedRaw: undefined,
+      unstampedCheckoutLabels: [],
     };
   }
   const byId = new Map(
     connectedEnvironments.map((environment) => [environment.environmentId, environment]),
   );
   let totalConnectedCount = 0;
-  const supportedEntries: Array<ReturnType<typeof readStoredProjectContextPolicy>> = [];
+  const supportedEntries: Array<{
+    readonly label: string;
+    readonly stored: ReturnType<typeof readStoredProjectContextPolicy>;
+  }> = [];
   for (const member of scope.members) {
     const environment = byId.get(member.environmentId);
     if (!environment?.serverConfig || environment.connection.phase !== "connected") continue;
     totalConnectedCount += 1;
     if (environment.serverConfig.environment?.capabilities?.projectContextPolicy !== true) continue;
-    supportedEntries.push(
-      readStoredProjectContextPolicy(
+    supportedEntries.push({
+      label: environment.label,
+      stored: readStoredProjectContextPolicy(
         environment.serverConfig.settings.projectSettingsOverrides[member.id],
       ),
-    );
+    });
   }
-  const first = supportedEntries[0];
+  const isAggregate = scope.members.length > 1;
+  const first = supportedEntries[0]?.stored;
   const mixed =
     first !== undefined &&
-    supportedEntries.some((entry) => !Equal.equals(entry.effective, first.effective));
-  const unstamped = supportedEntries.find((entry) => entry.unstampedRaw !== undefined);
+    supportedEntries.some(
+      ({ stored }) =>
+        !Equal.equals(stored.effective, first.effective) ||
+        !Equal.equals(stored.unstampedRaw, first.unstampedRaw),
+    );
+  const unstampedEntries = supportedEntries.filter(
+    ({ stored }) => stored.unstampedRaw !== undefined,
+  );
+  const unstamped = unstampedEntries[0]?.stored;
+  const unstampedCheckoutLabels = Array.from(new Set(unstampedEntries.map(({ label }) => label)));
   return {
     supportedCount: supportedEntries.length,
     totalConnectedCount,
+    isAggregate,
+    writableCount: isAggregate
+      ? supportedEntries.length - unstampedEntries.length
+      : supportedEntries.length,
     anySupported: supportedEntries.length > 0,
     allSupported: totalConnectedCount > 0 && supportedEntries.length === totalConnectedCount,
     effective: first?.effective,
     revision: first?.revision,
     mixed,
-    hasAnyEffective: supportedEntries.some((entry) => entry.effective !== undefined),
+    hasAnyEffective: supportedEntries.some(({ stored }) => stored.effective !== undefined),
     hasUnstampedRaw: unstamped !== undefined,
     unstampedRaw: unstamped?.unstampedRaw,
+    unstampedCheckoutLabels,
   };
 }
 
@@ -590,13 +614,23 @@ export function planScopedProjectContextPolicyPatch(
   }
   const byId = new Map(environments.map((environment) => [environment.environmentId, environment]));
   const writes = new Map<EnvironmentId, ScopedServerWrite>();
+  const isAggregate = scope.members.length > 1;
   let connectedCount = 0;
+  let skippedUnstampedCount = 0;
   for (const member of scope.members) {
     const environment = byId.get(member.environmentId);
     if (!environment?.serverConfig || environment.connection.phase !== "connected") continue;
     connectedCount += 1;
     if (environment.serverConfig.environment?.capabilities?.projectContextPolicy !== true) continue;
     const settings = environment.serverConfig.settings;
+    if (
+      isAggregate &&
+      readStoredProjectContextPolicy(settings.projectSettingsOverrides[member.id]).unstampedRaw !==
+        undefined
+    ) {
+      skippedUnstampedCount += 1;
+      continue;
+    }
     const existing = writes.get(member.environmentId);
     writes.set(member.environmentId, {
       environmentId: member.environmentId,
@@ -618,9 +652,15 @@ export function planScopedProjectContextPolicyPatch(
     unavailableReason:
       serverWrites.length > 0
         ? null
-        : connectedCount > 0
-          ? m(msg("Update the selected environment to save a project context policy."))
-          : m(msg("Connect the selected checkouts to save a project context policy.")),
+        : skippedUnstampedCount > 0
+          ? m(
+              msg(
+                "Select an individual checkout to review, activate, or clear a hand-edited context policy.",
+              ),
+            )
+          : connectedCount > 0
+            ? m(msg("Update the selected environment to save a project context policy."))
+            : m(msg("Connect the selected checkouts to save a project context policy.")),
   };
 }
 

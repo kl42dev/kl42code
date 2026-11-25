@@ -145,6 +145,8 @@ export function planMobileScopedSettingsClear(
 export interface MobileProjectContextPolicyState {
   readonly supportedCount: number;
   readonly totalCount: number;
+  readonly isAggregate: boolean;
+  readonly writableCount: number;
   readonly anySupported: boolean;
   readonly allSupported: boolean;
   readonly effective: ContextPolicy | undefined;
@@ -153,6 +155,7 @@ export interface MobileProjectContextPolicyState {
   readonly hasAnyEffective: boolean;
   readonly hasUnstampedRaw: boolean;
   readonly unstampedRaw: ContextPolicy | undefined;
+  readonly unstampedCheckoutLabels: readonly string[];
 }
 
 export function readMobileProjectContextPolicyState(
@@ -164,27 +167,42 @@ export function readMobileProjectContextPolicyState(
       (target) =>
         target.environment.serverConfig.environment.capabilities.projectContextPolicy === true,
     )
-    .map((target) =>
-      readStoredProjectContextPolicy(
+    .map((target) => ({
+      label: target.environment.label ?? target.environment.environmentId,
+      stored: readStoredProjectContextPolicy(
         target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId!],
       ),
-    );
-  const first = supportedEntries[0];
+    }));
+  const isAggregate = projectTargets.length > 1;
+  const first = supportedEntries[0]?.stored;
   const mixed =
     first !== undefined &&
-    supportedEntries.some((entry) => !Equal.equals(entry.effective, first.effective));
-  const unstamped = supportedEntries.find((entry) => entry.unstampedRaw !== undefined);
+    supportedEntries.some(
+      ({ stored }) =>
+        !Equal.equals(stored.effective, first.effective) ||
+        !Equal.equals(stored.unstampedRaw, first.unstampedRaw),
+    );
+  const unstampedEntries = supportedEntries.filter(
+    ({ stored }) => stored.unstampedRaw !== undefined,
+  );
+  const unstamped = unstampedEntries[0]?.stored;
+  const unstampedCheckoutLabels = Array.from(new Set(unstampedEntries.map(({ label }) => label)));
   return {
     supportedCount: supportedEntries.length,
     totalCount: projectTargets.length,
+    isAggregate,
+    writableCount: isAggregate
+      ? supportedEntries.length - unstampedEntries.length
+      : supportedEntries.length,
     anySupported: supportedEntries.length > 0,
     allSupported: projectTargets.length > 0 && supportedEntries.length === projectTargets.length,
     effective: first?.effective,
     revision: first?.revision,
     mixed,
-    hasAnyEffective: supportedEntries.some((entry) => entry.effective !== undefined),
+    hasAnyEffective: supportedEntries.some(({ stored }) => stored.effective !== undefined),
     hasUnstampedRaw: unstamped !== undefined,
     unstampedRaw: unstamped?.unstampedRaw,
+    unstampedCheckoutLabels,
   };
 }
 
@@ -197,17 +215,26 @@ export function planMobileProjectContextPolicyPatch(
   readonly patch: ServerSettingsPatch;
 }[] {
   if (!projectSelected) return [];
+  const projectTargets = targets.filter((target) => target.projectId !== null);
+  const isAggregate = projectTargets.length > 1;
   const writes = new Map<
     EnvironmentId,
     Record<ProjectId, { readonly contextPolicy: ContextPolicy | null }>
   >();
-  for (const target of targets) {
-    if (target.projectId === null) continue;
+  for (const target of projectTargets) {
     if (target.environment.serverConfig.environment.capabilities.projectContextPolicy !== true) {
       continue;
     }
+    if (
+      isAggregate &&
+      readStoredProjectContextPolicy(
+        target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId!],
+      ).unstampedRaw !== undefined
+    ) {
+      continue;
+    }
     const defaults = writes.get(target.environment.environmentId) ?? {};
-    defaults[target.projectId] = { contextPolicy };
+    defaults[target.projectId!] = { contextPolicy };
     writes.set(target.environment.environmentId, defaults);
   }
   return [...writes].map(([environmentId, projectContextDefaults]) => ({

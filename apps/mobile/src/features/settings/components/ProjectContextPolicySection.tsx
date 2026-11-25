@@ -101,7 +101,11 @@ function ProjectContextPolicyEditor(props: {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  const seed = props.state.effective ?? props.state.unstampedRaw;
+  const seed = props.state.isAggregate
+    ? props.state.mixed
+      ? undefined
+      : props.state.effective
+    : (props.state.effective ?? props.state.unstampedRaw);
   const initialMode: ProjectPolicyMode =
     seed?.mode === "off" ? "off" : seed?.mode === "threshold" ? "threshold" : "defaults";
   const initialAt: ContextPoint =
@@ -401,7 +405,11 @@ function ProjectContextPolicyEditor(props: {
           label={gt("Save project default")}
           onPress={handleSave}
         />
-        {props.state.hasAnyEffective || props.state.hasUnstampedRaw ? (
+        {(
+          props.state.isAggregate
+            ? props.state.hasAnyEffective
+            : props.state.hasAnyEffective || props.state.hasUnstampedRaw
+        ) ? (
           <Button
             tone="secondary"
             size="default"
@@ -469,9 +477,18 @@ export function ProjectContextPolicySection(props: {
       {props.state.hasUnstampedRaw ? (
         <View className="border-b border-border bg-subtle-strong px-4 py-2.5">
           <Text className="text-xs text-foreground">
-            {gt(
-              "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
-            )}
+            {props.state.isAggregate
+              ? props.state.unstampedCheckoutLabels.length > 0
+                ? gt(
+                    "A checkout ({checkouts}) has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+                    { checkouts: props.state.unstampedCheckoutLabels.join(", ") },
+                  )
+                : gt(
+                    "A checkout in this project has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+                  )
+              : gt(
+                  "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
+                )}
           </Text>
         </View>
       ) : null}
@@ -484,7 +501,7 @@ export function ProjectContextPolicySection(props: {
           </Text>
         </View>
       ) : null}
-      {props.readOnly ? (
+      {props.readOnly || props.state.writableCount === 0 ? (
         <View className="flex-row items-start justify-between gap-3 px-4 py-3">
           <Text className="text-sm text-foreground-muted">{gt("Saved policy")}</Text>
           <Text className="min-w-0 flex-1 text-right text-sm text-foreground tabular-nums">

@@ -37,6 +37,9 @@ interface ProjectFieldError {
 }
 
 function initialDraftPolicy(state: ScopedProjectContextPolicyState): ContextPolicy | undefined {
+  if (state.isAggregate) {
+    return state.mixed ? undefined : state.effective;
+  }
   return state.effective ?? state.unstampedRaw;
 }
 
@@ -394,9 +397,18 @@ export function ProjectContextPolicySettings() {
           <Alert variant="warning">
             <AlertTriangleIcon aria-hidden />
             <AlertDescription>
-              {gt(
-                "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
-              )}
+              {state.isAggregate
+                ? state.unstampedCheckoutLabels.length > 0
+                  ? gt(
+                      "A checkout ({checkouts}) has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+                      { checkouts: state.unstampedCheckoutLabels.join(", ") },
+                    )
+                  : gt(
+                      "A checkout in this project has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+                    )
+                : gt(
+                    "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
+                  )}
             </AlertDescription>
           </Alert>
         </div>
@@ -415,7 +427,10 @@ export function ProjectContextPolicySettings() {
           { summary },
         )}
         resetAction={
-          state.hasAnyEffective || state.hasUnstampedRaw ? (
+          state.writableCount > 0 &&
+          (state.isAggregate
+            ? state.hasAnyEffective
+            : state.hasAnyEffective || state.hasUnstampedRaw) ? (
             <SettingResetButton
               ariaLabel={gt("Reset project context policy to provider defaults")}
               disabled={!writeAllowed}
@@ -424,12 +439,14 @@ export function ProjectContextPolicySettings() {
           ) : null
         }
       >
-        <ProjectContextPolicyEditor
-          key={editorKey}
-          state={state}
-          writeAllowed={writeAllowed}
-          onSave={(next) => updateProjectContextPolicy(next)}
-        />
+        {state.writableCount > 0 ? (
+          <ProjectContextPolicyEditor
+            key={editorKey}
+            state={state}
+            writeAllowed={writeAllowed}
+            onSave={(next) => updateProjectContextPolicy(next)}
+          />
+        ) : null}
       </SettingsRow>
     </SettingsSection>
   );

@@ -6385,6 +6385,8 @@
   "f25265bbed0423e5": "Misto entre checkouts",
   "f3a99dc212e33f5e": "Política de compactação padrão atualizada: {summary}.",
   "cf2daa5558ef0c61": "Padrão para threads neste projeto. A aplicação de uma política salva depende do provedor, modelo e versão de cada thread; as threads podem substituí-la ou ignorá-la no inspetor do agente. Atual: {summary}.",
+  "054d11f689658874": "Um checkout ({checkouts}) tem uma política de contexto editada manualmente nas configurações sem revisão, portanto as threads a ignoram. Salvar aqui não a altera; selecione esse checkout para revisá-la, ativá-la ou limpá-la.",
+  "575d6de74174a0fe": "Um checkout neste projeto tem uma política de contexto editada manualmente nas configurações sem revisão, portanto as threads a ignoram. Salvar aqui não a altera; selecione esse checkout para revisá-la, ativá-la ou limpá-la.",
   "5ac8cd26ca72eba6": "Este projeto tem uma política de contexto editada manualmente nas configurações sem revisão, portanto as threads a ignoram. Salve abaixo para ativá-la ou redefina para limpá-la.",
   "0499bed517241c5a": "Alguns checkouts neste projeto executam um servidor mais antigo que não oferece suporte a políticas de contexto de projeto; as alterações se aplicam apenas a ambientes atualizados.",
   "2716ed2a307a4d8f": "A seleção mudou em outro lugar. Confira a prévia novamente antes de salvar.",

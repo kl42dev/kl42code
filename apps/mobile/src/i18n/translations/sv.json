@@ -6391,6 +6391,8 @@
   "f25265bbed0423e5": "Blandat mellan checkouts",
   "f3a99dc212e33f5e": "Standardpolicy för komprimering uppdaterad: {summary}.",
   "cf2daa5558ef0c61": "Standard för trådar i det här projektet. Om en sparad policy tillämpas beror på varje tråds leverantör, modell och version; trådar kan åsidosätta eller förbigå den i agentinspektören. Aktuellt: {summary}.",
+  "054d11f689658874": "En checkout ({checkouts}) har en manuellt redigerad kontextpolicy i inställningarna utan revision, så trådar ignorerar den. Att spara här lämnar den oförändrad; välj den checkouten för att granska, aktivera eller rensa den.",
+  "575d6de74174a0fe": "En checkout i det här projektet har en manuellt redigerad kontextpolicy i inställningarna utan revision, så trådar ignorerar den. Att spara här lämnar den oförändrad; välj den checkouten för att granska, aktivera eller rensa den.",
   "5ac8cd26ca72eba6": "Det här projektet har en manuellt redigerad kontextpolicy i inställningarna utan revision, så trådar ignorerar den. Spara nedan för att aktivera den eller återställ för att rensa den.",
   "0499bed517241c5a": "Vissa checkouts i det här projektet kör en äldre server som inte stöder projektets kontextpolicyer; ändringar gäller bara uppdaterade miljöer.",
   "2716ed2a307a4d8f": "Urvalet har ändrats på annat håll. Förhandsgranska det igen innan du sparar.",

@@ -207,9 +207,11 @@ describe("mobile project context policy defaults", () => {
     environmentId: EnvironmentId,
     settings: ServerSettings,
     projectContextPolicy: boolean,
+    label?: string,
   ): SettingsTarget =>
     ({
       environmentId,
+      label: label ?? environmentId,
       serverConfig: {
         settings,
         environment: { capabilities: { projectSettingsOverrides: true, projectContextPolicy } },
@@ -278,6 +280,7 @@ describe("mobile project context policy defaults", () => {
             },
           },
           true,
+          "Second Box",
         ),
       ],
       [
@@ -289,6 +292,8 @@ describe("mobile project context policy defaults", () => {
     expect(readMobileProjectContextPolicyState(targets)).toEqual({
       supportedCount: 2,
       totalCount: 2,
+      isAggregate: true,
+      writableCount: 1,
       anySupported: true,
       allSupported: true,
       effective: { mode: "off" },
@@ -297,6 +302,56 @@ describe("mobile project context policy defaults", () => {
       hasAnyEffective: true,
       hasUnstampedRaw: true,
       unstampedRaw: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+      unstampedCheckoutLabels: ["Second Box"],
+    });
+
+    // Aggregate save skips the checkout with an unstamped hand-edited entry; single-checkout save activates it.
+    const nextPolicy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 7_000 },
+    };
+    expect(planMobileProjectContextPolicyPatch(targets, true, nextPolicy)).toEqual([
+      {
+        environmentId: firstId,
+        patch: { projectContextDefaults: { [firstProject]: { contextPolicy: nextPolicy } } },
+      },
+    ]);
+    expect(planMobileProjectContextPolicyPatch(targets.slice(1), true, nextPolicy)).toEqual([
+      {
+        environmentId: secondId,
+        patch: { projectContextDefaults: { [secondProject]: { contextPolicy: nextPolicy } } },
+      },
+    ]);
+
+    // Empty checkout + unstamped checkout must be marked mixed and aggregate.
+    const emptyPlusUnstamped = resolveMobileSettingsTargets(
+      [
+        environmentWithPolicyCap(firstId, DEFAULT_SERVER_SETTINGS, true, "First Box"),
+        environmentWithPolicyCap(
+          secondId,
+          {
+            ...DEFAULT_SERVER_SETTINGS,
+            projectSettingsOverrides: {
+              [secondProject]: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+            },
+          },
+          true,
+          "Second Box",
+        ),
+      ],
+      [
+        { environmentId: firstId, id: firstProject },
+        { environmentId: secondId, id: secondProject },
+      ],
+    );
+    expect(readMobileProjectContextPolicyState(emptyPlusUnstamped)).toMatchObject({
+      isAggregate: true,
+      writableCount: 1,
+      mixed: true,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Second Box"],
     });
   });
 });

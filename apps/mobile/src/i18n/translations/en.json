@@ -6393,6 +6393,8 @@
   "f25265bbed0423e5": "Mixed across checkouts",
   "f3a99dc212e33f5e": "Default compaction policy updated: {summary}.",
   "cf2daa5558ef0c61": "Default for threads in this project. Whether a saved policy applies depends on each thread's provider, model, and version; threads can override or bypass it in the Agent inspector. Current: {summary}.",
+  "054d11f689658874": "A checkout ({checkouts}) has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+  "575d6de74174a0fe": "A checkout in this project has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
   "5ac8cd26ca72eba6": "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
   "0499bed517241c5a": "Some checkouts in this project run an older server that does not support project context policies; changes apply only to updated environments.",
   "2716ed2a307a4d8f": "Selection changed elsewhere. Preview again before saving.",

@@ -6391,6 +6391,8 @@
   "f25265bbed0423e5": "Unterschiedlich je Checkout",
   "f3a99dc212e33f5e": "Standard-Komprimierungsrichtlinie aktualisiert: {summary}.",
   "cf2daa5558ef0c61": "Standard für Threads in diesem Projekt. Ob eine gespeicherte Richtlinie angewendet wird, hängt von Anbieter, Modell und Version des jeweiligen Threads ab; Threads können sie im Agenten-Inspektor überschreiben oder umgehen. Aktuell: {summary}.",
+  "054d11f689658874": "Ein Checkout ({checkouts}) enthält eine manuell bearbeitete Kontextrichtlinie ohne Revision in den Einstellungen, weshalb Threads sie ignorieren. Beim Speichern hier bleibt sie unverändert; wähle diesen Checkout aus, um sie zu prüfen, zu aktivieren oder zu löschen.",
+  "575d6de74174a0fe": "Ein Checkout in diesem Projekt enthält eine manuell bearbeitete Kontextrichtlinie ohne Revision in den Einstellungen, weshalb Threads sie ignorieren. Beim Speichern hier bleibt sie unverändert; wähle diesen Checkout aus, um sie zu prüfen, zu aktivieren oder zu löschen.",
   "5ac8cd26ca72eba6": "Dieses Projekt enthält eine manuell bearbeitete Kontextrichtlinie ohne Revision in den Einstellungen, weshalb Threads sie ignorieren. Speichere unten, um sie zu aktivieren, oder setze sie zurück, um sie zu löschen.",
   "0499bed517241c5a": "Einige Checkouts in diesem Projekt verwenden einen älteren Server, der keine Projekt-Kontextrichtlinien unterstützt; Änderungen gelten nur für aktualisierte Umgebungen.",
   "2716ed2a307a4d8f": "Die Auswahl wurde an anderer Stelle geändert. Erstellen Sie vor dem Speichern eine neue Vorschau.",

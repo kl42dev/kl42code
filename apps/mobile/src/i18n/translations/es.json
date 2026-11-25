@@ -6385,6 +6385,8 @@
   "f25265bbed0423e5": "Mixto entre checkouts",
   "f3a99dc212e33f5e": "Política de compactación predeterminada actualizada: {summary}.",
   "cf2daa5558ef0c61": "Valor predeterminado para los hilos de este proyecto. Que una política guardada se aplique depende del proveedor, modelo y versión de cada hilo; los hilos pueden anularla u omitirla en el inspector del agente. Actual: {summary}.",
+  "054d11f689658874": "Un checkout ({checkouts}) tiene una política de contexto editada manualmente en la configuración sin revisión, por lo que los hilos la ignoran. Guardar aquí la deja sin cambios; selecciona ese checkout para revisarla, activarla o borrarla.",
+  "575d6de74174a0fe": "Un checkout de este proyecto tiene una política de contexto editada manualmente en la configuración sin revisión, por lo que los hilos la ignoran. Guardar aquí la deja sin cambios; selecciona ese checkout para revisarla, activarla o borrarla.",
   "5ac8cd26ca72eba6": "Este proyecto tiene una política de contexto editada manualmente en la configuración sin revisión, por lo que los hilos la ignoran. Guarda abajo para activarla o restablece para borrarla.",
   "0499bed517241c5a": "Algunos checkouts de este proyecto ejecutan un servidor antiguo que no admite políticas de contexto de proyecto; los cambios solo se aplican a entornos actualizados.",
   "2716ed2a307a4d8f": "La selección cambió en otro lugar. Vuelve a previsualizarla antes de guardar.",

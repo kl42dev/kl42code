@@ -125,6 +125,8 @@ import { ProjectContextPolicySection } from "./ProjectContextPolicySection";
 const emptySupportedState: MobileProjectContextPolicyState = {
   supportedCount: 1,
   totalCount: 1,
+  isAggregate: false,
+  writableCount: 1,
   anySupported: true,
   allSupported: true,
   effective: undefined,
@@ -133,6 +135,7 @@ const emptySupportedState: MobileProjectContextPolicyState = {
   hasAnyEffective: false,
   hasUnstampedRaw: false,
   unstampedRaw: undefined,
+  unstampedCheckoutLabels: [],
 };
 
 let container: HTMLDivElement;
@@ -305,5 +308,94 @@ describe("ProjectContextPolicySection scope boundaries", () => {
     expect(container.querySelector('[role="radiogroup"]')).toBeNull();
     expect(container.querySelector("input")).toBeNull();
     expect(container.querySelectorAll("button")).toHaveLength(0);
+  });
+
+  it("points to the owning checkout without seeding or offering aggregate activation for an unstamped entry across checkouts", () => {
+    const onSave = vi.fn<(policy: ContextPolicy | null) => void>();
+    const unstampedPolicy: ContextPolicy = {
+      mode: "threshold",
+      at: { unit: "tokens", value: 120_000 },
+    };
+
+    // Aggregate view across checkouts (1 writable + 1 unstamped): do NOT seed from another checkout's unstamped value,
+    // do NOT offer Reset for the unstamped checkout, and do NOT tell the user to save below to activate it.
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-agg|env-1:proj-1,env-2:proj-2"
+          state={{
+            ...emptySupportedState,
+            supportedCount: 2,
+            totalCount: 2,
+            isAggregate: true,
+            writableCount: 1,
+            mixed: true,
+            hasAnyEffective: false,
+            hasUnstampedRaw: true,
+            unstampedRaw: unstampedPolicy,
+            unstampedCheckoutLabels: ["Laptop"],
+          }}
+          disabled={false}
+          onSave={onSave}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("Save below to activate it");
+    expect(container.textContent).toContain("Laptop");
+    expect(container.textContent).toContain("select that checkout");
+    expect(container.textContent).not.toContain("Reset to provider defaults");
+    expect(container.querySelector("input")).toBeNull();
+
+    // Aggregate view where every checkout is unstamped: renders read-only summary with no Save/Reset actions.
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-agg-all-unstamped|env-1:proj-1,env-2:proj-2"
+          state={{
+            ...emptySupportedState,
+            supportedCount: 2,
+            totalCount: 2,
+            isAggregate: true,
+            writableCount: 0,
+            mixed: true,
+            hasAnyEffective: false,
+            hasUnstampedRaw: true,
+            unstampedRaw: unstampedPolicy,
+            unstampedCheckoutLabels: ["Server", "Laptop"],
+          }}
+          disabled={false}
+          onSave={onSave}
+        />,
+      );
+    });
+    expect(container.querySelectorAll("button")).toHaveLength(0);
+    expect(container.textContent).toContain("Server, Laptop");
+
+    // Single-checkout view: DOES offer activation, Reset, and seeds the editor from its own unstamped value.
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-agg|env-2:proj-2"
+          state={{
+            ...emptySupportedState,
+            supportedCount: 1,
+            totalCount: 1,
+            isAggregate: false,
+            writableCount: 1,
+            mixed: false,
+            hasUnstampedRaw: true,
+            unstampedRaw: unstampedPolicy,
+            unstampedCheckoutLabels: ["Laptop"],
+          }}
+          disabled={false}
+          onSave={onSave}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Save below to activate it");
+    expect(container.textContent).toContain("Reset to provider defaults");
+    expect(
+      container.querySelector<HTMLInputElement>('input[aria-label="Compact at (tokens)"]')?.value,
+    ).toBe("120000");
   });
 });

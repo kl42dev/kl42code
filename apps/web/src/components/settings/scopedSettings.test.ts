@@ -1125,6 +1125,8 @@ describe("project context policy defaults", () => {
     expect(state).toMatchObject({
       supportedCount: 2,
       totalConnectedCount: 2,
+      isAggregate: true,
+      writableCount: 1,
       anySupported: true,
       allSupported: true,
       effective: { mode: "off" },
@@ -1133,6 +1135,83 @@ describe("project context policy defaults", () => {
       hasAnyEffective: true,
       hasUnstampedRaw: true,
       unstampedRaw: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+      unstampedCheckoutLabels: ["Laptop"],
+    });
+
+    // Aggregate save skips the checkout with a hand-edited unstamped entry instead of stamping/overwriting it.
+    const nextPolicy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 7_000 },
+    };
+    const aggregatePlan = planScopedProjectContextPolicyPatch(
+      project,
+      [stampedServer, unstampedLaptop],
+      nextPolicy,
+    );
+    expect(aggregatePlan.unavailableReason).toBeNull();
+    expect(aggregatePlan.serverWrites).toHaveLength(1);
+    expect(aggregatePlan.serverWrites[0]?.environmentId).toBe(stampedServer.environmentId);
+    expect(aggregatePlan.serverWrites[0]?.patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy: nextPolicy } },
+    });
+
+    // When every checkout in an aggregate has an unstamped entry, aggregate save writes nothing and directs to a single checkout.
+    const unstampedServer = withCapability(
+      environment("Server", {
+        settings: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 110_000 } },
+            },
+          },
+        },
+      }),
+      true,
+    );
+    expect(
+      readScopedProjectContextPolicy(project, [unstampedServer, unstampedLaptop]),
+    ).toMatchObject({
+      isAggregate: true,
+      writableCount: 0,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Server", "Laptop"],
+    });
+    expect(
+      planScopedProjectContextPolicyPatch(project, [unstampedServer, unstampedLaptop], nextPolicy),
+    ).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("individual checkout"),
+    });
+
+    // Empty checkout + unstamped checkout must also be flagged as mixed in aggregate view.
+    const cleanServer = withCapability(environment("Server"), true);
+    const mixedWithEmpty = readScopedProjectContextPolicy(project, [cleanServer, unstampedLaptop]);
+    expect(mixedWithEmpty).toMatchObject({
+      isAggregate: true,
+      writableCount: 1,
+      mixed: true,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Laptop"],
+    });
+
+    // Single checkout view is not an aggregate and allows activating its own unstamped policy.
+    const singleCheckout = readScopedProjectContextPolicy(checkout, [unstampedServer]);
+    expect(singleCheckout).toMatchObject({
+      isAggregate: false,
+      writableCount: 1,
+      mixed: false,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Server"],
+    });
+    const singleCheckoutPlan = planScopedProjectContextPolicyPatch(
+      checkout,
+      [unstampedServer],
+      nextPolicy,
+    );
+    expect(singleCheckoutPlan.unavailableReason).toBeNull();
+    expect(singleCheckoutPlan.serverWrites).toHaveLength(1);
+    expect(singleCheckoutPlan.serverWrites[0]?.patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy: nextPolicy } },
     });
   });
 });
