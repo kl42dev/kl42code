@@ -4337,6 +4337,603 @@ describe("ThreadTaskStopService integration", () => {
   );
 
   it.effect(
+    "keeps an already-issued remote target open to evidence on recovery denial across early and writer checks for tighter policy, revocation, and expiry",
+    () =>
+      Effect.gen(function* () {
+        let remoteCalls = 0;
+        const evidenceByOp = new Map<
+          ThreadTaskRequestId,
+          (evidence: ThreadTaskStopTerminalEvidence) => Effect.Effect<void, ThreadTasksError>
+        >();
+        const remoteIssuer: ThreadTaskRemoteStopIssuer["Service"] = {
+          issue: ({ target, recordEvidence }) =>
+            Effect.sync(() => {
+              assert.strictEqual(target.kind, "composer");
+              remoteCalls += 1;
+              evidenceByOp.set(target.operationId, recordEvidence);
+              return { state: "accepted" as const };
+            }),
+        };
+        const harness = makeIntegrationHarness({});
+        const layerWithAuth = Layer.mergeAll(
+          harness,
+          AuthSessions.layer.pipe(Layer.provide(harness)),
+          TeamHostEnrollments.layer.pipe(Layer.provide(harness)),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+
+          const buildWorker = (opts?: {
+            readonly managedPolicyDoc?: Parameters<typeof ManagedPolicy.layerTest>[0];
+            readonly managedPolicyLayer?: Layer.Layer<ManagedPolicy.ManagedPolicy>;
+            readonly authSessionsOverride?: AuthSessions.AuthSessionRepository["Service"];
+            readonly remoteIssuerOverride?: ThreadTaskRemoteStopIssuer["Service"];
+          }) =>
+            Effect.provide(
+              ThreadTaskStopWorker,
+              Layer.fresh(layerThreadTaskStopWorker).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                    Layer.succeed(ThreadTaskStopStore, stopStore),
+                    Layer.succeed(
+                      ThreadTaskRemoteStopIssuer,
+                      opts?.remoteIssuerOverride ?? remoteIssuer,
+                    ),
+                    Layer.succeed(
+                      AuthSessions.AuthSessionRepository,
+                      opts?.authSessionsOverride ?? authSessions,
+                    ),
+                    Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                    opts?.managedPolicyLayer ??
+                      ManagedPolicy.layerTest(opts?.managedPolicyDoc).pipe(Layer.orDie),
+                  ),
+                ),
+              ),
+            );
+
+          const makeOrdinarySession = (id: string, subject: string) =>
+            Effect.gen(function* () {
+              const issuedAt = yield* DateTime.now;
+              const sessionId = AuthSessionId.make(id);
+              yield* authSessions.create({
+                sessionId,
+                subject,
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                method: "browser-session-cookie",
+                client: {
+                  label: subject,
+                  ipAddress: null,
+                  userAgent: null,
+                  deviceType: "unknown",
+                  os: null,
+                  browser: null,
+                },
+                issuedAt,
+                expiresAt: DateTime.add(issuedAt, { seconds: 600 }),
+              });
+              return {
+                audience: "ordinary" as const,
+                sessionId,
+                principal: subject,
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              } satisfies ThreadTasksAuthority;
+            });
+
+          const parentId = ThreadId.make("thread:issued-recovery-parent");
+          yield* createThread(parentId);
+          const owner = { environmentId: envId, threadId: parentId };
+
+          const enqueueComposer = (
+            operationId: ThreadTaskRequestId,
+            requestId: ThreadTaskRequestId,
+            authority: ThreadTasksAuthority,
+            ordinalSeed: number,
+          ) =>
+            stopStore.insertOperation({
+              operationId,
+              operationKind: "composer",
+              selectionKind: "row",
+              requestMethod: "composerStop",
+              threadId: parentId,
+              destinationEnvironmentId: envId,
+              principal: authority.principal,
+              audience: "ordinary",
+              canonicalRequestDigest: digest,
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: rowKeyA,
+                  action: "interruptTurn",
+                  targetKind: "composer",
+                  outcome: { state: "accepted" },
+                  payloadJson: JSON.stringify({
+                    version: 1,
+                    kind: "composer",
+                    owner,
+                    authority,
+                    request: {
+                      version: 1,
+                      kind: "composer",
+                      requestId,
+                      destinationEnvironmentId: EnvironmentId.make("env:disposable-peer"),
+                      parentEnvironmentId: envId,
+                      parentThreadId: parentId,
+                      taskId: NodeId.make(`node:remote-task-${ordinalSeed}`),
+                      childThreadId: ThreadId.make(`thread:peer-child-${ordinalSeed}`),
+                      modeLimit: { runtimeMode: "full-access", interactionMode: "default" },
+                      selection: {
+                        kind: "capturedRun",
+                        runId: RunId.make(`run:peer-captured-${ordinalSeed}`),
+                      },
+                    },
+                  }),
+                },
+              ],
+            });
+
+          const openOutstanding = {
+            state: "outstanding",
+            reason: "awaiting_peer",
+            canSend: false,
+            canSettle: true,
+          } as const;
+
+          const baseWorker = yield* buildWorker();
+
+          // 1. Early rejection — tighter local-only managed policy (exact review probe).
+          const authPolicyEarly = yield* makeOrdinarySession(
+            "sess:issued-policy-early",
+            "one-time-token",
+          );
+          const opPolicyEarly = uuid(2440);
+          yield* enqueueComposer(opPolicyEarly, uuid(2441), authPolicyEarly, 1);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 1);
+          const origPolicyEarly = Option.getOrThrow(yield* stopStore.getOperation(opPolicyEarly))
+            .targets[0]!;
+          assert.strictEqual(origPolicyEarly.phase, "issued");
+          assert.isNotNull(origPolicyEarly.issuedAt);
+          assert.deepStrictEqual(origPolicyEarly.outcome, { state: "accepted" });
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+
+          const tightWorker = yield* buildWorker({
+            managedPolicyDoc: {
+              schemaVersion: 1,
+              organization: "Local-only",
+              limits: { clients: ["desktop", "local-browser"] },
+            },
+          });
+          assert.isTrue(yield* tightWorker.runOnce);
+          assert.strictEqual(remoteCalls, 1, "tighter policy blocks any further send");
+          assert.isFalse(yield* tightWorker.hasWorkForDrain);
+          const deniedPolicyEarly = Option.getOrThrow(yield* stopStore.getOperation(opPolicyEarly))
+            .targets[0]!;
+          assert.strictEqual(deniedPolicyEarly.phase, "issued");
+          assert.strictEqual(deniedPolicyEarly.issuedAt, origPolicyEarly.issuedAt);
+          assert.deepStrictEqual(deniedPolicyEarly.outcome, openOutstanding);
+          yield* evidenceByOp.get(opPolicyEarly)!({
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          const settledPolicyEarly = Option.getOrThrow(yield* stopStore.getOperation(opPolicyEarly))
+            .targets[0]!;
+          assert.strictEqual(settledPolicyEarly.phase, "settled");
+          assert.deepStrictEqual(settledPolicyEarly.outcome, {
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+
+          // 2. Early rejection — session revocation.
+          const authRevokeEarly = yield* makeOrdinarySession(
+            "sess:issued-revoke-early",
+            "one-time-token",
+          );
+          const opRevokeEarly = uuid(2442);
+          yield* enqueueComposer(opRevokeEarly, uuid(2443), authRevokeEarly, 2);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 2);
+          const origRevokeEarly = Option.getOrThrow(yield* stopStore.getOperation(opRevokeEarly))
+            .targets[0]!;
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+          yield* authSessions.revoke({
+            sessionId: authRevokeEarly.sessionId,
+            revokedAt: yield* DateTime.now,
+          });
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 2, "revocation blocks any further send");
+          const deniedRevokeEarly = Option.getOrThrow(yield* stopStore.getOperation(opRevokeEarly))
+            .targets[0]!;
+          assert.strictEqual(deniedRevokeEarly.phase, "issued");
+          assert.strictEqual(deniedRevokeEarly.issuedAt, origRevokeEarly.issuedAt);
+          assert.deepStrictEqual(deniedRevokeEarly.outcome, openOutstanding);
+          yield* evidenceByOp.get(opRevokeEarly)!({
+            state: "ended",
+            terminalStatus: "completed",
+          });
+          assert.deepStrictEqual(
+            Option.getOrThrow(yield* stopStore.getOperation(opRevokeEarly)).targets[0]?.outcome,
+            { state: "ended", terminalStatus: "completed" },
+          );
+
+          // 3. Early rejection — session expiry.
+          const authExpireEarly = yield* makeOrdinarySession(
+            "sess:issued-expire-early",
+            "one-time-token",
+          );
+          const opExpireEarly = uuid(2444);
+          yield* enqueueComposer(opExpireEarly, uuid(2445), authExpireEarly, 3);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 3);
+          const origExpireEarly = Option.getOrThrow(yield* stopStore.getOperation(opExpireEarly))
+            .targets[0]!;
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+          yield* TestClock.adjust("601 seconds");
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 3, "expiry blocks any further send");
+          const deniedExpireEarly = Option.getOrThrow(yield* stopStore.getOperation(opExpireEarly))
+            .targets[0]!;
+          assert.strictEqual(deniedExpireEarly.phase, "issued");
+          assert.strictEqual(deniedExpireEarly.issuedAt, origExpireEarly.issuedAt);
+          assert.deepStrictEqual(deniedExpireEarly.outcome, openOutstanding);
+          yield* evidenceByOp.get(opExpireEarly)!({
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          assert.deepStrictEqual(
+            Option.getOrThrow(yield* stopStore.getOperation(opExpireEarly)).targets[0]?.outcome,
+            { state: "confirmed", disposition: "interrupted" },
+          );
+
+          // 4a. Writer check (markIssued) — revocation winning between early check and markIssued.
+          const authRevokeWriter = yield* makeOrdinarySession(
+            "sess:issued-revoke-writer",
+            "one-time-token",
+          );
+          const opRevokeWriter = uuid(2446);
+          yield* enqueueComposer(opRevokeWriter, uuid(2447), authRevokeWriter, 4);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 4);
+          const origRevokeWriter = Option.getOrThrow(yield* stopStore.getOperation(opRevokeWriter))
+            .targets[0]!;
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+
+          let revokeWriterChecks = 0;
+          const revokeWriterGate = yield* Deferred.make<void>();
+          const revokeWriterRelease = yield* Deferred.make<void>();
+          const revokeWriterWorker = yield* buildWorker({
+            authSessionsOverride: {
+              ...authSessions,
+              getById: (req) =>
+                authSessions.getById(req).pipe(
+                  Effect.tap(() => {
+                    if (req.sessionId !== authRevokeWriter.sessionId) return Effect.void;
+                    revokeWriterChecks += 1;
+                    if (revokeWriterChecks === 1) {
+                      return Deferred.succeed(revokeWriterGate, undefined).pipe(
+                        Effect.andThen(Deferred.await(revokeWriterRelease)),
+                      );
+                    }
+                    return Effect.void;
+                  }),
+                ),
+            },
+          });
+          const revokeWriterFiber = yield* revokeWriterWorker.runOnce.pipe(Effect.forkChild);
+          yield* Deferred.await(revokeWriterGate);
+          yield* authSessions.revoke({
+            sessionId: authRevokeWriter.sessionId,
+            revokedAt: yield* DateTime.now,
+          });
+          yield* Deferred.succeed(revokeWriterRelease, undefined);
+          assert.isTrue(yield* Fiber.join(revokeWriterFiber));
+          assert.strictEqual(remoteCalls, 4, "markIssued revocation blocks any further send");
+          const deniedRevokeWriter = Option.getOrThrow(
+            yield* stopStore.getOperation(opRevokeWriter),
+          ).targets[0]!;
+          assert.strictEqual(deniedRevokeWriter.phase, "issued");
+          assert.strictEqual(deniedRevokeWriter.issuedAt, origRevokeWriter.issuedAt);
+          assert.deepStrictEqual(deniedRevokeWriter.outcome, openOutstanding);
+          yield* evidenceByOp.get(opRevokeWriter)!({
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          assert.deepStrictEqual(
+            Option.getOrThrow(yield* stopStore.getOperation(opRevokeWriter)).targets[0]?.outcome,
+            { state: "confirmed", disposition: "interrupted" },
+          );
+
+          // 4b. Writer check (markIssued) — expiry winning between early check and markIssued.
+          const authExpireWriter = yield* makeOrdinarySession(
+            "sess:issued-expire-writer",
+            "one-time-token",
+          );
+          const opExpireWriter = uuid(2448);
+          yield* enqueueComposer(opExpireWriter, uuid(2449), authExpireWriter, 5);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 5);
+          const origExpireWriter = Option.getOrThrow(yield* stopStore.getOperation(opExpireWriter))
+            .targets[0]!;
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+
+          let expireWriterChecks = 0;
+          const expireWriterGate = yield* Deferred.make<void>();
+          const expireWriterRelease = yield* Deferred.make<void>();
+          const expireWriterWorker = yield* buildWorker({
+            authSessionsOverride: {
+              ...authSessions,
+              getById: (req) =>
+                authSessions.getById(req).pipe(
+                  Effect.tap(() => {
+                    if (req.sessionId !== authExpireWriter.sessionId) return Effect.void;
+                    expireWriterChecks += 1;
+                    if (expireWriterChecks === 1) {
+                      return Deferred.succeed(expireWriterGate, undefined).pipe(
+                        Effect.andThen(Deferred.await(expireWriterRelease)),
+                      );
+                    }
+                    return Effect.void;
+                  }),
+                ),
+            },
+          });
+          const expireWriterFiber = yield* expireWriterWorker.runOnce.pipe(Effect.forkChild);
+          yield* Deferred.await(expireWriterGate);
+          yield* TestClock.adjust("601 seconds");
+          yield* Deferred.succeed(expireWriterRelease, undefined);
+          assert.isTrue(yield* Fiber.join(expireWriterFiber));
+          assert.strictEqual(remoteCalls, 5, "markIssued expiry blocks any further send");
+          const deniedExpireWriter = Option.getOrThrow(
+            yield* stopStore.getOperation(opExpireWriter),
+          ).targets[0]!;
+          assert.strictEqual(deniedExpireWriter.phase, "issued");
+          assert.strictEqual(deniedExpireWriter.issuedAt, origExpireWriter.issuedAt);
+          assert.deepStrictEqual(deniedExpireWriter.outcome, openOutstanding);
+          yield* evidenceByOp.get(opExpireWriter)!({
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          assert.deepStrictEqual(
+            Option.getOrThrow(yield* stopStore.getOperation(opExpireWriter)).targets[0]?.outcome,
+            { state: "confirmed", disposition: "interrupted" },
+          );
+
+          // 4c. Writer check (markIssued) — tighter policy winning between early check and markIssued.
+          const authPolicyWriter = yield* makeOrdinarySession(
+            "sess:issued-policy-writer",
+            "one-time-token",
+          );
+          const opPolicyWriter = uuid(2450);
+          yield* enqueueComposer(opPolicyWriter, uuid(2451), authPolicyWriter, 6);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 6);
+          const origPolicyWriter = Option.getOrThrow(yield* stopStore.getOperation(opPolicyWriter))
+            .targets[0]!;
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+
+          const openPolicy = yield* ManagedPolicy.fromDocument("test", undefined).pipe(
+            Effect.orDie,
+          );
+          const tightPolicy = yield* ManagedPolicy.fromDocument("test", {
+            schemaVersion: 1,
+            organization: "Local-only",
+            limits: { clients: ["desktop", "local-browser"] },
+          }).pipe(Effect.orDie);
+          let activePolicyDoc = openPolicy.document;
+          const switchablePolicyLayer = Layer.succeed(ManagedPolicy.ManagedPolicy, {
+            ...openPolicy,
+            get document() {
+              return activePolicyDoc;
+            },
+          });
+          let policyWriterChecks = 0;
+          const policyWriterGate = yield* Deferred.make<void>();
+          const policyWriterRelease = yield* Deferred.make<void>();
+          const policyWriterWorker = yield* buildWorker({
+            managedPolicyLayer: switchablePolicyLayer,
+            authSessionsOverride: {
+              ...authSessions,
+              getById: (req) =>
+                authSessions.getById(req).pipe(
+                  Effect.tap(() => {
+                    if (req.sessionId !== authPolicyWriter.sessionId) return Effect.void;
+                    policyWriterChecks += 1;
+                    if (policyWriterChecks === 1) {
+                      return Deferred.succeed(policyWriterGate, undefined).pipe(
+                        Effect.andThen(Deferred.await(policyWriterRelease)),
+                      );
+                    }
+                    return Effect.void;
+                  }),
+                ),
+            },
+          });
+          const policyWriterFiber = yield* policyWriterWorker.runOnce.pipe(Effect.forkChild);
+          yield* Deferred.await(policyWriterGate);
+          activePolicyDoc = tightPolicy.document;
+          yield* Deferred.succeed(policyWriterRelease, undefined);
+          assert.isTrue(yield* Fiber.join(policyWriterFiber));
+          assert.strictEqual(remoteCalls, 6, "markIssued tighter policy blocks any further send");
+          const deniedPolicyWriter = Option.getOrThrow(
+            yield* stopStore.getOperation(opPolicyWriter),
+          ).targets[0]!;
+          assert.strictEqual(deniedPolicyWriter.phase, "issued");
+          assert.strictEqual(deniedPolicyWriter.issuedAt, origPolicyWriter.issuedAt);
+          assert.deepStrictEqual(deniedPolicyWriter.outcome, openOutstanding);
+          yield* evidenceByOp.get(opPolicyWriter)!({
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          assert.deepStrictEqual(
+            Option.getOrThrow(yield* stopStore.getOperation(opPolicyWriter)).targets[0]?.outcome,
+            { state: "confirmed", disposition: "interrupted" },
+          );
+
+          // 4d. Control: never-issued composer target denied at markIssued still persists refused/policy_denied.
+          const authNeverIssued = yield* makeOrdinarySession(
+            "sess:never-issued-writer",
+            "one-time-token",
+          );
+          const opNeverIssued = uuid(2452);
+          yield* enqueueComposer(opNeverIssued, uuid(2453), authNeverIssued, 7);
+          let neverIssuedChecks = 0;
+          const neverIssuedGate = yield* Deferred.make<void>();
+          const neverIssuedRelease = yield* Deferred.make<void>();
+          const neverIssuedWorker = yield* buildWorker({
+            authSessionsOverride: {
+              ...authSessions,
+              getById: (req) =>
+                authSessions.getById(req).pipe(
+                  Effect.tap(() => {
+                    if (req.sessionId !== authNeverIssued.sessionId) return Effect.void;
+                    neverIssuedChecks += 1;
+                    if (neverIssuedChecks === 1) {
+                      return Deferred.succeed(neverIssuedGate, undefined).pipe(
+                        Effect.andThen(Deferred.await(neverIssuedRelease)),
+                      );
+                    }
+                    return Effect.void;
+                  }),
+                ),
+            },
+          });
+          const neverIssuedFiber = yield* neverIssuedWorker.runOnce.pipe(Effect.forkChild);
+          yield* Deferred.await(neverIssuedGate);
+          yield* authSessions.revoke({
+            sessionId: authNeverIssued.sessionId,
+            revokedAt: yield* DateTime.now,
+          });
+          yield* Deferred.succeed(neverIssuedRelease, undefined);
+          assert.isTrue(yield* Fiber.join(neverIssuedFiber));
+          assert.strictEqual(remoteCalls, 6);
+          const refusedNeverIssued = Option.getOrThrow(yield* stopStore.getOperation(opNeverIssued))
+            .targets[0]!;
+          assert.strictEqual(refusedNeverIssued.phase, "settled");
+          assert.isNull(refusedNeverIssued.issuedAt);
+          assert.deepStrictEqual(refusedNeverIssued.outcome, {
+            state: "refused",
+            reason: "policy_denied",
+          });
+
+          // 5. Status-only receiver receipt read: settles when the peer link still authorizes
+          //    reading, and leaves the issued target open when the read cannot settle yet,
+          //    covering both early rejection and writer-check denial with zero additional sends.
+          const authReadEarly = yield* makeOrdinarySession(
+            "sess:issued-read-early",
+            "one-time-token",
+          );
+          const opReadEarly = uuid(2454);
+          yield* enqueueComposer(opReadEarly, uuid(2455), authReadEarly, 8);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 7);
+          const origReadEarly = Option.getOrThrow(yield* stopStore.getOperation(opReadEarly))
+            .targets[0]!;
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+
+          let readReceiptCalls = 0;
+          let readReceiptResult: {
+            readonly state: "confirmed";
+            readonly disposition: "interrupted";
+          } | null = null;
+          const statusReadIssuer: ThreadTaskRemoteStopIssuer["Service"] = {
+            issue: remoteIssuer.issue,
+            readReceipt: () =>
+              Effect.sync(() => {
+                readReceiptCalls += 1;
+                return readReceiptResult;
+              }),
+          };
+          const tightReadWorker = yield* buildWorker({
+            managedPolicyDoc: {
+              schemaVersion: 1,
+              organization: "Local-only",
+              limits: { clients: ["desktop", "local-browser"] },
+            },
+            remoteIssuerOverride: statusReadIssuer,
+          });
+          // First recovery: readReceipt returns null (link cannot read) -> stays open.
+          assert.isTrue(yield* tightReadWorker.runOnce);
+          assert.strictEqual(remoteCalls, 7, "status-only read never re-sends");
+          assert.strictEqual(readReceiptCalls, 1);
+          const openAfterNullRead = Option.getOrThrow(yield* stopStore.getOperation(opReadEarly))
+            .targets[0]!;
+          assert.strictEqual(openAfterNullRead.phase, "issued");
+          assert.strictEqual(openAfterNullRead.issuedAt, origReadEarly.issuedAt);
+          assert.deepStrictEqual(openAfterNullRead.outcome, openOutstanding);
+
+          // Second recovery: link authorizes read and returns terminal confirmation -> settles!
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+          readReceiptResult = { state: "confirmed", disposition: "interrupted" };
+          assert.isTrue(yield* tightReadWorker.runOnce);
+          assert.strictEqual(remoteCalls, 7, "status-only read still never re-sends");
+          assert.strictEqual(readReceiptCalls, 2);
+          const settledByRead = Option.getOrThrow(yield* stopStore.getOperation(opReadEarly))
+            .targets[0]!;
+          assert.strictEqual(settledByRead.phase, "settled");
+          assert.deepStrictEqual(settledByRead.outcome, {
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+
+          // Writer-check denial also allows status-only readReceipt to settle without re-sending.
+          const authReadWriter = yield* makeOrdinarySession(
+            "sess:issued-read-writer",
+            "one-time-token",
+          );
+          const opReadWriter = uuid(2456);
+          yield* enqueueComposer(opReadWriter, uuid(2457), authReadWriter, 9);
+          assert.isTrue(yield* baseWorker.runOnce);
+          assert.strictEqual(remoteCalls, 8);
+          assert.strictEqual((yield* stopStore.reconcileAfterProcessLoss()).requeued, 1);
+
+          let readWriterChecks = 0;
+          const readWriterGate = yield* Deferred.make<void>();
+          const readWriterRelease = yield* Deferred.make<void>();
+          const readWriterWorker = yield* buildWorker({
+            remoteIssuerOverride: statusReadIssuer,
+            authSessionsOverride: {
+              ...authSessions,
+              getById: (req) =>
+                authSessions.getById(req).pipe(
+                  Effect.tap(() => {
+                    if (req.sessionId !== authReadWriter.sessionId) return Effect.void;
+                    readWriterChecks += 1;
+                    if (readWriterChecks === 1) {
+                      return Deferred.succeed(readWriterGate, undefined).pipe(
+                        Effect.andThen(Deferred.await(readWriterRelease)),
+                      );
+                    }
+                    return Effect.void;
+                  }),
+                ),
+            },
+          });
+          const readWriterFiber = yield* readWriterWorker.runOnce.pipe(Effect.forkChild);
+          yield* Deferred.await(readWriterGate);
+          yield* authSessions.revoke({
+            sessionId: authReadWriter.sessionId,
+            revokedAt: yield* DateTime.now,
+          });
+          yield* Deferred.succeed(readWriterRelease, undefined);
+          assert.isTrue(yield* Fiber.join(readWriterFiber));
+          assert.strictEqual(remoteCalls, 8, "markIssued denial with readReceipt never re-sends");
+          assert.strictEqual(readReceiptCalls, 3);
+          const settledByWriterRead = Option.getOrThrow(yield* stopStore.getOperation(opReadWriter))
+            .targets[0]!;
+          assert.strictEqual(settledByWriterRead.phase, "settled");
+          assert.deepStrictEqual(settledByWriterRead.outcome, {
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+        }).pipe(Effect.provide(layerWithAuth));
+      }),
+  );
+
+  it.effect(
     "preserves receipts across soft delete while denying access, refusing unissued targets, and allowing previously issued evidence to settle without reviving the thread",
     () =>
       Effect.gen(function* () {

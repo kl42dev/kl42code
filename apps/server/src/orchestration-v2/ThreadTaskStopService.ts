@@ -71,6 +71,7 @@ import {
   type ThreadTasksAuthority,
 } from "./ThreadTasksService.ts";
 import {
+  isTerminalThreadTaskOutcome,
   summarizeThreadTaskOperation,
   ThreadTaskStopStore,
   type InsertThreadTaskStopOperationResult,
@@ -238,10 +239,25 @@ export class ThreadTaskProviderStopIssuer extends Context.Service<
   ThreadTaskStopIssuer
 >()("t3/orchestration-v2/ThreadTaskStopService/ThreadTaskProviderStopIssuer") {}
 
+/** @public Remote/peer stop issuer contract with optional status-only receiver receipt read. */
+export interface ThreadTaskRemoteStopIssuerShape extends ThreadTaskStopIssuer {
+  /**
+   * Status-only read of the receiver's receipt for a target that was already issued when further
+   * sends are no longer authorized. Never sends or mutates remote state; returns null when the
+   * peer link does not authorize reading or the receipt is unavailable.
+   */
+  readonly readReceipt?: (input: {
+    readonly target: ThreadTaskIssueTarget;
+    readonly recordEvidence: (
+      evidence: ThreadTaskStopTerminalEvidence,
+    ) => Effect.Effect<void, ThreadTasksError>;
+  }) => Effect.Effect<ThreadTaskOutcomeV1 | null, ThreadTasksError>;
+}
+
 /** @public Optional remote/peer delegated stop issuer implemented in WP2c/WP2d (no fallback when absent). */
 export class ThreadTaskRemoteStopIssuer extends Context.Service<
   ThreadTaskRemoteStopIssuer,
-  ThreadTaskStopIssuer
+  ThreadTaskRemoteStopIssuerShape
 >()("t3/orchestration-v2/ThreadTaskStopService/ThreadTaskRemoteStopIssuer") {}
 
 /** @public Optional server Tasks policy switch-point override (defaults to DEFAULT_THREAD_TASKS_POLICY). */
@@ -901,12 +917,16 @@ const makeTargetIssueRouter = (deps: {
     readonly target: ThreadTaskIssueTarget;
     readonly selectionKind: "row" | "all";
     readonly hasPersistedReceipt: boolean;
+    readonly alreadyIssued?: boolean;
     readonly recordEvidence: (
       evidence: ThreadTaskStopTerminalEvidence,
     ) => Effect.Effect<void, ThreadTasksError>;
     readonly beforeExternalIssue?: (
       verifyAuthorized: Effect.Effect<boolean, ThreadTasksError>,
-    ) => Effect.Effect<"issued" | "skipped" | "policy_denied", ThreadTasksError>;
+    ) => Effect.Effect<
+      "issued" | "skipped" | "policy_denied" | "send_denied_already_issued",
+      ThreadTasksError
+    >;
     readonly catchExternalCause?: (lane: "provider" | "remote") => ThreadTaskOutcomeV1;
   }): Effect.fn.Return<RoutedIssueResult, ThreadTasksError> {
     const {
@@ -924,10 +944,51 @@ const makeTargetIssueRouter = (deps: {
       target,
       selectionKind,
       hasPersistedReceipt,
+      alreadyIssued = false,
       recordEvidence,
       beforeExternalIssue,
       catchExternalCause,
     } = input;
+
+    const isRemoteTarget =
+      target.kind === "composer" || target.target.candidate.fence.kind === "remoteDelegate";
+
+    const alreadyIssuedOpenOutcome = (lane: "provider" | "remote"): ThreadTaskOutcomeV1 => ({
+      state: "outstanding",
+      reason: lane === "remote" ? "awaiting_peer" : "awaiting_provider",
+      canSend: false,
+      canSettle: true,
+    });
+
+    // When a target was already issued, a later policy tightening, revocation, or expiry must
+    // block further sends without settling as refused; a status-only receipt read may still settle
+    // it while the peer link authorizes reading.
+    const handleAlreadyIssuedSendDenied = Effect.fnUntraced(function* (
+      lane: "provider" | "remote",
+      alreadyCommittedOpen: boolean,
+    ): Effect.fn.Return<RoutedIssueResult, ThreadTasksError> {
+      if (
+        lane === "remote" &&
+        Option.isSome(remoteIssuerOpt) &&
+        remoteIssuerOpt.value.readReceipt !== undefined
+      ) {
+        const readEffect = remoteIssuerOpt.value.readReceipt({ target, recordEvidence });
+        const readOutcome =
+          catchExternalCause !== undefined
+            ? yield* readEffect.pipe(
+                Effect.orElseSucceed(() => null),
+                Effect.catchDefect(() => Effect.succeed(null)),
+              )
+            : yield* readEffect;
+        if (readOutcome !== null && isTerminalThreadTaskOutcome(readOutcome)) {
+          return { kind: "outcome", outcome: readOutcome, source: "evidence", lane: "remote" };
+        }
+      }
+      const openOutcome = alreadyIssuedOpenOutcome(lane);
+      return alreadyCommittedOpen
+        ? { kind: "already_committed", outcome: openOutcome }
+        : { kind: "outcome", outcome: openOutcome, source: "reconcile", lane };
+    });
 
     const authorize = Effect.fnUntraced(function* () {
       return yield* authorizeDelayedTarget({
@@ -942,6 +1003,9 @@ const makeTargetIssueRouter = (deps: {
     });
 
     if (!(yield* authorize())) {
+      if (alreadyIssued) {
+        return yield* handleAlreadyIssuedSendDenied(isRemoteTarget ? "remote" : "provider", false);
+      }
       return {
         kind: "outcome",
         outcome: { state: "refused", reason: "policy_denied" },
@@ -967,7 +1031,13 @@ const makeTargetIssueRouter = (deps: {
             outcome: { state: "refused", reason: "policy_denied" },
           };
         }
+        if (boundary === "send_denied_already_issued") {
+          return yield* handleAlreadyIssuedSendDenied(lane, true);
+        }
       } else if (!(yield* authorize())) {
+        if (alreadyIssued) {
+          return yield* handleAlreadyIssuedSendDenied(lane, false);
+        }
         return {
           kind: "outcome",
           outcome: { state: "refused", reason: "policy_denied" },
@@ -1065,6 +1135,9 @@ const makeTargetIssueRouter = (deps: {
           };
         }
         if (!(yield* authorize())) {
+          if (alreadyIssued) {
+            return yield* handleAlreadyIssuedSendDenied("provider", false);
+          }
           return {
             kind: "outcome",
             outcome: { state: "refused", reason: "policy_denied" },
@@ -1356,15 +1429,17 @@ export const layer: Layer.Layer<
     const issue: ThreadTaskStopIssuer["issue"] = Effect.fn("ThreadTaskStopService.issue")(
       function* ({ target, recordEvidence }) {
         const storedOp = yield* store.getOperation(target.operationId);
+        const storedTarget = Option.isSome(storedOp)
+          ? storedOp.value.targets.find((entry) => entry.ordinal === target.ordinal)
+          : undefined;
         const selectionKind = Option.isSome(storedOp)
           ? storedOp.value.operation.selectionKind
           : "row";
         const routed = yield* routeIssue({
           target,
           selectionKind,
-          hasPersistedReceipt:
-            Option.isSome(storedOp) &&
-            storedOp.value.targets.some((entry) => entry.ordinal === target.ordinal),
+          hasPersistedReceipt: storedTarget !== undefined,
+          alreadyIssued: storedTarget !== undefined && storedTarget.issuedAt !== null,
           recordEvidence,
         });
         if (routed.kind === "skipped") {
@@ -1962,6 +2037,7 @@ export const layerWorkerWithOptions = (
           target: issueTarget,
           selectionKind: operation.selectionKind,
           hasPersistedReceipt: true,
+          alreadyIssued: target.issuedAt !== null,
           recordEvidence,
           beforeExternalIssue: (verifyAuthorized) =>
             store.markIssued({ operationId, ordinal, workerId, verifyAuthorized }),

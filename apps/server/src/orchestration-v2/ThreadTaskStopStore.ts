@@ -217,7 +217,10 @@ export interface ThreadTaskStopStoreShape {
     readonly ordinal: number;
     readonly workerId: string;
     readonly verifyAuthorized?: Effect.Effect<boolean, ThreadTasksError>;
-  }) => Effect.Effect<"issued" | "skipped" | "policy_denied", ThreadTasksError>;
+  }) => Effect.Effect<
+    "issued" | "skipped" | "policy_denied" | "send_denied_already_issued",
+    ThreadTasksError
+  >;
   readonly recordOutcomeInTransaction: (input: {
     readonly operationId: ThreadTaskRequestId;
     readonly ordinal: number;
@@ -1566,21 +1569,46 @@ export class ThreadTaskStopStore extends Context.Service<
             return yield* sql
               .withTransaction(
                 Effect.gen(function* () {
-                  const claimed = yield* sql<{ readonly operation_id: string }>`
-                    SELECT operation_id
+                  const claimed = yield* sql<{
+                    readonly operation_id: string;
+                    readonly target_kind: string;
+                    readonly issued_at: string | null;
+                  }>`
+                    SELECT operation_id, target_kind, issued_at
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE operation_id = ${operationId}
                       AND ordinal = ${ordinal}
                       AND phase = 'claimed'
                       AND lease_owner = ${workerId}
                   `;
-                  if (claimed.length === 0) return "skipped" as const;
+                  const claimedRow = claimed[0];
+                  if (claimedRow === undefined) return "skipped" as const;
 
                   // Re-verify caller authority inside the durable issue SQLite transaction so a
-                  // concurrent revocation or policy change committing before issue settles as refused.
+                  // concurrent revocation or policy change committing before a first issue settles
+                  // as refused. If the target was already issued (it may have acted), block further
+                  // sends without settling as refused so original evidence can still settle it.
                   if (verifyAuthorized !== undefined) {
                     const authorized = yield* verifyAuthorized;
                     if (!authorized) {
+                      if (claimedRow.issued_at !== null) {
+                        const isRemote =
+                          claimedRow.target_kind === "remote_delegate" ||
+                          claimedRow.target_kind === "composer";
+                        const recorded = yield* recordOutcomeInTransaction({
+                          operationId,
+                          ordinal,
+                          outcome: {
+                            state: "outstanding",
+                            reason: isRemote ? "awaiting_peer" : "awaiting_provider",
+                            canSend: false,
+                            canSettle: true,
+                          },
+                          source: "reconcile",
+                        });
+                        yield* sql.afterCommit(notifyOutcomeRecorded(recorded));
+                        return "send_denied_already_issued" as const;
+                      }
                       const recorded = yield* recordOutcomeInTransaction({
                         operationId,
                         ordinal,
