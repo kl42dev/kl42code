@@ -20063,19 +20063,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
   });
 
+  const hasPiDurableLinkedStart = Effect.fn("Orchestrator.hasPiDurableLinkedStart")(function* (
+    run: OrchestrationV2Run,
+  ) {
+    return yield* eventSink
+      .hasPiDurableLinkedStart(run.id)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: run.threadId, cause }),
+        ),
+      );
+  });
+
   const planThreadTaskQueueMutation = Effect.fn("Orchestrator.planThreadTaskQueueMutation")(
     function* (
       run: OrchestrationV2Run,
       hasPiDurableSteers: boolean,
       disposition: "apply" | "hold",
     ): Effect.fn.Return<ThreadTaskQueueMutation, OrchestratorProjectionError> {
-      const { id: runId, activeAttemptId: attemptId, threadId } = run;
+      const { id: runId, activeAttemptId: attemptId } = run;
       if (!hasPiDurableSteers || attemptId === null) return { runId };
-      const cancelLinked =
-        disposition === "apply" &&
-        (yield* eventSink
-          .hasPiDurableLinkedStart(runId)
-          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))));
+      const cancelLinked = disposition === "apply" && (yield* hasPiDurableLinkedStart(run));
       return { runId, piDurable: { attemptId, cancelLinked } };
     },
   );
@@ -20791,12 +20799,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 });
                 break;
               }
+              const piDurable = isPiDurableDriver(validated.providerThread.driver);
+              const linked =
+                piDurable && liveThread.hasPiDurableSteers && (yield* hasPiDurableLinkedStart(run));
               cancelPendingStarts.push({
                 effectId: fence.effectId,
                 runId: fence.runId,
                 attemptId: fence.attemptId,
                 reason: `Run ${fence.runId} was cancelled before provider start.`,
-                piDurable: isPiDurableDriver(validated.providerThread.driver),
+                piDurable,
+                ...(linked ? { linkedMessageId: run.userMessageId } : {}),
               });
               yield* emitPreStartInterruptEvents({
                 command: syntheticCommand,
@@ -21191,6 +21203,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 },
               });
               const outcome: ThreadTaskOutcomeV1 = { state: "confirmed", disposition: "cancelled" };
+              const piDurable = isPiDurableDriver(validated.providerThread.driver);
+              const linked =
+                piDurable &&
+                childThread.hasPiDurableSteers &&
+                (yield* hasPiDurableLinkedStart(childRun));
               const committed = yield* eventSink
                 .commitThreadTaskStop({
                   threadId: childThreadId,
@@ -21202,7 +21219,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       runId: childRun.id,
                       attemptId: execution.attemptId,
                       reason: `Delegated run ${childRun.id} was cancelled before provider start.`,
-                      piDurable: isPiDurableDriver(validated.providerThread.driver),
+                      piDurable,
+                      ...(linked ? { linkedMessageId: childRun.userMessageId } : {}),
                     },
                   ],
                   ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),

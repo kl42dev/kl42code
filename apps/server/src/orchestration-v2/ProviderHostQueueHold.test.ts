@@ -2497,7 +2497,16 @@ it.effect.each([false, true])(
     }),
 );
 
-it.effect.each(["placed", "withdrawn", "linked", "stopping", "Tasks cancel linked"] as const)(
+const protectedMailboxCases = [
+  "placed",
+  "withdrawn",
+  "linked",
+  "stopping",
+  "Tasks cancel linked",
+  "Tasks cancel linked start",
+] as const;
+
+it.effect.each(protectedMailboxCases)(
   "settles only the proved delegated offer on protected %s",
   (disposition) =>
     Effect.gen(function* () {
@@ -2668,6 +2677,64 @@ it.effect.each(["placed", "withdrawn", "linked", "stopping", "Tasks cancel linke
                 linkedStartKey: piDurableLinkedStartKey(claim.id),
               };
       assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+      if (disposition === "Tasks cancel linked start") {
+        assert.equal(yield* finish, "committed");
+        yield* orchestrator.resumeQueuedRuns;
+        const linked = yield* runFor(wake);
+        assert.equal(linked.status, "starting");
+        const store = yield* ThreadTaskStopStore;
+        const [effectId] = yield* store.getRunStartEffectIds({
+          threadId: stoppedThread,
+          runId: linked.id,
+        });
+        assert.isDefined(effectId);
+        const result = yield* stopTaskRuns(stoppedThread, "row", [
+          {
+            ordinal: 0,
+            rowKey: "a".repeat(64) as ThreadTaskKey,
+            targetAction: "cancelStart",
+            disposition: "apply",
+            fence: {
+              kind: "initialStart",
+              runId: linked.id,
+              attemptId: linked.activeAttemptId!,
+              effectId,
+            },
+            coalesceKey: null,
+            payloadJson: null,
+          },
+        ]);
+        assert.equal(result.status, "committed");
+        assert.equal((yield* runFor(wake)).status, "interrupted");
+        yield* assertRetiredStart(effectId);
+        assert.deepEqual(yield* states(), ["disposed", "claimed"]);
+        const current = yield* runFor(original);
+        const next = current.delegatedCompletion?.delivery;
+        assert.isDefined(next);
+        assert.isNotNull(next);
+        assert.equal(next.generation, 2);
+        assert.deepEqual(next.taskIds, [siblingId]);
+        yield* orchestrator.dispatch({
+          ...message(stoppedThread, "delegated-protected-sibling"),
+          messageId: next.messageId,
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: {
+            parentRunId: root.id,
+            generation: next.generation,
+            taskIds: next.taskIds,
+          },
+        });
+        yield* orchestrator.dispatch({
+          type: "notification.delivery.accept",
+          commandId: CommandId.make("accept-protected-sibling"),
+          threadId: stoppedThread,
+          messageId: next.messageId,
+        });
+        assert.deepEqual(yield* states(), ["disposed", "delivered"]);
+        return;
+      }
       if (disposition === "Tasks cancel linked") {
         const linked = yield* runFor(wake);
         const sql = yield* SqlClient.SqlClient;

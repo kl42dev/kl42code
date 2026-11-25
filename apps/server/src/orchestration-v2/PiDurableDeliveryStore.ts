@@ -569,6 +569,7 @@ export const cancelLinkedStart = Effect.fn("PiDurableDeliveryStore.cancelLinkedS
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly attemptId: RunAttemptId;
+    readonly unclaimedEffectId?: string;
   }) {
     const { threadId, runId, attemptId } = input;
     const seal = yield* getLinkedSteerSeal(runId, attemptId);
@@ -594,7 +595,12 @@ export const cancelLinkedStart = Effect.fn("PiDurableDeliveryStore.cancelLinkedS
       ...input,
       reason: "The linked queue entry was cancelled.",
     });
-    if (cancelled.length === 0 && (current.effect_id !== null || current.status !== "queued"))
+    if (
+      cancelled.length === 0 &&
+      (input.unclaimedEffectId !== undefined ||
+        current.effect_id !== null ||
+        current.status !== "queued")
+    )
       return yield* conflict;
     yield* clearSelectedStart(threadId, runId, attemptId);
     return { cancelled, steerEffectId: seal.identity.deliveryId };
