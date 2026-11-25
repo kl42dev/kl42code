@@ -13,6 +13,7 @@ import {
   PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES,
   type PeerThreadChildStatusFrameV1,
   type PeerThreadChildStatusV1,
+  ProviderThreadId,
   ThreadId,
   ThreadTasksFrameV1,
   type ThreadTaskRequestId,
@@ -84,10 +85,11 @@ const serveBox = Effect.gen(function* () {
   const closed = yield* Deferred.make<void>();
   const tasksClosed = yield* Deferred.make<void>();
   const tasksLive = yield* Queue.unbounded<ThreadTasksFrameV1, Cause.Done>();
-  const childStatusInvalidations = yield* PubSub.unbounded<ThreadId>();
+  const childStatusInvalidations = yield* PubSub.unbounded<ThreadId | ProviderThreadId>();
   const childStatusesRef = yield* Ref.make<ReadonlyMap<ThreadId, PeerThreadChildStatusV1>>(
     new Map(),
   );
+  const childReferencedProviderThreadIdsRef = yield* Ref.make<ReadonlyArray<ProviderThreadId>>([]);
   const childStatusCallsRef = yield* Ref.make<
     ReadonlyArray<{
       readonly parentEnvironmentId: EnvironmentId;
@@ -161,21 +163,30 @@ const serveBox = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* Ref.update(childStatusCallsRef, (calls) => [...calls, query]);
         const current = yield* Ref.get(childStatusesRef);
-        return query.childThreadIds.map(
-          (childId): PeerThreadChildStatusV1 =>
-            current.get(childId) ?? { threadId: childId, status: "not_found" },
-        );
+        const referencedProviderThreadIds = yield* Ref.get(childReferencedProviderThreadIdsRef);
+        return {
+          statuses: query.childThreadIds.map(
+            (childId): PeerThreadChildStatusV1 =>
+              current.get(childId) ?? { threadId: childId, status: "not_found" },
+          ),
+          referencedProviderThreadIds,
+        };
       }),
   });
   const eventSink = Layer.mock(EventSink.EventSinkV2)({
     openTasksInvalidationReader: (initial) =>
       Effect.gen(function* () {
-        let watched = new Set<ThreadId>(initial.threadIds);
+        let watchedThreads = new Set<ThreadId>(initial.threadIds);
+        let watchedProviderThreads = new Set<ProviderThreadId>(initial.providerThreadIds ?? []);
         const dirty = yield* Queue.dropping<void>(1);
         const sub = yield* PubSub.subscribe(childStatusInvalidations);
         yield* Effect.forkScoped(
           Stream.fromSubscription(sub).pipe(
-            Stream.filter((tid) => watched.has(tid)),
+            Stream.filter(
+              (id) =>
+                watchedThreads.has(id as ThreadId) ||
+                watchedProviderThreads.has(id as ProviderThreadId),
+            ),
             Stream.runForEach(() => Queue.offer(dirty, undefined).pipe(Effect.asVoid)),
           ),
           { startImmediately: true },
@@ -184,7 +195,8 @@ const serveBox = Effect.gen(function* () {
           position: () => 0,
           setInterest: (next) =>
             Effect.sync(() => {
-              watched = new Set(next.threadIds);
+              watchedThreads = new Set(next.threadIds);
+              watchedProviderThreads = new Set(next.providerThreadIds ?? []);
             }),
           takeDirty: Queue.take(dirty),
           clearDirty: Queue.clear(dirty).pipe(Effect.map((items) => items.length > 0)),
@@ -209,6 +221,7 @@ const serveBox = Effect.gen(function* () {
     tasksLive,
     tasksClosed,
     childStatusesRef,
+    childReferencedProviderThreadIdsRef,
     childStatusInvalidations,
     childStatusCallsRef,
   };
@@ -693,6 +706,46 @@ it.effect(
           threadId: childIdle,
           status: "active",
           activity: ["pendingRequest"],
+        });
+
+        // Referenced provider-owner update wakes POST /child-status/v1 without any write to childThreadId.
+        const referencedPt = ProviderThreadId.make("pt:remote-referenced-owner");
+        yield* Ref.set(b.childReferencedProviderThreadIdsRef, [referencedPt]);
+        yield* Ref.update(b.childStatusesRef, (map) => {
+          const next = new Map(map);
+          next.set(childIdle, {
+            threadId: childIdle,
+            status: "active",
+            activity: ["background"],
+          });
+          return next;
+        });
+        yield* PubSub.publish(b.childStatusInvalidations, childIdle);
+        yield* TestClock.adjust("1 millis");
+        yield* TestClock.adjust("300 millis");
+        expect((yield* Queue.take(observations)).availability).toBe("incomplete");
+        const thirdObs = yield* Queue.take(observations);
+        expect(thirdObs.availability).toBe("complete");
+        expect(thirdObs.statuses?.get(childIdle)).toEqual({
+          threadId: childIdle,
+          status: "active",
+          activity: ["background"],
+        });
+
+        yield* Ref.update(b.childStatusesRef, (map) => {
+          const next = new Map(map);
+          next.set(childIdle, { threadId: childIdle, status: "idle" });
+          return next;
+        });
+        yield* PubSub.publish(b.childStatusInvalidations, referencedPt);
+        yield* TestClock.adjust("1 millis");
+        yield* TestClock.adjust("300 millis");
+        expect((yield* Queue.take(observations)).availability).toBe("incomplete");
+        const fourthObs = yield* Queue.take(observations);
+        expect(fourthObs.availability).toBe("complete");
+        expect(fourthObs.statuses?.get(childIdle)).toEqual({
+          threadId: childIdle,
+          status: "idle",
         });
         yield* Fiber.interrupt(watchFiber);
 

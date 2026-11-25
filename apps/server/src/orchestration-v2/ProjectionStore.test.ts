@@ -12450,7 +12450,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         });
 
         const { statements, tracer } = traceSqlStatements();
-        const statuses = yield* store
+        const { statuses } = yield* store
           .getDelegatedChildActiveStatus({
             parentEnvironmentId: parentEnv,
             parentThreadId: parentThread,
@@ -12758,7 +12758,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
         // 3. Peer child batch must bind thread_id inside the 3-column delegated_from index and batch child queries.
         const childTrace = traceSqlStatements();
-        const statuses = yield* store
+        const { statuses } = yield* store
           .getDelegatedChildActiveStatus({
             parentEnvironmentId: parentEnv,
             parentThreadId: parentThread,
@@ -13080,7 +13080,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
         // 5. Child roster query must NOT scan orchestration_v2_projection_nodes.
         const childTrace = traceSqlStatements();
-        const childStatuses = yield* store
+        const { statuses: childStatuses } = yield* store
           .getDelegatedChildActiveStatus({
             parentEnvironmentId: parentEnv,
             parentThreadId: parentThread,

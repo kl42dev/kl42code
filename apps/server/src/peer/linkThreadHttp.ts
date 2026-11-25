@@ -339,17 +339,21 @@ const makeChildStatusRoute = (
           const readStatuses = Effect.gen(function* () {
             for (;;) {
               const posBefore = tasksReader.position();
-              const statuses = yield* projections.getDelegatedChildActiveStatus({
+              const cut = yield* projections.getDelegatedChildActiveStatus({
                 parentEnvironmentId: requestInput.parentEnvironmentId,
                 parentThreadId: requestInput.parentThreadId,
                 callerSessionId: admitted.client.sessionId,
                 childThreadIds: requestInput.childThreadIds,
               });
+              yield* tasksReader.setInterest({
+                threadIds: requestInput.childThreadIds,
+                providerThreadIds: cut.referencedProviderThreadIds,
+              });
               if (tasksReader.position() > posBefore) {
                 yield* tasksReader.clearDirty;
                 continue;
               }
-              return statuses;
+              return cut.statuses;
             }
           });
 

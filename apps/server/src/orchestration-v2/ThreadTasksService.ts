@@ -486,6 +486,15 @@ const make = Effect.gen(function* () {
       }
     }
 
+    const watchedProviderThreadIds = [
+      ...new Set([
+        ...activeWork.referencedProviderThreadIds,
+        ...[...activeWork.localChildren.values()].flatMap(
+          (child) => child.referencedProviderThreadIds,
+        ),
+      ]),
+    ];
+
     return {
       activeWork,
       liveRuntimes,
@@ -494,7 +503,7 @@ const make = Effect.gen(function* () {
       boundSchedules,
       remotePeerGroups,
       localChildIds: [...localChildIds],
-      watchedProviderThreadIds: activeWork.providerThreads.map((pt) => pt.id),
+      watchedProviderThreadIds,
       nearestScheduleExpiryAt,
     };
   });

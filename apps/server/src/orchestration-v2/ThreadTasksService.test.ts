@@ -2723,7 +2723,7 @@ describe("ThreadTasksService", () => {
           );
 
           // 2. Peer-child read matches direct owner read on all three children!
-          const peerStatuses = yield* projections.getDelegatedChildActiveStatus({
+          const { statuses: peerStatuses } = yield* projections.getDelegatedChildActiveStatus({
             parentEnvironmentId: envId,
             parentThreadId: parentId,
             callerSessionId,
@@ -3271,5 +3271,367 @@ describe("ThreadTasksService", () => {
           ),
         );
       }),
+  );
+
+  it.effect(
+    "keeps direct read, local child, peer child status, and open streams in parity for referenced provider owners",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const now = yield* DateTime.now;
+
+          const parentId = ThreadId.make("thread:ref-parity-parent");
+          const childId = ThreadId.make("thread:ref-parity-child");
+          const reportingThreadId = ThreadId.make("thread:ref-parity-reporting");
+          const runId = RunId.make("run:ref-parity-open-cohort");
+          const ptId = ProviderThreadId.make("pt:ref-parity-owner");
+          const callerSessionId = "fixture-session-ref-parity";
+
+          const makeRosterEvent = (
+            id: string,
+            pendingBackgroundTasks: ReadonlyArray<{
+              readonly taskId: string;
+              readonly kind: "command";
+              readonly description: string;
+            }>,
+          ) => ({
+            id: EventId.make(id),
+            type: "provider-thread.updated" as const,
+            threadId: reportingThreadId,
+            occurredAt: now,
+            payload: {
+              id: ptId,
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: null,
+              appThreadId: reportingThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "closed" as const,
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              pendingBackgroundTasks,
+            },
+          });
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:rp:parent"),
+                type: "thread.created",
+                threadId: parentId,
+                occurredAt: now,
+                payload: makeThread(parentId, now),
+              },
+              {
+                id: EventId.make("e:rp:reporting"),
+                type: "thread.created",
+                threadId: reportingThreadId,
+                occurredAt: now,
+                payload: makeThread(reportingThreadId, now),
+              },
+              {
+                id: EventId.make("e:rp:child"),
+                type: "thread.created",
+                threadId: childId,
+                occurredAt: now,
+                payload: {
+                  ...makeThread(childId, now),
+                  delegatedFrom: {
+                    environmentId: envId,
+                    threadId: parentId,
+                    title: "Parent",
+                  },
+                  linkOrigin: { sessionId: callerSessionId, label: "Parent" },
+                },
+              },
+              makeRosterEvent("e:rp:roster:initial", [
+                {
+                  taskId: "roster:reference",
+                  kind: "command",
+                  description: "initial roster title",
+                },
+              ]),
+              {
+                id: EventId.make("e:rp:child-run"),
+                type: "run.created",
+                threadId: childId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: runId,
+                  threadId: childId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: ptId,
+                  userMessageId: MessageId.make("msg:rp:1"),
+                  rootNodeId: NodeId.make("node:rp:1"),
+                  activeAttemptId: null,
+                  status: "completed",
+                  delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:rp:subagent"),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make("sub:rp:1"),
+                  threadId: parentId,
+                  parentNodeId: NodeId.make("node:rp:parent"),
+                  runId: null,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  nativeTaskRef: null,
+                  childThreadId: childId,
+                  title: "Referenced child",
+                  prompt: "done",
+                  model: null,
+                  status: "completed",
+                  result: "ok",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          // 1. Direct read on child sees the referenced closed provider thread's roster.
+          const directFirst = yield* tasks.readSnapshot({
+            owner: { environmentId: envId, threadId: childId },
+            authority: ordinaryOperator,
+          });
+          const bgRow = directFirst.rows.find((row) => row.kind === "background");
+          assert.strictEqual(bgRow?.title, "initial roster title");
+
+          // 2. Peer child-status read MUST include BOTH "background" and "completionWake",
+          //    and expose the referenced providerThreadId so peer SSE streams watch it too.
+          const peerCut = yield* projections.getDelegatedChildActiveStatus({
+            parentEnvironmentId: envId,
+            parentThreadId: parentId,
+            callerSessionId,
+            childThreadIds: [childId],
+          });
+          const peerEntry = peerCut.statuses[0];
+          assert.strictEqual(peerEntry?.status, "active");
+          assert.isTrue(
+            peerEntry?.status === "active" &&
+              peerEntry.activity.includes("background") &&
+              peerEntry.activity.includes("completionWake"),
+            `expected peer child status to include both background and completionWake, got ${JSON.stringify(peerEntry)}`,
+          );
+          assert.isTrue(
+            peerCut.referencedProviderThreadIds.includes(ptId),
+            "peer child-status cut must expose referenced providerThreadId for stream interest",
+          );
+
+          // 3. Direct Tasks stream on childId MUST wake when provider-thread.updated commits under reportingThreadId.
+          const childFrames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const childFiber = yield* tasks
+            .subscribe({
+              owner: { environmentId: envId, threadId: childId },
+              authority: ordinaryOperator,
+            })
+            .pipe(
+              Stream.runForEach((frame) => Queue.offer(childFrames, frame)),
+              Effect.forkScoped,
+            );
+          const takeCut = (q: Queue.Queue<ThreadTasksFrameV1>) =>
+            Effect.gen(function* () {
+              const cut: Array<ThreadTasksFrameV1> = [];
+              for (;;) {
+                const frame = yield* Queue.take(q);
+                cut.push(frame);
+                if (frame.kind === "ready") break;
+              }
+              return cut;
+            });
+
+          yield* takeCut(childFrames);
+          yield* eventSink.write({
+            events: [
+              makeRosterEvent("e:rp:roster:renamed", [
+                {
+                  taskId: "roster:reference",
+                  kind: "command",
+                  description: "changed roster title",
+                },
+              ]),
+            ],
+          });
+          yield* TestClock.adjust("500 millis");
+          const childUpdated = yield* takeCut(childFrames);
+          const updatedBg = childUpdated
+            .flatMap((f) => (f.kind === "patch" ? f.upserts : f.kind === "rows" ? f.entries : []))
+            .find((e) => e.kind === "row" && e.row.kind === "background");
+          assert.isDefined(updatedBg);
+          if (updatedBg?.kind === "row") {
+            assert.strictEqual(updatedBg.row.title, "changed roster title");
+          }
+          yield* Fiber.interrupt(childFiber);
+
+          // 4. Open Tasks stream on PARENT must wake when a local child's referenced provider owner
+          //    (owned by reportingThreadId via child's owner node) clears its roster without any write
+          //    to parentId or childId.
+          const childOwnerNodeId = NodeId.make("node:rp:child-owner");
+          const ptOwnerNode = ProviderThreadId.make("pt:rp:child-owner-node");
+          const parentChildId = ThreadId.make("thread:ref-parity-parent-child");
+          const makeOwnerNodeRosterEvent = (
+            id: string,
+            pendingBackgroundTasks: ReadonlyArray<{
+              readonly taskId: string;
+              readonly kind: "command";
+              readonly description: string;
+            }>,
+          ) => ({
+            id: EventId.make(id),
+            type: "provider-thread.updated" as const,
+            threadId: reportingThreadId,
+            occurredAt: now,
+            payload: {
+              id: ptOwnerNode,
+              driver,
+              providerInstanceId: instanceId,
+              providerSessionId: null,
+              appThreadId: reportingThreadId,
+              ownerNodeId: childOwnerNodeId,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "closed" as const,
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              pendingBackgroundTasks,
+            },
+          });
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:rp:parent-child"),
+                type: "thread.created",
+                threadId: parentChildId,
+                occurredAt: now,
+                payload: makeThread(parentChildId, now),
+              },
+              {
+                id: EventId.make("e:rp:parent-child-node"),
+                type: "node.updated",
+                threadId: parentChildId,
+                occurredAt: now,
+                payload: {
+                  id: childOwnerNodeId,
+                  threadId: parentChildId,
+                  runId: null,
+                  parentNodeId: null,
+                  rootNodeId: childOwnerNodeId,
+                  kind: "subagent",
+                  status: "completed",
+                  countsForRun: false,
+                  providerThreadId: ptOwnerNode,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              makeOwnerNodeRosterEvent("e:rp:owner-node-roster:on", [
+                { taskId: "roster:on", kind: "command", description: "active child roster" },
+              ]),
+              {
+                id: EventId.make("e:rp:subagent-parent-child"),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make("sub:rp:2"),
+                  threadId: parentId,
+                  parentNodeId: NodeId.make("node:rp:parent"),
+                  runId: null,
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  nativeTaskRef: null,
+                  childThreadId: parentChildId,
+                  title: "Owner-node child",
+                  prompt: "done",
+                  model: null,
+                  status: "completed",
+                  result: "ok",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          const parentFrames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const parentFiber = yield* tasks
+            .subscribe({
+              owner: { environmentId: envId, threadId: parentId },
+              authority: ordinaryOperator,
+            })
+            .pipe(
+              Stream.runForEach((frame) => Queue.offer(parentFrames, frame)),
+              Effect.forkScoped,
+            );
+          const parentInitial = yield* takeCut(parentFrames);
+          const initialChildRow = parentInitial
+            .flatMap((f) => (f.kind === "rows" ? f.entries : []))
+            .find(
+              (e) =>
+                e.kind === "row" &&
+                e.row.kind === "child" &&
+                e.row.navigation?.kind === "thread" &&
+                e.row.navigation.threadId === parentChildId,
+            );
+          assert.isDefined(initialChildRow);
+          const parentChildRowKey = initialChildRow?.kind === "row" ? initialChildRow.row.key : "";
+
+          // Clear the referenced roster under reportingThreadId -> parent stream must remove parentChildRowKey.
+          yield* eventSink.write({
+            events: [makeOwnerNodeRosterEvent("e:rp:owner-node-roster:off", [])],
+          });
+          yield* TestClock.adjust("500 millis");
+          const parentUpdated = yield* takeCut(parentFrames);
+          const removedChild = parentUpdated.some(
+            (f) =>
+              f.kind === "patch" &&
+              f.removes.some((r) => r.kind === "row" && r.key === parentChildRowKey),
+          );
+          assert.isTrue(
+            removedChild,
+            "parent stream must wake and remove local child row when referenced roster clears under another threadId",
+          );
+
+          yield* Fiber.interrupt(parentFiber);
+        }).pipe(Effect.provide(makeHarness())),
+      ),
   );
 });
