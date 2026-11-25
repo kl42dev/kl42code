@@ -3794,6 +3794,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const isAutomaticQueueHold = (run: OrchestrationV2Run): boolean =>
     run.queueHeld === true && (run.queueHoldReason ?? "automatic") === "automatic";
 
+  const isExplicitQueueHold = (run: OrchestrationV2Run): boolean =>
+    run.queueHeld === true && !isAutomaticQueueHold(run);
+
   const withQueueHoldCleared = (run: OrchestrationV2Run): OrchestrationV2Run => {
     const { queueHoldReason: _queueHoldReason, ...rest } = run;
     return { ...rest, queueHeld: false };
@@ -12510,6 +12513,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
     }
+    if (isExplicitQueueHold(queuedRun)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Queued run ${queuedRun.id} is held by a Tasks stop and must be resumed or started explicitly before steering.`,
+      });
+    }
     const queuedRootNode =
       queuedRun.rootNodeId === null
         ? undefined
@@ -17458,7 +17468,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             if (run === undefined) return;
             const pending = projection.runs
               .filter(
-                (queued) => queued.status === "queued" && queued.steerWhenReadyRunId === run.id,
+                (queued) =>
+                  queued.status === "queued" &&
+                  queued.steerWhenReadyRunId === run.id &&
+                  !isExplicitQueueHold(queued),
               )
               .toSorted(
                 (left, right) =>
@@ -18731,14 +18744,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
 
               if (target.disposition === "hold") {
-                if (run.queueHeld !== true || run.queueHoldReason !== "tasks_stop") {
+                if (
+                  run.queueHeld !== true ||
+                  run.queueHoldReason !== "tasks_stop" ||
+                  run.steerWhenReadyRunId !== undefined
+                ) {
+                  const { steerWhenReadyRunId: _steerWhenReadyRunId, ...runWithoutDeferredSteer } =
+                    run;
                   yield* emitEvent({
                     type: "run.updated",
                     threadId: input.threadId,
                     runId: run.id,
                     providerInstanceId: run.providerInstanceId,
                     occurredAt: now,
-                    payload: { ...run, queueHeld: true, queueHoldReason: "tasks_stop" },
+                    payload: {
+                      ...runWithoutDeferredSteer,
+                      queueHeld: true,
+                      queueHoldReason: "tasks_stop",
+                    },
                   });
                   yield* syncProjectionFromPending();
                 }

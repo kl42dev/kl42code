@@ -2,6 +2,8 @@ import { assert, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as TestClock from "effect/testing/TestClock";
 import {
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
   ChatAttachmentId,
   COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS,
   ComposerContextId,
@@ -18,6 +20,8 @@ import {
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ScheduledTaskId,
   ThreadId,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
@@ -33,6 +37,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -45,6 +50,9 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { ThreadTasksService } from "./ThreadTasksService.ts";
+import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -4051,4 +4059,674 @@ it.effect("a side chat that opens with /goal gets its context on the next questi
       assert.isTrue(question?.endsWith("What is the main thread doing?"));
     }).pipe(Effect.provide(layer));
   }),
+);
+
+it.effect.each(["ordinary", "trusted-operator"] as const)(
+  "keeps Tasks-held deferred steers from delivering across readiness orderings and explicit promote-to-steer (%s)",
+  (audience) =>
+    Effect.gen(function* () {
+      const makeControlledSteerHarness = (
+        name: string,
+        onDeferredSteerCheck?: () => Effect.Effect<void>,
+      ) =>
+        Effect.gen(function* () {
+          const cwd = yield* checkpointWorkspace(name);
+          const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          const steered: Array<string> = [];
+          const started: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+          const turnStarted = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
+          const emitNativeReady = yield* Deferred.make<void>();
+          const nativeEventOffered = yield* Deferred.make<void>();
+          const firstSteerDelivered = yield* Deferred.make<string>();
+          const capabilities = {
+            ...CodexProviderCapabilitiesV2,
+            turns: {
+              ...CodexProviderCapabilitiesV2.turns,
+              supportsActiveSteering: true,
+              supportsSteeringByInterruptRestart: false,
+            },
+          };
+          const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+            instanceId,
+            driver,
+            getCapabilities: () => Effect.succeed(capabilities),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+            openSession: (input) =>
+              Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                return {
+                  instanceId,
+                  driver,
+                  providerSessionId: input.providerSessionId,
+                  providerSession: {
+                    id: input.providerSessionId,
+                    driver,
+                    providerInstanceId: instanceId,
+                    status: "ready",
+                    cwd,
+                    model: runSelection.model,
+                    capabilities,
+                    createdAt: now,
+                    updatedAt: now,
+                    lastError: null,
+                  },
+                  events: Stream.fromQueue(events),
+                  ensureThread: ({ threadId }) =>
+                    Effect.succeed({
+                      id: ProviderThreadId.make(`provider-thread:${threadId}`),
+                      driver,
+                      providerInstanceId: instanceId,
+                      providerSessionId: input.providerSessionId,
+                      appThreadId: threadId,
+                      ownerNodeId: null,
+                      nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
+                      nativeConversationHeadRef: null,
+                      status: "idle",
+                      firstRunOrdinal: null,
+                      lastRunOrdinal: null,
+                      handoffIds: [],
+                      forkedFrom: null,
+                      createdAt: now,
+                      updatedAt: now,
+                    }),
+                  resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+                  startTurn: (turn) =>
+                    Effect.gen(function* () {
+                      started.push(turn);
+                      yield* Deferred.succeed(turnStarted, turn);
+                      yield* Deferred.await(emitNativeReady).pipe(
+                        Effect.andThen(
+                          Queue.offer(events, {
+                            type: "provider_turn.updated",
+                            driver,
+                            providerTurn: {
+                              id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                              providerThreadId: turn.providerThread.id,
+                              nodeId: turn.rootNodeId,
+                              runAttemptId: turn.attemptId,
+                              nativeTurnRef: {
+                                driver,
+                                nativeId: `native:${turn.attemptId}`,
+                                strength: "strong",
+                              },
+                              ordinal: turn.providerTurnOrdinal,
+                              status: "running",
+                              startedAt: now,
+                              completedAt: null,
+                            },
+                          }),
+                        ),
+                        Effect.andThen(Deferred.succeed(nativeEventOffered, undefined)),
+                        Effect.forkDetach,
+                      );
+                    }),
+                  compactThread: () => Effect.void,
+                  steerTurn: (turn) =>
+                    Effect.sync(() => {
+                      steered.push(turn.message.text);
+                    }).pipe(
+                      Effect.andThen(Deferred.succeed(firstSteerDelivered, turn.message.text)),
+                      Effect.asVoid,
+                    ),
+                  interruptTurn: () => Effect.void,
+                  respondToRuntimeRequest: () => Effect.void,
+                  readThreadSnapshot: () => Effect.die("unused"),
+                  rollbackThread: () => Effect.die("unused"),
+                  forkThread: () => Effect.die("unused"),
+                };
+              }),
+          };
+          const layer = ProviderReplayHarness.layerWithRegistry(
+            { name },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              runEffectWorker: false,
+              ...(onDeferredSteerCheck === undefined
+                ? {}
+                : {
+                    wrapProjectionStore: (store) => ({
+                      ...store,
+                      getThreadRecords: ((threadId, fields, options) => {
+                        const result = store.getThreadRecords(threadId, fields, options);
+                        const isDeferredSteerProbe =
+                          fields.length === 1 &&
+                          fields[0] === "runs" &&
+                          options?.runStatuses?.length === 2 &&
+                          options.runStatuses.includes("queued") &&
+                          options.runStatuses.includes("running");
+                        return isDeferredSteerProbe
+                          ? result.pipe(Effect.tap(() => onDeferredSteerCheck()))
+                          : result;
+                      }) as typeof store.getThreadRecords,
+                    }),
+                  }),
+            },
+          );
+          return {
+            cwd,
+            layer,
+            started,
+            steered,
+            turnStarted,
+            emitNativeReady,
+            nativeEventOffered,
+            firstSteerDelivered,
+          };
+        });
+
+      const makeQueueWork = (input: {
+        readonly owner: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+        readonly queuedRun: OrchestrationV2ThreadProjection["runs"][number];
+        readonly queueGeneration: string;
+      }) => {
+        const fence = {
+          kind: "queue" as const,
+          runId: input.queuedRun.id,
+          messageId: input.queuedRun.userMessageId,
+          attemptId: input.queuedRun.activeAttemptId,
+          queueGeneration: input.queueGeneration,
+          origin: "human" as const,
+          held: false,
+        };
+        const selection = {
+          kind: "row" as const,
+          action: "removeQueued" as const,
+          locator: { kind: "run" as const, runId: input.queuedRun.id },
+          expectedGeneration: ThreadTaskStopService.computeThreadTaskGeneration({
+            destinationEnvironmentId: input.owner.environmentId,
+            threadId: input.owner.threadId,
+            action: "removeQueued",
+            fence,
+          }),
+        };
+        return {
+          owner: input.owner,
+          ownerAvailability: "complete" as const,
+          sources: [],
+          backgroundOwners: [],
+          rows: [],
+          candidates: [
+            {
+              kind: "row" as const,
+              owner: input.owner,
+              rowKey: ThreadTaskKey.make("f".repeat(64)),
+              selection,
+              fence,
+            },
+          ],
+        };
+      };
+
+      const authority = {
+        principal: `tasks-deferred-steer-${audience}`,
+        audience,
+        sessionId: AuthSessionId.make(`sess:deferred-steer:${audience}`),
+        scopes: [AuthOrchestrationOperateScope],
+      };
+
+      // Case 1: Stop all commits BEFORE native turn becomes ready.
+      // A subsequent non-Tasks-held deferred steer still delivers on native readiness,
+      // while the Tasks-held entry stays held and explicit promote-to-steer is refused.
+      {
+        const h = yield* makeControlledSteerHarness(`tasks-hold-before-ready-${audience}`);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const store = yield* ThreadTaskStopStore;
+          const threadId = ThreadId.make(`thread:tasks-hold-before-ready:${audience}`);
+          const owner = { environmentId: EnvironmentId.make("env:deferred-steer"), threadId };
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-1"),
+            threadId,
+            projectId: ProjectId.make("project:deferred-steer"),
+            title: "Deferred steer Stop all",
+            modelSelection: runSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: h.cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("first-1"),
+            threadId,
+            messageId: MessageId.make("message:first-1"),
+            text: "first",
+            attachments: [],
+            modelSelection: runSelection,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Deferred.await(h.turnStarted);
+          const activeRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-steer-1"),
+            threadId,
+            messageId: MessageId.make("message:user-deferred-steer"),
+            text: "user-deferred-steer",
+            attachments: [],
+            deliveryIntent: "steer",
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) =>
+              candidate.userMessageId === MessageId.make("message:user-deferred-steer"),
+          )!;
+          assert.equal(queued.steerWhenReadyRunId, activeRun.id);
+
+          const queueGen = Option.getOrThrow(
+            yield* store.getRunQueueGeneration({ threadId, runId: queued.id }),
+          );
+          const work = makeQueueWork({ owner, queuedRun: queued, queueGeneration: queueGen });
+          const service = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
+            Effect.provide(
+              Layer.fresh(ThreadTaskStopService.layer).pipe(
+                Layer.provide(
+                  Layer.succeed(ThreadTasksService, {
+                    readLocal: () => Effect.succeed(work),
+                    readSnapshot: () => Effect.die("unused"),
+                    subscribe: () => Stream.empty,
+                  }),
+                ),
+              ),
+            ),
+          );
+          const plan = ThreadTaskStopService.planThreadTasksStopAll({ owner, audience, work });
+          if (plan.kind !== "ready") return assert.fail("expected ready Stop all plan");
+          const reqId = ThreadTaskRequestId.make("11111111-1111-4111-8111-111111111111");
+          yield* service.apply({
+            owner,
+            authority,
+            request: {
+              threadId,
+              requestId: reqId,
+              selection: { kind: "all", actionSetStamp: plan.stopAll.actionSetStamp },
+            },
+          });
+          const receipt = Option.getOrThrow(yield* store.getOperation(reqId));
+          assert.deepEqual(receipt.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "held",
+          });
+          const heldAfterStop = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.id === queued.id,
+          )!;
+          assert.isTrue(heldAfterStop.queueHeld);
+          assert.equal(heldAfterStop.queueHoldReason, "tasks_stop");
+          assert.isUndefined(heldAfterStop.steerWhenReadyRunId);
+
+          // Enqueue an unrelated non-Tasks-held deferred steer (agent send inherits automatic hold,
+          // does not release the Tasks hold, and proves legacy deferred steer still fires).
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-legacy-steer-1"),
+            threadId,
+            messageId: MessageId.make("message:legacy-deferred-steer"),
+            text: "legacy-deferred-steer",
+            attachments: [],
+            deliveryIntent: "steer",
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const legacyQueued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) =>
+              candidate.userMessageId === MessageId.make("message:legacy-deferred-steer"),
+          )!;
+          assert.equal(legacyQueued.steerWhenReadyRunId, activeRun.id);
+          assert.isUndefined(legacyQueued.queueHoldReason);
+
+          // Native turn now becomes ready. Wait for deliverDeferredSteers to promote the
+          // non-Tasks-held entry before draining the outbox worker (runEffectWorker: false).
+          const legacyPromoted = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.payload.id === legacyQueued.id &&
+                event.payload.status === "cancelled",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.succeed(h.emitNativeReady, undefined);
+          yield* Fiber.join(legacyPromoted);
+          yield* worker.drain();
+          const deliveredText = yield* Deferred.await(h.firstSteerDelivered);
+          assert.include(deliveredText, "legacy-deferred-steer");
+          assert.lengthOf(h.steered, 1);
+          assert.include(h.steered[0], "legacy-deferred-steer");
+
+          const afterReady = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.id === queued.id,
+          )!;
+          assert.equal(afterReady.status, "queued");
+          assert.isTrue(afterReady.queueHeld);
+          assert.equal(afterReady.queueHoldReason, "tasks_stop");
+
+          // Explicit queued-message.promote-to-steer must refuse a Tasks-held entry.
+          const explicitPromoteError = yield* orchestrator
+            .dispatch({
+              type: "queued-message.promote-to-steer",
+              commandId: CommandId.make("explicit-promote-tasks-held"),
+              threadId,
+              queuedRunId: queued.id,
+              targetRunId: activeRun.id,
+            })
+            .pipe(Effect.flip);
+          assert.equal(explicitPromoteError._tag, "OrchestratorDispatchError");
+          assert.lengthOf(h.steered, 1);
+          const afterExplicit = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.id === queued.id,
+          )!;
+          assert.equal(afterExplicit.status, "queued");
+          assert.isTrue(afterExplicit.queueHeld);
+          assert.equal(afterExplicit.queueHoldReason, "tasks_stop");
+
+          // Explicit queued-message.promote-to-steer still works for an entry without a Tasks hold.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-plain-agent"),
+            threadId,
+            messageId: MessageId.make("message:plain-agent"),
+            text: "plain-agent-promote",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const plainQueued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.userMessageId === MessageId.make("message:plain-agent"),
+          )!;
+          assert.isUndefined(plainQueued.queueHoldReason);
+          yield* orchestrator.dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: CommandId.make("explicit-promote-plain"),
+            threadId,
+            queuedRunId: plainQueued.id,
+            targetRunId: activeRun.id,
+          });
+          yield* worker.drain();
+          assert.lengthOf(h.steered, 2);
+          assert.include(h.steered[0], "legacy-deferred-steer");
+          assert.include(h.steered[1], "plain-agent-promote");
+        }).pipe(Effect.provide(h.layer));
+      }
+
+      // Case 2a: Native turn readiness commits while Stop all holds the thread lock;
+      // Stop all wins the lock first and commits the hold before deliverDeferredSteers runs.
+      {
+        const deferredSteerChecked = yield* Deferred.make<void>();
+        const h = yield* makeControlledSteerHarness(`tasks-hold-lock-race-${audience}`, () =>
+          Deferred.succeed(deferredSteerChecked, undefined).pipe(Effect.asVoid),
+        );
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const store = yield* ThreadTaskStopStore;
+          const threadId = ThreadId.make(`thread:tasks-hold-lock-race:${audience}`);
+          const owner = { environmentId: EnvironmentId.make("env:deferred-steer"), threadId };
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-2a"),
+            threadId,
+            projectId: ProjectId.make("project:deferred-steer"),
+            title: "Deferred steer lock race",
+            modelSelection: runSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: h.cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("first-2a"),
+            threadId,
+            messageId: MessageId.make("message:first-2a"),
+            text: "first",
+            attachments: [],
+            modelSelection: runSelection,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Deferred.await(h.turnStarted);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-steer-2a"),
+            threadId,
+            messageId: MessageId.make("message:race-steer"),
+            text: "race-steer",
+            attachments: [],
+            deliveryIntent: "steer",
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.userMessageId === MessageId.make("message:race-steer"),
+          )!;
+          const queueGen = Option.getOrThrow(
+            yield* store.getRunQueueGeneration({ threadId, runId: queued.id }),
+          );
+          const work = makeQueueWork({ owner, queuedRun: queued, queueGeneration: queueGen });
+          const plan = ThreadTaskStopService.planThreadTasksStopAll({ owner, audience, work });
+          if (plan.kind !== "ready") return assert.fail("expected ready Stop all plan");
+
+          const stopInsideLock = yield* Deferred.make<void>();
+          const releaseStop = yield* Deferred.make<void>();
+          const service = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
+            Effect.provide(
+              Layer.fresh(ThreadTaskStopService.layer).pipe(
+                Layer.provide(
+                  Layer.succeed(ThreadTasksService, {
+                    readLocal: () =>
+                      Deferred.succeed(stopInsideLock, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseStop)),
+                        Effect.as(work),
+                      ),
+                    readSnapshot: () => Effect.die("unused"),
+                    subscribe: () => Stream.empty,
+                  }),
+                ),
+              ),
+            ),
+          );
+
+          const afterSeq = yield* eventSink.latestSequence();
+          const turnRunningSeen = yield* eventSink
+            .stream({ afterSequence: afterSeq, eventType: "provider-turn.updated" })
+            .pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.threadId === threadId &&
+                  stored.event.type === "provider-turn.updated" &&
+                  stored.event.payload.status === "running",
+              ),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+
+          const reqId = ThreadTaskRequestId.make("22222222-2222-4222-8222-222222222222");
+          const stopFiber = yield* service
+            .apply({
+              owner,
+              authority,
+              request: {
+                threadId,
+                requestId: reqId,
+                selection: { kind: "all", actionSetStamp: plan.stopAll.actionSetStamp },
+              },
+            })
+            .pipe(Effect.forkChild);
+
+          // Stop all now holds threadDispatch.withLock(threadId).
+          yield* Deferred.await(stopInsideLock);
+          // Native turn readiness event arrives at the adapter stream while Stop all holds the lock.
+          yield* Deferred.succeed(h.emitNativeReady, undefined);
+          yield* Deferred.await(h.nativeEventOffered);
+          // Release Stop all so it commits the hold before RunExecutionService & deliverDeferredSteers proceed.
+          yield* Deferred.succeed(releaseStop, undefined);
+          yield* Fiber.join(stopFiber);
+          yield* Fiber.join(turnRunningSeen);
+          // Wait deterministically for deliverDeferredSteers to acquire the lock and inspect runs.
+          yield* Deferred.await(deferredSteerChecked);
+          yield* worker.drain();
+
+          const receipt = Option.getOrThrow(yield* store.getOperation(reqId));
+          assert.deepEqual(receipt.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "held",
+          });
+          assert.deepEqual(h.steered, []);
+          const after = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.id === queued.id,
+          )!;
+          assert.equal(after.status, "queued");
+          assert.isTrue(after.queueHeld);
+          assert.equal(after.queueHoldReason, "tasks_stop");
+          assert.isUndefined(after.steerWhenReadyRunId);
+        }).pipe(Effect.provide(h.layer));
+      }
+
+      // Case 2b: Native turn readiness and deferred steer delivery complete BEFORE Stop all runs.
+      {
+        const h = yield* makeControlledSteerHarness(`tasks-ready-before-stop-${audience}`);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const store = yield* ThreadTaskStopStore;
+          const threadId = ThreadId.make(`thread:tasks-ready-before-stop:${audience}`);
+          const owner = { environmentId: EnvironmentId.make("env:deferred-steer"), threadId };
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-2b"),
+            threadId,
+            projectId: ProjectId.make("project:deferred-steer"),
+            title: "Native ready before Stop all",
+            modelSelection: runSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: h.cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("first-2b"),
+            threadId,
+            messageId: MessageId.make("message:first-2b"),
+            text: "first",
+            attachments: [],
+            modelSelection: runSelection,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Deferred.await(h.turnStarted);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-steer-2b"),
+            threadId,
+            messageId: MessageId.make("message:ready-first-steer"),
+            text: "ready-first-steer",
+            attachments: [],
+            deliveryIntent: "steer",
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.userMessageId === MessageId.make("message:ready-first-steer"),
+          )!;
+          const queueGen = Option.getOrThrow(
+            yield* store.getRunQueueGeneration({ threadId, runId: queued.id }),
+          );
+          const preReadyWork = makeQueueWork({
+            owner,
+            queuedRun: queued,
+            queueGeneration: queueGen,
+          });
+          const preReadyPlan = ThreadTaskStopService.planThreadTasksStopAll({
+            owner,
+            audience,
+            work: preReadyWork,
+          });
+          if (preReadyPlan.kind !== "ready") return assert.fail("expected ready plan");
+
+          // Native turn becomes ready and delivers the deferred steer before Stop all executes.
+          const promotedBeforeStop = yield* orchestrator.streamDomainEvents.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "run.updated" &&
+                event.payload.id === queued.id &&
+                event.payload.status === "cancelled",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* Deferred.succeed(h.emitNativeReady, undefined);
+          yield* Fiber.join(promotedBeforeStop);
+          yield* worker.drain();
+          assert.equal(yield* Deferred.await(h.firstSteerDelivered), "ready-first-steer");
+
+          const liveAfterSteer = {
+            owner,
+            ownerAvailability: "complete" as const,
+            sources: [],
+            backgroundOwners: [],
+            rows: [],
+            candidates: [],
+          };
+          const service = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
+            Effect.provide(
+              Layer.fresh(ThreadTaskStopService.layer).pipe(
+                Layer.provide(
+                  Layer.succeed(ThreadTasksService, {
+                    readLocal: () => Effect.succeed(liveAfterSteer),
+                    readSnapshot: () => Effect.die("unused"),
+                    subscribe: () => Stream.empty,
+                  }),
+                ),
+              ),
+            ),
+          );
+          const reqId = ThreadTaskRequestId.make("33333333-3333-4333-8333-333333333333");
+          const result = yield* service.apply({
+            owner,
+            authority,
+            request: {
+              threadId,
+              requestId: reqId,
+              selection: { kind: "all", actionSetStamp: preReadyPlan.stopAll.actionSetStamp },
+            },
+          });
+          assert.isTrue(result.receipt.settled);
+          assert.equal(result.receipt.totals.confirmed, 0);
+          const storedRefusal = Option.getOrThrow(yield* store.getOperation(reqId));
+          assert.equal(storedRefusal.operation.operationRefusalReason, "stale_action_set");
+          assert.deepEqual(h.steered, ["ready-first-steer"]);
+          const after = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (candidate) => candidate.id === queued.id,
+          )!;
+          assert.equal(after.status, "cancelled");
+        }).pipe(Effect.provide(h.layer));
+      }
+    }),
 );
