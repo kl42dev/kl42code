@@ -138,10 +138,28 @@ it.each([
   expect(isInert(screen.getByRole("switch", { name: "Agent browser access" }).element())).toBe(
     false,
   );
+  await expect
+    .element(screen.getByRole("switch", { name: "WSurf Micro Window" }))
+    .not.toBeInTheDocument();
   // Profiles save for this device in every scope, but the default profile is a device preference.
   await expect.element(screen.getByRole("button", { name: "Add profile" })).toBeEnabled();
   await userEvent.click(screen.getByRole("button", { name: "Work options" }));
   await expect
     .element(page.getByRole("menuitem", { name: "Set as default" }))
     .toHaveAttribute("aria-disabled", "true");
+});
+
+it("shows the WSurf Micro Window toggle at environment scope", async () => {
+  await ensureClientSettingsHydrated();
+  await using screen = await render(
+    <SettingsScopeProvider search={{ machine: environmentId }} onChange={() => {}}>
+      <BrowserSettingsPanel />
+    </SettingsScopeProvider>,
+    { router: "/settings/browser" },
+  );
+
+  const toggle = screen.getByRole("switch", { name: "WSurf Micro Window" });
+  await expect.element(toggle).toBeInTheDocument();
+  await expect.element(toggle).toHaveAttribute("aria-checked", "false");
+  expect(isInert(toggle.element())).toBe(false);
 });

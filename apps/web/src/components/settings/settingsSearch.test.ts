@@ -321,6 +321,16 @@ describe("settings search targets", () => {
     expect(isSettingsSearchScopeAvailable(fallback.scope, "environment")).toBe(true);
     expect(isSettingsSearchScopeAvailable(fallback.scope, "all")).toBe(true);
     expect(isSettingsSearchScopeAvailable(fallback.scope, "project")).toBe(false);
+    expect(searchSettings("wsurf")[0]).toMatchObject({
+      id: "wsurf-preview-host",
+      to: "/settings/browser",
+      scope: "environment-defaults",
+    });
+    const wsurf = getSettingsSearchTargetScope("wsurf-preview-host")!;
+    expect(wsurf.scope).toBe("environment-defaults");
+    expect(isSettingsSearchScopeAvailable(wsurf.scope, "environment")).toBe(true);
+    expect(isSettingsSearchScopeAvailable(wsurf.scope, "all")).toBe(true);
+    expect(isSettingsSearchScopeAvailable(wsurf.scope, "project")).toBe(false);
     for (const id of ["response-streaming", "speech-project-dictionary"]) {
       expect(getSettingsSearchTargetScope(id)?.scope).toBe("project-defaults");
     }

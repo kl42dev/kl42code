@@ -39,9 +39,9 @@ import {
 import { usePrimaryManagedPolicy } from "~/state/managedPolicy";
 import { isValidSearchUrlTemplate } from "@t3tools/shared/preview";
 import { PREVIEW_VIEWPORT_PRESETS } from "@t3tools/shared/previewViewport";
-import { MoreVertical, Plus as PlusIcon } from "lucide-react";
+import { MoreVertical, Plus as PlusIcon, XIcon } from "lucide-react";
 import * as Schema from "effect/Schema";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m as resolveNow, type MessageResolver } from "../../i18n/messages";
 
@@ -120,6 +120,14 @@ import { AdvancedSettings } from "./AdvancedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { BrowserImportWizard, type WizardTarget } from "./BrowserImportWizard";
 import type { ImportOutcome } from "./browserImportWizard.logic";
+import { SecretInput } from "./SecretInput";
+import {
+  planWsurfPairingTokenCommit,
+  planWsurfSocketPathCommit,
+  summarizeWsurfPreviewHostTargets,
+  WSURF_DEFAULT_SOCKET_PATH_PLACEHOLDER,
+  wsurfPairingTokenStatus,
+} from "./wsurfPreviewHost.logic";
 
 const FILL_VALUE = "fill";
 const RESPONSIVE_VALUE = "responsive";
@@ -1141,6 +1149,161 @@ function AgentBrowserAccessSetting() {
   );
 }
 
+function WsurfPreviewHostSetting() {
+  const searchableSetting = useSearchableSetting();
+  const gt = useGT();
+  const tokenInputId = useId();
+  const socketInputId = useId();
+  const { targets } = useSettingsScope();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const [tokenInputKey, setTokenInputKey] = useState(0);
+  const wsurf = settings.wsurfPreviewHost;
+  const summary = summarizeWsurfPreviewHostTargets(targets, wsurf);
+  const tokenStatus = wsurfPairingTokenStatus(wsurf.pairingToken);
+  const showDetails =
+    wsurf.enabled ||
+    summary.enabledMixed ||
+    summary.anyTokenConfigured ||
+    wsurf.socketPath !== "" ||
+    summary.socketPathMixed;
+
+  const tokenRowStatus = summary.pairingTokenMixed
+    ? gt("Mixed across selected environments. Enter a token to set on all, or clear.")
+    : tokenStatus.kind === "reference"
+      ? gt("Stored via secret provider {provider}. Enter a new value to replace it, or clear.", {
+          provider: tokenStatus.provider,
+        })
+      : tokenStatus.kind === "literal"
+        ? gt("Stored on the server.")
+        : wsurf.enabled
+          ? gt("Required while WSurf Micro Window is enabled.")
+          : undefined;
+
+  return (
+    <SettingsRow
+      serverScoped
+      settingKeys={["wsurfPreviewHost"]}
+      managedPaths={[
+        "wsurfPreviewHost.enabled",
+        "wsurfPreviewHost.pairingToken",
+        "wsurfPreviewHost.socketPath",
+      ]}
+      {...searchableSetting("wsurf-preview-host")}
+      description={gt(
+        "Route agent browser tools to a WSurf Agent Micro Window on this Mac instead of T3 Code’s browser. Requires WSurf on the same machine, a WSurf pairing token, and Agent browser access enabled. No fallback if WSurf is unavailable; Take Over and Hand Back happen in WSurf.",
+      )}
+      control={
+        <Switch
+          mixed={summary.enabledMixed}
+          checked={summary.enabledMixed ? false : wsurf.enabled}
+          aria-label={gt("WSurf Micro Window")}
+          onCheckedChange={(enabled) =>
+            updateSettings({ wsurfPreviewHost: { enabled: Boolean(enabled) } })
+          }
+        />
+      }
+    >
+      {showDetails ? (
+        <div className="mt-2 mb-2 border-l-2 border-border/60 ps-3">
+          <SettingsRow
+            managedPaths={["wsurfPreviewHost", "wsurfPreviewHost.pairingToken"]}
+            className="px-0 py-2 sm:px-0"
+            title={
+              <label htmlFor={tokenInputId}>
+                <T>Pairing token</T>
+              </label>
+            }
+            description={gt(
+              "Token from WSurf that authorizes this server to drive its Agent Micro Window.",
+            )}
+            status={tokenRowStatus}
+            control={
+              <div className="flex w-full min-w-0 items-center gap-2 @min-[32rem]/settings-row:w-64">
+                <SecretInput
+                  key={tokenInputKey}
+                  id={tokenInputId}
+                  size="sm"
+                  className="min-w-0 flex-1"
+                  aria-label={gt("WSurf pairing token")}
+                  configured={summary.pairingTokenMixed ? false : tokenStatus.configured}
+                  placeholder={
+                    summary.pairingTokenMixed ? gt("Mixed") : gt("Paste pairing token from WSurf")
+                  }
+                  value=""
+                  onCommit={(next) => {
+                    const patch = planWsurfPairingTokenCommit(next);
+                    if (patch) updateSettings({ wsurfPreviewHost: patch });
+                  }}
+                />
+                {summary.anyTokenConfigured ? (
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost-destructive"
+                    onClick={() => {
+                      updateSettings({ wsurfPreviewHost: { pairingToken: "" } });
+                      setTokenInputKey((key) => key + 1);
+                    }}
+                    aria-label={gt("Clear WSurf pairing token")}
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                ) : null}
+              </div>
+            }
+          />
+          <SettingsRow
+            managedPaths={["wsurfPreviewHost", "wsurfPreviewHost.socketPath"]}
+            className="px-0 py-2 sm:px-0"
+            title={
+              <label htmlFor={socketInputId}>
+                <T>Socket path</T>
+              </label>
+            }
+            description={gt(
+              "Optional. Leave empty to use WSURF_HOST_BRIDGE_SOCKET or WSurf’s default socket path.",
+            )}
+            resetAction={
+              summary.socketPathMixed || wsurf.socketPath !== "" ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset WSurf socket path to default")}
+                  onClick={() => updateSettings({ wsurfPreviewHost: { socketPath: "" } })}
+                />
+              ) : null
+            }
+            control={
+              <DraftInput
+                id={socketInputId}
+                nativeInput
+                size="sm"
+                font="mono"
+                className="w-full @min-[32rem]/settings-row:w-64"
+                aria-label={gt("WSurf socket path")}
+                placeholder={
+                  summary.socketPathMixed ? gt("Mixed") : WSURF_DEFAULT_SOCKET_PATH_PLACEHOLDER
+                }
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                value={summary.socketPathMixed ? "" : wsurf.socketPath}
+                onCommit={(next) => {
+                  const patch = planWsurfSocketPathCommit(
+                    wsurf.socketPath,
+                    next,
+                    summary.socketPathMixed,
+                  );
+                  if (patch) updateSettings({ wsurfPreviewHost: patch });
+                }}
+              />
+            }
+          />
+        </div>
+      ) : null}
+    </SettingsRow>
+  );
+}
+
 function BrowserAutoShowFloatingPreviewSetting({ disabled }: { readonly disabled: boolean }) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
@@ -1688,6 +1851,8 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
 export function BrowserSettingsPanel() {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
+  const { scope } = useSettingsScope();
+  const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
   const desktopOnly = !isElectron;
   const desktopOnlyMessage = desktopOnly ? gt("Only available in the desktop app.") : undefined;
 
@@ -1695,6 +1860,7 @@ export function BrowserSettingsPanel() {
     <SettingsPageContainer>
       <SettingsSection id="browser-agent-access" title={gt("Agent access")}>
         <AgentBrowserAccessSetting />
+        {!isProjectScope ? <WsurfPreviewHostSetting /> : null}
       </SettingsSection>
       <SettingsSection id="browser" title={gt("Browsing")}>
         <SettingsUnavailableGroup message={desktopOnlyMessage}>

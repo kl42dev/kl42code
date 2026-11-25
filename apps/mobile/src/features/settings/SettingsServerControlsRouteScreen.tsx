@@ -48,6 +48,7 @@ import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared
 
 import { SessionImportSection } from "./SessionImportSection";
 import { ThreadActivePromptsSheet } from "../threads/ThreadActivePromptsSheet";
+import { WsurfPairingTokenField } from "./components/WsurfPairingTokenField";
 
 type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
 
@@ -170,6 +171,9 @@ function planServerSettingsWrites(
       : []),
   ];
 }
+
+const hasWsurfToken = (value: ServerSettings["wsurfPreviewHost"]["pairingToken"]) =>
+  typeof value === "string" ? value.trim().length > 0 : true;
 
 export function SettingsThreadsRouteScreen() {
   return <ServerSettingsDetail page="threads" />;
@@ -297,6 +301,27 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       !PROJECT_SCOPED_SERVER_SETTING_KEYS.includes(
         key as (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number],
       ));
+  const wsurfEnabled =
+    reference === null
+      ? null
+      : displayTargets.every(
+            (entry) =>
+              entry.settings.wsurfPreviewHost.enabled ===
+              reference.settings.wsurfPreviewHost.enabled,
+          )
+        ? reference.settings.wsurfPreviewHost.enabled
+        : null;
+  const wsurfHasAnyToken = displayTargets.some((entry) =>
+    hasWsurfToken(entry.settings.wsurfPreviewHost.pairingToken),
+  );
+  const wsurfTokenConfigured =
+    reference !== null && hasWsurfToken(reference.settings.wsurfPreviewHost.pairingToken);
+  const wsurfTokenMixed =
+    displayTargets.length > 1 &&
+    displayTargets.some(
+      (entry) =>
+        hasWsurfToken(entry.settings.wsurfPreviewHost.pairingToken) !== wsurfTokenConfigured,
+    );
 
   return (
     <SettingsScreen title={m(PAGE_TITLES[props.page])} menus={[environmentMenu]}>
@@ -412,6 +437,33 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     disabled={disabledFor("enableAgentBrowserAccess")}
                     onValueChange={(value) => write({ enableAgentBrowserAccess: value })}
                   />
+                  <View className="border-t border-border-subtle">
+                    <SettingsSwitchRow
+                      icon="desktopcomputer"
+                      label={gt("WSurf Micro Window")}
+                      subtitle={managedSubtitle(
+                        "wsurfPreviewHost",
+                        projectSelected
+                          ? gt("Environment-wide setting. Select All projects to change it.")
+                          : gt(
+                              "Route agent browser tools to a WSurf Agent Micro Window on this Mac instead of T3 Code’s browser. Requires WSurf on the same machine, a pairing token, and Agent browser access enabled.",
+                            ),
+                      )}
+                      value={wsurfEnabled}
+                      disabled={disabledFor("wsurfPreviewHost")}
+                      onValueChange={(value) => write({ wsurfPreviewHost: { enabled: value } })}
+                    />
+                  </View>
+                  {!projectSelected && (wsurfEnabled !== false || wsurfHasAnyToken) ? (
+                    <WsurfPairingTokenField
+                      configured={wsurfTokenConfigured}
+                      hasAnyToken={wsurfHasAnyToken}
+                      mixed={wsurfTokenMixed}
+                      disabled={disabledFor("wsurfPreviewHost")}
+                      onSave={(pairingToken) => write({ wsurfPreviewHost: { pairingToken } })}
+                      onClear={() => write({ wsurfPreviewHost: { pairingToken: "" } })}
+                    />
+                  ) : null}
                 </SettingsSection>
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
                 {reference !== null &&

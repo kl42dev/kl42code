@@ -101,6 +101,11 @@ function formatValue(
     );
   }
   if (typeof value === "object") {
+    if (key === "wsurfPreviewHost" && "enabled" in value && typeof value.enabled === "boolean") {
+      return value.enabled
+        ? resolve(msg("On", { $context: "setting value" }))
+        : resolve(msg("Off", { $context: "setting value" }));
+    }
     if (key === "backgroundActivity" && "profile" in value && typeof value.profile === "string") {
       const label = BACKGROUND_ACTIVITY_PROFILE_LABELS[value.profile];
       return label ? resolve(label) : value.profile;

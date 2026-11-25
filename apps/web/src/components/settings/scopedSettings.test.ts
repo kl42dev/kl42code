@@ -325,6 +325,25 @@ describe("scoped settings writes", () => {
         ),
       ).toEqual({ saved: [laptop.label, server.label], failed: [] });
     });
+
+    it("accepts replacing a saved redacted secret while still flagging an older server that drops it", async () => {
+      const redacted = "\u2022\u2022\u2022\u2022\u2022\u2022";
+      const withStoredToken = environment("Laptop", {
+        settings: {
+          wsurfPreviewHost: { enabled: true, socketPath: "", pairingToken: redacted },
+        },
+      });
+      expect(
+        await outcome(
+          planScopedSettingsPatch(all, [withStoredToken, server], {
+            wsurfPreviewHost: { pairingToken: "new-token" },
+          }),
+          upgradedLaptop({
+            wsurfPreviewHost: { enabled: true, socketPath: "", pairingToken: redacted },
+          }),
+        ),
+      ).toEqual({ saved: [laptop.label], failed: unsupported });
+    });
   });
 
   it("persists client keys locally at any scope alongside server keys", async () => {

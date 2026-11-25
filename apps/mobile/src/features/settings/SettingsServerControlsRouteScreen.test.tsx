@@ -46,6 +46,7 @@ vi.mock("../../state/preferences", () => ({
 }));
 vi.mock("./SessionImportSection", () => ({ SessionImportSection: () => null }));
 vi.mock("./components/AutoSettleDaysField", () => ({ AutoSettleDaysField: () => null }));
+vi.mock("./components/WsurfPairingTokenField", () => ({ WsurfPairingTokenField: () => null }));
 vi.mock("./components/IssueTrackerSection", () => ({ IssueTrackerSection: () => null }));
 vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
@@ -243,5 +244,27 @@ describe("SettingsServerControlsRouteScreen", () => {
       (button) => button.textContent === "Auto-settle merged threads",
     )!;
     expect(autoSettle.disabled).toBe(true);
+  });
+
+  it("toggles WSurf Micro Window at environment scope and disables it at project scope", async () => {
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+    const toggle = () =>
+      [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+        (button) => button.textContent === "WSurf Micro Window",
+      )!;
+
+    expect(toggle().disabled).toBe(false);
+    await act(async () => {
+      toggle().click();
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: { patch: { wsurfPreviewHost: { enabled: true } } },
+    });
+
+    mocks.projectSelected = true;
+    // Remount so the compiled wrapper re-renders ServerSettingsDetail against the updated mock scope.
+    act(() => root.render(<SettingsThreadsRouteScreen key="project" />));
+    expect(toggle().disabled).toBe(true);
   });
 });

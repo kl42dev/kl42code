@@ -500,6 +500,8 @@ export function planProjectOverridesClear(
   };
 }
 
+const SECRET_REDACTED = "\u2022\u2022\u2022\u2022\u2022\u2022";
+
 function writeWasDropped(value: unknown, before: unknown, saved: unknown): boolean {
   if (value === null) return before != null && Equal.equals(saved, before);
   if (isPlainObject(value) && !Array.isArray(before) && !Array.isArray(saved)) {
@@ -508,6 +510,10 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
     return Object.entries(value).some(([key, next]) =>
       writeWasDropped(next, field(before, key), field(saved, key)),
     );
+  }
+  // A replaced secret comes back as the same redaction marker as before, which is a saved write.
+  if (typeof value === "string" && value.trim().length > 0 && saved === SECRET_REDACTED) {
+    return false;
   }
   const unchanged =
     typeof value === "string" && typeof before === "string"
