@@ -7,6 +7,7 @@ import {
   type ManagedPolicyDocument,
   type ProviderDriverKind,
   type ProviderReplayTranscript,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -14,7 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import type { MigrationError } from "effect/sql/Migrator";
 import type { SqlError } from "effect/sql/SqlError";
 
@@ -666,11 +667,75 @@ export function layerWithRegistry<Error>(
       ),
     ),
   );
-  const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
-    ),
-  );
+  const effectWorkerLayer = (executor: typeof layerEffectExecutorProvided) =>
+    EffectWorker.layer.pipe(
+      Layer.provide(Layer.mergeAll(layerStores, executor, layerThreadTaskStopWorkerProvided)),
+    );
+  const layerEffectWorkerProvided =
+    options.runEffectWorker === false
+      ? effectWorkerLayer(layerEffectExecutorProvided)
+      : Layer.unwrap(
+          Effect.sync(() => {
+            const detachedThreads = new Set<ThreadId>();
+            const layerExecutor = Layer.effect(
+              EffectWorker.OrchestrationEffectExecutorV2,
+              Effect.map(EffectWorker.OrchestrationEffectExecutorV2, (executor) => ({
+                execute: (effect, options) =>
+                  effect.request.type === "provider-session.detach"
+                    ? Effect.sync(() => detachedThreads.add(effect.threadId)).pipe(
+                        Effect.andThen(executor.execute(effect, options)),
+                      )
+                    : executor.execute(effect, options),
+              })),
+            ).pipe(Layer.provide(layerEffectExecutorProvided));
+            return Layer.effect(
+              EffectWorker.OrchestrationEffectWorkerV2,
+              Effect.gen(function* () {
+                const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+                const outbox = yield* EffectOutbox.EffectOutboxV2;
+                const sql = yield* SqlClient.SqlClient;
+                // The detach can leave its run waiting while the daemon owns the checkpoint.
+                const drainAfterDetach = Effect.fn("ProviderReplayHarness.drainAfterDetach")(
+                  function* (threadIds: ReadonlyArray<ThreadId>) {
+                    const count = yield* worker.drain();
+                    const captures = yield* sql<{ readonly effect_id: string }>`
+                      SELECT effect_id
+                      FROM orchestration_v2_effect_outbox
+                      WHERE thread_id IN ${sql.in(threadIds)}
+                        AND effect_type = 'checkpoint.capture' AND status = 'running'
+                    `.pipe(Effect.orDie);
+                    if (captures.length === 0) return count;
+                    yield* Effect.forEach(
+                      captures,
+                      ({ effect_id }) => outbox.awaitSettled(effect_id),
+                      {
+                        discard: true,
+                      },
+                    ).pipe(Effect.orDie);
+                    return count + (yield* worker.drain());
+                  },
+                );
+                return EffectWorker.OrchestrationEffectWorkerV2.of({
+                  ...worker,
+                  drain: (maxEffects) =>
+                    Effect.suspend(() =>
+                      maxEffects === undefined && detachedThreads.size > 0
+                        ? drainAfterDetach([...detachedThreads])
+                        : worker.drain(maxEffects),
+                    ),
+                });
+              }),
+            ).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  effectWorkerLayer(layerExecutor),
+                  layerEffectOutboxProvided,
+                  layerDatabase,
+                ),
+              ),
+            );
+          }),
+        );
   const layerReplayRuntime = Layer.mergeAll(
     layerManagedPolicy,
     layerEffectOutboxProvided,
