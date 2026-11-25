@@ -471,6 +471,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   terminalStatus: "completed" | "failed" = "completed",
   failureCode: "no_model" | "turn_limit" = "no_model",
   checkpointPending = false,
+  alreadyAuthorized = false,
 ) {
   const sink = yield* EventSinkV2;
   const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(
@@ -528,7 +529,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
       runId: run.id,
       activeAttemptId: attempt.id,
       expectedStatus: "starting",
-      piDurableSend: grant,
+      ...(alreadyAuthorized ? {} : { piDurableSend: grant }),
       events: [
         ...lifecycleEvents("running"),
         {
@@ -1290,6 +1291,104 @@ it.effect.each([
       assert.deepEqual(yield* allowance(), action === "fresh context" ? spent : []);
     }).pipe(Effect.provide(layerOrchestration(db)));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each(["queue_after_active", "auto-while-starting"] as const)(
+  "preserves a spent automatic allowance when %s queues behind an active automatic start",
+  (mode) =>
+    Effect.gen(function* () {
+      const db = yield* SqlClient.SqlClient;
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSinkV2;
+        const sql = yield* SqlClient.SqlClient;
+        const allowance = () => sql`SELECT run_id, stop_sequence
+          FROM orchestration_v2_pi_durable_steer_allowances WHERE thread_id = ${stoppedThread}`;
+        yield* orchestrator.dispatch(create(stoppedThread));
+        const original = message(stoppedThread, `allowance-queue-source-${mode}`);
+        yield* orchestrator.dispatch(original);
+        const source = yield* runFor(original);
+        const failed = yield* useFixtureReceipt(
+          source,
+          yield* claimStart(source.id),
+          null,
+          true,
+          "failed",
+          "turn_limit",
+        );
+        assert.equal(yield* failed.finish, "committed");
+        const firstSteer = {
+          ...message(stoppedThread, `allowance-queue-automatic-${mode}`),
+          dispatchMode: { type: "steer_active", targetRunId: source.id },
+        } as const;
+        yield* orchestrator.dispatch(firstSteer);
+        yield* orchestrator.resumeQueuedRuns;
+        const automatic = yield* runFor(firstSteer);
+        assert.equal(automatic.status, "starting");
+        const claim = yield* claimStart(automatic.id);
+        const spent = [{ run_id: automatic.id, stop_sequence: 0 }];
+
+        const queued =
+          mode === "queue_after_active"
+            ? ({
+                ...message(stoppedThread, `allowance-queue-user-${mode}`),
+                dispatchMode: { type: "queue_after_active" },
+              } as const)
+            : ({
+                ...message(stoppedThread, `allowance-queue-user-${mode}`),
+                deliveryIntent: "auto",
+              } as const);
+
+        if (mode === "auto-while-starting") {
+          const { grant, attempt } = yield* prepareFixtureStart(automatic, claim, true);
+          assert.isTrue(
+            (yield* sink.writeIfRunCurrent({
+              threadId: automatic.threadId,
+              runId: automatic.id,
+              activeAttemptId: attempt.id,
+              expectedStatus: "starting",
+              piDurableSend: grant,
+              events: [],
+            })).committed,
+          );
+          assert.equal((yield* runFor(firstSteer)).status, "starting");
+          assert.deepEqual(yield* allowance(), spent);
+          yield* orchestrator.dispatch(queued);
+        }
+        const consumed = yield* useFixtureReceipt(
+          automatic,
+          claim,
+          null,
+          true,
+          "failed",
+          "turn_limit",
+          false,
+          mode === "auto-while-starting",
+        );
+        if (mode === "queue_after_active") {
+          assert.equal((yield* runFor(firstSteer)).status, "running");
+          assert.deepEqual(yield* allowance(), spent);
+          yield* orchestrator.dispatch(queued);
+        }
+
+        const queuedRun = yield* runFor(queued);
+        assert.equal(queuedRun.status, "queued");
+        assert.isUndefined(queuedRun.queueHeld);
+        assert.deepEqual(yield* allowance(), spent);
+
+        assert.equal(yield* consumed.finish, "committed");
+        const secondSteer = {
+          ...message(stoppedThread, `allowance-queue-second-steer-${mode}`),
+          dispatchMode: { type: "steer_active", targetRunId: automatic.id },
+        } as const;
+        yield* orchestrator.dispatch(secondSteer);
+        yield* orchestrator.resumeQueuedRuns;
+
+        assert.deepEqual(yield* allowance(), spent);
+        assert.include(yield* runFor(queued), { status: "queued", queueHeld: true });
+        assert.include(yield* runFor(secondSteer), { status: "queued", queueHeld: true });
+      }).pipe(Effect.provide(layerOrchestration(db)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 const sendAfterUnsettle = Effect.fn("test.sendAfterUnsettle")(function* () {

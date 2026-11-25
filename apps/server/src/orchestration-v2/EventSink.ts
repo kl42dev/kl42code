@@ -1132,7 +1132,7 @@ const layerBase: Layer.Layer<
               if (providerThreadId === null || event.threadId !== input.threadId) continue;
               if (
                 event.type === "run.created" &&
-                (event.payload.status === "starting" || event.payload.status === "queued") &&
+                event.payload.status === "starting" &&
                 event.payload.queueHeld !== true
               ) {
                 releasedBindings.set(providerThreadId, providerInstanceId);
