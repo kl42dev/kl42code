@@ -2126,7 +2126,7 @@ it.effect(
       });
 
       // Native subagent projections suppress app-level policy fields even when copied from parent;
-      // app-owned subagents ignore copied parent overrides and resolve against their destination project.
+      // app-owned subagents report the stored policy their row holds and their runs are admitted under.
       const parentProjection = yield* ThreadManagement.ThreadManagementService.pipe(
         Effect.flatMap((threads) => threads.getThreadProjection(targetId)),
       );
@@ -2156,9 +2156,14 @@ it.effect(
         creationSource: "mcp",
       });
       const baselineAppSubagentId = ThreadId.make("thread:context-policy-app-subagent-baseline");
+      const {
+        contextPolicy: _copiedPolicy,
+        contextPolicyRevision: _copiedRevision,
+        ...parentWithoutOverride
+      } = parentProjection.thread;
       const baselineAppSubagentThread = {
         ...makeSubagentChildThread({
-          parentThread: parentProjection.thread,
+          parentThread: parentWithoutOverride,
           childThreadId: baselineAppSubagentId,
           parentNodeId: NodeId.make("node:cp-read-app-subagent-baseline"),
           activeProviderThreadId: null,
@@ -2209,13 +2214,13 @@ it.effect(
       const appSubagentRead = yield* read(appSubagentId);
       expect(appSubagentRead.structuredContent).toMatchObject({
         threadId: appSubagentId,
-        contextPolicy: null,
+        contextPolicy: parentProjection.thread.contextPolicy,
         contextPolicyState: {
-          effectiveSource: "project",
-          effectivePolicy: projectPolicy,
+          effectiveSource: "thread",
+          effectivePolicy: parentProjection.thread.contextPolicy,
           projectPolicy,
           projectRevision,
-          threadRevision: null,
+          threadRevision: parentProjection.thread.contextPolicyRevision,
           editable: false,
           effectiveStatus: { status: "pending", reason: "unknownWindow" },
         },
@@ -4012,5 +4017,118 @@ it.effect(
         expect(declaredFailure(failedRead)).toMatchObject({ code: "orchestration_error" });
       }).pipe(Effect.provide(layer));
     });
+  },
+);
+
+it.effect(
+  "t3_thread_configure agrees with the stored policy and admitted run on a delegated app-owned child",
+  () => {
+    const t3Id = ProviderInstanceId.make("t3-delegation-truth");
+    const t3Cap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+    };
+    const projectId = ProjectId.make("project:cp-f4-delegation");
+    const parentId = ThreadId.make("thread:cp-f4-parent");
+    const selection = { instanceId: t3Id, model: "model-t3" };
+    const projectPolicy = { mode: "threshold", at: { unit: "tokens", value: 140_000 } } as const;
+    const parentPolicy = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+    const parentRevision = CommandId.make("cp-f4-parent-rev");
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: projectPolicy } },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cp-f4-create-parent"),
+        threadId: parentId,
+        projectId,
+        title: "Delegation parent",
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: parentRevision,
+        threadId: parentId,
+        contextPolicy: parentPolicy,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cp-f4-parent-msg"),
+        threadId: parentId,
+        messageId: MessageId.make("msg:cp-f4-parent"),
+        text: "Review this parser",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const [parentRun] = (yield* orchestrator.getThreadRecords(parentId, ["runs"])).runs;
+      expect(parentRun?.rootNodeId).not.toBeNull();
+      yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("cp-f4-delegate"),
+        parentThreadId: parentId,
+        parentRunId: parentRun!.id,
+        parentNodeId: parentRun!.rootNodeId!,
+        task: "Review the parser",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const [delegated] = (yield* orchestrator.getThreadRecords(parentId, ["subagents"])).subagents;
+      const childThreadId = delegated?.childThreadId;
+      expect(childThreadId).not.toBeNull();
+      const { thread: childThread, runs: childRuns } = yield* orchestrator.getThreadRecords(
+        childThreadId!,
+        ["runs"],
+      );
+      expect(childThread.contextPolicy).toEqual(parentPolicy);
+      expect(childThread.contextPolicyRevision).toBe(parentRevision);
+      expect(childRuns[0]?.contextPolicy).toMatchObject({
+        key: { source: "thread", revision: parentRevision },
+        threadRevision: parentRevision,
+        policy: parentPolicy,
+      });
+
+      const read = yield* server
+        .callTool({
+          name: "t3_thread_configure",
+          arguments: { threadId: childThreadId! },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(read.isError).toBe(false);
+      expect(read.structuredContent).toMatchObject({
+        threadId: childThreadId!,
+        contextPolicy: childThread.contextPolicy,
+        contextPolicyState: {
+          effectiveSource: childRuns[0]?.contextPolicy?.key.source,
+          effectivePolicy: childRuns[0]?.contextPolicy?.policy,
+          projectPolicy,
+          threadRevision: childThread.contextPolicyRevision,
+          editable: false,
+        },
+      });
+    }).pipe(
+      Effect.provide(layerRealContextPolicyConfigure([makeContextPolicyAdapter(t3Id, t3Cap)])),
+    );
   },
 );

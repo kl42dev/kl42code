@@ -384,18 +384,6 @@ const readProjectContextPolicies = Effect.fn("mcp.readProjectContextPolicies")(f
   );
 });
 
-// Legacy subagent rows copied parent policy fields; app-owned subagents inherit their destination project.
-const threadForContextPolicyRead = (thread: OrchestrationV2AppThread): OrchestrationV2AppThread => {
-  if (thread.lineage?.relationshipToParent !== "subagent") return thread;
-  const {
-    contextPolicy: _policy,
-    contextPolicyRevision: _revision,
-    contextPolicyGate: _gate,
-    ...rest
-  } = thread;
-  return rest;
-};
-
 const canEditThreadContextPolicy = Effect.fn("mcp.canEditThreadContextPolicy")(function* (
   caller: Caller,
   thread: OrchestrationV2AppThread,
@@ -607,16 +595,14 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         const { thread } = projection;
         const nativeSubagent =
           thread.lineage !== undefined && isProviderNativeSubagentThread(thread);
-        const policyThread = nativeSubagent ? undefined : threadForContextPolicyRead(thread);
-        const contextPolicyState =
-          policyThread === undefined
-            ? undefined
-            : yield* readThreadContextPolicyState({
-                ...projection,
-                threads,
-                thread: policyThread,
-                editable: yield* canEditThreadContextPolicy(readContext, thread),
-              });
+        const contextPolicyState = nativeSubagent
+          ? undefined
+          : yield* readThreadContextPolicyState({
+              ...projection,
+              threads,
+              thread,
+              editable: yield* canEditThreadContextPolicy(readContext, thread),
+            });
         return {
           threadId: thread.id,
           modelSelection: thread.modelSelection,
@@ -626,10 +612,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           ...(thread.activePromptSkills !== undefined
             ? { activePromptSkills: thread.activePromptSkills }
             : {}),
-          ...(policyThread === undefined || contextPolicyState === undefined
+          ...(contextPolicyState === undefined
             ? {}
             : {
-                contextPolicy: policyThread.contextPolicy ?? null,
+                contextPolicy: thread.contextPolicy ?? null,
                 contextPolicyState,
               }),
         };
