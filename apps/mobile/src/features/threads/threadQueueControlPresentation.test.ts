@@ -104,17 +104,81 @@ describe("threadQueueControlPresentation", () => {
     expect(guest.canDismiss).toBe(true);
   });
 
-  it("keeps Send now visible but disabled when recovery blocks queue dispatch", () => {
-    const blocked = resolveThreadQueueRowControls({
-      busy: false,
+  it.each([
+    {
+      name: "ordinary fresh-context follow-up while steering is available",
+      canPromoteToSteer: true,
+      canSendNow: false,
+      freshContext: true,
+      promoteSkipsCompaction: false,
+      queueBlockedReason: null,
+      showSendAction: true,
+      canSend: false,
+    },
+    {
+      name: "ordinary fresh-context follow-up while skipping compaction",
+      canPromoteToSteer: true,
+      canSendNow: false,
+      freshContext: true,
+      promoteSkipsCompaction: true,
+      queueBlockedReason: null,
+      showSendAction: true,
+      canSend: true,
+    },
+    {
+      name: "ordinary fresh-context follow-up while idle",
+      canPromoteToSteer: false,
+      canSendNow: true,
+      freshContext: true,
+      promoteSkipsCompaction: false,
+      queueBlockedReason: null,
+      showSendAction: true,
+      canSend: true,
+    },
+    {
+      name: "ordinary non-steerable active turn",
       canPromoteToSteer: false,
       canSendNow: false,
+      freshContext: false,
+      promoteSkipsCompaction: false,
+      queueBlockedReason: null,
+      showSendAction: false,
+      canSend: false,
+    },
+    {
+      name: "recovery-blocked queue dispatch",
+      canPromoteToSteer: false,
+      canSendNow: false,
+      freshContext: false,
+      promoteSkipsCompaction: false,
       queueBlockedReason: "The host has not finished stopping.",
-      text: "Follow up",
-    });
+      showSendAction: true,
+      canSend: false,
+    },
+  ])(
+    "preserves Send now visibility and enabled state for $name",
+    ({
+      canPromoteToSteer,
+      canSendNow,
+      freshContext,
+      promoteSkipsCompaction,
+      queueBlockedReason,
+      showSendAction,
+      canSend,
+    }) => {
+      const controls = resolveThreadQueueRowControls({
+        busy: false,
+        canPromoteToSteer,
+        canSendNow,
+        freshContext,
+        promoteSkipsCompaction,
+        queueBlockedReason,
+        text: "Follow up",
+      });
 
-    expect(blocked.showSendAction).toBe(true);
-    expect(blocked.canSend).toBe(false);
-    expect(blocked.canDismiss).toBe(true);
-  });
+      expect(controls.showSendAction).toBe(showSendAction);
+      expect(controls.canSend).toBe(canSend);
+      expect(controls.canDismiss).toBe(true);
+    },
+  );
 });

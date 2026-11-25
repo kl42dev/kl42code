@@ -22,6 +22,8 @@ export function resolveThreadQueueRowControls(input: {
   readonly busy: boolean;
   readonly canPromoteToSteer: boolean;
   readonly canSendNow: boolean;
+  readonly freshContext?: boolean;
+  readonly promoteSkipsCompaction?: boolean;
   readonly queueBlockedReason?: string | null;
   /** Something else holds the composer, such as an open question. */
   readonly editBlocked?: boolean;
@@ -32,8 +34,11 @@ export function resolveThreadQueueRowControls(input: {
 }): ThreadQueueRowControls {
   const mutationEnabled = !input.busy;
   const isEditing = input.isEditing === true;
-  const sendAllowed =
-    input.queueBlockedReason == null && (input.canPromoteToSteer || input.canSendNow);
+  // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
+  const canPromoteRow =
+    input.canPromoteToSteer &&
+    (input.freshContext !== true || input.promoteSkipsCompaction === true);
+  const sendAllowed = input.queueBlockedReason == null && (canPromoteRow || input.canSendNow);
 
   return {
     canDismiss: !input.busy,

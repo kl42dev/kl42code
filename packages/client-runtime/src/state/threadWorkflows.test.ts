@@ -567,6 +567,60 @@ describe("thread workflows", () => {
     } as never);
     expect(presentHeldThreadQueue(ordinaryFailedHold)).toBeNull();
 
+    // Gate-closed Codex fresh-context follow-up while starting keeps thread-level steering visibility
+    // and no managed-host queue copy; an archived held queue keeps Resume queue available at rest.
+    const ordinaryStartingFreshHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", providerInstanceId: "codex", activeProviderThreadId: null },
+      runs: [
+        { id: "starting-codex", providerInstanceId: "codex", status: "starting", ordinal: 1 },
+        {
+          id: "fresh-codex",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          freshContext: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Fresh context" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(ordinaryStartingFreshHold.canPromoteToSteer).toBe(true);
+    expect(ordinaryStartingFreshHold.canSendNow).toBe(false);
+    expect(ordinaryStartingFreshHold.queueActionBlockedRecovery).toBeNull();
+    expect(presentHeldThreadQueue(ordinaryStartingFreshHold)).toBeNull();
+
+    const ordinaryArchivedHold = deriveThreadQueueWorkflowState({
+      thread: {
+        id: "thread",
+        providerInstanceId: "codex",
+        activeProviderThreadId: null,
+        archivedAt: "2026-06-20T00:00:00.000Z",
+      },
+      runs: [
+        {
+          id: "archived-codex-held",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Held before archive" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(ordinaryArchivedHold.isHeld).toBe(true);
+    expect(ordinaryArchivedHold.canResumeQueue).toBe(true);
+    expect(ordinaryArchivedHold.canSendNow).toBe(false);
+    expect(ordinaryArchivedHold.queueActionBlockedRecovery).toBeNull();
+    expect(presentHeldThreadQueue(ordinaryArchivedHold)).toBeNull();
+
     const piStopProjection = {
       thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
       runs: [

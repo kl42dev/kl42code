@@ -329,11 +329,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         const recoveryLabel = recovery?.reason ?? recovery?.status;
         const controls = resolveThreadQueueRowControls({
           busy: busyRunId !== null,
-          // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
-          canPromoteToSteer:
-            (workflow?.canPromoteToSteer ?? false) &&
-            (run.freshContext !== true || workflow?.promoteSkipsCompaction === true),
+          canPromoteToSteer: workflow?.canPromoteToSteer ?? false,
           canSendNow: workflow?.canSendNow ?? false,
+          freshContext: run.freshContext === true,
+          promoteSkipsCompaction: workflow?.promoteSkipsCompaction === true,
           queueBlockedReason,
           editBlocked: editBlockedReason !== null,
           isEditing: editing?.runId === run.id,

@@ -304,7 +304,7 @@ export function deriveThreadQueueWorkflowState(
     activeRun,
     queuedRuns,
     isHeld,
-    canResumeQueue: isHeld && queueAvailability.allowed && threadOpen,
+    canResumeQueue: isHeld && queueAvailability.allowed,
     canSendNow: activeRun === null && queueAvailability.allowed && threadOpen,
     canPromoteToSteer:
       queueAvailability.allowed &&
