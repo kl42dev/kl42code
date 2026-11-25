@@ -1219,7 +1219,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
 }) {
   const gt = useGT();
   const navigation = useNavigation();
-  const { toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
+  const { closeInspector } = useAdaptiveWorkspaceLayout();
   const selectFile = (path: string) => {
     navigation.navigate("ThreadFile", {
       environmentId,
@@ -1251,14 +1251,14 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
       <ThreadInspectorPreviewWhileVisible
         target={previewTarget}
         renderThread={(screen) => <ThreadRouteScreen {...screen} />}
-        onClose={toggleAuxiliaryPane}
+        onClose={closeInspector}
         onOpen={(inspector) => {
           if (
             inspector.type === "thread" &&
             inspector.environmentId === environmentId &&
             inspector.threadId === threadId
           ) {
-            toggleAuxiliaryPane();
+            closeInspector();
             return;
           }
           navigation.setParams({ inspector });
@@ -1322,7 +1322,7 @@ function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspe
   return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
 }
 
-/** Keeps inspector reads scoped to the active sheet or column. */
+/** Keeps inspector reads scoped to the active sheet or column without blanking the mounted surface. */
 function AgentInspectorWhileVisible({
   routeFocused,
   ...props
@@ -1340,6 +1340,5 @@ function AgentInspectorWhileVisible({
       columnSupported: fileInspector.supported,
       auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
     });
-  if (!inSheet && !active) return null;
   return <AgentInspector {...props} active={active} />;
 }
