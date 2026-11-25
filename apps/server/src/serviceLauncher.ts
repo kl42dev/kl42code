@@ -2367,6 +2367,8 @@ export class Launcher {
         return { action: "fallback", update };
       }
       case "commit": {
+        // Only the current trial's prepared message can reach the commit row.
+        const child = this.#child!;
         const update = terminalUpdate({ pending, status: "committed" });
         await this.#writeSelection(
           {
@@ -2376,6 +2378,11 @@ export class Launcher {
             update,
           },
           proof.assertAdmitted,
+        );
+        child.role = "active";
+        // The trial waits only 30 seconds for the reply. Dropping its backup can take longer.
+        await sendMessage(child.process, { type: "committed", updateId: pending.id }).catch(
+          () => undefined,
         );
         await discardDatabaseBackup(this.#baseDir, pending.id).catch(() => undefined);
         return { action: "committed" };
@@ -2839,10 +2846,6 @@ export class Launcher {
     const outcome = await this.#runPendingDecision(pending, { phase: "commit" }, child);
     if (outcome?.action === "park") await this.#parkPendingChild(child, outcome);
     if (outcome?.action !== "committed") return;
-    child.role = "active";
-    await sendMessage(child.process, { type: "committed", updateId: pending.id }).catch(
-      () => undefined,
-    );
     await this.#repointServiceUnit(pending.targetVersion);
   }
 

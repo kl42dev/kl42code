@@ -1115,6 +1115,8 @@ setInterval(() => {}, 1_000);
       recovered = true;
       yield* Effect.promise(() => vi.advanceTimersByTimeAsync(30_000));
       yield* Effect.promise(() => Promise.race([ready.promise, running]));
+      // Stopping drains the queue, including the backup drop that follows the "committed" reply.
+      yield* Effect.promise(() => launcher.stop("SIGTERM"));
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.equal(
         state.activeVersion,
@@ -1892,6 +1894,86 @@ process.exit(0);
       assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
       yield* fs.writeFileString(recordPath, JSON.stringify({ ...record, pid: 2 ** 22 + 1 }));
       assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
+    }),
+  );
+
+  it.effect("confirms a committed update before dropping its backup", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir, stateDir } = yield* acquireIsolatedHomeFixture("t3-service-slow-discard-", {
+        createStateDir: true,
+      });
+      const statePath = path.join(baseDir, "runtime", "service-state.json");
+      const databasePath = path.join(stateDir, "statev2.sqlite");
+      const backupPath = path.join(baseDir, "runtime", "db-backup", "update-1");
+      yield* fs.writeFileString(databasePath, "before trial");
+      const childSource = `
+const context = JSON.parse(process.env.T3_SERVICE_LAUNCHER_CONTEXT);
+let committedId = null;
+process.on("message", (message) => {
+  if (message.type === "committed") committedId = message.updateId;
+  if (message === "inspect-discard") process.send({ committedId });
+});
+process.send({ type: "prepared", updateId: context.update.id });
+`;
+      for (const version of ["1.0.0", "1.1.0"]) {
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(baseDir, "runtime", "versions", version),
+          childSource,
+        );
+      }
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "update-1",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: databasePath,
+            status: "pending",
+          },
+        }),
+      );
+      const dropping = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const rm = NodeFSP.rm;
+      using _remove = vi.spyOn(NodeFSP, "rm").mockImplementation(async (target, options) => {
+        if (target === backupPath) {
+          dropping.resolve();
+          await release.promise;
+        }
+        return rm(target, options);
+      });
+      const beforeSpawns = spawnedChildren.length;
+      const launcher = new Launcher(baseDir, undefined);
+      const running = launcher.run();
+      yield* Effect.promise(async () => {
+        await Promise.race([dropping.promise, running]);
+        assert.equal((await readServiceState(statePath)).update?.status, "committed");
+        assert.equal(
+          await NodeFSP.readFile(path.join(backupPath, "database"), "utf8"),
+          "before trial",
+        );
+        const trial = spawnedChildren.slice(beforeSpawns).find((child) => child.connected);
+        assert.isDefined(trial);
+        const reply = Promise.withResolvers<unknown>();
+        trial.once("message", reply.resolve);
+        trial.send("inspect-discard");
+        assert.deepEqual(await reply.promise, { committedId: "update-1" });
+      }).pipe(
+        Effect.ensuring(
+          Effect.promise(async () => {
+            release.resolve();
+            await launcher.stop("SIGTERM");
+            await running;
+          }),
+        ),
+      );
+      assert.isFalse(yield* fs.exists(backupPath));
     }),
   );
 
