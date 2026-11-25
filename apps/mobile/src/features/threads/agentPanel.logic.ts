@@ -58,12 +58,10 @@ export function useLinkedAgentPanel({
   };
   const view = peerLinkEnvironment.lastThreadView(target);
   const projection = useAtomValue(quietLinkedAgentPanelProjectionAtom(view));
-  const evidenceCurrent = useAtomValue(peerLinkEnvironment.threadViewFresh(target));
   return {
     panel: selectAgentPanel({
       connection: "linked",
       projection,
-      evidenceCurrent,
       environmentLabel: label,
     }),
     toolkitPolicySummary: selectThreadToolkitPolicySummary(projection?.thread),

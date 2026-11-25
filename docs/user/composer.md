@@ -359,8 +359,8 @@ compaction policy per project in **Settings → Projects** (on mobile, select a 
 **Settings → Threads**) and override or bypass it for a thread in the Agent panel when the
 thread's provider supports it. Saved policies show whether they are **Applied** or **Saved, not
 applied** along with the reason (for example, when a provider or model version does not yet
-support custom compaction thresholds). A linked preview shows the policy status received from its
-owning environment; editing requires a direct writable connection to the owning environment.
+support custom compaction thresholds). A linked preview shows the saved policy with status
+unknown; open the thread directly on its owning environment to see whether it applies or to edit it.
 **Stats** shows recorded totals and the last finished
 turn. Costs stay in their reported currencies, and T3 labels its own estimates. A total marked
 **At least** excludes finished turns whose costs are unknown.

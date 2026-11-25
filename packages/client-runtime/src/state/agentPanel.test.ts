@@ -1324,7 +1324,7 @@ describe("selectAgentPanel", () => {
           },
         }),
       })!;
-      expect(linkedUnknown.context.policy?.status).toEqual({ kind: "unknown" });
+      expect(linkedUnknown.context.policy?.status).toEqual({ kind: "unknown", reason: "linked" });
       expect(linkedUnknown.context.policy?.editable.isDirect).toBe(false);
       expect(linkedUnknown.context.policy?.editable.canWriteAnyAction).toBe(false);
       expect(presentContextPolicy(linkedUnknown.context.policy!, "en", mFallback).badgeLabel).toBe(
@@ -1357,8 +1357,38 @@ describe("selectAgentPanel", () => {
           },
         }),
       })!;
-      expect(linkedApplied.context.policy?.status).toMatchObject({ kind: "applied" });
+      expect(linkedApplied.context.policy?.status).toEqual({
+        kind: "unknown",
+        reason: "linked",
+      });
+      expect(linkedApplied.context.policy?.activeApplied).toBeNull();
       expect(linkedApplied.context.policy?.editable.canWriteAnyAction).toBe(false);
+      expect(
+        linkedApplied.context.meterMarkers.some(
+          (marker) => marker.kind === "applied" || marker.kind === "appliedBackground",
+        ),
+      ).toBe(false);
+      const linkedAppliedCopy = presentAgentPanel(linkedApplied, "en", mFallback);
+      expect(linkedAppliedCopy.contextPolicy?.badgeLabel).toBe("Saved · Status unknown");
+      expect(linkedAppliedCopy.contextPolicy?.savedSummary).toBe("Compact at 150,000 tokens");
+      expect(linkedAppliedCopy.contextPolicy?.statusDetail).toBe(
+        "Connect to this environment to see whether the saved policy applies.",
+      );
+      expect(linkedAppliedCopy.contextMeter.ticks).not.toContain(75);
+
+      const linkedBaseline = selectAgentPanel({
+        connection: "linked",
+        environmentLabel: "Remote Box",
+        projection: policyProjection({
+          effectiveContextPolicy: { key: { source: "baseline" } },
+        }),
+      })!;
+      expect(linkedBaseline.context.policy?.status).toEqual({ kind: "unknown", reason: "linked" });
+      expect(presentContextPolicy(linkedBaseline.context.policy!, "en", mFallback)).toMatchObject({
+        savedSummary: "Provider defaults",
+        badgeLabel: "Status unknown",
+        statusDetail: "Connect to this environment to see whether the saved policy applies.",
+      });
 
       const subagent = select(
         policyProjection({
@@ -1376,7 +1406,7 @@ describe("selectAgentPanel", () => {
       expect(subagent.context.policy?.editable.cannotEditReason).toBe("subagentOrDeleted");
     });
 
-    it("downgrades stale or cached direct and linked bindings to unknown without confirmed ticks or edits", () => {
+    it("downgrades stale or cached direct bindings to unknown without confirmed ticks or edits", () => {
       const cmdId = CommandId.make("cmd-cached");
       const appliedThresholdProjection = policyProjection({
         maxTokens: 200_000,
@@ -1403,61 +1433,43 @@ describe("selectAgentPanel", () => {
       });
       const cfg = policyConfig(nativeTwoThresholdsWithOff);
 
-      for (const mode of ["direct", "linked"] as const) {
-        const stale =
-          mode === "direct"
-            ? selectAgentPanel({
-                projection: appliedThresholdProjection,
-                shell: null,
-                config: cfg,
-                projectPath: null,
-                environmentLabel: "Cached Box",
-                evidenceCurrent: false,
-              })!
-            : selectAgentPanel({
-                connection: "linked",
-                projection: appliedThresholdProjection,
-                environmentLabel: "Cached Box",
-                evidenceCurrent: false,
-              })!;
-        const staleCopy = presentAgentPanel(stale, "en", mFallback);
-        expect(stale.context.policy?.status).toEqual({ kind: "unknown", reason: "stale" });
-        expect(stale.context.policy?.activeApplied).toBeNull();
-        expect(stale.context.policy?.editable.canWriteAnyAction).toBe(false);
-        expect(staleCopy.contextPolicy?.badgeLabel).toBe("Status unknown");
-        expect(staleCopy.contextPolicy?.savedSummary).toBe("Compact at 100,000 tokens");
-        expect(staleCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain("applied");
-        expect(staleCopy.contextPolicy?.timingNote).toBeNull();
-        expect(staleCopy.contextPolicy?.activeAppliedNote).toBeNull();
-        expect(
-          stale.context.meterMarkers.some(
-            (marker) => marker.kind === "applied" || marker.kind === "appliedBackground",
-          ),
-        ).toBe(false);
-        expect(staleCopy.contextMeter.ticks).not.toContain(50);
+      const stale = selectAgentPanel({
+        projection: appliedThresholdProjection,
+        shell: null,
+        config: cfg,
+        projectPath: null,
+        environmentLabel: "Cached Box",
+        evidenceCurrent: false,
+      })!;
+      const staleCopy = presentAgentPanel(stale, "en", mFallback);
+      expect(stale.context.policy?.status).toEqual({ kind: "unknown", reason: "stale" });
+      expect(stale.context.policy?.activeApplied).toBeNull();
+      expect(stale.context.policy?.editable.canWriteAnyAction).toBe(false);
+      expect(staleCopy.contextPolicy?.badgeLabel).toBe("Status unknown");
+      expect(staleCopy.contextPolicy?.savedSummary).toBe("Compact at 100,000 tokens");
+      expect(staleCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain("applied");
+      expect(staleCopy.contextPolicy?.timingNote).toBeNull();
+      expect(staleCopy.contextPolicy?.activeAppliedNote).toBeNull();
+      expect(
+        stale.context.meterMarkers.some(
+          (marker) => marker.kind === "applied" || marker.kind === "appliedBackground",
+        ),
+      ).toBe(false);
+      expect(staleCopy.contextMeter.ticks).not.toContain(50);
 
-        const fresh =
-          mode === "direct"
-            ? selectAgentPanel({
-                projection: appliedThresholdProjection,
-                shell: null,
-                config: cfg,
-                projectPath: null,
-                environmentLabel: "Cached Box",
-                evidenceCurrent: true,
-              })!
-            : selectAgentPanel({
-                connection: "linked",
-                projection: appliedThresholdProjection,
-                environmentLabel: "Cached Box",
-                evidenceCurrent: true,
-              })!;
-        const freshCopy = presentAgentPanel(fresh, "en", mFallback);
-        expect(fresh.context.policy?.status).toMatchObject({ kind: "applied" });
-        expect(freshCopy.contextPolicy?.badgeLabel).toBe("Applied");
-        expect(freshCopy.contextMeter.ticks).toContain(50);
-        expect(fresh.context.policy?.editable.canWriteAnyAction).toBe(mode === "direct");
-      }
+      const fresh = selectAgentPanel({
+        projection: appliedThresholdProjection,
+        shell: null,
+        config: cfg,
+        projectPath: null,
+        environmentLabel: "Cached Box",
+        evidenceCurrent: true,
+      })!;
+      const freshCopy = presentAgentPanel(fresh, "en", mFallback);
+      expect(fresh.context.policy?.status).toMatchObject({ kind: "applied" });
+      expect(freshCopy.contextPolicy?.badgeLabel).toBe("Applied");
+      expect(freshCopy.contextMeter.ticks).toContain(50);
+      expect(fresh.context.policy?.editable.canWriteAnyAction).toBe(true);
 
       // Cached applied Off must not suppress the observed provider threshold or claim Off is active.
       const claudeInstance = ProviderInstanceId.make("claude-main");

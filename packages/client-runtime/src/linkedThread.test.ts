@@ -88,49 +88,6 @@ it.effect("keeps what it read while a linked environment is out of reach, and as
   }),
 );
 
-it.effect("tracks linked stream synchronization through failure and recovery", () =>
-  Effect.gen(function* () {
-    const attempts = [
-      Stream.make(snapshot(1), { kind: "synchronized" as const }).pipe(
-        Stream.concat(Stream.fail(failure("unreachable"))),
-      ),
-      Stream.make(snapshot(2), { kind: "synchronized" as const }).pipe(Stream.concat(Stream.never)),
-    ];
-    let opened = 0;
-    const views = yield* Queue.unbounded<LinkedThreadView>();
-    yield* followLinkedThread({
-      items: Stream.suspend(() => attempts[opened++]!),
-      historyPage: () => Effect.die("unused"),
-    }).pipe(
-      Stream.runForEach((view) => Queue.offer(views, view)),
-      Effect.forkScoped,
-    );
-
-    const beforeSync = yield* Queue.take(views);
-    expect(beforeSync.synchronized).toBe(false);
-    const synced = yield* Queue.take(views);
-    expect(synced.synchronized).toBe(true);
-    const failed = yield* Queue.take(views);
-    expect(failed.synchronized).toBe(false);
-    expect(failed.error).toEqual(failure("unreachable"));
-
-    yield* TestClock.adjust(LINKED_THREAD_RETRY_MS);
-    const recoveredSnapshot = yield* Queue.take(views);
-    expect(recoveredSnapshot.synchronized).toBe(false);
-    const recoveredSynced = yield* Queue.take(views);
-    expect(recoveredSynced.synchronized).toBe(true);
-
-    // Retaining a prior projection while a reopened stream has no snapshot marks it unsynchronized.
-    const retained = keepLinkedThreadView(recoveredSynced, {
-      ...recoveredSynced,
-      thread: { ...recoveredSynced.thread, projection: null },
-      synchronized: false,
-    });
-    expect(retained.thread.projection).not.toBeNull();
-    expect(retained.synchronized).toBe(false);
-  }).pipe(Effect.scoped),
-);
-
 it.effect("keeps the thread a view showed while its reopened stream has read nothing", () =>
   Effect.gen(function* () {
     const attempts = [

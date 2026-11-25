@@ -359,7 +359,10 @@ export function presentContextPolicy(
           msg("Waiting for this environment to confirm current policy status."),
         );
       } else {
-        badgeLabel = resolve(msg("Saved · Status unknown"));
+        badgeLabel =
+          policy.effectivePolicy === undefined
+            ? resolve(msg("Status unknown"))
+            : resolve(msg("Saved · Status unknown"));
         badgeTone = "neutral";
         statusDetail = resolve(
           msg("Connect to this environment to see whether the saved policy applies."),

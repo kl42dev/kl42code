@@ -220,8 +220,6 @@ export interface LinkedThreadView {
   readonly history: { readonly loading: boolean; readonly failed: boolean };
   /** Loads the turns before the ones shown. Does nothing while a page loads or none is left. */
   readonly loadEarlier: () => void;
-  /** Whether the linked stream has confirmed synchronization on its current attempt without error. */
-  readonly synchronized?: boolean;
 }
 
 /**
@@ -235,7 +233,7 @@ export const keepLinkedThreadView = (
 ): LinkedThreadView =>
   next.thread.projection !== null || kept === null || kept.thread.projection === null
     ? next
-    : { ...next, thread: { ...kept.thread, historyCursor: null }, synchronized: false };
+    : { ...next, thread: { ...kept.thread, historyCursor: null } };
 
 /**
  * Follows a linked environment's thread for as long as something consumes the result. The thread
@@ -256,7 +254,6 @@ export const followLinkedThread = <E, R, E2, R2>(source: {
         thread: initialThreadStreamState,
         error: null,
         history: { loading: false, failed: false },
-        synchronized: false,
         loadEarlier: () => {
           if (requested || view.thread.historyCursor === null) return;
           requested = true;
@@ -269,22 +266,12 @@ export const followLinkedThread = <E, R, E2, R2>(source: {
       };
       const attempt = (): Stream.Stream<LinkedThreadView, E, R> =>
         source.items.pipe(
-          Stream.map((item) => {
-            const synchronized =
-              item.kind === "synchronized"
-                ? true
-                : item.kind === "snapshot"
-                  ? false
-                  : view.synchronized === true;
-            return show({
-              thread: applyThreadStreamItem(view.thread, item),
-              error: null,
-              synchronized,
-            });
-          }),
+          Stream.map((item) =>
+            show({ thread: applyThreadStreamItem(view.thread, item), error: null }),
+          ),
           Stream.catch((error) =>
             isLinkedThreadUnreachable(error)
-              ? Stream.make(show({ error, synchronized: false })).pipe(
+              ? Stream.make(show({ error })).pipe(
                   Stream.concat(
                     Stream.unwrap(Effect.sleep(LINKED_THREAD_RETRY_MS).pipe(Effect.map(attempt))),
                   ),

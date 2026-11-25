@@ -129,7 +129,7 @@ export type AgentPanelContextPolicyStatus =
       readonly kind: "failed";
       readonly reason: "bindingFailed";
     }
-  | { readonly kind: "unknown"; readonly reason?: "linkedUnbound" | "stale" };
+  | { readonly kind: "unknown"; readonly reason?: "linked" | "stale" };
 
 export interface AgentPanelContextPolicyActiveBinding {
   readonly key: ContextPolicyEffectiveKey;
@@ -824,7 +824,9 @@ function selectContextPolicy(input: {
   let status: AgentPanelContextPolicyStatus;
   let activeApplied: AgentPanelContextPolicyActiveBinding | null = null;
 
-  if (!evidenceCurrent) {
+  if (isLinked) {
+    status = { kind: "unknown", reason: "linked" };
+  } else if (!evidenceCurrent) {
     status = { kind: "unknown", reason: "stale" };
   } else if (currentBindingMatchesDesired) {
     const result = matchingBinding.result;
@@ -901,8 +903,6 @@ function selectContextPolicy(input: {
       } else {
         status = { kind: "defaults" };
       }
-    } else if (isLinked) {
-      status = { kind: "unknown" };
     } else {
       const resolution = resolveContextPolicy({
         policy: effectivePolicy,
@@ -1052,10 +1052,10 @@ export function selectAgentPanel(
   input: {
     readonly projection: ThreadStructure | null;
     readonly environmentLabel: string;
-    readonly evidenceCurrent?: boolean;
   } & (
     | {
         readonly connection?: "direct";
+        readonly evidenceCurrent?: boolean;
         readonly shell: PanelShell | null;
         readonly config: AgentPanelConfig | null;
         readonly projectPath: string | null;
@@ -1064,8 +1064,8 @@ export function selectAgentPanel(
   ),
 ) {
   const { projection } = input;
-  const evidenceCurrent = input.evidenceCurrent ?? true;
   const isLinked = input.connection === "linked";
+  const evidenceCurrent = isLinked ? false : (input.evidenceCurrent ?? true);
   const shell = isLinked ? null : input.shell;
   const config = isLinked ? null : input.config;
   const thread = projection?.thread ?? shell;

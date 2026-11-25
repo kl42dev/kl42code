@@ -677,7 +677,6 @@ vi.mock("../../state/peerLinks", () => ({
       getLinkedViewAtom(
         `${target.environmentId}:${target.input.environmentId}:${target.input.threadId}`,
       ),
-    threadViewFresh: () => Atom.make(true),
   },
 }));
 vi.mock("../../state/session", () => ({
