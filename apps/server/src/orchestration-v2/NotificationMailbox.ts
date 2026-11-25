@@ -1,5 +1,11 @@
 import {
+  decodeGatewayPresetEntry,
+  defaultInstanceIdForDriver,
+  isModelGatewayInstanceId,
+  isUnconfiguredDefaultInstanceEnabled,
   latestProviderTurnForAttempt,
+  MODEL_GATEWAY_DRIVER,
+  resolveProviderInstanceEnabled,
   type MessageId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
@@ -9,12 +15,49 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type ProviderThreadId,
   type RunId,
+  type ServerSettings,
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+
+import { gatewayPresetDriver } from "../gateway/presetDriver.ts";
+
+export function matchesProviderContinuationDriver(
+  settings: Pick<ServerSettings, "providerInstances">,
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  registeredDriver: ProviderDriverKind | undefined,
+): boolean {
+  if (registeredDriver !== undefined && registeredDriver !== driver) return false;
+  const entry = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  if (entry === undefined) {
+    return isUnconfiguredDefaultInstanceEnabled(instanceId)
+      ? instanceId === defaultInstanceIdForDriver(driver)
+      : registeredDriver !== undefined;
+  }
+  if (entry.driver === MODEL_GATEWAY_DRIVER || isModelGatewayInstanceId(instanceId)) {
+    const preset = decodeGatewayPresetEntry(entry);
+    return (
+      isModelGatewayInstanceId(instanceId) &&
+      Option.isSome(preset) &&
+      preset.value.enabled &&
+      gatewayPresetDriver(preset.value) === driver
+    );
+  }
+  // Settings can already name the replacement driver while the old adapter remains published.
+  return (
+    entry.driver === driver &&
+    (registeredDriver !== undefined || resolveProviderInstanceEnabled(entry))
+  );
+}
 
 export function isTerminalDelegatedTaskStatus(
   status: OrchestrationV2Subagent["status"],

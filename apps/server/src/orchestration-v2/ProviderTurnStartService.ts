@@ -922,7 +922,10 @@ export const layer: Layer.Layer<
             projection.thread.projectId,
             run.providerInstanceId,
           )
-            ? yield* providerSessions.get(continuation.id, continuation.generation)
+            ? yield* providerSessions.get(continuation.id, {
+                generation: continuation.generation,
+                settings,
+              })
             : Option.none();
         if (
           providerThread === undefined ||

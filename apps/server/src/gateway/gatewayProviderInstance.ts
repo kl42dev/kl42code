@@ -6,7 +6,6 @@ import {
   type GatewayStatus,
   type ModelSelection,
   type ProviderInstanceId,
-  ProviderDriverKind,
   ProviderSetupError,
   type ServerProvider,
   type ServerProviderCapabilities,
@@ -52,6 +51,7 @@ import {
 import { ServerSettingsService } from "../serverSettings.ts";
 
 import { findGatewayRoute, gatewayRoutes } from "./catalog.ts";
+import { gatewayPresetDriver } from "./presetDriver.ts";
 import codexCatalogFixture from "./fixtures/codex-model-catalog.json" with { type: "json" };
 import messagesFixture from "./fixtures/messages.json" with { type: "json" };
 import responsesFixture from "./fixtures/responses.json" with { type: "json" };
@@ -139,7 +139,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
   entry: GatewayPresetEntry,
 ) {
   const { harness, preset } = entry.config;
-  const driver = ProviderDriverKind.make(harness);
+  const driver = gatewayPresetDriver(entry);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;

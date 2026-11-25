@@ -330,8 +330,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect.each(["replacement", "enabling", "disabling", "removal"] as const)(
-    "publishes the right instance during reconcile (%s)",
+  it.effect.each(["replacement", "removal"] as const)(
+    "hides retired instances during reconcile (%s)",
     (scenario) =>
       Effect.gen(function* () {
         let closed = 0;
@@ -352,39 +352,31 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         };
         const retiredId = ProviderInstanceId.make("retired");
         const siblingId = ProviderInstanceId.make("sibling");
-        const nextId = scenario === "removal" ? ProviderInstanceId.make("new") : retiredId;
+        const nextId = scenario === "replacement" ? retiredId : ProviderInstanceId.make("new");
         const entry = {
           driver: CodexDriver.driverKind,
-          enabled: true,
-          config: makeCodexConfig({ enabled: true }),
+          enabled: false,
+          config: makeCodexConfig({}),
         };
         const { registry, mutator } = yield* makeProviderInstanceRegistry({
           drivers: [driver],
-          configMap: {
-            [retiredId]: { ...entry, enabled: scenario !== "enabling" },
-            [siblingId]: entry,
-          },
+          configMap: { [retiredId]: entry, [siblingId]: entry },
         });
         const sibling = yield* registry.getInstance(siblingId);
-        const previous = yield* registry.getInstance(retiredId);
         const reconcile = yield* mutator
           .reconcile({
             [siblingId]: entry,
             [nextId]: {
               ...entry,
               displayName: "Second",
-              enabled: scenario !== "disabling",
+              config: makeCodexConfig({ customModels: ["replacement-model"] }),
             },
           })
           .pipe(Effect.forkChild({ startImmediately: true }));
         yield* Deferred.await(replacementStarted);
         expect(closed).toBe(1);
-        expect(yield* registry.getInstance(retiredId)).toBe(
-          scenario === "replacement" ? previous : undefined,
-        );
-        expect(yield* registry.listInstances).toEqual(
-          scenario === "replacement" ? [previous, sibling] : [sibling],
-        );
+        expect(yield* registry.getInstance(retiredId)).toBeUndefined();
+        expect(yield* registry.listInstances).toEqual([sibling]);
         yield* Deferred.succeed(releaseReplacement, undefined);
         yield* Fiber.join(reconcile);
         expect((yield* registry.getInstance(nextId))?.displayName).toBe("Second");
@@ -1397,19 +1389,13 @@ describe("ProviderInstanceRegistry secret environment", () => {
     const invalidated: Array<ReadonlyArray<string>> = [];
     const created: Array<ResolvedProviderInstanceEnvironment> = [];
     const configs: Array<unknown> = [];
-    const rotationStarted = Deferred.makeUnsafe<void>();
-    const allowRotation = Deferred.makeUnsafe<void>();
     const driver: AnyProviderDriver = {
       driverKind,
       metadata: { displayName: "Fake" },
       configSchema,
       defaultConfig: () => ({}),
       create: (input) =>
-        Effect.gen(function* () {
-          if (input.environment.some(({ value }) => value === "sk-rotated")) {
-            yield* Deferred.succeed(rotationStarted, undefined);
-            yield* Deferred.await(allowRotation);
-          }
+        Effect.sync(() => {
           created.push(input.environment);
           configs.push(input.config);
           return { instanceId: input.instanceId, enabled: input.enabled } as ProviderInstance;
@@ -1453,19 +1439,7 @@ describe("ProviderInstanceRegistry secret environment", () => {
       yield* PubSub.take(changes);
       return built;
     });
-    return {
-      vault,
-      reads,
-      invalidated,
-      created,
-      configs,
-      configMap,
-      make,
-      makeGated,
-      gate,
-      rotationStarted,
-      allowRotation,
-    };
+    return { vault, reads, invalidated, created, configs, configMap, make, makeGated, gate };
   }
 
   it.effect("starts an instance with the secret its environment points at", () => {
@@ -1532,14 +1506,8 @@ describe("ProviderInstanceRegistry secret environment", () => {
       yield* mutator.reloadSecrets(instanceId);
       expect(fixture.created).toHaveLength(1);
 
-      const previous = yield* registry.getInstance(instanceId);
       fixture.vault.set(secret.reference, "sk-rotated");
-      const reload = yield* mutator.reloadSecrets(instanceId).pipe(Effect.forkChild);
-      yield* Deferred.await(fixture.rotationStarted);
-      expect(yield* registry.getInstance(instanceId)).toBe(previous);
-      yield* Deferred.succeed(fixture.allowRotation, undefined);
-      yield* Fiber.join(reload);
-      expect(yield* registry.getInstance(instanceId)).not.toBe(previous);
+      yield* mutator.reloadSecrets(instanceId);
       expect(fixture.created.map((environment) => environment[0]?.value)).toEqual([
         "sk-live",
         "sk-rotated",

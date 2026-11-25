@@ -65,7 +65,6 @@ interface LiveEntry {
   readonly instance: ProviderInstance;
   readonly scope: Scope.Closeable;
   readonly entry: ProviderInstanceConfig;
-  readonly enabled: boolean;
   readonly secrets: InstanceSecrets;
 }
 
@@ -327,11 +326,9 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     const driver = Option.isSome(saved) ? saved.value.config.harness : MODEL_GATEWAY_DRIVER;
     if (isModelGatewayInstanceId(instanceId) && Option.isSome(saved)) {
       const scope = yield* Scope.fork(parentScope);
-      const result = yield* input.buildGateway(instanceId, saved.value).pipe(
-        Effect.provideService(Scope.Scope, scope),
-        Effect.result,
-        Effect.onInterrupt(() => Scope.close(scope, Exit.void)),
-      );
+      const result = yield* input
+        .buildGateway(instanceId, saved.value)
+        .pipe(Effect.provideService(Scope.Scope, scope), Effect.result);
       if (Result.isSuccess(result))
         return {
           kind: "live",
@@ -339,7 +336,6 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
             scope,
             instance: result.success,
             entry,
-            enabled: saved.value.enabled,
             secrets: { environment: [], config: [] },
           },
         };
@@ -478,11 +474,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
           ? typedConfig
           : withSettingsSecrets(typedConfig, secrets.config),
     })
-    .pipe(
-      Effect.provideService(Scope.Scope, childScope),
-      Effect.result,
-      Effect.onInterrupt(() => Scope.close(childScope, Exit.void)),
-    );
+    .pipe(Effect.provideService(Scope.Scope, childScope), Effect.result);
   if (createResult._tag === "Failure") {
     yield* Effect.logError("Failed to create provider instance", {
       instanceId: rawInstanceId,
@@ -514,7 +506,6 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       ),
       scope: childScope,
       entry,
-      enabled,
       secrets,
     },
   };
@@ -543,7 +534,7 @@ const makeReconcile = <R>(input: {
         nextRaw.map(([raw]) => ProviderInstanceId.make(raw)),
       );
 
-      // Retire removed and disabled entries before any replacement work.
+      // Close changed/removed scopes before replacements to preserve one live scope per id.
       const removedIds: Array<ProviderInstanceId> = [];
       const replacedIds = new Set<ProviderInstanceId>();
       for (const [instanceId, live] of previousEntries) {
@@ -559,23 +550,17 @@ const makeReconcile = <R>(input: {
           replacedIds.add(instanceId);
         }
       }
-      const retiredIds = [...removedIds];
-      for (const id of replacedIds) {
-        const entry = configMap[id]!;
-        const remainsEnabled =
-          previousEntries.get(id)!.enabled &&
-          (buildGateway !== undefined &&
-          (entry.driver === MODEL_GATEWAY_DRIVER || isModelGatewayInstanceId(id))
-            ? isModelGatewayInstanceId(id) &&
-              Option.exists(decodeGatewayPresetEntry(entry), (preset) => preset.enabled)
-            : yield* isEntryEnabled(driversById, entry));
-        if (!remainsEnabled) retiredIds.push(id);
+      const retiredIds = [...removedIds, ...replacedIds];
+      if (retiredIds.length > 0) {
+        const remaining = new Map(previousEntries);
+        for (const id of retiredIds) remaining.delete(id);
+        yield* Ref.set(state.entries, remaining);
       }
-      const remaining = new Map(previousEntries);
-      for (const id of retiredIds) remaining.delete(id);
-      if (retiredIds.length > 0) yield* Ref.set(state.entries, remaining);
       for (const id of retiredIds) {
-        yield* Scope.close(previousEntries.get(id)!.scope, Exit.void).pipe(Effect.ignore);
+        const live = previousEntries.get(id);
+        if (live) {
+          yield* Scope.close(live.scope, Exit.void).pipe(Effect.ignore);
+        }
       }
 
       const parkedSnapshot = (instanceId: ProviderInstanceId, entry: ProviderInstanceConfig) => {
@@ -625,7 +610,7 @@ const makeReconcile = <R>(input: {
           continue;
         }
 
-        const build = buildEntry({
+        const result = yield* buildEntry({
           driversById,
           blockedReason,
           buildGateway,
@@ -636,31 +621,6 @@ const makeReconcile = <R>(input: {
           deferSecrets,
           carriedSecrets: carried.get(instanceId),
         });
-        const old = remaining.get(instanceId);
-        // A retained descriptor keeps existing sessions routable while only one driver scope is live.
-        const result =
-          old === undefined
-            ? yield* build
-            : yield* Effect.uninterruptibleMask((restore) => {
-                const publish = (replacement?: LiveEntry) =>
-                  Ref.update(state.entries, (current) => {
-                    const next = new Map(current);
-                    if (replacement !== undefined) next.set(instanceId, replacement);
-                    else next.delete(instanceId);
-                    return next;
-                  });
-                return Scope.close(old.scope, Exit.void).pipe(
-                  Effect.ignore,
-                  Effect.andThen(restore(build)),
-                  Effect.onExit((exit) =>
-                    publish(
-                      Exit.isSuccess(exit) && exit.value.kind === "live"
-                        ? exit.value.live
-                        : undefined,
-                    ),
-                  ),
-                );
-              });
         if (result.kind === "live") {
           builtEntries.set(instanceId, result.live);
         } else {

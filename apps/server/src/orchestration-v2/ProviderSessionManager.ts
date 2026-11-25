@@ -19,6 +19,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   type RunId,
+  type ServerSettings as EffectiveServerSettings,
   ThreadId,
   type OrchestrationV2TurnItem,
   type ProviderDriverKind,
@@ -67,6 +68,7 @@ import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcp
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { matchesProviderContinuationDriver } from "./NotificationMailbox.ts";
 import * as EventSink from "./EventSink.ts";
 import {
   awaitingProviderThreadId,
@@ -322,7 +324,10 @@ export interface ProviderSessionManagerV2Shape {
   >;
   readonly get: (
     providerSessionId: ProviderSessionId,
-    continuationGeneration?: string,
+    continuation?: {
+      readonly generation: string;
+      readonly settings: Pick<EffectiveServerSettings, "providerInstances">;
+    },
   ) => Effect.Effect<
     Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>,
     ProviderSessionManagerV2Error
@@ -4157,18 +4162,28 @@ export const layerWithOptions = (
             }),
           ),
         get: Effect.fn("ProviderSessionManager.get")(
-          function* (providerSessionId, continuationGeneration) {
+          function* (providerSessionId, continuation) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
             if (
               entry === undefined ||
-              (continuationGeneration !== undefined &&
-                entry.continuationGeneration !== continuationGeneration)
+              (continuation !== undefined &&
+                entry.continuationGeneration !== continuation.generation)
             ) {
               return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
             }
-            if (continuationGeneration !== undefined) {
-              const adapter = yield* Effect.option(registry.get(entry.runtime.instanceId));
-              if (Option.isNone(adapter) || adapter.value.driver !== entry.runtime.driver) {
+            if (continuation !== undefined) {
+              const { instanceId, driver } = entry.runtime;
+              const adapter = yield* Effect.result(registry.get(instanceId));
+              if (
+                (adapter._tag === "Failure" &&
+                  adapter.failure._tag !== "ProviderAdapterRegistryLookupError") ||
+                !matchesProviderContinuationDriver(
+                  continuation.settings,
+                  instanceId,
+                  driver,
+                  adapter._tag === "Success" ? adapter.success.driver : undefined,
+                )
+              ) {
                 return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
               }
             }
