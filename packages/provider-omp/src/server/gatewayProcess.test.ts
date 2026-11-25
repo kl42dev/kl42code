@@ -2,6 +2,7 @@
 import * as NodeNet from "node:net";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -9,9 +10,11 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import fixture from "./fixtures/gateway-protocol.json" with { type: "json" };
 import {
@@ -22,7 +25,10 @@ import {
   type OmpGatewayAuthFlowEvent,
   type OmpGatewaySseStreamItem,
 } from "./gatewayProcess.ts";
-import { ensureManagedGatewayChildGone } from "./gatewayProcessIdentity.ts";
+import {
+  ensureManagedGatewayChildGone,
+  makePosixProcessInspector,
+} from "./gatewayProcessIdentity.ts";
 import { OMP_GATEWAY_PROTOCOL } from "./gatewayProtocol.ts";
 
 const testLayer = NodeServices.layer;
@@ -1524,12 +1530,15 @@ it.live(
               Effect.succeed(
                 pid === 99999
                   ? {
-                      pid: 99999,
-                      pgid: 99999,
-                      startIdentity: "darwin:DIFFERENT-RECYCLED-PROCESS",
-                      zombie: false,
+                      status: "alive" as const,
+                      observation: {
+                        pid: 99999,
+                        pgid: 99999,
+                        startIdentity: "darwin:DIFFERENT-RECYCLED-PROCESS",
+                        zombie: false,
+                      },
                     }
-                  : undefined,
+                  : { status: "not-found" as const },
               ),
             signalGroup: (pgid) => {
               signaled.push(pgid);
@@ -1569,10 +1578,26 @@ it.live(
             observe: (pid) =>
               Effect.succeed(
                 pid === 88888
-                  ? { pid: 88888, pgid: 88888, startIdentity: "darwin:LIVE-OWNER", zombie: false }
+                  ? {
+                      status: "alive" as const,
+                      observation: {
+                        pid: 88888,
+                        pgid: 88888,
+                        startIdentity: "darwin:LIVE-OWNER",
+                        zombie: false,
+                      },
+                    }
                   : pid === 99999
-                    ? { pid: 99999, pgid: 99999, startIdentity: "darwin:CHILD-1", zombie: false }
-                    : undefined,
+                    ? {
+                        status: "alive" as const,
+                        observation: {
+                          pid: 99999,
+                          pgid: 99999,
+                          startIdentity: "darwin:CHILD-1",
+                          zombie: false,
+                        },
+                      }
+                    : { status: "not-found" as const },
               ),
             signalGroup: (pgid) => {
               signaled.push(pgid);
@@ -1626,7 +1651,7 @@ it.live(
           inspector: {
             hostname: "test-host",
             currentOwnerPid: 77777,
-            observe: () => Effect.undefined,
+            observe: () => Effect.succeed({ status: "not-found" as const }),
             signalGroup: (pgid) => {
               signaled.push(pgid);
               return true;
@@ -1678,7 +1703,7 @@ it.live(
           inspector: {
             hostname: "test-host",
             currentOwnerPid: 77777,
-            observe: () => Effect.undefined,
+            observe: () => Effect.succeed({ status: "not-found" as const }),
             signalGroup: () => true,
             signalProcess: () => true,
           },
@@ -3181,6 +3206,261 @@ it.live(
             expect(err).toMatchObject({ phase: "streaming", code: "idle-timeout" });
           }),
         );
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.live(
+  "treats failed or timed-out process observation as unknown and keeps the child identity record intact",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-obs-unknown-" });
+        const profileDir = path.join(dir, "profile-unknown");
+        yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+        const recordPath = path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+
+        const realInspector = yield* makePosixProcessInspector();
+        const failingSpawner = ChildProcessSpawner.ChildProcessSpawner.of({
+          ...realSpawner,
+          spawn: () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "ChildProcess",
+                method: "spawn",
+                description: "simulated ps spawn failure",
+              }),
+            ),
+          string: () =>
+            Effect.fail(
+              PlatformError.systemError({
+                _tag: "Unknown",
+                module: "ChildProcess",
+                method: "string",
+                description: "simulated ps spawn failure",
+              }),
+            ),
+        });
+
+        yield* fs.writeFileString(
+          recordPath,
+          JSON.stringify({
+            version: 1,
+            profileId: "unknown-obs",
+            childGeneration: 1,
+            pid: process.pid,
+            pgid: process.pid,
+            startIdentity: "darwin:SIMULATED-ALIVE",
+            ownerPid: process.pid,
+            ownerStartIdentity: "darwin:OWNER",
+            hostname: realInspector.hostname,
+          }),
+        );
+        yield* fs.chmod(recordPath, 0o600);
+
+        const err = yield* ensureManagedGatewayChildGone({ profileDir }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, failingSpawner),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.flip,
+        );
+        expect(err.reason).toBe("identity-unavailable");
+        expect(err.message).toContain("managed-child.pid.json");
+        expect(yield* fs.exists(recordPath)).toBe(true);
+
+        // macOS ps classification: exit 1 with empty stdout/stderr => not-found; exit 1 with stderr
+        // or timeout => unknown (never treated as gone).
+        const makeMockPsSpawner = (config: {
+          readonly stdout: string;
+          readonly stderr: string;
+          readonly exitCode: Effect.Effect<ChildProcessSpawner.ExitCode>;
+        }) =>
+          ChildProcessSpawner.ChildProcessSpawner.of({
+            ...realSpawner,
+            spawn: () =>
+              Effect.succeed(
+                ChildProcessSpawner.makeHandle({
+                  pid: ChildProcessSpawner.ProcessId(4242),
+                  exitCode: config.exitCode,
+                  isRunning: Effect.succeed(false),
+                  kill: () => Effect.void,
+                  stdin: {} as never,
+                  stdout: config.stdout
+                    ? Stream.succeed(new TextEncoder().encode(config.stdout))
+                    : Stream.empty,
+                  stderr: config.stderr
+                    ? Stream.succeed(new TextEncoder().encode(config.stderr))
+                    : Stream.empty,
+                  all: Stream.empty,
+                  getInputFd: () => ({}) as never,
+                  getOutputFd: () => Stream.empty,
+                  unref: Effect.succeed(Effect.void),
+                }),
+              ),
+          });
+
+        const darwinNotFoundInspector = yield* makePosixProcessInspector().pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeMockPsSpawner({
+              stdout: "",
+              stderr: "",
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        expect(yield* darwinNotFoundInspector.observe(4242)).toEqual({ status: "not-found" });
+
+        const darwinStderrInspector = yield* makePosixProcessInspector().pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeMockPsSpawner({
+              stdout: "",
+              stderr: "ps: process id too large",
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        expect((yield* darwinStderrInspector.observe(4242)).status).toBe("unknown");
+
+        const observeTimeoutGate = yield* Deferred.make<void>();
+        const darwinTimeoutInspector = yield* makePosixProcessInspector({
+          observeTimeout: Deferred.await(observeTimeoutGate),
+        }).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeMockPsSpawner({
+              stdout: "",
+              stderr: "",
+              exitCode: Effect.never,
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        const timedOutFiber = yield* darwinTimeoutInspector.observe(4242).pipe(Effect.forkScoped);
+        yield* Deferred.succeed(observeTimeoutGate, undefined);
+        expect((yield* Fiber.join(timedOutFiber)).status).toBe("unknown");
+
+        // Linux /proc classification: ENOENT => not-found; EACCES or missing boot_id => unknown.
+        const linuxFs = (opts: {
+          readonly bootId?: string;
+          readonly statResult: Effect.Effect<string, PlatformError.PlatformError>;
+        }) =>
+          FileSystem.FileSystem.of({
+            ...fs,
+            readFileString: (target) => {
+              if (target === "/proc/sys/kernel/random/boot_id") {
+                return opts.bootId === undefined
+                  ? Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "PermissionDenied",
+                        module: "FileSystem",
+                        method: "readFileString",
+                        pathOrDescriptor: target,
+                      }),
+                    )
+                  : Effect.succeed(opts.bootId);
+              }
+              if (target === "/proc/4242/stat") {
+                return opts.statResult;
+              }
+              return fs.readFileString(target);
+            },
+          });
+
+        const linuxNotFound = yield* makePosixProcessInspector().pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            linuxFs({
+              bootId: "boot-abc\n",
+              statResult: Effect.fail(
+                PlatformError.systemError({
+                  _tag: "NotFound",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: "/proc/4242/stat",
+                }),
+              ),
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        expect(yield* linuxNotFound.observe(4242)).toEqual({ status: "not-found" });
+
+        const linuxDenied = yield* makePosixProcessInspector().pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            linuxFs({
+              bootId: "boot-abc\n",
+              statResult: Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "readFileString",
+                  pathOrDescriptor: "/proc/4242/stat",
+                }),
+              ),
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        expect((yield* linuxDenied.observe(4242)).status).toBe("unknown");
+
+        const linuxNoBootId = yield* makePosixProcessInspector().pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            linuxFs({
+              statResult: Effect.succeed(
+                "4242 (omp) S 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345",
+              ),
+            }),
+          ),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        expect((yield* linuxNoBootId.observe(4242)).status).toBe("unknown");
+
+        // Unknown observation during post-SIGTERM re-check ALSO fails closed and keeps the record.
+        let observeCalls = 0;
+        const postSignalSignaled: Array<string> = [];
+        const postSignalErr = yield* ensureManagedGatewayChildGone({
+          profileDir,
+          deadlineFactory: (kind) => (kind === "terminate-grace" ? Effect.void : undefined),
+          inspector: {
+            hostname: realInspector.hostname,
+            currentOwnerPid: process.pid,
+            observe: () => {
+              observeCalls += 1;
+              if (observeCalls === 1) {
+                return Effect.succeed({
+                  status: "alive" as const,
+                  observation: {
+                    pid: process.pid,
+                    pgid: process.pid,
+                    startIdentity: "darwin:SIMULATED-ALIVE",
+                    zombie: false,
+                  },
+                });
+              }
+              return Effect.succeed({ status: "unknown" as const });
+            },
+            signalGroup: (_pgid, sig) => {
+              postSignalSignaled.push(sig);
+              return true;
+            },
+            signalProcess: (_pid, sig) => {
+              postSignalSignaled.push(sig);
+              return true;
+            },
+          },
+        }).pipe(Effect.flip);
+        expect(postSignalErr.reason).toBe("identity-unavailable");
+        expect(postSignalSignaled).toEqual(["SIGTERM"]);
+        expect(yield* fs.exists(recordPath)).toBe(true);
       }),
     ).pipe(Effect.provide(testLayer)),
 );

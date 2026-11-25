@@ -497,6 +497,8 @@ const makeHarness = (options: {
   readonly extraEnv?: NodeJS.ProcessEnv;
   readonly drainTimeoutMs?: number;
   readonly deadlineFactory?: OmpGatewaySignIn.OmpGatewaySignInOptions["deadlineFactory"];
+  readonly processInspector?: OmpGatewaySignIn.OmpGatewaySignInOptions["processInspector"];
+  readonly profileStateStore?: OmpGatewaySignIn.OmpGatewaySignInOptions["profileStateStore"];
 }) => {
   const baseLayer = Layer.mergeAll(
     NodeCryptoService.layer,
@@ -519,7 +521,7 @@ const makeHarness = (options: {
       : OmpGatewaySignIn.layerWith({
           enabled: options.enabled ?? true,
           hostSupportedOverride: true,
-          profileStateStore: defaultProfileStateStore,
+          profileStateStore: options.profileStateStore ?? defaultProfileStateStore,
           ...(options.verifyManagedReceipt === undefined
             ? { verifyManagedReceipt: () => true }
             : { verifyManagedReceipt: options.verifyManagedReceipt }),
@@ -529,6 +531,9 @@ const makeHarness = (options: {
           ...(options.deadlineFactory === undefined
             ? {}
             : { deadlineFactory: options.deadlineFactory }),
+          ...(options.processInspector === undefined
+            ? {}
+            : { processInspector: options.processInspector }),
           resolveLaunchSpec: (inspection) => ({
             command: process.execPath,
             args: [options.scriptPath],
@@ -1295,7 +1300,10 @@ setInterval(() => {}, 60_000);
           yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
           const inspector = yield* makePosixProcessInspector();
           const observed = yield* inspector.observe(orphanPid);
-          expect(observed).toBeDefined();
+          expect(observed.status).toBe("alive");
+          if (observed.status !== "alive") {
+            throw new Error("Expected live orphan observation");
+          }
           const recordPath = path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
           yield* fs.writeFileString(
             recordPath,
@@ -1304,8 +1312,8 @@ setInterval(() => {}, 60_000);
               profileId: "preset-1",
               childGeneration: 1,
               pid: orphanPid,
-              pgid: observed!.pgid,
-              startIdentity: observed!.startIdentity,
+              pgid: observed.observation.pgid,
+              startIdentity: observed.observation.startIdentity,
               ownerPid: deadOwnerPid,
               ownerStartIdentity: "dead-owner-start",
               hostname: inspector.hostname,
@@ -1326,8 +1334,111 @@ setInterval(() => {}, 60_000);
           expect(reply.childGeneration).toBe(1);
           yield* Deferred.await(obsClosed);
           const observedAfter = yield* inspector.observe(orphanPid);
-          expect(observedAfter).toBeUndefined();
+          expect(observedAfter.status).toBe("not-found");
         }).pipe(Effect.provide(harness));
+
+        // Unknown process observation MUST fail closed at the owner layer: keep managed-child.pid.json
+        // and auth.sqlite intact, refuse replacement/cleanup/maintenance with an actionable blocker.
+        {
+          const { baseDir: uBaseDir, scriptPath: uScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: uBaseDir, version: "19.1.0-ws.900012.1" });
+          const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+          const uSpawnLog = path.join(uBaseDir, "unknown-obs-spawns.log");
+          const realInspector = yield* makePosixProcessInspector();
+          const signaled: Array<number> = [];
+          const unknownHarness = makeHarness({
+            baseDir: uBaseDir,
+            scriptPath: uScriptPath,
+            extraEnv: { SPAWN_LOG_PATH: uSpawnLog },
+            profileStateStore: {
+              getState: (id) => Effect.sync(() => states.get(id) ?? null),
+              setState: (id, s) =>
+                Effect.sync(() => {
+                  if (s === null) states.delete(id);
+                  else states.set(id, s);
+                }),
+            },
+            processInspector: {
+              hostname: realInspector.hostname,
+              currentOwnerPid: realInspector.currentOwnerPid,
+              observe: () => Effect.succeed({ status: "unknown" as const }),
+              signalGroup: (pgid) => {
+                signaled.push(pgid);
+                return true;
+              },
+              signalProcess: (pid) => {
+                signaled.push(pid);
+                return true;
+              },
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const profileDir = yield* owner.profileDirFor("preset-1");
+            yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+            const recordPath = path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+            const authPath = path.join(profileDir, "auth.sqlite");
+            yield* fs.writeFileString(authPath, "must-not-delete");
+            yield* fs.writeFileString(
+              recordPath,
+              JSON.stringify({
+                version: 1,
+                profileId: "preset-1",
+                childGeneration: 1,
+                pid: 42424,
+                pgid: 42424,
+                startIdentity: "darwin:LIVE-UNKNOWN",
+                ownerPid: realInspector.currentOwnerPid,
+                ownerStartIdentity: "darwin:OWNER",
+                hostname: realInspector.hostname,
+              }),
+            );
+            yield* fs.chmod(recordPath, 0o600);
+
+            const replaceErr = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-unknown-obs",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(replaceErr).toMatchObject({ reason: "child-failed" });
+            expect(replaceErr.message).toContain("managed-child.pid.json");
+            expect(yield* fs.exists(uSpawnLog)).toBe(false);
+            expect(yield* fs.exists(recordPath)).toBe(true);
+
+            let maintRan = false;
+            const maintErr = yield* owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Effect.sync(() => {
+                  maintRan = true;
+                }),
+              })
+              .pipe(Effect.flip);
+            expect(maintErr.reason).toBe("child-failed");
+            expect(maintErr.message).toContain("managed-child.pid.json");
+            expect(maintRan).toBe(false);
+            expect(yield* fs.exists(recordPath)).toBe(true);
+
+            const signOutErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+            expect(signOutErr.reason).toBe("cleanup-failed");
+            expect(signOutErr.message).toContain("managed-child.pid.json");
+            expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+            expect(yield* fs.exists(authPath)).toBe(true);
+            expect(yield* fs.exists(recordPath)).toBe(true);
+
+            const removeErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+            expect(removeErr.reason).toBe("cleanup-failed");
+            expect(removeErr.message).toContain("managed-child.pid.json");
+            expect(states.get("preset-1")).toBe("remove-pending-cleanup");
+            expect(yield* fs.exists(authPath)).toBe(true);
+            expect(yield* fs.exists(recordPath)).toBe(true);
+            expect(signaled).toEqual([]);
+          }).pipe(Effect.provide(unknownHarness));
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

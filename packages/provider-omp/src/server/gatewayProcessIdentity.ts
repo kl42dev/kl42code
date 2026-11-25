@@ -12,6 +12,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -53,10 +55,15 @@ export interface ManagedGatewayProcessObservation {
   readonly zombie: boolean;
 }
 
+export type ManagedGatewayProcessObserveResult =
+  | { readonly status: "alive"; readonly observation: ManagedGatewayProcessObservation }
+  | { readonly status: "not-found" }
+  | { readonly status: "unknown"; readonly cause?: unknown };
+
 export interface ManagedGatewayProcessInspector {
   readonly hostname: string;
   readonly currentOwnerPid: number;
-  readonly observe: (pid: number) => Effect.Effect<ManagedGatewayProcessObservation | undefined>;
+  readonly observe: (pid: number) => Effect.Effect<ManagedGatewayProcessObserveResult>;
   readonly signalGroup: (pgid: number, signal: NodeJS.Signals) => boolean;
   readonly signalProcess: (pid: number, signal: NodeJS.Signals) => boolean;
 }
@@ -86,12 +93,30 @@ export class ManagedGatewayChildRecoveryError extends Schema.TaggedError<
       case "still-alive":
         return "Could not confirm the previous managed gateway child process exited.";
       case "identity-unavailable":
-        return "Could not observe the managed gateway child process start identity.";
+        return "Could not verify whether the previous managed gateway child process has exited (process inspection failed or timed out). Check managed-child.pid.json, stop the recorded process if it is still running, and retry.";
       case "unsupported-platform":
         return "Managed gateway child identity verification is unsupported on this platform.";
     }
   }
 }
+
+const isPlatformError = (value: unknown): value is PlatformError.PlatformError =>
+  Predicate.isTagged(value, "PlatformError");
+
+// Internal helper already covered by the enclosing ManagedGatewayIdentity span.
+const readStreamText = Effect.fnUntraced(function* <E>(stream: Stream.Stream<Uint8Array, E>) {
+  const decoder = new TextDecoder();
+  let out = "";
+  yield* stream.pipe(
+    Stream.runForEach((chunk) =>
+      Effect.sync(() => {
+        out += decoder.decode(chunk, { stream: true });
+      }),
+    ),
+  );
+  out += decoder.decode();
+  return out;
+});
 
 // ps lstart needs C locale and UTC for stable parsing.
 const DARWIN_PS_LINE =
@@ -117,7 +142,9 @@ function parseDarwinPsObservation(output: string): ManagedGatewayProcessObservat
 }
 
 export const makePosixProcessInspector = Effect.fn("ManagedGatewayIdentity.makeInspector")(
-  function* (): Effect.fn.Return<
+  function* (options?: {
+    readonly observeTimeout?: Effect.Effect<void>;
+  }): Effect.fn.Return<
     ManagedGatewayProcessInspector,
     never,
     FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
@@ -134,14 +161,18 @@ export const makePosixProcessInspector = Effect.fn("ManagedGatewayIdentity.makeI
           )
         : undefined;
 
-    const observe = (pid: number): Effect.Effect<ManagedGatewayProcessObservation | undefined> => {
-      if (!Number.isSafeInteger(pid) || pid <= 1) return Effect.undefined;
+    const observe = (pid: number): Effect.Effect<ManagedGatewayProcessObserveResult> => {
+      if (!Number.isSafeInteger(pid) || pid <= 1) {
+        return Effect.succeed({ status: "unknown" });
+      }
       if (platform === "linux") {
-        if (linuxBootId === undefined) return Effect.undefined;
+        if (linuxBootId === undefined || linuxBootId.length === 0) {
+          return Effect.succeed({ status: "unknown" });
+        }
         return fs.readFileString(`/proc/${pid}/stat`).pipe(
-          Effect.map((stat) => {
+          Effect.map((stat): ManagedGatewayProcessObserveResult => {
             const close = stat.lastIndexOf(")");
-            if (close < 0) return undefined;
+            if (close < 0) return { status: "unknown" };
             const fields = stat
               .slice(close + 2)
               .trim()
@@ -150,39 +181,75 @@ export const makePosixProcessInspector = Effect.fn("ManagedGatewayIdentity.makeI
             const pgid = Number(fields[2]);
             const ticks = fields[19];
             if (state === undefined || !Number.isSafeInteger(pgid) || ticks === undefined) {
-              return undefined;
+              return { status: "unknown" };
             }
             return {
-              pid,
-              pgid,
-              zombie: state === "Z",
-              startIdentity: `linux:${linuxBootId}:${ticks}`,
-            } satisfies ManagedGatewayProcessObservation;
+              status: "alive",
+              observation: {
+                pid,
+                pgid,
+                zombie: state === "Z",
+                startIdentity: `linux:${linuxBootId}:${ticks}`,
+              },
+            };
           }),
-          Effect.orElseSucceed(() => undefined),
+          Effect.catch((cause): Effect.Effect<ManagedGatewayProcessObserveResult> => {
+            if (isPlatformError(cause) && cause.reason._tag === "NotFound") {
+              return Effect.succeed({ status: "not-found" });
+            }
+            return Effect.succeed({ status: "unknown", cause });
+          }),
         );
       }
       if (platform === "darwin") {
-        return spawner
-          .string(
-            ChildProcess.make(
-              "/bin/ps",
-              ["-ww", "-o", "pid=,pgid=,stat=,lstart=", "-p", String(pid)],
-              {
-                env: { LC_ALL: "C", TZ: "UTC" },
-                extendEnv: true,
-                stdin: "ignore",
-                stderr: "ignore",
-              },
-            ),
-          )
-          .pipe(
-            Effect.timeout("5 seconds"),
-            Effect.map(parseDarwinPsObservation),
-            Effect.orElseSucceed(() => undefined),
-          );
+        const probe = Effect.scoped(
+          Effect.gen(function* () {
+            const proc = yield* spawner.spawn(
+              ChildProcess.make(
+                "/bin/ps",
+                ["-ww", "-o", "pid=,pgid=,stat=,lstart=", "-p", String(pid)],
+                {
+                  env: { LC_ALL: "C", TZ: "UTC" },
+                  extendEnv: true,
+                  stdin: "ignore",
+                },
+              ),
+            );
+            const [stdout, stderr, exitCode] = yield* Effect.all(
+              [readStreamText(proc.stdout), readStreamText(proc.stderr), proc.exitCode],
+              { concurrency: "unbounded" },
+            );
+            if (Number(exitCode) === 0) {
+              const parsed = parseDarwinPsObservation(stdout);
+              if (parsed !== undefined && parsed.pid === pid) {
+                return {
+                  status: "alive",
+                  observation: parsed,
+                } satisfies ManagedGatewayProcessObserveResult;
+              }
+              return { status: "unknown" } satisfies ManagedGatewayProcessObserveResult;
+            }
+            // On macOS, `ps -p <pid>` exits 1 with empty stdout and stderr when the PID does not exist.
+            if (Number(exitCode) === 1 && stdout.trim() === "" && stderr.trim() === "") {
+              return { status: "not-found" } satisfies ManagedGatewayProcessObserveResult;
+            }
+            return { status: "unknown" } satisfies ManagedGatewayProcessObserveResult;
+          }),
+        );
+        const deadline = options?.observeTimeout ?? Effect.sleep(Duration.seconds(5));
+        return Effect.raceFirst(
+          probe,
+          Effect.as(deadline, { status: "unknown" } satisfies ManagedGatewayProcessObserveResult),
+        ).pipe(
+          Effect.catchCause((cause) =>
+            Effect.succeed({
+              status: "unknown",
+              cause,
+            } satisfies ManagedGatewayProcessObserveResult),
+          ),
+        );
       }
-      return Effect.undefined;
+      return Effect.succeed({ status: "unknown" });
     };
 
     const signalGroup = (pgid: number, signal: NodeJS.Signals): boolean => {
@@ -315,17 +382,19 @@ export const recordManagedGatewayChild = Effect.fn("ManagedGatewayIdentity.recor
       return yield* new ManagedGatewayChildRecoveryError({ reason: "unsupported-platform" });
     }
     const inspector = input.inspector ?? (yield* makePosixProcessInspector());
-    const owner = yield* inspector.observe(inspector.currentOwnerPid);
-    const child = yield* inspector.observe(input.pid);
+    const ownerRes = yield* inspector.observe(inspector.currentOwnerPid);
+    const childRes = yield* inspector.observe(input.pid);
     if (
-      owner === undefined ||
-      owner.zombie ||
-      child === undefined ||
-      child.zombie ||
-      child.pgid <= 1
+      ownerRes.status !== "alive" ||
+      ownerRes.observation.zombie ||
+      childRes.status !== "alive" ||
+      childRes.observation.zombie ||
+      childRes.observation.pgid <= 1
     ) {
       return yield* new ManagedGatewayChildRecoveryError({ reason: "identity-unavailable" });
     }
+    const owner = ownerRes.observation;
+    const child = childRes.observation;
     const record: ManagedGatewayChildRecord = {
       version: 1,
       profileId: input.profileId,
@@ -418,8 +487,19 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
     if (record.hostname !== inspector.hostname) {
       return yield* new ManagedGatewayChildRecoveryError({ reason: "foreign-host" });
     }
+    const observeChild = Effect.fnUntraced(function* (pid: number) {
+      const res = yield* inspector.observe(pid);
+      if (res.status === "unknown") {
+        return yield* new ManagedGatewayChildRecoveryError({
+          reason: "identity-unavailable",
+          ...(res.cause === undefined ? {} : { cause: res.cause }),
+        });
+      }
+      return res.status === "alive" ? res.observation : undefined;
+    });
+
     if (record.ownerPid !== inspector.currentOwnerPid) {
-      const ownerObserved = yield* inspector.observe(record.ownerPid);
+      const ownerObserved = yield* observeChild(record.ownerPid);
       if (
         ownerObserved !== undefined &&
         !ownerObserved.zombie &&
@@ -429,7 +509,7 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
       }
     }
 
-    const observed = yield* inspector.observe(record.pid);
+    const observed = yield* observeChild(record.pid);
     if (!matchesRecordedChild(observed, record)) {
       yield* fs.remove(recordPath, { force: true }).pipe(Effect.ignore);
       return { status: "already-gone", record };
@@ -448,7 +528,7 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
       yield* customGrace;
     } else {
       for (let attempt = 0; attempt < 40; attempt += 1) {
-        if (!matchesRecordedChild(yield* inspector.observe(record.pid), record)) {
+        if (!matchesRecordedChild(yield* observeChild(record.pid), record)) {
           yield* fs.remove(recordPath, { force: true }).pipe(Effect.ignore);
           return { status: "terminated", record };
         }
@@ -457,13 +537,13 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
     }
 
     // Re-verify exact start identity before escalating to SIGKILL so a recycled PID is never hit.
-    if (matchesRecordedChild(yield* inspector.observe(record.pid), record)) {
+    if (matchesRecordedChild(yield* observeChild(record.pid), record)) {
       if (!inspector.signalGroup(record.pgid, "SIGKILL")) {
         inspector.signalProcess(record.pid, "SIGKILL");
       }
       if (customGrace === undefined) {
         for (let attempt = 0; attempt < 40; attempt += 1) {
-          if (!matchesRecordedChild(yield* inspector.observe(record.pid), record)) {
+          if (!matchesRecordedChild(yield* observeChild(record.pid), record)) {
             break;
           }
           yield* Effect.sleep(Duration.millis(25));
@@ -471,7 +551,7 @@ export const ensureManagedGatewayChildGone = Effect.fn("ManagedGatewayIdentity.e
       }
     }
 
-    if (matchesRecordedChild(yield* inspector.observe(record.pid), record)) {
+    if (matchesRecordedChild(yield* observeChild(record.pid), record)) {
       return yield* new ManagedGatewayChildRecoveryError({ reason: "still-alive" });
     }
     yield* fs.remove(recordPath, { force: true }).pipe(Effect.ignore);
