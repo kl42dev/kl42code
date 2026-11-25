@@ -3233,6 +3233,7 @@ it.effect(
               Layer.succeed(ThreadTaskStopStore, stopStore),
               Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
               Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+              ManagedPolicy.layerTest().pipe(Layer.orDie),
               tasksReadLayer,
             ),
           ),

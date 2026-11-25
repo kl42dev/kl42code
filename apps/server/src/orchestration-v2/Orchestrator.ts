@@ -19360,6 +19360,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   commandId,
                   events: yield* Ref.get(eventsRef),
                   cancelPendingStarts: [],
+                  ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),
                   writeReceipt: input.commitReceiptInTx(outcome),
                   ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
                 })
@@ -19369,6 +19370,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   kind: "committed",
                   outcome,
                   receiptCommit: committed.receipt,
+                } as const;
+              }
+              if (committed.status === "policy_denied") {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "policy_denied" },
                 } as const;
               }
               return {
@@ -19442,6 +19449,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       reason: `Delegated run ${childRun.id} was cancelled before provider start.`,
                     },
                   ],
+                  ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),
                   writeReceipt: input.commitReceiptInTx(outcome),
                   ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
                 })
@@ -19451,6 +19459,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   kind: "committed",
                   outcome,
                   receiptCommit: committed.receipt,
+                } as const;
+              }
+              if (committed.status === "policy_denied") {
+                return {
+                  kind: "outcome",
+                  outcome: { state: "refused", reason: "policy_denied" },
                 } as const;
               }
               if (committed.status === "start_cas_missed") {

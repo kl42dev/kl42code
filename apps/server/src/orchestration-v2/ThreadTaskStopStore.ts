@@ -216,7 +216,8 @@ export interface ThreadTaskStopStoreShape {
     readonly operationId: ThreadTaskRequestId;
     readonly ordinal: number;
     readonly workerId: string;
-  }) => Effect.Effect<boolean, ThreadTasksError>;
+    readonly verifyAuthorized?: Effect.Effect<boolean, ThreadTasksError>;
+  }) => Effect.Effect<"issued" | "skipped" | "policy_denied", ThreadTasksError>;
   readonly recordOutcomeInTransaction: (input: {
     readonly operationId: ThreadTaskRequestId;
     readonly ordinal: number;
@@ -1558,11 +1559,38 @@ export class ThreadTaskStopStore extends Context.Service<
             operationId,
             ordinal,
             workerId,
+            verifyAuthorized,
           }) {
             const nowIso = DateTime.formatIso(yield* DateTime.now);
             return yield* sql
               .withTransaction(
                 Effect.gen(function* () {
+                  const claimed = yield* sql<{ readonly operation_id: string }>`
+                    SELECT operation_id
+                    FROM orchestration_v2_thread_task_stop_targets
+                    WHERE operation_id = ${operationId}
+                      AND ordinal = ${ordinal}
+                      AND phase = 'claimed'
+                      AND lease_owner = ${workerId}
+                  `;
+                  if (claimed.length === 0) return "skipped" as const;
+
+                  // Re-verify caller authority inside the durable issue SQLite transaction so a
+                  // concurrent revocation or policy change committing before issue settles as refused.
+                  if (verifyAuthorized !== undefined) {
+                    const authorized = yield* verifyAuthorized;
+                    if (!authorized) {
+                      const recorded = yield* recordOutcomeInTransaction({
+                        operationId,
+                        ordinal,
+                        outcome: { state: "refused", reason: "policy_denied" },
+                        source: "reconcile",
+                      });
+                      yield* sql.afterCommit(notifyOutcomeRecorded(recorded));
+                      return "policy_denied" as const;
+                    }
+                  }
+
                   const rows = yield* sql<{ readonly operation_id: string }>`
                     UPDATE orchestration_v2_thread_task_stop_targets
                     SET
@@ -1577,7 +1605,7 @@ export class ThreadTaskStopStore extends Context.Service<
                       AND lease_owner = ${workerId}
                     RETURNING operation_id
                   `;
-                  if (rows.length === 0) return false;
+                  if (rows.length === 0) return "skipped" as const;
                   yield* sql`
                     UPDATE orchestration_v2_thread_task_stop_targets
                     SET
@@ -1588,10 +1616,10 @@ export class ThreadTaskStopStore extends Context.Service<
                       AND leader_ordinal = ${ordinal}
                       AND phase = 'pending'
                   `;
-                  return true;
+                  return "issued" as const;
                 }),
               )
-              .pipe(Effect.mapError(mapUnavailable));
+              .pipe(Effect.mapError(toThreadTasksError));
           }),
 
           recordOutcomeInTransaction,

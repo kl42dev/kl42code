@@ -320,6 +320,7 @@ export function layerWithRegistry<Error>(
   | ThreadTaskStopStore
   | ThreadTaskStopService.ThreadTaskStopService
   | ThreadTaskStopService.ThreadTaskStopWorker
+  | ManagedPolicy.ManagedPolicy
   | ServerSettings.ServerSettingsService,
   Error | MigrationError | PlatformError.PlatformError | SqlError
 > {
@@ -340,8 +341,9 @@ export function layerWithRegistry<Error>(
   const layerProvidedRegistry = registryLayer.pipe(
     Layer.provide(Layer.merge(layerContinuationRequests, McpProviderSessions.layer)),
   );
+  const layerManagedPolicy = ManagedPolicy.layerTest(options.managedPolicy).pipe(Layer.orDie);
   const layerServerSettings = Layer.unwrap(
-    Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
+    Effect.map(ManagedPolicy.ManagedPolicy, (policy) =>
       ServerSettings.layerTest(
         {
           responseStreamingMode: "turn",
@@ -352,7 +354,7 @@ export function layerWithRegistry<Error>(
         policy.summary,
       ),
     ),
-  ).pipe(Layer.orDie);
+  ).pipe(Layer.provide(layerManagedPolicy), Layer.orDie);
   const layerEffectOutboxProvided = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
   const wrapProjectionStore = options.wrapProjectionStore;
   const layerProjectionStore =
@@ -610,6 +612,7 @@ export function layerWithRegistry<Error>(
         layerThreadTaskStopStoreProvided,
         layerAuthSessionsProvided,
         layerTeamHostEnrollmentsProvided,
+        layerManagedPolicy,
       ),
     ),
   );
@@ -620,6 +623,7 @@ export function layerWithRegistry<Error>(
         layerThreadTaskStopStoreProvided,
         layerAuthSessionsProvided,
         layerTeamHostEnrollmentsProvided,
+        layerManagedPolicy,
       ),
     ),
   );
@@ -629,6 +633,7 @@ export function layerWithRegistry<Error>(
     ),
   );
   const layerReplayRuntime = Layer.mergeAll(
+    layerManagedPolicy,
     layerServerSettings,
     layerEffectOutboxProvided,
     layerOrchestratorProvided,

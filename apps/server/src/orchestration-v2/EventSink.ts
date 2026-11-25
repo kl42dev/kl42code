@@ -109,6 +109,9 @@ export type CommitThreadTaskStopResult<Receipt> =
       readonly status: "thread_deleted";
     }
   | {
+      readonly status: "policy_denied";
+    }
+  | {
       readonly status: "start_cas_missed";
       readonly missedRunId: RunId;
       readonly missedEffectId: string;
@@ -117,6 +120,7 @@ export type CommitThreadTaskStopResult<Receipt> =
 class TaskStopRollback extends Schema.TaggedError<TaskStopRollback>()("TaskStopRollback", {
   result: Schema.Union([
     Schema.Struct({ status: Schema.Literal("thread_deleted") }),
+    Schema.Struct({ status: Schema.Literal("policy_denied") }),
     Schema.Struct({
       status: Schema.Literal("start_cas_missed"),
       missedRunId: RunId,
@@ -285,6 +289,7 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+    readonly verifyAuthorized?: Effect.Effect<boolean, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
   }) => Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E>;
@@ -984,6 +989,7 @@ const layerBase: Layer.Layer<
       readonly commandId: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+      readonly verifyAuthorized?: Effect.Effect<boolean, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
     }): Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E> =>
@@ -997,6 +1003,17 @@ const layerBase: Layer.Layer<
           `;
           if (threadRows.length === 0 || threadRows[0]!.deleted_at !== null) {
             return yield* new TaskStopRollback({ result: { status: "thread_deleted" } });
+          }
+
+          // Re-verify caller authority inside the SQLite write transaction so a concurrent
+          // session revocation or link detach that commits before this writer wins atomically.
+          if (input.verifyAuthorized !== undefined) {
+            const authorized = yield* input.verifyAuthorized.pipe(
+              Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
+            );
+            if (!authorized) {
+              return yield* new TaskStopRollback({ result: { status: "policy_denied" } });
+            }
           }
 
           const cancelledEffectIds: Array<string> = [];

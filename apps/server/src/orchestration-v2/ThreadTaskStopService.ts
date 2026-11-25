@@ -18,6 +18,7 @@ import {
   type RunAttemptId,
   type RunId,
   type ScheduledTaskId,
+  type ServerAuthPolicy,
   type ThreadId,
   type ThreadPullRequestKey,
   type ThreadTaskAction,
@@ -52,8 +53,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { sessionAllowedByDestinationPolicy } from "../auth/EnvironmentAuth.ts";
+import * as EnvironmentAuthPolicy from "../auth/EnvironmentAuthPolicy.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import {
   OrchestratorV2,
@@ -769,11 +773,14 @@ const authorizeDelayedTarget = Effect.fn("ThreadTaskStopService.authorizeDelayed
   function* (input: {
     readonly authSessions: AuthSessions.AuthSessionRepository["Service"];
     readonly enrollments: TeamHostEnrollments.TeamHostEnrollments["Service"];
+    readonly managedPolicy: ManagedPolicy.ManagedPolicy["Service"];
+    readonly authPolicy?: ServerAuthPolicy | undefined;
     readonly policy: ThreadTasksPolicy;
     readonly selectionKind: "row" | "all";
     readonly target: ThreadTaskIssueTarget;
   }): Effect.fn.Return<boolean, ThreadTasksError> {
-    const { authSessions, enrollments, policy, selectionKind, target } = input;
+    const { authSessions, enrollments, managedPolicy, authPolicy, policy, selectionKind, target } =
+      input;
     const { authority } = target;
     if (!authority.scopes.includes(AuthOrchestrationOperateScope)) {
       return false;
@@ -809,6 +816,19 @@ const authorizeDelayedTarget = Effect.fn("ThreadTaskStopService.authorizeDelayed
       session.expiresAt.epochMilliseconds <= now.epochMilliseconds ||
       session.subject !== authority.principal ||
       !session.scopes.includes(AuthOrchestrationOperateScope)
+    ) {
+      return false;
+    }
+    if (
+      !sessionAllowedByDestinationPolicy({
+        managedPolicy,
+        authPolicy,
+        session: {
+          subject: session.subject,
+          client: session.client,
+          isTeamHost: session.teamEnrollmentId !== null,
+        },
+      })
     ) {
       return false;
     }
@@ -871,6 +891,8 @@ const makeTargetIssueRouter = (deps: {
   readonly store: ThreadTaskStopStore["Service"];
   readonly authSessions: AuthSessions.AuthSessionRepository["Service"];
   readonly enrollments: TeamHostEnrollments.TeamHostEnrollments["Service"];
+  readonly managedPolicy: ManagedPolicy.ManagedPolicy["Service"];
+  readonly authPolicy?: ServerAuthPolicy | undefined;
   readonly providerIssuerOpt: Option.Option<ThreadTaskProviderStopIssuer["Service"]>;
   readonly remoteIssuerOpt: Option.Option<ThreadTaskRemoteStopIssuer["Service"]>;
   readonly policy: ThreadTasksPolicy;
@@ -882,7 +904,9 @@ const makeTargetIssueRouter = (deps: {
     readonly recordEvidence: (
       evidence: ThreadTaskStopTerminalEvidence,
     ) => Effect.Effect<void, ThreadTasksError>;
-    readonly beforeExternalIssue?: Effect.Effect<boolean, ThreadTasksError>;
+    readonly beforeExternalIssue?: (
+      verifyAuthorized: Effect.Effect<boolean, ThreadTasksError>,
+    ) => Effect.Effect<"issued" | "skipped" | "policy_denied", ThreadTasksError>;
     readonly catchExternalCause?: (lane: "provider" | "remote") => ThreadTaskOutcomeV1;
   }): Effect.fn.Return<RoutedIssueResult, ThreadTasksError> {
     const {
@@ -890,6 +914,8 @@ const makeTargetIssueRouter = (deps: {
       store,
       authSessions,
       enrollments,
+      managedPolicy,
+      authPolicy,
       providerIssuerOpt,
       remoteIssuerOpt,
       policy,
@@ -907,6 +933,8 @@ const makeTargetIssueRouter = (deps: {
       return yield* authorizeDelayedTarget({
         authSessions,
         enrollments,
+        managedPolicy,
+        authPolicy,
         policy,
         selectionKind,
         target,
@@ -928,8 +956,23 @@ const makeTargetIssueRouter = (deps: {
         evidence: ThreadTaskStopTerminalEvidence,
       ) => Effect.Effect<void, ThreadTasksError>,
     ): Effect.fn.Return<RoutedIssueResult, ThreadTasksError> {
-      if (beforeExternalIssue !== undefined && !(yield* beforeExternalIssue)) {
-        return { kind: "skipped" };
+      if (beforeExternalIssue !== undefined) {
+        const boundary = yield* beforeExternalIssue(authorize());
+        if (boundary === "skipped") {
+          return { kind: "skipped" };
+        }
+        if (boundary === "policy_denied") {
+          return {
+            kind: "already_committed",
+            outcome: { state: "refused", reason: "policy_denied" },
+          };
+        }
+      } else if (!(yield* authorize())) {
+        return {
+          kind: "outcome",
+          outcome: { state: "refused", reason: "policy_denied" },
+          source: "reconcile",
+        };
       }
       const effect = issuer.issue({ target, recordEvidence: evidenceCb });
       const outcome =
@@ -1229,6 +1272,7 @@ export const layer: Layer.Layer<
   | ThreadTaskStopStore
   | AuthSessions.AuthSessionRepository
   | TeamHostEnrollments.TeamHostEnrollments
+  | ManagedPolicy.ManagedPolicy
 > = Layer.effect(
   ThreadTaskStopService,
   Effect.gen(function* () {
@@ -1236,6 +1280,11 @@ export const layer: Layer.Layer<
     const store = yield* ThreadTaskStopStore;
     const authSessions = yield* AuthSessions.AuthSessionRepository;
     const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+    const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const authPolicyOpt = yield* Effect.serviceOption(EnvironmentAuthPolicy.EnvironmentAuthPolicy);
+    const authPolicy = Option.isSome(authPolicyOpt)
+      ? (yield* authPolicyOpt.value.getDescriptor()).policy
+      : undefined;
     const threadTasksOpt = yield* Effect.serviceOption(ThreadTasksService);
     const scheduledTasksOpt = yield* Effect.serviceOption(
       ScheduledTaskService.ScheduledTaskService,
@@ -1249,6 +1298,8 @@ export const layer: Layer.Layer<
       store,
       authSessions,
       enrollments,
+      managedPolicy,
+      authPolicy,
       providerIssuerOpt,
       remoteIssuerOpt,
       policy: resolvedPolicy,
@@ -1804,6 +1855,7 @@ export const layerWorkerWithOptions = (
   | ThreadTaskStopStore
   | AuthSessions.AuthSessionRepository
   | TeamHostEnrollments.TeamHostEnrollments
+  | ManagedPolicy.ManagedPolicy
 > =>
   Layer.effect(
     ThreadTaskStopWorker,
@@ -1812,6 +1864,13 @@ export const layerWorkerWithOptions = (
       const store = yield* ThreadTaskStopStore;
       const authSessions = yield* AuthSessions.AuthSessionRepository;
       const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+      const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+      const authPolicyOpt = yield* Effect.serviceOption(
+        EnvironmentAuthPolicy.EnvironmentAuthPolicy,
+      );
+      const authPolicy = Option.isSome(authPolicyOpt)
+        ? (yield* authPolicyOpt.value.getDescriptor()).policy
+        : undefined;
       const providerIssuerOpt = yield* Effect.serviceOption(ThreadTaskProviderStopIssuer);
       const remoteIssuerOpt = yield* Effect.serviceOption(ThreadTaskRemoteStopIssuer);
       const policyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
@@ -1821,6 +1880,8 @@ export const layerWorkerWithOptions = (
         store,
         authSessions,
         enrollments,
+        managedPolicy,
+        authPolicy,
         providerIssuerOpt,
         remoteIssuerOpt,
         policy: Option.getOrElse(policyOpt, () => DEFAULT_THREAD_TASKS_POLICY),
@@ -1892,7 +1953,8 @@ export const layerWorkerWithOptions = (
           selectionKind: operation.selectionKind,
           hasPersistedReceipt: true,
           recordEvidence,
-          beforeExternalIssue: store.markIssued({ operationId, ordinal, workerId }),
+          beforeExternalIssue: (verifyAuthorized) =>
+            store.markIssued({ operationId, ordinal, workerId, verifyAuthorized }),
           // Once markIssued commits, an unclassified issuer failure leaves external state uncertain;
           // keep the target outstanding so subsequent terminal evidence can still settle it.
           catchExternalCause: (lane) =>

@@ -52,6 +52,7 @@ import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
@@ -83,8 +84,10 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 
-const layerPlatformTest = Layer.merge(
-  Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+const layerPlatformTest = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  ManagedPolicy.layerTest().pipe(Layer.orDie),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
   }),
@@ -6181,6 +6184,7 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
               Layer.succeed(ThreadTaskStopStore, stopStore),
               Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
               Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+              ManagedPolicy.layerTest().pipe(Layer.orDie),
               Layer.succeed(
                 ThreadTasksService,
                 ThreadTasksService.of({
