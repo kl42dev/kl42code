@@ -6396,6 +6396,7 @@
   "054d11f689658874": "En checkout ({checkouts}) har en manuellt redigerad kontextpolicy i inställningarna utan revision, så trådar ignorerar den. Att spara här lämnar den oförändrad; välj den checkouten för att granska, aktivera eller rensa den.",
   "575d6de74174a0fe": "En checkout i det här projektet har en manuellt redigerad kontextpolicy i inställningarna utan revision, så trådar ignorerar den. Att spara här lämnar den oförändrad; välj den checkouten för att granska, aktivera eller rensa den.",
   "5ac8cd26ca72eba6": "Det här projektet har en manuellt redigerad kontextpolicy i inställningarna utan revision, så trådar ignorerar den. Spara nedan för att aktivera den eller återställ för att rensa den.",
+  "a91d0a7da221f352": "Open checkout settings",
   "0499bed517241c5a": "Vissa checkouts i det här projektet kör en äldre server som inte stöder projektets kontextpolicyer; ändringar gäller bara uppdaterade miljöer.",
   "2716ed2a307a4d8f": "Urvalet har ändrats på annat håll. Förhandsgranska det igen innan du sparar.",
   "5a142855539b65e8": "Lös konflikter i urvalet före sparning.",

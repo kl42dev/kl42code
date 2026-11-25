@@ -174,6 +174,15 @@ export interface MobileProjectContextPolicyState {
   readonly unstampedCheckoutLabels: readonly string[];
 }
 
+export interface MobileProjectContextPolicyWarningCheckout {
+  readonly projectKey: string;
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly label: string;
+  readonly online: boolean;
+  readonly openable: boolean;
+}
+
 function deduplicateScopeMembers(
   members: readonly MobileProjectContextPolicyMember[],
 ): readonly MobileProjectContextPolicyMember[] {
@@ -340,4 +349,83 @@ export function planMobileProjectContextPolicyPatch(
     environmentId,
     patch: { projectContextDefaults } as ServerSettingsPatch,
   }));
+}
+
+interface MobileKnownEnvironmentForWarning {
+  readonly environmentId: EnvironmentId;
+  readonly label?: string | null;
+  readonly displayUrl?: string | null;
+  readonly connection?: { readonly phase: string };
+  readonly serverConfig?: {
+    readonly settings: ServerSettings;
+    readonly environment?: {
+      readonly capabilities?: { readonly projectContextPolicy?: boolean };
+    };
+  } | null;
+}
+
+/**
+ * Lists aggregate checkouts that have an unstamped hand-edited context policy so the mobile
+ * warning can open connected ones directly and show offline ones as disabled.
+ */
+export function planMobileProjectContextPolicyWarningCheckouts(
+  targets: readonly ScopedMobileSettingsTarget[],
+  scope: MobileProjectContextPolicyScope | null,
+  connectedEnvironmentIds: ReadonlySet<EnvironmentId>,
+  knownEnvironments: readonly MobileKnownEnvironmentForWarning[] = [],
+): readonly MobileProjectContextPolicyWarningCheckout[] {
+  if (scope === null) return [];
+  const { uniqueMembers, projectTargets, isAggregate } = resolveProjectContextPolicyEntries(
+    targets,
+    scope,
+  );
+  if (!isAggregate) return [];
+  const targetByKey = new Map(projectTargets.map(({ key, target }) => [key, target]));
+  const knownById = new Map(
+    knownEnvironments.map((environment) => [environment.environmentId, environment]),
+  );
+  const checkoutLabels = formatProjectCheckoutLabels(
+    uniqueMembers.map((member) => {
+      const key = `${member.environmentId}:${member.id}`;
+      const targetEnv = targetByKey.get(key)?.environment;
+      const knownEnv = knownById.get(member.environmentId);
+      return {
+        environmentId: member.environmentId,
+        projectId: member.id,
+        environmentLabel:
+          targetEnv?.label ?? knownEnv?.label ?? member.environmentLabel ?? member.environmentId,
+        workspaceRoot: member.workspaceRoot,
+        displayUrl: targetEnv?.displayUrl ?? knownEnv?.displayUrl ?? member.displayUrl ?? null,
+      };
+    }),
+  );
+  const checkouts: MobileProjectContextPolicyWarningCheckout[] = [];
+  for (const member of uniqueMembers) {
+    const key = `${member.environmentId}:${member.id}`;
+    const target = targetByKey.get(key);
+    const knownEnv = knownById.get(member.environmentId);
+    const config = target?.environment.serverConfig ?? knownEnv?.serverConfig ?? null;
+    if (config?.environment?.capabilities?.projectContextPolicy !== true) continue;
+    const stored = readStoredProjectContextPolicy(
+      config.settings.projectSettingsOverrides[member.id],
+    );
+    if (stored.unstampedRaw === undefined) continue;
+    const online =
+      connectedEnvironmentIds.has(member.environmentId) &&
+      (knownEnv?.connection === undefined || knownEnv.connection.phase === "connected");
+    checkouts.push({
+      projectKey: scope.projectKey,
+      environmentId: member.environmentId,
+      projectId: member.id,
+      label:
+        checkoutLabels.get(key) ??
+        target?.environment.label ??
+        knownEnv?.label ??
+        member.environmentLabel ??
+        member.environmentId,
+      online,
+      openable: online,
+    });
+  }
+  return checkouts;
 }

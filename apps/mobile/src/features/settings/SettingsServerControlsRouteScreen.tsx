@@ -40,6 +40,7 @@ import { useSettingsWriter } from "./useSettingsWriter";
 import {
   managedSettingReason,
   planMobileProjectContextPolicyPatch,
+  planMobileProjectContextPolicyWarningCheckouts,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
   readMobileProjectContextPolicyState,
@@ -199,8 +200,14 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
   const environmentMenu = useSettingsEnvironmentMenu();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { selectedTargets, selectedProjectKey, selectedProjectGroup, selectedProjectMembers } =
-    useSettingsEnvironmentFilter();
+  const {
+    availableTargets,
+    selectedTargets,
+    selectedProjectKey,
+    selectedProjectGroup,
+    selectedProjectMembers,
+    selectProjectCheckout,
+  } = useSettingsEnvironmentFilter();
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
   const projectSelected = selectedProjectKey !== null;
   const targets = resolveMobileSettingsTargets(
@@ -314,6 +321,18 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     projectContextPolicyScope !== null
       ? readMobileProjectContextPolicyState(displayTargets, projectContextPolicyScope)
       : null;
+  const availableEnvironmentIds = new Set(
+    (availableTargets ?? selectedTargets).map((target) => target.environmentId),
+  );
+  const projectContextPolicyWarningCheckouts =
+    projectContextPolicyScope !== null
+      ? planMobileProjectContextPolicyWarningCheckouts(
+          displayTargets,
+          projectContextPolicyScope,
+          availableEnvironmentIds,
+          knownEnvironments,
+        )
+      : [];
   const writeProjectContextPolicy = (contextPolicy: ContextPolicy | null) => {
     if (
       projectContextPolicyScope === null ||
@@ -480,9 +499,11 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   <ProjectContextPolicySection
                     scopeKey={`${selectedProjectKey ?? "none"}|${projectContextPolicyScopeMembersKey}|${targetsKey}`}
                     state={projectContextPolicyState}
+                    warningCheckouts={projectContextPolicyWarningCheckouts}
                     disabled={disabled}
                     readOnly={!canWriteSettings}
                     onSave={writeProjectContextPolicy}
+                    onSelectCheckout={selectProjectCheckout}
                   />
                 ) : null}
                 {reference !== null &&

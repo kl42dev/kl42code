@@ -11,6 +11,7 @@ import type { SettingsTarget } from "./settings-environment-filter";
 import {
   managedSettingReason,
   planMobileProjectContextPolicyPatch,
+  planMobileProjectContextPolicyWarningCheckouts,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
   readMobileProjectContextPolicyState,
@@ -565,5 +566,165 @@ describe("mobile project context policy defaults", () => {
     expect(readMobileProjectContextPolicyState(targets, scope).unstampedCheckoutLabels).toEqual(
       expected,
     );
+  });
+
+  it("plans aggregate warning checkouts with openable status for online unstamped members and non-openable status for offline ones", () => {
+    const raw = { mode: "off" as const };
+    const stamped = {
+      contextPolicy: { mode: "off" as const },
+      contextPolicyRevision: "rev-stamped",
+    };
+    const thirdId = "third" as EnvironmentId;
+    const thirdProject = "third-project" as ProjectId;
+    const fourthId = "fourth" as EnvironmentId;
+    const fourthProject = "fourth-project" as ProjectId;
+
+    const envOnlineUnstamped = {
+      ...environmentWithPolicyCap(
+        firstId,
+        {
+          ...DEFAULT_SERVER_SETTINGS,
+          projectSettingsOverrides: { [firstProject]: { contextPolicy: raw } },
+        },
+        true,
+        "QA Desktop",
+      ),
+      connection: { phase: "connected" as const },
+      displayUrl: "https://alpha.ts.net:3773",
+    } as SettingsTarget;
+    const envOnlineStamped = {
+      ...environmentWithPolicyCap(
+        secondId,
+        {
+          ...DEFAULT_SERVER_SETTINGS,
+          projectSettingsOverrides: { [secondProject]: stamped },
+        },
+        true,
+        "Build Box",
+      ),
+      connection: { phase: "connected" as const },
+      displayUrl: "https://build.ts.net:3773",
+    } as SettingsTarget;
+    const envOfflineCachedUnstamped = {
+      ...environmentWithPolicyCap(
+        thirdId,
+        {
+          ...DEFAULT_SERVER_SETTINGS,
+          projectSettingsOverrides: { [thirdProject]: { contextPolicy: raw } },
+        },
+        true,
+        "QA Desktop",
+      ),
+      connection: { phase: "disconnected" as const },
+      displayUrl: "https://gamma.ts.net:3773",
+    };
+    const envOfflineUnknown = {
+      environmentId: fourthId,
+      label: "Laptop",
+      displayUrl: null,
+      connection: { phase: "disconnected" as const },
+      serverConfig: null,
+    };
+
+    const members = [
+      {
+        environmentId: firstId,
+        id: firstProject,
+        workspaceRoot: "/work/a",
+        environmentLabel: "QA Desktop",
+        displayUrl: "https://alpha.ts.net:3773",
+      },
+      {
+        environmentId: secondId,
+        id: secondProject,
+        workspaceRoot: "/work/b",
+        environmentLabel: "Build Box",
+        displayUrl: "https://build.ts.net:3773",
+      },
+      {
+        environmentId: thirdId,
+        id: thirdProject,
+        workspaceRoot: "/work/c",
+        environmentLabel: "QA Desktop",
+        displayUrl: "https://gamma.ts.net:3773",
+      },
+      {
+        environmentId: fourthId,
+        id: fourthProject,
+        workspaceRoot: "/work/d",
+        environmentLabel: "Laptop",
+        displayUrl: null,
+      },
+    ];
+    const aggregateScope = { projectKey: "qa-project", members };
+    const connectedTargets = resolveMobileSettingsTargets(
+      [envOnlineUnstamped, envOnlineStamped],
+      members,
+    );
+    const connectedIds = new Set<EnvironmentId>([firstId, secondId]);
+
+    expect(
+      planMobileProjectContextPolicyWarningCheckouts(
+        connectedTargets,
+        aggregateScope,
+        connectedIds,
+        [envOnlineUnstamped, envOnlineStamped, envOfflineCachedUnstamped, envOfflineUnknown],
+      ),
+    ).toEqual([
+      {
+        projectKey: "qa-project",
+        environmentId: firstId,
+        projectId: firstProject,
+        label: "QA Desktop · /work/a",
+        online: true,
+        openable: true,
+      },
+      {
+        projectKey: "qa-project",
+        environmentId: thirdId,
+        projectId: thirdProject,
+        label: "QA Desktop · /work/c",
+        online: false,
+        openable: false,
+      },
+    ]);
+
+    // If the previously connected unstamped target drops offline while still shown in displayTargets,
+    // it remains listed but is no longer openable.
+    expect(
+      planMobileProjectContextPolicyWarningCheckouts(
+        connectedTargets,
+        aggregateScope,
+        new Set<EnvironmentId>([secondId]),
+        [envOnlineStamped, envOfflineCachedUnstamped, envOfflineUnknown],
+      ),
+    ).toEqual([
+      {
+        projectKey: "qa-project",
+        environmentId: firstId,
+        projectId: firstProject,
+        label: "QA Desktop · /work/a",
+        online: false,
+        openable: false,
+      },
+      {
+        projectKey: "qa-project",
+        environmentId: thirdId,
+        projectId: thirdProject,
+        label: "QA Desktop · /work/c",
+        online: false,
+        openable: false,
+      },
+    ]);
+
+    // Concrete single-checkout scope lists no aggregate redirect rows.
+    expect(
+      planMobileProjectContextPolicyWarningCheckouts(
+        connectedTargets.slice(0, 1),
+        { projectKey: "qa-project", members: [members[0]!] },
+        connectedIds,
+        [envOnlineUnstamped],
+      ),
+    ).toEqual([]);
   });
 });

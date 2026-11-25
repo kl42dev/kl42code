@@ -16,8 +16,14 @@ import { AccessibilityInfo, Pressable, TextInput, View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { ListRow } from "../../../components/ui/ListRow";
+import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { SegmentedControl } from "../../../components/ui/SegmentedControl";
-import type { MobileProjectContextPolicyState } from "../settings-scoped-server";
+import type { SettingsCheckout } from "../settings-environment-filter.logic";
+import type {
+  MobileProjectContextPolicyState,
+  MobileProjectContextPolicyWarningCheckout,
+} from "../settings-scoped-server";
 import { SettingsSection } from "./SettingsSection";
 
 type ProjectPolicyMode = "defaults" | "threshold" | "off";
@@ -436,9 +442,11 @@ function announcePolite(message: string) {
 export function ProjectContextPolicySection(props: {
   readonly scopeKey: string;
   readonly state: MobileProjectContextPolicyState;
+  readonly warningCheckouts?: readonly MobileProjectContextPolicyWarningCheckout[];
   readonly disabled: boolean;
   readonly readOnly?: boolean;
   readonly onSave: (policy: ContextPolicy | null) => void;
+  readonly onSelectCheckout?: (projectKey: string, checkout: SettingsCheckout) => void;
 }) {
   const gt = useGT();
   const resolve = useMessages();
@@ -465,6 +473,11 @@ export function ProjectContextPolicySection(props: {
   if (!props.state.anySupported) return null;
 
   const editorKey = `${props.scopeKey}:${props.state.revision ?? "none"}:${JSON.stringify(props.state.effective ?? null)}:${JSON.stringify(props.state.unstampedRaw ?? null)}`;
+  const warningCheckouts = props.warningCheckouts ?? [];
+  const warningLabels =
+    warningCheckouts.length > 0
+      ? warningCheckouts.map((checkout) => checkout.label)
+      : props.state.unstampedCheckoutLabels;
 
   return (
     <SettingsSection
@@ -475,21 +488,56 @@ export function ProjectContextPolicySection(props: {
       )}
     >
       {props.state.hasUnstampedRaw ? (
-        <View className="border-b border-border bg-subtle-strong px-4 py-2.5">
-          <Text className="text-xs text-foreground">
-            {props.state.isAggregate
-              ? props.state.unstampedCheckoutLabels.length > 0
-                ? gt(
-                    "A checkout ({checkouts}) has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
-                    { checkouts: props.state.unstampedCheckoutLabels.join(", ") },
-                  )
+        <View className="border-b border-border bg-subtle-strong">
+          <View className="px-4 py-2.5">
+            <Text className="text-xs text-foreground">
+              {props.state.isAggregate
+                ? warningLabels.length > 0
+                  ? gt(
+                      "A checkout ({checkouts}) has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+                      { checkouts: warningLabels.join(", ") },
+                    )
+                  : gt(
+                      "A checkout in this project has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
+                    )
                 : gt(
-                    "A checkout in this project has a hand-edited context policy in settings without a revision, so threads ignore it. Saving here leaves it unchanged; select that checkout to review, activate, or clear it.",
-                  )
-              : gt(
-                  "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
-                )}
-          </Text>
+                    "This project has a hand-edited context policy in settings without a revision, so threads ignore it. Save below to activate it or reset to clear it.",
+                  )}
+            </Text>
+          </View>
+          {props.state.isAggregate && warningCheckouts.length > 0 ? (
+            <View className="border-t border-border">
+              {warningCheckouts.map((checkout, index) => (
+                <View
+                  key={`${checkout.environmentId}:${checkout.projectId}`}
+                  className={index > 0 ? "border-t border-border-subtle" : undefined}
+                >
+                  {checkout.openable && props.onSelectCheckout ? (
+                    <ListRow
+                      icon="folder"
+                      label={checkout.label}
+                      description={gt("Open checkout settings")}
+                      onPress={() =>
+                        props.onSelectCheckout?.(checkout.projectKey, {
+                          environmentId: checkout.environmentId,
+                          projectId: checkout.projectId,
+                        })
+                      }
+                    />
+                  ) : (
+                    <View accessible accessibilityLabel={`${checkout.label}, ${gt("Offline")}`}>
+                      <ListRowLayout
+                        icon="folder"
+                        label={checkout.label}
+                        description={gt("Offline")}
+                        disabled
+                      />
+                    </View>
+                  )}
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
       ) : null}
       {!props.state.allSupported ? (

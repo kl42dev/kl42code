@@ -6390,6 +6390,7 @@
   "054d11f689658874": "Um checkout ({checkouts}) tem uma política de contexto editada manualmente nas configurações sem revisão, portanto as threads a ignoram. Salvar aqui não a altera; selecione esse checkout para revisá-la, ativá-la ou limpá-la.",
   "575d6de74174a0fe": "Um checkout neste projeto tem uma política de contexto editada manualmente nas configurações sem revisão, portanto as threads a ignoram. Salvar aqui não a altera; selecione esse checkout para revisá-la, ativá-la ou limpá-la.",
   "5ac8cd26ca72eba6": "Este projeto tem uma política de contexto editada manualmente nas configurações sem revisão, portanto as threads a ignoram. Salve abaixo para ativá-la ou redefina para limpá-la.",
+  "a91d0a7da221f352": "Open checkout settings",
   "0499bed517241c5a": "Alguns checkouts neste projeto executam um servidor mais antigo que não oferece suporte a políticas de contexto de projeto; as alterações se aplicam apenas a ambientes atualizados.",
   "2716ed2a307a4d8f": "A seleção mudou em outro lugar. Confira a prévia novamente antes de salvar.",
   "5a142855539b65e8": "Resolva os conflitos de seleção antes de salvar.",

@@ -1,4 +1,4 @@
-import type { ContextPolicy } from "@t3tools/contracts";
+import type { ContextPolicy, EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -98,6 +98,51 @@ vi.mock("../../../components/ui/SegmentedControl", () => ({
           {option.label}
         </button>
       ))}
+    </div>
+  ),
+}));
+vi.mock("../../../components/ui/ListRow", () => ({
+  ListRow: ({
+    label,
+    description,
+    detail,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    description?: string;
+    detail?: string;
+    disabled?: boolean;
+    onPress: () => void;
+  }) => (
+    <button
+      type="button"
+      disabled={disabled}
+      aria-label={[label, description, detail].filter(Boolean).join(", ")}
+      onClick={onPress}
+    >
+      <span>{label}</span>
+      {description ? <span>{description}</span> : null}
+      {detail ? <span>{detail}</span> : null}
+    </button>
+  ),
+}));
+vi.mock("../../../components/ui/ListRowLayout", () => ({
+  ListRowLayout: ({
+    label,
+    description,
+    detail,
+    disabled,
+  }: {
+    label: string;
+    description?: string;
+    detail?: string;
+    disabled?: boolean;
+  }) => (
+    <div data-row-layout="" data-disabled={String(Boolean(disabled))}>
+      <span>{label}</span>
+      {description ? <span>{description}</span> : null}
+      {detail ? <span>{detail}</span> : null}
     </div>
   ),
 }));
@@ -398,5 +443,74 @@ describe("ProjectContextPolicySection scope boundaries", () => {
     expect(
       container.querySelector<HTMLInputElement>('input[aria-label="Compact at (tokens)"]')?.value,
     ).toBe("120000");
+  });
+
+  it("opens an online unstamped checkout from the aggregate warning and lists offline ones as non-pressable", () => {
+    const onSave = vi.fn<(policy: ContextPolicy | null) => void>();
+    const onSelectCheckout = vi.fn();
+    const onlineEnv = "env-a" as EnvironmentId;
+    const onlineProject = "proj-a" as ProjectId;
+    const offlineEnv = "env-b" as EnvironmentId;
+    const offlineProject = "proj-b" as ProjectId;
+
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-agg|env-a:proj-a,env-b:proj-b|env-a:proj-a"
+          state={{
+            ...emptySupportedState,
+            supportedCount: 1,
+            totalCount: 1,
+            isAggregate: true,
+            writableCount: 0,
+            mixed: false,
+            hasAnyEffective: false,
+            hasUnstampedRaw: true,
+            unstampedRaw: { mode: "off" },
+            unstampedCheckoutLabels: ["QA Desktop · /work/a"],
+          }}
+          warningCheckouts={[
+            {
+              projectKey: "project-agg",
+              environmentId: onlineEnv,
+              projectId: onlineProject,
+              label: "QA Desktop · /work/a",
+              online: true,
+              openable: true,
+            },
+            {
+              projectKey: "project-agg",
+              environmentId: offlineEnv,
+              projectId: offlineProject,
+              label: "QA Desktop · /work/b",
+              online: false,
+              openable: false,
+            },
+          ]}
+          disabled={false}
+          onSave={onSave}
+          onSelectCheckout={onSelectCheckout}
+        />,
+      );
+    });
+
+    const buttons = Array.from(container.querySelectorAll("button"));
+    expect(buttons).toHaveLength(1);
+    const openRow = buttons[0]!;
+    expect(openRow.getAttribute("aria-label")).toBe("QA Desktop · /work/a, Open checkout settings");
+    act(() => {
+      openRow.click();
+    });
+    expect(onSelectCheckout).toHaveBeenCalledOnce();
+    expect(onSelectCheckout).toHaveBeenCalledWith("project-agg", {
+      environmentId: onlineEnv,
+      projectId: onlineProject,
+    });
+
+    const offlineRow = container.querySelector('[data-row-layout=""]');
+    expect(offlineRow).not.toBeNull();
+    expect(offlineRow?.getAttribute("data-disabled")).toBe("true");
+    expect(offlineRow?.textContent).toContain("QA Desktop · /work/b");
+    expect(offlineRow?.textContent).toContain("Offline");
   });
 });

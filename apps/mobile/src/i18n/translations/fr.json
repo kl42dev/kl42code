@@ -6390,6 +6390,7 @@
   "054d11f689658874": "Un checkout ({checkouts}) comporte une politique de contexte modifiée manuellement dans les paramètres sans révision, que les fils ignorent donc. Enregistrer ici ne la modifie pas ; sélectionnez ce checkout pour la vérifier, l’activer ou la supprimer.",
   "575d6de74174a0fe": "Un checkout de ce projet comporte une politique de contexte modifiée manuellement dans les paramètres sans révision, que les fils ignorent donc. Enregistrer ici ne la modifie pas ; sélectionnez ce checkout pour la vérifier, l’activer ou la supprimer.",
   "5ac8cd26ca72eba6": "Ce projet comporte une politique de contexte modifiée manuellement dans les paramètres sans révision, que les fils ignorent donc. Enregistrez ci-dessous pour l’activer ou réinitialisez pour la supprimer.",
+  "a91d0a7da221f352": "Open checkout settings",
   "0499bed517241c5a": "Certains checkouts de ce projet utilisent un serveur plus ancien qui ne prend pas en charge les politiques de contexte de projet ; les modifications ne s’appliquent qu’aux environnements mis à jour.",
   "2716ed2a307a4d8f": "La sélection a été modifiée ailleurs. Affichez un nouvel aperçu avant d’enregistrer.",
   "5a142855539b65e8": "Résolvez les conflits de sélection avant d’enregistrer.",
