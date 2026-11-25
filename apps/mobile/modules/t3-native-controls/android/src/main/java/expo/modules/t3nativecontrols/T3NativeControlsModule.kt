@@ -8,6 +8,9 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.text.format.DateFormat
+import android.view.accessibility.AccessibilityNodeInfo
+import com.facebook.react.uimanager.IllegalViewOperationException
+import com.facebook.react.uimanager.UIManagerHelper
 import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -24,6 +27,29 @@ class T3NativeControlsModule : Module() {
   @Suppress("TooGenericExceptionCaught") // Clear the pending promise before rethrowing.
   override fun definition() = ModuleDefinition {
     Name("T3NativeControls")
+
+    View(T3TaskFocusScope::class) {
+      Name("TaskFocusScope")
+      Events("onFocusChanged")
+      GroupView<T3TaskFocusScope> {}
+    }
+
+    AsyncFunction("restoreTaskAccessibilityFocus") { previous: Int, candidates: List<Int> ->
+      val context = appContext.reactContext ?: return@AsyncFunction
+      for (tag in candidates) {
+        val view = try {
+          UIManagerHelper.getUIManagerForReactTag(context, tag)?.resolveView(tag)
+        } catch (_: IllegalViewOperationException) {
+          null
+        } ?: continue
+        if (!view.isShown || !view.isEnabled || !view.hasWindowFocus()) continue
+        val current = view.rootView.accessibilityFocusedDescendant()
+        if (current != null && current.id != previous) return@AsyncFunction
+        if (view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)) {
+          return@AsyncFunction
+        }
+      }
+    }.runOnQueue(Queues.MAIN)
 
     // React Native sets this once, at launch, from the system theme rather than the app's.
     AsyncFunction("setNavigationBarStyle") { light: Boolean ->

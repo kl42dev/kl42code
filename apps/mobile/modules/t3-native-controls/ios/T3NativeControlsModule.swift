@@ -53,6 +53,26 @@ public final class T3NativeControlsModule: Module {
       Events("onMetricsChange")
     }
 
+    View(T3TaskFocusScope.self) {
+      ViewName("TaskFocusScope")
+      Events("onFocusChanged")
+    }
+
+    AsyncFunction("restoreTaskAccessibilityFocus") { (previous: Int, candidates: [Int]) in
+      if let current = UIAccessibility.focusedElement(using: nil),
+         T3TaskFocusScope.hostView(for: current)?.tag != previous {
+        return
+      }
+      for tag in candidates {
+        guard let view = self.appContext?.findView(withTag: tag, ofType: UIView.self),
+              view.window != nil, !view.isHidden,
+              !view.accessibilityTraits.contains(.notEnabled)
+        else { continue }
+        UIAccessibility.post(notification: .layoutChanged, argument: view)
+        return
+      }
+    }.runOnQueue(.main)
+
     View(T3ScrollEdgeBleedView.self) {
       ViewName("ScrollEdgeBleed")
     }
