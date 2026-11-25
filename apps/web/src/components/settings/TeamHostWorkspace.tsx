@@ -1,12 +1,26 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  presentAgentPanel,
+  selectAgentPanel,
+  type AgentPanelConfig,
+} from "@t3tools/client-runtime/state/threads";
 import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
-import { useGT } from "gt-react";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { useGT, useLocale, useMessages } from "gt-react";
 import { useId, useState } from "react";
 
 import { TeamHostAgentToolsSection } from "../chat/AgentToolsSection";
+import { ContextPolicySection } from "../chat/ContextPolicyControls";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/textarea";
+
+const EMPTY_TEAM_HOST_CONFIG_ATOM = Atom.make(
+  AsyncResult.success<AgentPanelConfig | null>(null),
+).pipe(Atom.withLabel("team-host-workspace:empty-config"));
+const DEFAULT_TEAM_HOST_SYNC_ATOM = Atom.make(true).pipe(
+  Atom.withLabel("team-host-workspace:default-sync"),
+);
 
 export function TeamHostWorkspace({
   workspace,
@@ -95,13 +109,59 @@ function ThreadConversation({
   readonly threadId: ThreadId;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const result = useAtomValue(workspace.thread(threadId));
+  const configResult = useAtomValue(workspace.serverConfig ?? EMPTY_TEAM_HOST_CONFIG_ATOM);
+  const threadSynchronized = useAtomValue(
+    workspace.threadSynchronized?.(threadId) ?? DEFAULT_TEAM_HOST_SYNC_ATOM,
+  );
   const connected = workspace.phase === "connected";
   const projection = connected && result._tag === "Success" ? result.value : null;
+  const serverConfig = connected && configResult._tag === "Success" ? configResult.value : null;
+  const supportsContextPolicy = serverConfig?.environment.capabilities.threadContextPolicy === true;
+  const agentPanel =
+    connected && projection !== null && supportsContextPolicy
+      ? selectAgentPanel({
+          projection,
+          shell: null,
+          config: serverConfig,
+          projectPath: null,
+          environmentLabel: workspace.label,
+          evidenceCurrent: connected && threadSynchronized,
+        })
+      : null;
+  const presentedPanel =
+    agentPanel !== null && agentPanel.context.policy !== null
+      ? presentAgentPanel(agentPanel, locale, resolve)
+      : null;
+  const setContextPolicy = workspace.setContextPolicy ?? null;
+  const canEditContextPolicy =
+    connected && threadSynchronized && workspace.canSend && setContextPolicy !== null;
   return (
     <div className="space-y-3">
       {projection ? (
         <h4 className="break-all text-sm font-medium">{projection.thread.title}</h4>
+      ) : null}
+      {connected && agentPanel?.context.policy != null && presentedPanel?.contextPolicy != null ? (
+        <ContextPolicySection
+          policy={agentPanel.context.policy}
+          presented={presentedPanel.contextPolicy}
+          usedPercent={presentedPanel.contextMeter.used}
+          canEdit={canEditContextPolicy}
+          {...(setContextPolicy === null
+            ? {}
+            : {
+                onSave: async (contextPolicy, commandId) => {
+                  const saveResult = await setContextPolicy(threadId, contextPolicy, commandId);
+                  if (saveResult.ok) return saveResult;
+                  return {
+                    ...saveResult,
+                    message: saveResult.message || gt("Could not save context policy."),
+                  };
+                },
+              })}
+        />
       ) : null}
       {connected ? <TeamHostAgentToolsSection workspace={workspace} threadId={threadId} /> : null}
       {projection ? (

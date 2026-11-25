@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationReadScope,
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
@@ -3041,6 +3042,220 @@ describe("team host settings", () => {
         );
         expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
         expect(reads).toBe(2);
+      }),
+  );
+
+  it.effect(
+    "streams destination config for Team Host roles and binds context policy saves to an active trusted-operator lease",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* setup();
+        const configEvents = yield* Queue.unbounded<ServerConfigStreamEvent>();
+        const threadEvents = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const liveHandle = harness.handle;
+        const setHost = (
+          state: TeamHostConnectionState,
+          valid: Effect.Effect<void, ConnectionTransientError> = Effect.void,
+        ) => {
+          const access = state.access;
+          return Effect.gen(function* () {
+            yield* harness.setConnection(state);
+            yield* SubscriptionRef.set(harness.supervisor.state, state.connection);
+            yield* SubscriptionRef.set(
+              harness.supervisor.prepared,
+              Option.fromNullishOr(
+                access && {
+                  environmentId: target.environmentId,
+                  label: "Team host",
+                  httpBaseUrl: target.origins[0]!,
+                  socketUrl: "wss://team.example.test",
+                  target: {
+                    _tag: "TeamHostConnectionTarget",
+                    environmentId: target.environmentId,
+                    label: "Team host",
+                    origin: target.origins[0]!,
+                    probe: Effect.die("Unexpected probe"),
+                    prepare: Effect.die("Unexpected prepare"),
+                    deny: () => Effect.die("Unexpected denial"),
+                  },
+                  httpAuthorization: {
+                    ...access,
+                    _tag: "TeamHost",
+                    valid,
+                    ended: Effect.never,
+                    release: Effect.void,
+                    deny: () => Effect.void,
+                    request: () => Effect.die("Unexpected HTTP request"),
+                  },
+                },
+              ),
+            );
+            yield* SubscriptionRef.set(
+              harness.supervisor.session,
+              Option.fromNullishOr(
+                access && {
+                  client: {
+                    [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (
+                      command: OrchestrationV2Command,
+                    ) => harness.dispatch(state.connection.generation, command),
+                    [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+                      Stream.make({
+                        kind: "snapshot",
+                        snapshot: v2ShellSnapshot,
+                      } satisfies OrchestrationV2ShellStreamItem),
+                    [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
+                      Stream.fromQueue(threadEvents),
+                  } as unknown as RpcSession["client"],
+                  initialConfig: Effect.die("Unexpected initial config"),
+                  subscribeServerConfig: () => Stream.fromQueue(configEvents),
+                  ready: Effect.void,
+                  probe: Effect.void,
+                  inboundFrames: Effect.succeed(0),
+                  closed: Effect.never,
+                },
+              ),
+            );
+          });
+        };
+        const followEnvironment = yield* Layer.build(
+          Layer.merge(
+            Layer.succeed(EnvironmentSupervisor, harness.supervisor),
+            Layer.mock(EnvironmentCacheStore)({}),
+          ),
+        );
+        const origFollow = liveHandle.follow;
+        (liveHandle as { follow: TeamHostConnection["follow"] }).follow = (stream) =>
+          stream.pipe(Stream.provideContext(followEnvironment));
+        void origFollow;
+
+        yield* harness.waitForDirectory();
+        yield* Effect.promise(() => harness.settings.connect(harness.registry, target));
+
+        // 1. Viewer role: gets serverConfig and threadSynchronized, never gets setContextPolicy.
+        yield* setHost(firstConnection);
+        const viewerRow = (yield* harness.when(
+          (view) => view.rows[0]?.phase === "connected" && view.rows[0]?.activeProfile === "viewer",
+        )).rows[0]!;
+        const viewerWorkspace = harness.settings.workspace(harness.registry, viewerRow)!;
+        expect(viewerWorkspace.setContextPolicy).toBeNull();
+        expect(viewerWorkspace.serverConfig).toBeDefined();
+
+        yield* AtomRegistry.mount(harness.registry, viewerWorkspace.serverConfig!);
+        const serverConfigSnapshot = {
+          environment: {
+            environmentId: target.environmentId,
+            label: "Team host",
+            capabilities: { threadContextPolicy: true },
+          },
+          providers: [],
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        yield* Queue.offer(configEvents, {
+          version: 1,
+          type: "snapshot",
+          config: serverConfigSnapshot,
+        });
+        const loadedConfig = yield* AtomRegistry.toStream(
+          harness.registry,
+          viewerWorkspace.serverConfig!,
+        ).pipe(
+          Stream.filter((result) => result._tag === "Success" && result.value !== null),
+          Stream.runHead,
+        );
+        const loadedConfigResult = Option.getOrThrow(loadedConfig);
+        expect(
+          loadedConfigResult._tag === "Success" &&
+            loadedConfigResult.value?.environment.capabilities.threadContextPolicy,
+        ).toBe(true);
+
+        // Verify threadSynchronized stays false on snapshot until synchronized arrives.
+        const viewerThreadAtom = viewerWorkspace.thread(v2ThreadId);
+        const viewerSyncAtom = viewerWorkspace.threadSynchronized!(v2ThreadId);
+        yield* AtomRegistry.mount(harness.registry, viewerThreadAtom);
+        yield* AtomRegistry.mount(harness.registry, viewerSyncAtom);
+        yield* Queue.offer(threadEvents, {
+          kind: "snapshot",
+          snapshotSequence: 1,
+          projection: v2Projection,
+        });
+        yield* AtomRegistry.toStream(harness.registry, viewerThreadAtom).pipe(
+          Stream.filter((result) => result._tag === "Success" && result.value !== null),
+          Stream.runHead,
+        );
+        expect(harness.registry.get(viewerSyncAtom)).toBe(false);
+        yield* Queue.offer(threadEvents, { kind: "synchronized" });
+        const synced = yield* AtomRegistry.toStream(harness.registry, viewerSyncAtom).pipe(
+          Stream.filter((value) => value === true),
+          Stream.runHead,
+        );
+        expect(Option.getOrThrow(synced)).toBe(true);
+
+        // 2. Trusted operator: can dispatch thread.context-policy.set on the active lease.
+        const operatorState: TeamHostConnectionState = {
+          access: operatorAccess,
+          closed: false,
+          connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connected", generation: 2 },
+        };
+        yield* setHost(operatorState);
+        const operatorRow = (yield* harness.when(
+          (view) =>
+            view.rows[0]?.phase === "connected" &&
+            view.rows[0]?.activeProfile === "trusted-operator",
+        )).rows[0]!;
+        const operatorWorkspace = harness.settings.workspace(harness.registry, operatorRow)!;
+        expect(operatorWorkspace.setContextPolicy).not.toBeNull();
+        const cmdId = CommandId.make("team-policy-1");
+        const saveResult = yield* Effect.promise(() =>
+          operatorWorkspace.setContextPolicy!(
+            v2ThreadId,
+            { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_500 } },
+            cmdId,
+          ),
+        );
+        expect(saveResult).toEqual({ ok: true });
+        expect(harness.dispatch).toHaveBeenCalledWith(2, {
+          type: "thread.context-policy.set",
+          commandId: cmdId,
+          threadId: v2ThreadId,
+          contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_500 } },
+        });
+
+        // 2b. Expired lease on operator refuses setContextPolicy without dispatching.
+        harness.dispatch.mockClear();
+        yield* setHost(
+          operatorState,
+          Effect.fail(
+            new ConnectionTransientError({
+              reason: "session-pending",
+              detail: "Lease expired.",
+            }),
+          ),
+        );
+        const expiredAttempt = yield* Effect.promise(() =>
+          operatorWorkspace.setContextPolicy!(v2ThreadId, null, CommandId.make("team-policy-exp")),
+        );
+        expect(expiredAttempt.ok).toBe(false);
+        expect(harness.dispatch).not.toHaveBeenCalled();
+
+        // 3. Downgrade to viewer removes setContextPolicy and refuses the stale operator handle.
+        harness.dispatch.mockClear();
+        const downgradedState: TeamHostConnectionState = {
+          access: viewerAccess,
+          closed: false,
+          connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connected", generation: 3 },
+        };
+        yield* setHost(downgradedState);
+        const downgradedRow = (yield* harness.when(
+          (view) => view.rows[0]?.phase === "connected" && view.rows[0]?.activeProfile === "viewer",
+        )).rows[0]!;
+        expect(
+          harness.settings.workspace(harness.registry, downgradedRow)?.setContextPolicy,
+        ).toBeNull();
+        const staleAttempt = yield* Effect.promise(() =>
+          operatorWorkspace.setContextPolicy!(v2ThreadId, null, CommandId.make("team-policy-2")),
+        );
+        expect(staleAttempt.ok).toBe(false);
+        expect(harness.dispatch).not.toHaveBeenCalled();
       }),
   );
 });

@@ -4,19 +4,31 @@ import {
   type TeamHostWorkspaceView,
   type ToolkitPolicySummaryObservation,
 } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  presentAgentPanel,
+  selectAgentPanel,
+  type AgentPanelConfig,
+} from "@t3tools/client-runtime/state/threads";
 import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
-import { useGT } from "gt-react-native";
+import { AsyncResult, Atom } from "effect/reactivity";
+import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useContext, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { AgentToolsSection } from "../../threads/AgentToolsSection";
+import { MobileContextPolicySection } from "../../threads/ContextPolicySection";
 
 const EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
 ).pipe(Atom.withLabel("team-host-tools-summary:empty"));
+const EMPTY_TEAM_HOST_CONFIG_ATOM = Atom.make(
+  AsyncResult.success<AgentPanelConfig | null>(null),
+).pipe(Atom.withLabel("team-host-mobile-workspace:empty-config"));
+const DEFAULT_TEAM_HOST_SYNC_ATOM = Atom.make(true).pipe(
+  Atom.withLabel("team-host-mobile-workspace:default-sync"),
+);
 
 export function TeamHostWorkspace({
   workspace,
@@ -101,10 +113,36 @@ function ThreadConversation({
   readonly threadId: ThreadId;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
   const registry = useContext(RegistryContext);
   const result = useAtomValue(workspace.thread(threadId));
+  const configResult = useAtomValue(workspace.serverConfig ?? EMPTY_TEAM_HOST_CONFIG_ATOM);
+  const threadSynchronized = useAtomValue(
+    workspace.threadSynchronized?.(threadId) ?? DEFAULT_TEAM_HOST_SYNC_ATOM,
+  );
   const connected = workspace.phase === "connected";
   const projection = connected && result._tag === "Success" ? result.value : null;
+  const serverConfig = connected && configResult._tag === "Success" ? configResult.value : null;
+  const supportsContextPolicy = serverConfig?.environment.capabilities.threadContextPolicy === true;
+  const agentPanel =
+    connected && projection !== null && supportsContextPolicy
+      ? selectAgentPanel({
+          projection,
+          shell: null,
+          config: serverConfig,
+          projectPath: null,
+          environmentLabel: workspace.label,
+          evidenceCurrent: connected && threadSynchronized,
+        })
+      : null;
+  const presentedPanel =
+    agentPanel !== null && agentPanel.context.policy !== null
+      ? presentAgentPanel(agentPanel, locale, resolve)
+      : null;
+  const setContextPolicy = workspace.setContextPolicy ?? null;
+  const canEditContextPolicy =
+    connected && threadSynchronized && workspace.canSend && setContextPolicy !== null;
   const toolsTarget = useAtomValue(workspace.toolsTarget(threadId));
   const attributionUnavailable = toolsTarget.kind === "unattributable";
   const isNativeChild = toolsTarget.kind !== "self";
@@ -155,6 +193,25 @@ function ThreadConversation({
             ? gt("Could not load the thread. Reopen it to try again.")
             : gt("Loading thread…")}
         </Text>
+      ) : null}
+      {connected && agentPanel?.context.policy != null && presentedPanel?.contextPolicy != null ? (
+        <MobileContextPolicySection
+          policy={agentPanel.context.policy}
+          presented={presentedPanel.contextPolicy}
+          canEdit={canEditContextPolicy}
+          {...(setContextPolicy === null
+            ? {}
+            : {
+                onSave: async (contextPolicy, commandId) => {
+                  const saveResult = await setContextPolicy(threadId, contextPolicy, commandId);
+                  if (saveResult.ok) return saveResult;
+                  return {
+                    ...saveResult,
+                    message: saveResult.message || gt("Could not save context policy."),
+                  };
+                },
+              })}
+        />
       ) : null}
       {connected ? (
         <AgentToolsSection

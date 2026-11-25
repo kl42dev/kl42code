@@ -11,13 +11,19 @@ import {
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import {
+  CommandId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   ThreadId,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
+import type { AgentPanelConfig } from "@t3tools/client-runtime/state/threads";
 import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, type ReactNode } from "react";
@@ -70,6 +76,73 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
+  TextInput: ({
+    value,
+    onChangeText,
+    editable = true,
+    accessibilityLabel,
+  }: {
+    value?: string;
+    onChangeText?: (value: string) => void;
+    editable?: boolean;
+    accessibilityLabel?: string;
+  }) => (
+    <input
+      aria-label={accessibilityLabel}
+      value={value ?? ""}
+      disabled={!editable}
+      onChange={(event) => onChangeText?.(event.target.value)}
+    />
+  ),
+}));
+vi.mock("../../../components/ui/SegmentedControl", () => ({
+  SegmentedControl: <Value extends string>({
+    options,
+    selected,
+    onSelect,
+  }: {
+    options: ReadonlyArray<{ readonly value: Value; readonly label: string }>;
+    selected: Value;
+    onSelect: (value: Value) => void;
+  }) => (
+    <div role="radiogroup">
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          aria-pressed={option.value === selected}
+          onClick={() => onSelect(option.value)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  ),
+}));
+vi.mock("../../../components/ui/ThemedSwitch", () => ({
+  ThemedSwitch: ({
+    value,
+    disabled,
+    accessibilityLabel,
+    onValueChange,
+  }: {
+    value: boolean;
+    disabled?: boolean;
+    accessibilityLabel?: string;
+    onValueChange: (next: boolean) => void;
+  }) => (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={value}
+      aria-label={accessibilityLabel}
+      disabled={disabled}
+      onClick={() => onValueChange(!value)}
+    />
+  ),
+}));
+vi.mock("../../../lib/uuid", () => ({
+  uuidv4: () => "team-mobile-cmd-next",
 }));
 vi.mock("../../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../../components/ui/AppText", () => ({
@@ -288,6 +361,15 @@ function renderWorkspace(registry: AtomRegistry.AtomRegistry, workspace: TeamHos
   );
   return {
     container,
+    rerender(nextWorkspace: TeamHostWorkspaceView) {
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <TeamHostWorkspace workspace={nextWorkspace} close={() => {}} />
+          </RegistryContext.Provider>,
+        ),
+      );
+    },
     [Symbol.dispose]() {
       act(() => root.unmount());
       registry.dispose();
@@ -757,4 +839,168 @@ it("uses shared Team Host toolsTarget and passes the selected threadId when the 
     "Follows the owning thread's read-only tool gate.",
   );
   expect(screen.container.textContent).not.toContain("attribution is unavailable");
+});
+
+it("renders Context policy status for viewer, enables editing for trusted operator, and removes edit on downgrade or expiry", async () => {
+  const registry = AtomRegistry.make();
+  const ptId = ProviderThreadId.make("team-mobile-pt");
+  const sessionId = ProviderSessionId.make("team-mobile-sess");
+  const cmdId = CommandId.make("team-mobile-cmd");
+  const policyProjection: OrchestrationV2ThreadProjection = {
+    ...threadProjection,
+    thread: {
+      ...threadProjection.thread,
+      activeProviderThreadId: ptId,
+      contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+      contextPolicyRevision: cmdId,
+    },
+    effectiveContextPolicy: {
+      key: { source: "thread", revision: cmdId },
+      policy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+    },
+    providerThreads: [
+      {
+        id: ptId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId,
+        providerSessionId: sessionId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          nativeId: "native-team",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        nativeMetadata: { modelSelection },
+        contextUsage: { usedTokens: 40_000, maxTokens: 200_000 },
+        contextPolicyBinding: {
+          key: { source: "thread", revision: cmdId },
+          basis: { modelSelection, windowTokens: 200_000 },
+          attachment: {
+            providerThreadId: ptId,
+            providerSessionId: sessionId,
+            nativeThreadId: "native-team",
+            generation: "g-1",
+          },
+          result: { status: "applied", target: { mode: "threshold", atTokens: 120_000 } },
+        },
+      },
+    ],
+  };
+  const serverConfig: AgentPanelConfig = {
+    environment: { capabilities: { threadContextPolicy: true } },
+    providers: [
+      {
+        instanceId: providerInstanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        displayName: "Team Claude",
+        models: [],
+        auth: { status: "authenticated" },
+        capabilities: {
+          context: {
+            usageReporting: "live",
+            manualCompaction: true,
+            autoCompaction: {
+              mode: "native",
+              threadPolicy: {
+                mode: "native",
+                thresholds: 1,
+                canDisableRoutine: true,
+                scope: "request",
+                applies: "nextRequest",
+                limits: { minTokens: 10_000, maxTokens: 190_000 },
+              },
+            },
+          },
+        },
+      },
+    ],
+  };
+  const setContextPolicy = vi.fn(
+    async (_threadId: ThreadId, _policy: ThreadContextPolicy | null, _cmd: CommandId) => ({
+      ok: true as const,
+    }),
+  );
+  const shellAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ShellSnapshot | null>(shellSnapshot),
+  );
+  const threadAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ThreadProjection | null>(policyProjection),
+  );
+  const configAtom = Atom.make(AsyncResult.success<AgentPanelConfig | null>(serverConfig));
+  const viewerWorkspace: TeamHostWorkspaceView = {
+    key: 10,
+    label: "Team Lab",
+    teamLabel: "Alpha",
+    phase: "connected",
+    canSend: false,
+    shell: shellAtom,
+    serverConfig: configAtom,
+    thread: () => threadAtom,
+    threadSynchronized: () => Atom.make(true),
+    tools: () => Atom.make<ThreadToolsReadState>({ status: "collapsed" }),
+    toolsSummary: () => Atom.make(EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION),
+    toolsTarget: (id: ThreadId) => Atom.make({ kind: "self", targetThreadId: id }),
+    send: null,
+    setContextPolicy: null,
+  };
+
+  using screen = renderWorkspace(registry, viewerWorkspace);
+  const threadButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Team host task"),
+  );
+  act(() => threadButton!.click());
+  expect(screen.container.textContent).toContain("Compaction policy");
+  expect(screen.container.textContent).toContain("Applied");
+  expect(screen.container.textContent).toContain("Compact at 120,000 tokens");
+  expect(
+    [...screen.container.querySelectorAll("button")].some((b) => b.textContent === "Edit policy"),
+  ).toBe(false);
+
+  // Trusted operator gets the editor and dispatches through setContextPolicy.
+  const operatorWorkspace: TeamHostWorkspaceView = {
+    ...viewerWorkspace,
+    canSend: true,
+    send: async () => "sent",
+    setContextPolicy,
+  };
+  screen.rerender(operatorWorkspace);
+  const editButton = [...screen.container.querySelectorAll("button")].find(
+    (b) => b.textContent === "Edit policy",
+  );
+  expect(editButton).toBeDefined();
+  act(() => editButton!.click());
+  const applyButton = [...screen.container.querySelectorAll("button")].find(
+    (b) => b.textContent === "Apply",
+  );
+  await act(async () => {
+    applyButton!.click();
+  });
+  expect(setContextPolicy).toHaveBeenCalledOnce();
+  expect(setContextPolicy.mock.calls[0]![0]).toBe(threadId);
+  expect(setContextPolicy.mock.calls[0]![1]).toEqual({
+    mode: "threshold",
+    at: { unit: "tokens", value: 120_000 },
+  });
+
+  // Downgrade removes Edit policy immediately while keeping status.
+  screen.rerender(viewerWorkspace);
+  expect(screen.container.textContent).toContain("Compaction policy");
+  expect(
+    [...screen.container.querySelectorAll("button")].some((b) => b.textContent === "Edit policy"),
+  ).toBe(false);
+
+  // Expiry removes Edit policy immediately.
+  screen.rerender({ ...operatorWorkspace, phase: "connecting", canSend: false });
+  expect(
+    [...screen.container.querySelectorAll("button")].some((b) => b.textContent === "Edit policy"),
+  ).toBe(false);
 });
