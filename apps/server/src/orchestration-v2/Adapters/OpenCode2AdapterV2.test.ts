@@ -7324,6 +7324,102 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("does not rewrite the cached thread head across a policy-less rollback", () =>
+    Effect.gen(function* () {
+      const kept = `msg_t3_turn_${SESSION}:attempt:opencode2-adapter`;
+      const dropped = `msg_t3_turn_${SESSION}:attempt:opencode2-adapter:2`;
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+        out("message.list", "<any>"),
+        reply("message.list", {
+          data: [
+            { id: dropped, time: { created: 2 }, text: "second", type: "user" },
+            { id: kept, time: { created: 1 }, text: "first", type: "user" },
+          ],
+          cursor: {},
+        }),
+        out("session.revert.stage", { sessionID: SESSION, messageID: dropped, files: false }),
+        replyData("session.revert.stage", { messageID: dropped, files: [] }),
+        out("session.revert.commit", { sessionID: SESSION }),
+        reply("session.revert.commit", null),
+        out("message.list", "<any>"),
+        reply("message.list", {
+          data: [{ id: kept, time: { created: 1 }, text: "first", type: "user" }],
+          cursor: {},
+        }),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const turns: Array<OrchestrationV2ProviderTurn> = [];
+      const heads: Array<string> = [];
+      let phase = "before";
+      let terminals = 0;
+      const firstEnded = yield* Deferred.make<void>();
+      const bothEnded = yield* Deferred.make<void>();
+      const thirdSettled = yield* Deferred.make<void>();
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.gen(function* () {
+            if (event.type === "provider_thread.updated") {
+              heads.push(
+                `${phase}:${event.providerThread.status}:${event.providerThread.nativeConversationHeadRef?.nativeId ?? "null"}`,
+              );
+            }
+            if (event.type === "provider_turn.updated" && event.providerTurn.status !== "running") {
+              turns.push(event.providerTurn);
+            }
+            if (event.type === "turn.terminal") {
+              terminals += 1;
+              if (terminals === 1) yield* Deferred.succeed(firstEnded, undefined);
+              if (terminals === 2) yield* Deferred.succeed(bothEnded, undefined);
+              if (terminals === 3) yield* Deferred.succeed(thirdSettled, undefined);
+            }
+          }),
+        ),
+        Stream.runDrain,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread));
+      yield* Deferred.await(firstEnded);
+      yield* runtime.startTurn(secondTurn(thread));
+      yield* Deferred.await(bothEnded);
+      const [first, second] = turns;
+      const snapshot = yield* runtime.rollbackThread({
+        providerThread: thread,
+        target: {
+          type: "provider_turn",
+          checkpointId: CheckpointId.make("checkpoint:first"),
+          appRunOrdinal: 1,
+          providerTurn: first!,
+        },
+        providerThreadTurns: [first!, second!],
+      });
+      assert.equal(snapshot.providerThread.nativeConversationHeadRef?.nativeId, kept);
+      phase = "after-rollback";
+      yield* runtime.startTurn({
+        ...turnInput(snapshot.providerThread),
+        runId: RunId.make("run:opencode2-adapter:3"),
+        runOrdinal: 3,
+        providerTurnOrdinal: 2,
+        attemptId: RunAttemptId.make("attempt:opencode2-adapter:3"),
+      });
+      yield* Deferred.await(thirdSettled);
+      assert.deepEqual(
+        heads.filter((entry) => entry.startsWith("after-rollback:")),
+        ["after-rollback:active:null", "after-rollback:idle:null"],
+      );
+    }),
+  );
+
   it.effect("starts a turn sent during a rollback only once the cut is made", () =>
     Effect.gen(function* () {
       const prompted = `msg_t3_turn_${SESSION}:attempt:earlier`;

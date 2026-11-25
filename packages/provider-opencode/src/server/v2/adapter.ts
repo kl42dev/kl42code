@@ -5577,14 +5577,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const snapshot = yield* snapshotOf(providerThread, sessionId);
           if (loaded !== undefined) {
             const clearedUsage = stripPolicyMeasurement(loaded.providerThread.contextUsage);
-            loaded.providerThread = {
-              ...loaded.providerThread,
-              ...(clearedUsage === loaded.providerThread.contextUsage
-                ? {}
-                : { contextUsage: clearedUsage }),
-              nativeConversationHeadRef: snapshot.providerThread.nativeConversationHeadRef,
-              updatedAt: snapshot.providerThread.updatedAt,
-            };
+            if (clearedUsage !== loaded.providerThread.contextUsage) {
+              loaded.providerThread = {
+                ...loaded.providerThread,
+                contextUsage: clearedUsage,
+              };
+            }
           }
           const kept = new Map(
             rollbackInput.providerThreadTurns
