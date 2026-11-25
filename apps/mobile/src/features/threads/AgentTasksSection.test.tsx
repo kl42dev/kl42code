@@ -56,6 +56,7 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     directTasksRenderCount: 0,
     linkedTasksRenderCount: 0,
     legendListWindowSize: Infinity,
+    legendListMountedKeys: null as ReadonlySet<string> | null,
     legendListMountCount: 0,
     clockSubCount: 0,
     capabilities: { repositoryIdentity: false, threadStop: true } as Record<string, boolean>,
@@ -192,7 +193,11 @@ vi.mock("@legendapp/list/react-native", () => ({
     readonly ListFooterComponent?: ReactNode;
   }) => {
     mocks.legendListMountCount += 1;
-    const windowed = props.data.slice(0, mocks.legendListWindowSize);
+    const mountedKeys = mocks.legendListMountedKeys;
+    const windowed =
+      mountedKeys === null
+        ? props.data.slice(0, mocks.legendListWindowSize)
+        : props.data.filter((item, index) => mountedKeys.has(props.keyExtractor(item, index)));
     return (
       <div data-testid="legend-list" data-total={props.data.length} data-mounted={windowed.length}>
         {props.data.length === 0
@@ -388,6 +393,7 @@ beforeEach(() => {
   mocks.directTasksRenderCount = 0;
   mocks.linkedTasksRenderCount = 0;
   mocks.legendListWindowSize = Infinity;
+  mocks.legendListMountedKeys = null;
   mocks.legendListMountCount = 0;
   mocks.clockSubCount = 0;
   mocks.capabilities = {
@@ -1851,6 +1857,124 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(container.textContent).toContain(`${queuedTitle}: Removed`);
     expect(container.textContent).not.toContain(`${queuedTitle}: Queue paused`);
     expect(mocks.announceForAccessibility).toHaveBeenCalledWith(`${queuedTitle}: Removed`);
+  });
+
+  it("recovers focus to an actually mounted neighbor or heading at the virtualized window boundary and decouples touch press from focus (P2-6)", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const epoch = "b4c395b8-ed9c-4fda-a43d-dd447a8665d0";
+    const keyA = "a".repeat(64);
+    const keyB = "b".repeat(64);
+    const keyC = "c".repeat(64);
+    const makeRow = (key: string, title: string, ordinal: number): ThreadTasksRowV1 => ({
+      key,
+      kind: "queue",
+      status: "waiting",
+      origin: "human",
+      ordinal,
+      requestedAt: DateTime.makeUnsafe("2026-10-22T00:00:01.000Z"),
+      title,
+      control: {
+        kind: "row",
+        action: "removeQueued",
+        locator: { kind: "run", runId: RunId.make(`run-p26-${ordinal}`) },
+        expectedGeneration: key,
+      },
+    });
+    const makeCut = (rows: ReadonlyArray<ThreadTasksRowV1>, revision: number) =>
+      reduceThreadTasksFixture({
+        owner,
+        mode: "direct",
+        frames: [
+          {
+            version: 1,
+            epoch,
+            revision,
+            kind: "reset",
+            ownerAvailability: "complete",
+            totalCount: rows.length,
+          },
+          ...(rows.length > 0
+            ? [
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision,
+                  kind: "rows" as const,
+                  index: 0,
+                  entries: rows.map((row) => ({ kind: "row" as const, row })),
+                },
+              ]
+            : []),
+          {
+            version: 1,
+            epoch,
+            revision,
+            kind: "ready",
+            totalCount: rows.length,
+            finalChunkIndex: rows.length > 0 ? 0 : null,
+          },
+        ],
+      });
+
+    // 1. Virtualized window mounts ONLY [keyA, keyB]; keyC is logical successor outside the window.
+    mocks.legendListMountedKeys = new Set([keyA, keyB]);
+    registry.set(
+      directStateAtom,
+      makeCut([makeRow(keyA, "Row A", 1), makeRow(keyB, "Row B", 2), makeRow(keyC, "Row C", 3)], 1),
+    );
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    // Focus Row B (at the bottom edge of the mounted window), then remove Row B while Row C stays unmounted.
+    act(() => buttonByLabel("Remove Row B")!.focus());
+    expect(document.activeElement).toBe(buttonByLabel("Remove Row B"));
+    mocks.setAccessibilityFocus.mockClear();
+    act(() => {
+      registry.set(
+        directStateAtom,
+        makeCut([makeRow(keyA, "Row A", 1), makeRow(keyC, "Row C", 3)], 2),
+      );
+    });
+    // Must pick actually mounted neighbor Row A rather than unmounted logical successor Row C.
+    expect(mocks.setAccessibilityFocus).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(buttonByLabel("Remove Row A"));
+
+    // 2. Now remove Row A while Row C is still outside the mounted window (0 mounted neighbors remain).
+    mocks.setAccessibilityFocus.mockClear();
+    act(() => {
+      registry.set(directStateAtom, makeCut([makeRow(keyC, "Row C", 3)], 3));
+    });
+    // Must fall back to the Tasks heading rather than calling focusNativeElement(undefined).
+    const heading = container.querySelector('[data-a11y-role="header"]');
+    expect(heading).not.toBeNull();
+    expect(mocks.setAccessibilityFocus).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(heading);
+
+    // 3. Touch press (onPress without onFocus) MUST NOT record focus or trigger focus recovery on delayed removal.
+    mocks.legendListMountedKeys = null;
+    act(() => {
+      registry.set(
+        directStateAtom,
+        makeCut([makeRow(keyA, "Row A", 1), makeRow(keyB, "Row B", 2)], 4),
+      );
+    });
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    mocks.setAccessibilityFocus.mockClear();
+    // Click (onPress) WITHOUT focusing the button first.
+    await act(async () => buttonByLabel("Remove Row B")!.click());
+    // Delayed removal of Row B MUST NOT move focus onto Row A or the heading.
+    act(() => {
+      registry.set(directStateAtom, makeCut([makeRow(keyA, "Row A", 1)], 5));
+    });
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
   });
 });
 

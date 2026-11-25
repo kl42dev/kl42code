@@ -103,6 +103,7 @@ function resolveTasksFocusFallback(input: {
   readonly previousKeys: ReadonlyArray<ThreadTaskKey>;
   readonly nextKeys: ReadonlyArray<ThreadTaskKey>;
   readonly focusedKey: ThreadTaskKey | null;
+  readonly isMounted: (key: ThreadTaskKey) => boolean;
 }):
   | { readonly kind: "none" }
   | { readonly kind: "heading" }
@@ -112,19 +113,39 @@ function resolveTasksFocusFallback(input: {
   const previousIndex = input.previousKeys.indexOf(input.focusedKey);
   if (previousIndex === -1) return { kind: "none" };
   if (input.nextKeys.length === 0) return { kind: "heading" };
-  const nextIndex = Math.min(previousIndex, input.nextKeys.length - 1);
-  return { kind: "row", key: input.nextKeys[nextIndex]! };
+  const anchor = Math.min(previousIndex, input.nextKeys.length);
+  for (let offset = 0; offset < input.nextKeys.length; offset += 1) {
+    const forwardIndex = anchor + offset;
+    if (forwardIndex < input.nextKeys.length) {
+      const candidate = input.nextKeys[forwardIndex]!;
+      if (input.isMounted(candidate)) {
+        return { kind: "row", key: candidate };
+      }
+    }
+    const backwardIndex = anchor - 1 - offset;
+    if (backwardIndex >= 0 && backwardIndex < input.nextKeys.length) {
+      const candidate = input.nextKeys[backwardIndex]!;
+      if (input.isMounted(candidate)) {
+        return { kind: "row", key: candidate };
+      }
+    }
+  }
+  return { kind: "heading" };
 }
 
-function focusNativeElement(target: unknown): void {
-  if (target === null || target === undefined) return;
+function focusNativeElement(target: unknown): boolean {
+  if (target === null || target === undefined) return false;
+  let focused = false;
   if (typeof (target as { focus?: unknown }).focus === "function") {
     (target as { focus: () => void }).focus();
+    focused = true;
   }
   const tag = findNodeHandle(target as Parameters<typeof findNodeHandle>[0]);
   if (typeof tag === "number" && typeof AccessibilityInfo.setAccessibilityFocus === "function") {
     AccessibilityInfo.setAccessibilityFocus(tag);
+    focused = true;
   }
+  return focused;
 }
 
 export function AgentTasksSection(props: AgentTasksSectionProps) {
@@ -481,10 +502,15 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       previousKeys,
       nextKeys,
       focusedKey: focusedRowKeyRef.current,
+      isMounted: (key) => rowFocusRefs.current.has(key),
     });
     if (fallback.kind === "row") {
-      focusedRowKeyRef.current = fallback.key;
-      focusNativeElement(rowFocusRefs.current.get(fallback.key));
+      if (focusNativeElement(rowFocusRefs.current.get(fallback.key))) {
+        focusedRowKeyRef.current = fallback.key;
+      } else {
+        focusedRowKeyRef.current = null;
+        focusNativeElement(headingRef.current);
+      }
     } else if (fallback.kind === "heading") {
       focusedRowKeyRef.current = null;
       focusNativeElement(headingRef.current);
@@ -1010,7 +1036,6 @@ function TaskRow(props: {
       props.threadId,
       selection,
     );
-    props.onRowFocus?.(row.key);
     setLastSubmitted({
       authorityKey: props.authorityKey,
       pendingKey: submittedKey,
@@ -1051,7 +1076,6 @@ function TaskRow(props: {
       props.threadId,
       retryAction.selection,
     );
-    props.onRowFocus?.(row.key);
     setLastSubmitted({
       authorityKey: props.authorityKey,
       pendingKey: submittedKey,
