@@ -1075,6 +1075,9 @@ export const OrchestrationV2Subagent = Schema.Struct({
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
+  // When set, narrows `cancelledRunId` to a single attempt so a same-run replacement attempt
+  // (such as `restart_active`) is not treated as cancelled by an earlier attempt's stop.
+  cancelledAttemptId: Schema.optional(RunAttemptId),
   status: Schema.Literals([
     "idle",
     "pending",
@@ -1101,6 +1104,15 @@ export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],
 ): boolean {
   return status === "pending" || status === "running" || status === "waiting";
+}
+
+export function isOrchestrationV2SubagentCancelledForRun(
+  task: Pick<OrchestrationV2Subagent, "cancelledRunId" | "cancelledAttemptId">,
+  run: Pick<OrchestrationV2Run, "id" | "activeAttemptId"> | undefined,
+): boolean {
+  if (task.cancelledRunId === undefined || run === undefined) return false;
+  if (task.cancelledRunId !== run.id) return false;
+  return task.cancelledAttemptId === undefined || task.cancelledAttemptId === run.activeAttemptId;
 }
 
 export const OrchestrationV2CheckpointScope = Schema.Struct({

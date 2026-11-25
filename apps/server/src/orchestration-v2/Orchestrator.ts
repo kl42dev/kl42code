@@ -75,6 +75,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  isOrchestrationV2SubagentCancelledForRun,
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
   parseGoalCommand,
@@ -543,10 +544,12 @@ interface ExecuteLocalDelegateStopInput<E> {
 
 interface CommitLocalDelegateNativeOutcomeInput<E> {
   readonly parentThreadId: ThreadId;
+  readonly childThreadId: ThreadId;
   readonly requestId: ThreadTaskRequestId;
   readonly ordinal: number;
   readonly taskId: NodeId;
   readonly runId: RunId;
+  readonly attemptId: RunAttemptId;
   readonly outcome: Extract<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>;
   readonly commitReceiptInTx: (
     outcome: ThreadTaskOutcomeV1,
@@ -10918,6 +10921,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       status: run.status === "queued" ? (run.queueHeld === true ? "idle" : "pending") : "running",
       progress: undefined,
       cancelledRunId: undefined,
+      cancelledAttemptId: undefined,
       result: null,
       startedAt: now,
       completedAt: null,
@@ -15802,7 +15806,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         delegatedTaskAwaitsWork(
           taskRuns,
-          options.task.cancelledRunId === undefined
+          !isOrchestrationV2SubagentCancelledForRun(options.task, childRun)
             ? childControls
             : { subagents: childControls.subagents, providerThreads: [] },
         )
@@ -15881,7 +15885,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       // A cancelled task's completed run ends it interrupted.
-      const cancelled = task.cancelledRunId === childRun.id;
+      const cancelled = isOrchestrationV2SubagentCancelledForRun(task, childRun);
       if (cancelled && terminalStatus === "completed") outcome = terminalStatus = "interrupted";
       // Every result the child sent is among its own transfers, far fewer than the parent's.
       const childTransfers = yield* projectionStore.getThreadRecords(childThreadId, [
@@ -15920,9 +15924,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(cancelled
           ? {
               cancelledRunId: childRun.id,
+              ...(task.cancelledAttemptId !== undefined
+                ? { cancelledAttemptId: task.cancelledAttemptId }
+                : {}),
               completionDelivery: { state: "disposed" as const, observedByRunId: null },
             }
-          : {}),
+          : task.cancelledRunId === childRun.id
+            ? { cancelledRunId: undefined, cancelledAttemptId: undefined }
+            : {}),
       };
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,
@@ -16074,7 +16083,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     for (const task of openTasks) {
       // A cancelled task does not wait for the work its cancel is stopping.
-      const cancelled = task.cancelledRunId !== undefined;
+      const cancelledTargetRun =
+        task.cancelledRunId === undefined
+          ? undefined
+          : progress.resultRun?.id === task.cancelledRunId
+            ? progress.resultRun
+            : childControls.runs.find((candidate) => candidate.id === task.cancelledRunId);
+      const cancelled =
+        task.cancelledRunId !== undefined &&
+        (task.cancelledAttemptId === undefined ||
+          isOrchestrationV2SubagentCancelledForRun(task, cancelledTargetRun));
       if (
         task.id === forkedFrom.nodeId &&
         (cancelled ? progress.state === "working" : progress.state !== "result_available")
@@ -16093,7 +16111,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const resultTaskId = resultRun?.delegatedTaskId ?? forkedFrom.nodeId;
     const resultTask = parent.subagents.find((task) => task.id === resultTaskId);
     const taskCancelled =
-      resultTask?.cancelledRunId !== undefined && resultTask.cancelledRunId === resultRun?.id;
+      resultTask !== undefined && isOrchestrationV2SubagentCancelledForRun(resultTask, resultRun);
     if (
       resultRun === undefined ||
       (taskCancelled ? progress.state === "working" : progress.state !== "result_available")
@@ -17836,7 +17854,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const now = yield* DateTime.now;
             const cancelledTask =
               task !== undefined && unsettled && cancelledRun !== undefined
-                ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
+                ? {
+                    ...task,
+                    cancelledRunId: cancelledRun.id,
+                    cancelledAttemptId: undefined,
+                    updatedAt: now,
+                  }
                 : undefined;
             // The marker, Stop receipt and interrupt outbox commit together under both locks.
             yield* dispatchWithReceiptEffect(command, [], cancelledTask);
@@ -19349,7 +19372,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 driver: task.driver,
                 providerInstanceId: task.providerInstanceId,
                 occurredAt: now,
-                payload: { ...task, cancelledRunId: childRun.id, updatedAt: now },
+                payload: {
+                  ...task,
+                  cancelledRunId: childRun.id,
+                  cancelledAttemptId: undefined,
+                  updatedAt: now,
+                },
               });
               const outcome: ThreadTaskOutcomeV1 = { state: "confirmed", disposition: "removed" };
               const committed = yield* eventSink
@@ -19431,7 +19459,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 driver: task.driver,
                 providerInstanceId: task.providerInstanceId,
                 occurredAt: now,
-                payload: { ...task, cancelledRunId: childRun.id, updatedAt: now },
+                payload: {
+                  ...task,
+                  cancelledRunId: childRun.id,
+                  cancelledAttemptId: undefined,
+                  updatedAt: now,
+                },
               });
               const outcome: ThreadTaskOutcomeV1 = { state: "confirmed", disposition: "cancelled" };
               const committed = yield* eventSink
@@ -19538,104 +19571,154 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (parentThread === null || parentThread.deletedAt !== null) {
             return { kind: "thread_deleted" } as const;
           }
-          const { subagents } = yield* projectionStore
-            .getThreadRecords(input.parentThreadId, ["subagents"], {
-              subagentIds: [input.taskId],
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestratorProjectionError({ threadId: input.parentThreadId, cause }),
-              ),
-            );
-          const task = subagents.find(
-            (candidate) => candidate.id === input.taskId && candidate.origin === "app_owned",
-          );
-          const now = yield* DateTime.now;
-          const commandId = CommandId.make(
-            `command:tasks-stop:${input.requestId}:delegate-native:${input.ordinal}`,
-          );
-          const syntheticCommand: Extract<
-            OrchestrationV2ServerCommand,
-            { readonly type: "thread.stop" }
-          > = {
-            type: "thread.stop",
-            commandId,
-            threadId: input.parentThreadId,
-          };
-          const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
-          let effectiveOutcome: ThreadTaskOutcomeV1 = input.outcome;
-          if (task !== undefined) {
-            if (isTerminalDelegatedTaskStatus(task.status) && task.cancelledRunId !== input.runId) {
-              // Natural child result already won the parent lock; preserve it and report ended
-              // rather than overwriting cancelledRunId or recording confirmed.
-              effectiveOutcome = { state: "ended", terminalStatus: task.status };
-            } else if (
-              !isTerminalDelegatedTaskStatus(task.status) &&
-              task.cancelledRunId !== input.runId
-            ) {
-              yield* emit(
-                eventsRef,
-                syntheticCommand,
-              )({
-                type: "subagent.updated",
+          const withChildLock = <A, E2>(effect: Effect.Effect<A, E2>) =>
+            input.childThreadId === input.parentThreadId
+              ? effect
+              : threadDispatch.withLock(input.childThreadId, effect);
+
+          return yield* withChildLock(
+            Effect.gen(function* () {
+              const { subagents } = yield* projectionStore
+                .getThreadRecords(input.parentThreadId, ["subagents"], {
+                  subagentIds: [input.taskId],
+                })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new OrchestratorProjectionError({ threadId: input.parentThreadId, cause }),
+                  ),
+                );
+              const task = subagents.find(
+                (candidate) =>
+                  candidate.id === input.taskId &&
+                  candidate.origin === "app_owned" &&
+                  candidate.childThreadId === input.childThreadId,
+              );
+              let bindingMatches = false;
+              let matchedChildRun: OrchestrationV2Run | undefined;
+              if (task !== undefined) {
+                const childThread = yield* findThread(input.childThreadId);
+                if (childThread !== null && childThread.deletedAt === null) {
+                  const { runs: childRuns } = yield* projectionStore
+                    .getThreadRecords(input.childThreadId, ["runs"], {
+                      runIds: [input.runId],
+                    })
+                    .pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new OrchestratorProjectionError({ threadId: input.childThreadId, cause }),
+                      ),
+                    );
+                  const childRun = childRuns.find((candidate) => candidate.id === input.runId);
+                  if (childRun !== undefined) {
+                    const provesInitialLaunch =
+                      childThread.forkedFrom?.type === "node" &&
+                      childThread.forkedFrom.nodeId === input.taskId &&
+                      childRun.ordinal === 1 &&
+                      childRun.delegatedTaskId === undefined;
+                    const ownedByTask =
+                      childRun.delegatedTaskId === input.taskId || provesInitialLaunch;
+                    if (ownedByTask && childRun.activeAttemptId === input.attemptId) {
+                      bindingMatches = true;
+                      matchedChildRun = childRun;
+                    }
+                  }
+                }
+              }
+
+              const now = yield* DateTime.now;
+              const commandId = CommandId.make(
+                `command:tasks-stop:${input.requestId}:delegate-native:${input.ordinal}`,
+              );
+              const syntheticCommand: Extract<
+                OrchestrationV2ServerCommand,
+                { readonly type: "thread.stop" }
+              > = {
+                type: "thread.stop",
+                commandId,
                 threadId: input.parentThreadId,
-                ...(task.runId === null ? {} : { runId: task.runId }),
-                nodeId: task.id,
-                driver: task.driver,
-                providerInstanceId: task.providerInstanceId,
-                occurredAt: now,
-                payload: { ...task, cancelledRunId: input.runId, updatedAt: now },
-              });
-            }
-          }
-          const events = yield* Ref.get(eventsRef);
-          const committed = yield* eventSink
-            .commitThreadTaskStop({
-              threadId: input.parentThreadId,
-              commandId,
-              events,
-              cancelPendingStarts: [],
-              writeReceipt: input.commitReceiptInTx(effectiveOutcome).pipe(
-                Effect.filterOrFail(
-                  (receiptCommit) =>
-                    !(
-                      events.length > 0 &&
-                      !receiptCommit.updated &&
-                      receiptCommit.currentOutcome.state !== "confirmed"
+              };
+              const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+              let effectiveOutcome: ThreadTaskOutcomeV1 = input.outcome;
+              if (task !== undefined && bindingMatches && matchedChildRun !== undefined) {
+                const alreadyMarked = isOrchestrationV2SubagentCancelledForRun(
+                  task,
+                  matchedChildRun,
+                );
+                if (isTerminalDelegatedTaskStatus(task.status) && !alreadyMarked) {
+                  // Natural child result for this attempt already won the parent lock; preserve it
+                  // and report ended rather than overwriting the marker or recording confirmed.
+                  effectiveOutcome = { state: "ended", terminalStatus: task.status };
+                } else if (!isTerminalDelegatedTaskStatus(task.status) && !alreadyMarked) {
+                  yield* emit(
+                    eventsRef,
+                    syntheticCommand,
+                  )({
+                    type: "subagent.updated",
+                    threadId: input.parentThreadId,
+                    ...(task.runId === null ? {} : { runId: task.runId }),
+                    nodeId: task.id,
+                    driver: task.driver,
+                    providerInstanceId: task.providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...task,
+                      cancelledRunId: input.runId,
+                      cancelledAttemptId: input.attemptId,
+                      updatedAt: now,
+                    },
+                  });
+                }
+              }
+              const events = yield* Ref.get(eventsRef);
+              const committed = yield* eventSink
+                .commitThreadTaskStop({
+                  threadId: input.parentThreadId,
+                  commandId,
+                  events,
+                  cancelPendingStarts: [],
+                  writeReceipt: input.commitReceiptInTx(effectiveOutcome).pipe(
+                    Effect.filterOrFail(
+                      (receiptCommit) =>
+                        !(
+                          events.length > 0 &&
+                          !receiptCommit.updated &&
+                          receiptCommit.currentOutcome.state !== "confirmed"
+                        ),
+                      (receiptCommit) => new NativeDelegateAlreadySettledRollback(receiptCommit),
                     ),
-                  (receiptCommit) => new NativeDelegateAlreadySettledRollback(receiptCommit),
-                ),
-              ),
-              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
-            })
-            .pipe(
-              Effect.catchIf(
-                (error): error is NativeDelegateAlreadySettledRollback =>
-                  error instanceof NativeDelegateAlreadySettledRollback,
-                (rollback) =>
-                  Effect.succeed({
-                    status: "already_settled" as const,
-                    receipt: rollback.receiptCommit,
-                  }),
-              ),
-              Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)),
-            );
-          if (committed.status === "already_settled") {
-            return {
-              kind: "committed",
-              outcome: committed.receipt.currentOutcome,
-              receiptCommit: committed.receipt,
-            } as const;
-          }
-          if (committed.status === "committed") {
-            return {
-              kind: "committed",
-              outcome: effectiveOutcome,
-              receiptCommit: committed.receipt,
-            } as const;
-          }
-          return { kind: "thread_deleted" } as const;
+                  ),
+                  ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
+                })
+                .pipe(
+                  Effect.catchIf(
+                    (error): error is NativeDelegateAlreadySettledRollback =>
+                      error instanceof NativeDelegateAlreadySettledRollback,
+                    (rollback) =>
+                      Effect.succeed({
+                        status: "already_settled" as const,
+                        receipt: rollback.receiptCommit,
+                      }),
+                  ),
+                  Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)),
+                );
+              if (committed.status === "already_settled") {
+                return {
+                  kind: "committed",
+                  outcome: committed.receipt.currentOutcome,
+                  receiptCommit: committed.receipt,
+                } as const;
+              }
+              if (committed.status === "committed") {
+                return {
+                  kind: "committed",
+                  outcome: effectiveOutcome,
+                  receiptCommit: committed.receipt,
+                } as const;
+              }
+              return { kind: "thread_deleted" } as const;
+            }),
+          );
         }),
       );
 

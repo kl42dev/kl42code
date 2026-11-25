@@ -1071,6 +1071,14 @@ const makeTargetIssueRouter = (deps: {
             source: "reconcile",
           };
         }
+        if (fence.execution.kind !== "provider") {
+          return {
+            kind: "outcome",
+            outcome: { state: "unsupported", reason: "phase_unsupported" },
+            source: "acceptance",
+          };
+        }
+        const nativeHandle = fence.execution.handle;
         const commitNativeOutcome = Effect.fnUntraced(function* (
           outcome: Extract<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>,
           source: "acceptance" | "evidence",
@@ -1078,10 +1086,12 @@ const makeTargetIssueRouter = (deps: {
           return yield* orchestrator
             .commitLocalDelegateNativeOutcome({
               parentThreadId: target.owner.threadId,
+              childThreadId: fence.child.threadId,
               requestId: target.operationId,
               ordinal: target.ordinal,
               taskId: fence.taskId,
               runId: fence.runId,
+              attemptId: nativeHandle.attemptId,
               outcome,
               commitReceiptInTx: (effectiveOutcome) =>
                 hasPersistedReceipt

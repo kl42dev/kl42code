@@ -3,6 +3,7 @@ import { vi } from "vite-plus/test";
 import * as TestClock from "effect/testing/TestClock";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSessionId,
   ChatAttachmentId,
   COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS,
@@ -15,13 +16,16 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  RunId,
   ScheduledTaskId,
   ThreadId,
   ThreadTaskKey,
   ThreadTaskRequestId,
+  type ThreadTasksError,
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
@@ -39,7 +43,9 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -4728,5 +4734,413 @@ it.effect.each(["ordinary", "trusted-operator"] as const)(
           assert.equal(after.status, "cancelled");
         }).pipe(Effect.provide(h.layer));
       }
+    }),
+);
+
+it.effect(
+  "fences delegated native stop cancellation marker by attempt across callback, acceptance, and reverse restart_active orderings",
+  () =>
+    Effect.gen(function* () {
+      const { layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        "tasks-native-attempt-fence",
+        true,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const store = yield* ThreadTaskStopStore;
+        const authSessions = yield* AuthSessions.AuthSessionRepository;
+
+        const now0 = yield* DateTime.now;
+        const sessionId = AuthSessionId.make("sess:native-attempt-fence");
+        const authority = {
+          audience: "ordinary" as const,
+          sessionId,
+          principal: "op-native-attempt",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        };
+        yield* authSessions.createIfAbsent({
+          sessionId,
+          subject: authority.principal,
+          scopes: [...authority.scopes],
+          method: "browser-session-cookie",
+          client: {
+            label: "Native attempt test operator",
+            ipAddress: null,
+            userAgent: null,
+            deviceType: "unknown",
+            os: null,
+            browser: null,
+          },
+          issuedAt: now0,
+          expiresAt: DateTime.add(now0, { days: 30 }),
+        });
+
+        const parentId = yield* startFirstTurn;
+        const envId = EnvironmentId.make("env:native-attempt-fence");
+        const owner = { environmentId: envId, threadId: parentId };
+        const parentProj0 = yield* orchestrator.getThreadProjection(parentId);
+        const parentRun0 = parentProj0.runs[0]!;
+
+        const runningTurnFrom = (childThreadId: ThreadId, afterSequence: number) =>
+          sink.stream({ afterSequence, eventType: "provider-turn.updated" }).pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.threadId === childThreadId &&
+                event.type === "provider-turn.updated" &&
+                event.payload.status === "running",
+            ),
+            Stream.runHead,
+          );
+
+        const spawnRunningDelegate = (tag: "A" | "B" | "C") =>
+          Effect.gen(function* () {
+            const before = yield* sink.latestSequence();
+            yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`req-delegate-attempt-${tag}`),
+              parentThreadId: parentId,
+              parentRunId: parentRun0.id,
+              parentNodeId: parentRun0.rootNodeId!,
+              task: `Delegate ${tag}`,
+              title: `Delegate ${tag}`,
+              modelSelection: runSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              completionWake: "always",
+            });
+            const task = (yield* orchestrator.getThreadProjection(parentId)).subagents.at(-1)!;
+            const childThreadId = task.childThreadId!;
+            yield* worker.drain();
+            const runningEvt = Option.getOrThrow(
+              yield* runningTurnFrom(childThreadId, before),
+            ).event;
+            if (runningEvt.type !== "provider-turn.updated") {
+              return assert.fail("expected running provider-turn.updated");
+            }
+            const childRun = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+            const regKey = (tag === "A" ? "a" : tag === "B" ? "b" : "c").repeat(
+              64,
+            ) as ThreadTaskKey;
+            const fence = {
+              kind: "localDelegate" as const,
+              taskId: task.id,
+              child: { environmentId: envId, threadId: childThreadId },
+              runId: childRun.id,
+              messageId: childRun.userMessageId,
+              execution: {
+                kind: "provider" as const,
+                handle: {
+                  action: "interruptTurn" as const,
+                  threadId: childThreadId,
+                  providerInstanceId: instanceId,
+                  providerSessionId: ProviderSessionId.make(`sess:attempt:${tag}`),
+                  providerThreadId: childRun.providerThreadId!,
+                  runtimeIncarnation: `rt:attempt:${tag}`,
+                  bindingIncarnation: `bind:attempt:${tag}`,
+                  registrationKey: regKey,
+                  incarnation: `inc:attempt:${tag}`,
+                  runId: childRun.id,
+                  attemptId: childRun.activeAttemptId!,
+                  providerTurnId: runningEvt.payload.id,
+                  nativeThreadId: `nt:attempt:${tag}`,
+                  nativeTurnId: `native-turn:attempt:${tag}`,
+                },
+              },
+            };
+            const selection = {
+              kind: "row" as const,
+              action: "interruptDelegatedTurn" as const,
+              locator: { kind: "subagent" as const, taskId: task.id },
+              expectedGeneration: ThreadTaskStopService.computeThreadTaskGeneration({
+                destinationEnvironmentId: envId,
+                threadId: parentId,
+                action: "interruptDelegatedTurn",
+                fence,
+              }),
+            };
+            return { task, childThreadId, childRun, regKey, fence, selection };
+          });
+
+        const delA = yield* spawnRunningDelegate("A");
+        const delB = yield* spawnRunningDelegate("B");
+        const delC = yield* spawnRunningDelegate("C");
+
+        // Finish parent's initial run so delegated completion wakes queue on parent.
+        const nowParent = yield* DateTime.now;
+        const parentCurrent = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("native-attempt-parent-done"),
+              type: "run.updated",
+              threadId: parentId,
+              runId: parentCurrent.id,
+              occurredAt: nowParent,
+              payload: { ...parentCurrent, status: "completed", completedAt: nowParent },
+            },
+          ],
+        });
+
+        const workRef = yield* Ref.make({
+          owner,
+          ownerAvailability: "complete" as const,
+          sources: [],
+          backgroundOwners: [],
+          rows: [delA, delB, delC].map((d) => ({
+            key: d.regKey,
+            kind: "delegate" as const,
+            status: "running" as const,
+            control: d.selection,
+          })),
+          candidates: [delA, delB, delC].map((d) => ({
+            rowKey: d.regKey,
+            owner,
+            kind: "row" as const,
+            selection: d.selection,
+            fence: d.fence,
+          })),
+        });
+
+        const evidenceByOp = new Map<
+          ThreadTaskRequestId,
+          (
+            evidence: ThreadTaskStopService.ThreadTaskStopTerminalEvidence,
+          ) => Effect.Effect<void, ThreadTasksError>
+        >();
+        const issueEnteredB = yield* Deferred.make<void>();
+        const releaseIssueB = yield* Deferred.make<void>();
+        const opA = ThreadTaskRequestId.make("61111111-1111-4111-8111-111111111111");
+        const opB = ThreadTaskRequestId.make("62222222-2222-4222-8222-222222222222");
+        const opC = ThreadTaskRequestId.make("63333333-3333-4333-8333-333333333333");
+
+        const providerIssuer: ThreadTaskStopService.ThreadTaskProviderStopIssuer["Service"] = {
+          issue: ({ target, recordEvidence }) => {
+            evidenceByOp.set(target.operationId, recordEvidence);
+            if (target.operationId === opA) {
+              return Effect.succeed({
+                state: "outstanding" as const,
+                reason: "awaiting_provider" as const,
+                canSend: false,
+                canSettle: true,
+              });
+            }
+            if (target.operationId === opB) {
+              return Deferred.succeed(issueEnteredB, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseIssueB)),
+                Effect.as({
+                  state: "confirmed" as const,
+                  disposition: "interrupted" as const,
+                }),
+              );
+            }
+            return Effect.succeed({
+              state: "confirmed" as const,
+              disposition: "interrupted" as const,
+            });
+          },
+        };
+
+        const tasksLayer = Layer.succeed(ThreadTasksService, {
+          readLocal: () => Ref.get(workRef),
+          readSnapshot: () => Effect.die("unused"),
+          subscribe: () => Stream.empty,
+        });
+        const issuerLayer = Layer.succeed(
+          ThreadTaskStopService.ThreadTaskProviderStopIssuer,
+          providerIssuer,
+        );
+        const stopService = yield* ThreadTaskStopService.ThreadTaskStopService.pipe(
+          Effect.provide(
+            Layer.fresh(ThreadTaskStopService.layer).pipe(
+              Layer.provide(Layer.mergeAll(tasksLayer, issuerLayer)),
+            ),
+          ),
+        );
+        const stopWorker = yield* ThreadTaskStopService.ThreadTaskStopWorker.pipe(
+          Effect.provide(
+            Layer.fresh(ThreadTaskStopService.layerWorker).pipe(Layer.provide(issuerLayer)),
+          ),
+        );
+
+        const restartChildRun = (
+          childThreadId: ThreadId,
+          targetRunId: RunId,
+          oldAttemptId: string,
+          tag: string,
+        ) =>
+          Effect.gen(function* () {
+            const beforeRestart = yield* sink.latestSequence();
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`restart-child-${tag}`),
+              threadId: childThreadId,
+              messageId: MessageId.make(`message:restart-child-${tag}`),
+              text: `Replacement attempt ${tag}`,
+              attachments: [],
+              modelSelection: runSelection,
+              dispatchMode: { type: "restart_active", targetRunId },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* worker.drain();
+            assert.isTrue(Option.isSome(yield* runningTurnFrom(childThreadId, beforeRestart)));
+            const replacement = (yield* orchestrator.getThreadProjection(childThreadId)).runs[0]!;
+            assert.equal(replacement.id, targetRunId);
+            assert.equal(replacement.status, "running");
+            assert.notEqual(replacement.activeAttemptId, oldAttemptId);
+            return replacement;
+          });
+
+        const completeChildRun = (
+          childThreadId: ThreadId,
+          runId: RunId,
+          answerText: string,
+          tag: string,
+        ) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            const run = (yield* orchestrator.getThreadProjection(childThreadId)).runs.find(
+              (candidate) => candidate.id === runId,
+            )!;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`native-attempt-msg:${tag}`),
+                  type: "message.updated",
+                  threadId: childThreadId,
+                  runId,
+                  occurredAt: now,
+                  payload: {
+                    id: MessageId.make(`msg:native-attempt:${tag}`),
+                    threadId: childThreadId,
+                    runId,
+                    nodeId: null,
+                    role: "assistant",
+                    text: answerText,
+                    attachments: [],
+                    streaming: false,
+                    createdBy: "agent",
+                    creationSource: "server",
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+                {
+                  id: EventId.make(`native-attempt-done:${tag}`),
+                  type: "run.updated",
+                  threadId: childThreadId,
+                  runId,
+                  occurredAt: now,
+                  payload: { ...run, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* orchestrator.recoverDelegatedTasks;
+          });
+
+        // Case 1 (Callback after restart_active replacement):
+        // Original receipt settles confirmed/interrupted; parent marker stays unset so replacement
+        // attempt 2 settles completed and wakes parent.
+        yield* stopService.apply({
+          owner,
+          authority,
+          request: { threadId: parentId, requestId: opA, selection: delA.selection },
+        });
+        assert.isTrue(yield* stopWorker.runOnce);
+        yield* restartChildRun(
+          delA.childThreadId,
+          delA.childRun.id,
+          delA.childRun.activeAttemptId!,
+          "A",
+        );
+        yield* evidenceByOp.get(opA)!({ state: "confirmed", disposition: "interrupted" });
+        const storedA = Option.getOrThrow(yield* store.getOperation(opA));
+        assert.deepEqual(storedA.targets[0]?.outcome, {
+          state: "confirmed",
+          disposition: "interrupted",
+        });
+        const taskABeforeComplete = (yield* orchestrator.getThreadProjection(
+          parentId,
+        )).subagents.find((s) => s.id === delA.task.id);
+        assert.isUndefined(taskABeforeComplete?.cancelledRunId);
+        yield* completeChildRun(delA.childThreadId, delA.childRun.id, "Replacement answer A", "A");
+        const taskAAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+          (s) => s.id === delA.task.id,
+        );
+        assert.equal(taskAAfter?.status, "completed");
+        assert.equal(taskAAfter?.result, "Replacement answer A");
+        assert.notEqual(taskAAfter?.completionDelivery?.state, "disposed");
+
+        // Case 2 (Acceptance return after restart_active replacement):
+        // Preflight + markIssued succeed on attempt 1, restart_active moves run to attempt 2 while
+        // issuer is in flight, then issuer returns confirmed/interrupted synchronously.
+        yield* stopService.apply({
+          owner,
+          authority,
+          request: { threadId: parentId, requestId: opB, selection: delB.selection },
+        });
+        const runBFiber = yield* stopWorker.runOnce.pipe(Effect.forkChild);
+        yield* Deferred.await(issueEnteredB);
+        yield* restartChildRun(
+          delB.childThreadId,
+          delB.childRun.id,
+          delB.childRun.activeAttemptId!,
+          "B",
+        );
+        yield* Deferred.succeed(releaseIssueB, undefined);
+        assert.isTrue(yield* Fiber.join(runBFiber));
+        const storedB = Option.getOrThrow(yield* store.getOperation(opB));
+        assert.deepEqual(storedB.targets[0]?.outcome, {
+          state: "confirmed",
+          disposition: "interrupted",
+        });
+        const taskBBeforeComplete = (yield* orchestrator.getThreadProjection(
+          parentId,
+        )).subagents.find((s) => s.id === delB.task.id);
+        assert.isUndefined(taskBBeforeComplete?.cancelledRunId);
+        yield* completeChildRun(delB.childThreadId, delB.childRun.id, "Replacement answer B", "B");
+        const taskBAfter = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+          (s) => s.id === delB.task.id,
+        );
+        assert.equal(taskBAfter?.status, "completed");
+        assert.equal(taskBAfter?.result, "Replacement answer B");
+        assert.notEqual(taskBAfter?.completionDelivery?.state, "disposed");
+
+        // Case 3 (Reverse ordering: attempt 1 confirms FIRST -> THEN restart_active runs attempt 2
+        // on the same runId and completes): attempt-scoped marker must NOT mark attempt 2 cancelled.
+        yield* stopService.apply({
+          owner,
+          authority,
+          request: { threadId: parentId, requestId: opC, selection: delC.selection },
+        });
+        assert.isTrue(yield* stopWorker.runOnce);
+        const storedC = Option.getOrThrow(yield* store.getOperation(opC));
+        assert.deepEqual(storedC.targets[0]?.outcome, {
+          state: "confirmed",
+          disposition: "interrupted",
+        });
+        const taskCAfterConfirm = (yield* orchestrator.getThreadProjection(
+          parentId,
+        )).subagents.find((s) => s.id === delC.task.id);
+        assert.equal(taskCAfterConfirm?.cancelledRunId, delC.childRun.id);
+        assert.equal(taskCAfterConfirm?.cancelledAttemptId, delC.childRun.activeAttemptId);
+        yield* restartChildRun(
+          delC.childThreadId,
+          delC.childRun.id,
+          delC.childRun.activeAttemptId!,
+          "C",
+        );
+        yield* completeChildRun(delC.childThreadId, delC.childRun.id, "Replacement answer C", "C");
+        const taskCAfterComplete = (yield* orchestrator.getThreadProjection(
+          parentId,
+        )).subagents.find((s) => s.id === delC.task.id);
+        assert.equal(taskCAfterComplete?.status, "completed");
+        assert.equal(taskCAfterComplete?.result, "Replacement answer C");
+        assert.notEqual(taskCAfterComplete?.completionDelivery?.state, "disposed");
+      }).pipe(Effect.provide(layer));
     }),
 );
