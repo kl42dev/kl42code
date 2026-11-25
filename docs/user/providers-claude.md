@@ -109,6 +109,10 @@ over 200,000 tokens. Each Claude provider's settings can override it:
 - **Never** skips idle compaction and Claude's resume prompt. **Auto-compact after**
   still applies, and you can still compact by hand.
 
+If a thread has a confirmed **Applied** compaction policy in the Agent panel (custom threshold or
+**Off**), Claude idle compaction pauses while that applied policy is active. A saved policy that is
+not applied (including an unapplied **Off** policy) does not change or stop Claude idle compaction.
+
 ## Usage limits
 
 If your Claude subscription runs out of usage mid-turn, the thread shows which
