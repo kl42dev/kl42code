@@ -204,10 +204,14 @@ export const probeExistingOwnershipLock = Effect.fn("probeExistingOwnershipLock"
  * holds data. Keep the published lock path attached to its inode. The OS drops
  * the lock when the holder exits, even on SIGKILL.
  */
-const openOwnershipLock = (stateDir: string, fileMode = 0o644) =>
+const openOwnershipLock = (
+  stateDir: string,
+  options?: { readonly fileMode?: number | undefined; readonly rejectReplaced?: boolean },
+) =>
   Effect.try({
     try: () => {
       const lockPath = ownershipLockPath(stateDir);
+      const fileMode = options?.fileMode ?? 0o644;
       NodeFS.mkdirSync(stateDir, { recursive: true });
       let before = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
       let created = false;
@@ -224,7 +228,10 @@ const openOwnershipLock = (stateDir: string, fileMode = 0o644) =>
           if (!(cause instanceof Error && "code" in cause && cause.code === "EEXIST")) {
             throw cause;
           }
-          before = NodeFS.statSync(lockPath, { bigint: true });
+          before = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
+          if (before === undefined) {
+            throw new ServerAlreadyRunningError({ stateDir });
+          }
         }
       }
       const db = new NodeSqlite.DatabaseSync(lockPath);
@@ -232,10 +239,14 @@ const openOwnershipLock = (stateDir: string, fileMode = 0o644) =>
         // An idle service launcher probes this lock for a moment; wait out that probe.
         db.exec("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;");
         const identity = NodeFS.statSync(lockPath, { bigint: true, throwIfNoEntry: false });
-        if (identity === undefined || before.dev !== identity.dev || before.ino !== identity.ino) {
+        if (identity === undefined) {
           throw new ServerAlreadyRunningError({ stateDir });
         }
-        return { db, identity, created };
+        const replacedDuringAcquire = before.dev !== identity.dev || before.ino !== identity.ino;
+        if (options?.rejectReplaced && replacedDuringAcquire) {
+          throw new ServerAlreadyRunningError({ stateDir });
+        }
+        return { db, identity, created, replacedDuringAcquire };
       } catch (cause) {
         db.close();
         throw cause;
@@ -252,7 +263,7 @@ export const holdServerOwnershipLock = Effect.fn("holdServerOwnershipLock")(func
   const stateDir = NodePath.dirname(statePath);
   const lockPath = ownershipLockPath(stateDir);
   yield* Effect.acquireRelease(
-    openOwnershipLock(stateDir, options?.fileMode),
+    openOwnershipLock(stateDir, { fileMode: options?.fileMode, rejectReplaced: true }),
     ({ db, identity, created }, exit) =>
       Effect.gen(function* () {
         if (!created || !options?.removeNewLockOnFailure || Exit.isSuccess(exit)) return;
@@ -308,7 +319,7 @@ export const acquireServerOwnership = Effect.fn("acquireServerOwnership")(functi
   }
 
   yield* Effect.gen(function* () {
-    let lost = false;
+    let lost = lock.replacedDuringAcquire;
     let statWarningLogged = false;
     while (!lost) {
       yield* Effect.sleep("5 seconds");
