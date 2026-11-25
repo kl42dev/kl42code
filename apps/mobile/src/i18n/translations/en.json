@@ -920,6 +920,8 @@
   "c42c5ea1c932a7a6": "Saved, not applied",
   "3a848825cd337922": "Saved, failed to apply",
   "a66dfd7e0cc330d2": "The provider rejected or failed to apply the saved context policy.",
+  "7813f10f3f534004": "Status unknown",
+  "1de3b2c7afa15a25": "Waiting for this environment to confirm current policy status.",
   "2562f0f88b80104b": "Saved · Status unknown",
   "9ae5f8d9abdd6975": "Connect to this environment to see whether the saved policy applies.",
   "299f495ddc872084": "Current session still has automatic compaction turned off until the change takes effect.",

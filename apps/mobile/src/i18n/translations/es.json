@@ -920,6 +920,8 @@
   "c42c5ea1c932a7a6": "Guardado, no aplicado",
   "3a848825cd337922": "Guardado, error al aplicar",
   "a66dfd7e0cc330d2": "El proveedor rechazó o no pudo aplicar la política de contexto guardada.",
+  "7813f10f3f534004": "Estado desconocido",
+  "1de3b2c7afa15a25": "Esperando a que este entorno confirme el estado actual de la política.",
   "2562f0f88b80104b": "Guardado · Estado desconocido",
   "9ae5f8d9abdd6975": "Conéctate a este entorno para ver si se aplica la política guardada.",
   "299f495ddc872084": "La sesión actual mantiene la compactación automática desactivada hasta que el cambio entre en vigor.",

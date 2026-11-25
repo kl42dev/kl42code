@@ -23,7 +23,11 @@ import { msg } from "gt-react";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { m } from "../../i18n/messages";
-import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
+import {
+  useQuietThreadProjection,
+  useQuietThreadShell,
+  useThreadSynchronized,
+} from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
@@ -53,12 +57,19 @@ export function useLinkedAgentPanel({
   threadId,
   label,
 }: LinkedThreadTarget) {
-  const view = peerLinkEnvironment.lastThreadView({
+  const target = {
     environmentId: viaEnvironmentId,
     input: { environmentId, threadId },
-  });
+  };
+  const view = peerLinkEnvironment.lastThreadView(target);
   const projection = useAtomValue(quietLinkedAgentPanelProjectionAtom(view));
-  return selectAgentPanel({ connection: "linked", projection, environmentLabel: label });
+  const evidenceCurrent = useAtomValue(peerLinkEnvironment.threadViewFresh(target));
+  return selectAgentPanel({
+    connection: "linked",
+    projection,
+    evidenceCurrent,
+    environmentLabel: label,
+  });
 }
 
 export function useWebAgentPanel(input: {
@@ -69,12 +80,14 @@ export function useWebAgentPanel(input: {
 }) {
   const projection = useQuietThreadProjection(input.threadRef)?.projection ?? null;
   const shell = useQuietThreadShell(input.threadRef);
+  const evidenceCurrent = useThreadSynchronized(input.threadRef);
   return selectAgentPanel({
     projection,
     shell,
     config: input.config,
     projectPath: input.projectPath,
     environmentLabel: input.environmentLabel,
+    evidenceCurrent,
   });
 }
 

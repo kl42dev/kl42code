@@ -920,6 +920,8 @@
   "c42c5ea1c932a7a6": "Salvo, não aplicado",
   "3a848825cd337922": "Salvo, falha ao aplicar",
   "a66dfd7e0cc330d2": "O provedor rejeitou ou não conseguiu aplicar a política de contexto salva.",
+  "7813f10f3f534004": "Status desconhecido",
+  "1de3b2c7afa15a25": "Aguardando este ambiente confirmar o status atual da política.",
   "2562f0f88b80104b": "Salvo · Status desconhecido",
   "9ae5f8d9abdd6975": "Conecte-se a este ambiente para ver se a política salva se aplica.",
   "299f495ddc872084": "A sessão atual continua com a compactação automática desativada até que a alteração entre em vigor.",

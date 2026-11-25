@@ -2678,4 +2678,65 @@ describe("EnvironmentThreads", () => {
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE + 4);
     }),
   );
+
+  it.effect(
+    "keeps synchronized false across cached load, delayed reconnect, and warm resume until the socket confirms sync",
+    () =>
+      Effect.gen(function* () {
+        const resumeCache: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]> = {
+          snapshot: undefined,
+          owner: undefined,
+        };
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const harness = yield* makeHarness({
+              cached: BASE_PROJECTION,
+              completionMarker: true,
+              resumeCache,
+            });
+            const initial = yield* SubscriptionRef.get(harness.threadState);
+            expect(initial.synchronized).toBe(false);
+
+            yield* Queue.offer(harness.inputs, synchronized());
+            const synced = yield* awaitThreadState(
+              harness.observed,
+              (value) => value.synchronized === true,
+            );
+            expect(synced.status).toBe("live");
+
+            // A delayed reconnect clears synchronized until the replacement stream confirms sync.
+            yield* harness.replaceSession;
+            yield* SubscriptionRef.changes(harness.subscriptionCount).pipe(
+              Stream.filter((count) => count >= 2),
+              Stream.runHead,
+            );
+            const reconnecting = yield* SubscriptionRef.get(harness.threadState);
+            expect(reconnecting.synchronized).toBe(false);
+
+            yield* Queue.offer(harness.inputs, synchronized());
+            const restored = yield* awaitThreadState(
+              harness.observed,
+              (value) => value.synchronized === true,
+            );
+            expect(restored.status).toBe("live");
+          }),
+        );
+
+        // Warm live resume keeps status live for the timeline, but stays unsynchronized until sync.
+        const reopened = yield* makeHarness({
+          completionMarker: true,
+          resumeCache,
+        });
+        const beforeSync = yield* SubscriptionRef.get(reopened.threadState);
+        expect(beforeSync.status).toBe("live");
+        expect(beforeSync.synchronized).toBe(false);
+
+        yield* Queue.offer(reopened.inputs, synchronized());
+        const afterSync = yield* awaitThreadState(
+          reopened.observed,
+          (value) => value.synchronized === true,
+        );
+        expect(afterSync.synchronized).toBe(true);
+      }),
+  );
 });

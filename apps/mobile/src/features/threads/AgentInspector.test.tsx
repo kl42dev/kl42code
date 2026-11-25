@@ -569,6 +569,7 @@ vi.mock("../../state/entities", () => ({
 vi.mock("../../state/use-thread-detail", () => ({
   useQuietThreadStructure: (ref: ScopedThreadRef | null) =>
     ref === null ? null : (mocks.detailStructures.get(threadRefKey(ref)) ?? null),
+  useThreadSynchronized: () => true,
 }));
 vi.mock("../../state/use-remote-environment-registry", () => ({
   useRemoteEnvironmentRuntime: (environmentId: EnvironmentId) =>
@@ -657,6 +658,7 @@ vi.mock("../../state/peerLinks", () => ({
       getLinkedViewAtom(
         `${target.environmentId}:${target.input.environmentId}:${target.input.threadId}`,
       ),
+    threadViewFresh: () => Atom.make(true),
   },
 }));
 vi.mock("../../state/session", () => ({

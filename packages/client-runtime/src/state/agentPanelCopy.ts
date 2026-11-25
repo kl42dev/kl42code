@@ -352,11 +352,19 @@ export function presentContextPolicy(
       );
       break;
     case "unknown":
-      badgeLabel = resolve(msg("Saved · Status unknown"));
-      badgeTone = "neutral";
-      statusDetail = resolve(
-        msg("Connect to this environment to see whether the saved policy applies."),
-      );
+      if (policy.status.reason === "stale") {
+        badgeLabel = resolve(msg("Status unknown"));
+        badgeTone = "neutral";
+        statusDetail = resolve(
+          msg("Waiting for this environment to confirm current policy status."),
+        );
+      } else {
+        badgeLabel = resolve(msg("Saved · Status unknown"));
+        badgeTone = "neutral";
+        statusDetail = resolve(
+          msg("Connect to this environment to see whether the saved policy applies."),
+        );
+      }
       break;
   }
 
@@ -390,10 +398,12 @@ export function presentContextPolicy(
   }
 
   const timingNote =
+    policy.evidenceCurrent &&
     policy.capability !== undefined &&
     policy.capability.mode === "native" &&
     policy.status.kind !== "parked" &&
-    policy.status.kind !== "failed"
+    policy.status.kind !== "failed" &&
+    policy.status.kind !== "unknown"
       ? policy.capability.applies === "nextRequest"
         ? resolve(msg("Changes apply on the next request."))
         : policy.capability.applies === "nextSession"
@@ -460,6 +470,7 @@ export function presentContextPolicy(
 
   let cannotEditNote: string | null = null;
   if (
+    policy.evidenceCurrent &&
     policy.editable.isDirect &&
     policy.editable.supportedByServer &&
     !policy.editable.canSaveThreshold &&

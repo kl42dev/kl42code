@@ -1266,6 +1266,165 @@ describe("selectAgentPanel", () => {
       expect(subagent.context.policy?.editable.cannotEditReason).toBe("subagentOrDeleted");
     });
 
+    it("downgrades stale or cached direct and linked bindings to unknown without confirmed ticks or edits", () => {
+      const cmdId = CommandId.make("cmd-cached");
+      const appliedThresholdProjection = policyProjection({
+        maxTokens: 200_000,
+        observedThreshold: 130_000,
+        thread: {
+          contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          contextPolicyRevision: cmdId,
+        },
+        effectiveContextPolicy: {
+          key: { source: "thread", revision: cmdId },
+          policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        },
+        providerThread: {
+          contextPolicyBinding: {
+            key: { source: "thread", revision: cmdId },
+            basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+            attachment: policyAttachment,
+            result: {
+              status: "applied",
+              target: { mode: "threshold", atTokens: 100_000 },
+            },
+          },
+        },
+      });
+      const cfg = policyConfig(nativeTwoThresholdsWithOff);
+
+      for (const mode of ["direct", "linked"] as const) {
+        const stale =
+          mode === "direct"
+            ? selectAgentPanel({
+                projection: appliedThresholdProjection,
+                shell: null,
+                config: cfg,
+                projectPath: null,
+                environmentLabel: "Cached Box",
+                evidenceCurrent: false,
+              })!
+            : selectAgentPanel({
+                connection: "linked",
+                projection: appliedThresholdProjection,
+                environmentLabel: "Cached Box",
+                evidenceCurrent: false,
+              })!;
+        const staleCopy = presentAgentPanel(stale, "en", mFallback);
+        expect(stale.context.policy?.status).toEqual({ kind: "unknown", reason: "stale" });
+        expect(stale.context.policy?.activeApplied).toBeNull();
+        expect(stale.context.policy?.editable.canWriteAnyAction).toBe(false);
+        expect(staleCopy.contextPolicy?.badgeLabel).toBe("Status unknown");
+        expect(staleCopy.contextPolicy?.savedSummary).toBe("Compact at 100,000 tokens");
+        expect(staleCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain("applied");
+        expect(staleCopy.contextPolicy?.timingNote).toBeNull();
+        expect(staleCopy.contextPolicy?.activeAppliedNote).toBeNull();
+        expect(
+          stale.context.meterMarkers.some(
+            (marker) =>
+              marker.kinds.includes("applied") || marker.kinds.includes("appliedBackground"),
+          ),
+        ).toBe(false);
+        expect(staleCopy.contextMeter.ticks).not.toContain(50);
+
+        const fresh =
+          mode === "direct"
+            ? selectAgentPanel({
+                projection: appliedThresholdProjection,
+                shell: null,
+                config: cfg,
+                projectPath: null,
+                environmentLabel: "Cached Box",
+                evidenceCurrent: true,
+              })!
+            : selectAgentPanel({
+                connection: "linked",
+                projection: appliedThresholdProjection,
+                environmentLabel: "Cached Box",
+                evidenceCurrent: true,
+              })!;
+        const freshCopy = presentAgentPanel(fresh, "en", mFallback);
+        expect(fresh.context.policy?.status).toMatchObject({ kind: "applied" });
+        expect(freshCopy.contextPolicy?.badgeLabel).toBe("Applied");
+        expect(freshCopy.contextMeter.ticks).toContain(50);
+        expect(fresh.context.policy?.editable.canWriteAnyAction).toBe(mode === "direct");
+      }
+
+      // Cached applied Off must not suppress the observed provider threshold or claim Off is active.
+      const claudeInstance = ProviderInstanceId.make("claude-main");
+      const claudeSelection = { instanceId: claudeInstance, model: "claude-opus-4-6" };
+      const claudeAttachment = {
+        ...policyAttachment,
+        providerThreadId: activeThreadId,
+      };
+      const cachedOffProjection = policyProjection({
+        maxTokens: 200_000,
+        observedThreshold: 130_000,
+        thread: {
+          providerInstanceId: claudeInstance,
+          modelSelection: claudeSelection,
+          contextPolicy: { mode: "off" },
+          contextPolicyRevision: cmdId,
+        },
+        effectiveContextPolicy: {
+          key: { source: "thread", revision: cmdId },
+          policy: { mode: "off" },
+        },
+        providerThread: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: claudeInstance,
+          nativeMetadata: { modelSelection: claudeSelection },
+          contextPolicyBinding: {
+            key: { source: "thread", revision: cmdId },
+            basis: { modelSelection: claudeSelection, windowTokens: 200_000 },
+            attachment: claudeAttachment,
+            result: { status: "applied", target: { mode: "off" } },
+          },
+        },
+      });
+      const claudeConfig: AgentPanelConfig = {
+        environment: { capabilities: { threadUsageTotals: true, threadContextPolicy: true } },
+        providers: [
+          {
+            instanceId: claudeInstance,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            displayName: "Claude",
+            models: [],
+            auth: { status: "authenticated" },
+            capabilities: {
+              context: {
+                usageReporting: "live",
+                manualCompaction: true,
+                autoCompaction: { mode: "native", threadPolicy: nativeTwoThresholdsWithOff },
+              },
+            },
+          },
+        ],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          idleCompaction: "onReturn",
+        },
+      };
+      const staleOff = selectAgentPanel({
+        projection: cachedOffProjection,
+        shell: null,
+        config: claudeConfig,
+        projectPath: null,
+        environmentLabel: "Cached Claude",
+        evidenceCurrent: false,
+      })!;
+      const staleOffCopy = presentAgentPanel(staleOff, "en", mFallback);
+      expect(staleOff.context.policy?.status).toEqual({ kind: "unknown", reason: "stale" });
+      expect(staleOff.context.policy?.editable.canWriteAnyAction).toBe(false);
+      expect(staleOffCopy.contextPolicy?.badgeLabel).toBe("Status unknown");
+      expect(staleOffCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain(
+        "off for this session",
+      );
+      expect(staleOffCopy.contextPolicy?.claudeIdleCompactionNote).toBeNull();
+      expect(staleOffCopy.contextRows.some((row) => row.id === "threshold")).toBe(true);
+      expect(staleOffCopy.contextMeter.ticks).toContain(65);
+    });
+
     it("parses, converts, bounds, validates, and previews context points accurately", () => {
       expect(parseContextPointInput("tokens", "160,000")).toEqual({
         ok: true,

@@ -31,7 +31,7 @@ import {
   useRemoteEnvironmentRuntime,
   useSavedRemoteConnection,
 } from "../../state/use-remote-environment-registry";
-import { useQuietThreadStructure } from "../../state/use-thread-detail";
+import { useQuietThreadStructure, useThreadSynchronized } from "../../state/use-thread-detail";
 import type { ThreadToolsReadBinding } from "./agentTools.logic";
 
 const CONTEXT_POLICY_PERMISSION_PROBE = { type: "thread.context-policy.set" } as const;
@@ -51,13 +51,20 @@ export function useLinkedAgentPanel({
   threadId,
   label,
 }: LinkedThreadTarget) {
-  const view = peerLinkEnvironment.lastThreadView({
+  const target = {
     environmentId: viaEnvironmentId,
     input: { environmentId, threadId },
-  });
+  };
+  const view = peerLinkEnvironment.lastThreadView(target);
   const projection = useAtomValue(quietLinkedAgentPanelProjectionAtom(view));
+  const evidenceCurrent = useAtomValue(peerLinkEnvironment.threadViewFresh(target));
   return {
-    panel: selectAgentPanel({ connection: "linked", projection, environmentLabel: label }),
+    panel: selectAgentPanel({
+      connection: "linked",
+      projection,
+      evidenceCurrent,
+      environmentLabel: label,
+    }),
     toolkitPolicySummary: selectThreadToolkitPolicySummary(projection?.thread),
   };
 }
@@ -65,6 +72,7 @@ export function useLinkedAgentPanel({
 export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: string | null) {
   const shell = useQuietThreadShell(threadRef);
   const projection = useQuietThreadStructure(threadRef)?.projection ?? null;
+  const evidenceCurrent = useThreadSynchronized(threadRef);
   const environment = useRemoteEnvironmentRuntime(threadRef.environmentId);
   const connection = useSavedRemoteConnection(threadRef.environmentId);
   const config = environment?.serverConfig ?? null;
@@ -76,6 +84,7 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     config,
     projectPath,
     environmentLabel,
+    evidenceCurrent,
   });
   // Share the controller's owner target and policy-summary observer with expanded reads
   // without opening cold owner detail streams.

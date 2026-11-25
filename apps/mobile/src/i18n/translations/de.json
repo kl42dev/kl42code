@@ -920,6 +920,8 @@
   "c42c5ea1c932a7a6": "Gespeichert, nicht angewendet",
   "3a848825cd337922": "Gespeichert, Anwendung fehlgeschlagen",
   "a66dfd7e0cc330d2": "Der Anbieter hat die gespeicherte Kontextrichtlinie abgelehnt oder konnte sie nicht anwenden.",
+  "7813f10f3f534004": "Status unbekannt",
+  "1de3b2c7afa15a25": "Warte auf Bestätigung des aktuellen Richtlinienstatus durch diese Umgebung.",
   "2562f0f88b80104b": "Gespeichert · Status unbekannt",
   "9ae5f8d9abdd6975": "Verbinde dich mit dieser Umgebung, um zu sehen, ob die gespeicherte Richtlinie angewendet wird.",
   "299f495ddc872084": "In der aktuellen Sitzung bleibt die automatische Komprimierung ausgeschaltet, bis die Änderung wirksam wird.",

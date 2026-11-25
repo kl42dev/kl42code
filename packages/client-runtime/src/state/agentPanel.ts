@@ -128,7 +128,7 @@ export type AgentPanelContextPolicyStatus =
       readonly kind: "failed";
       readonly reason: "bindingFailed";
     }
-  | { readonly kind: "unknown" };
+  | { readonly kind: "unknown"; readonly reason?: "linkedUnbound" | "stale" };
 
 export interface AgentPanelContextPolicyActiveBinding {
   readonly key: ContextPolicyEffectiveKey;
@@ -169,6 +169,7 @@ export interface AgentPanelContextPolicyEditability {
 }
 
 export interface AgentPanelContextPolicy {
+  readonly evidenceCurrent: boolean;
   readonly source: AgentPanelContextPolicySource;
   readonly effectiveKey: ContextPolicyEffectiveKey;
   readonly effectivePolicy: ThreadContextPolicy | undefined;
@@ -664,9 +665,10 @@ function selectContextPolicy(input: {
   readonly active: OrchestrationV2ProviderThread | undefined;
   readonly config: AgentPanelConfig | null;
   readonly isLinked: boolean;
+  readonly evidenceCurrent: boolean;
   readonly displayWindowTokens: number | undefined;
 }): AgentPanelContextPolicy | null {
-  const { projection, active, config, isLinked, displayWindowTokens } = input;
+  const { projection, active, config, isLinked, evidenceCurrent, displayWindowTokens } = input;
   if (projection === null) return null;
 
   if (!isLinked) {
@@ -813,7 +815,9 @@ function selectContextPolicy(input: {
   let status: AgentPanelContextPolicyStatus;
   let activeApplied: AgentPanelContextPolicyActiveBinding | null = null;
 
-  if (currentBindingMatchesDesired) {
+  if (!evidenceCurrent) {
+    status = { kind: "unknown", reason: "stale" };
+  } else if (currentBindingMatchesDesired) {
     const result = matchingBinding.result;
     if (result.status === "applied") {
       if (
@@ -935,19 +939,31 @@ function selectContextPolicy(input: {
     capability.requiresSessionCheck === true &&
     !sessionQualified;
   const canSaveThreshold =
-    supportedByServer && !blockedByThreadState && hasThresholdCap && !needsSessionCheck;
-  const canSaveOff = supportedByServer && !blockedByThreadState && hasOffCap && !needsSessionCheck;
+    evidenceCurrent &&
+    supportedByServer &&
+    !blockedByThreadState &&
+    hasThresholdCap &&
+    !needsSessionCheck;
+  const canSaveOff =
+    evidenceCurrent &&
+    supportedByServer &&
+    !blockedByThreadState &&
+    hasOffCap &&
+    !needsSessionCheck;
   const supportsBackground = canSaveThreshold && capability?.thresholds === 2;
-  const canResetToProject = supportedByServer && !blockedByThreadState && hasThreadOverride;
+  const canResetToProject =
+    evidenceCurrent && supportedByServer && !blockedByThreadState && hasThreadOverride;
   const canBypassToProviderDefaults =
+    evidenceCurrent &&
     supportedByServer &&
     !blockedByThreadState &&
     projectDefault !== undefined &&
     effectivePolicy?.mode !== "providerDefaults";
   const canWriteAnyAction =
     canSaveThreshold || canSaveOff || canResetToProject || canBypassToProviderDefaults;
-  const cannotEditReason: AgentPanelContextPolicyEditability["cannotEditReason"] =
-    blockedByThreadState
+  const cannotEditReason: AgentPanelContextPolicyEditability["cannotEditReason"] = !evidenceCurrent
+    ? null
+    : blockedByThreadState
       ? "subagentOrDeleted"
       : needsSessionCheck
         ? "sessionCheck"
@@ -965,7 +981,7 @@ function selectContextPolicy(input: {
       : undefined;
 
   const claudeLegacyIdleCompaction =
-    !isLinked && targetDriver === "claudeAgent" && config?.settings !== undefined
+    evidenceCurrent && !isLinked && targetDriver === "claudeAgent" && config?.settings !== undefined
       ? {
           mode: resolveIdleCompaction(config.settings, targetSelection.instanceId),
           suppressedByAppliedPolicy: isLegacyIdleCompactionSuppressedByPolicy(
@@ -976,6 +992,7 @@ function selectContextPolicy(input: {
       : null;
 
   return {
+    evidenceCurrent,
     source,
     effectiveKey,
     effectivePolicy,
@@ -1026,6 +1043,7 @@ export function selectAgentPanel(
   input: {
     readonly projection: ThreadStructure | null;
     readonly environmentLabel: string;
+    readonly evidenceCurrent?: boolean;
   } & (
     | {
         readonly connection?: "direct";
@@ -1037,6 +1055,7 @@ export function selectAgentPanel(
   ),
 ) {
   const { projection } = input;
+  const evidenceCurrent = input.evidenceCurrent ?? true;
   const isLinked = input.connection === "linked";
   const shell = isLinked ? null : input.shell;
   const config = isLinked ? null : input.config;
@@ -1110,6 +1129,7 @@ export function selectAgentPanel(
     active,
     config,
     isLinked,
+    evidenceCurrent,
     displayWindowTokens,
   });
   const meterMarkers = selectContextMeterMarkers({

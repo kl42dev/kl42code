@@ -87,16 +87,40 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     ),
   );
   /**
+   * Passive freshness mirror for `lastThreadView`, updated only while `threadView` is mounted
+   * so readers never start a subscription just to check whether cached linked data is current.
+   */
+  const threadViewFresh = Atom.family((key: string) =>
+    Atom.make<boolean>(false).pipe(
+      Atom.setIdleTTL(5 * 60_000),
+      Atom.withLabel(`environment-data:peer-links:thread-view-fresh:${key}`),
+    ),
+  );
+  /**
    * A linked environment's thread, streamed while a view reads it. The subscription ends with its
    * last reader, which closes the stream at the linked environment too.
    */
   const threadView = Atom.family((key: string) => {
     const stream = threadStream(JSON.parse(key) as LinkedThreadViewTarget);
+    const fresh = threadViewFresh(key);
     return Atom.make((get) => {
+      const registry = get.registry;
+      get.addFinalizer(() => {
+        registry.set(fresh, false);
+      });
       const live = get(stream);
       if (AsyncResult.isSuccess(live)) {
         const kept = lastThreadView(key);
         get.set(kept, keepLinkedThreadView(get.once(kept), live.value));
+        get.set(
+          fresh,
+          !live.waiting &&
+            live.value.error === null &&
+            live.value.thread.projection !== null &&
+            live.value.synchronized === true,
+        );
+      } else {
+        get.set(fresh, false);
       }
       return live;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-data:peer-links:thread-view:${key}`));
@@ -144,6 +168,7 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     }),
     threadView: (target: LinkedThreadViewTarget) => threadView(threadViewKey(target)),
     lastThreadView: (target: LinkedThreadViewTarget) => lastThreadView(threadViewKey(target)),
+    threadViewFresh: (target: LinkedThreadViewTarget) => threadViewFresh(threadViewKey(target)),
     /** One item of a linked environment's thread in full, for a row the reader opened. */
     threadItem: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:peer-links:thread-item",

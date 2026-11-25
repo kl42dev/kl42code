@@ -297,6 +297,7 @@ import {
   useQuietThreadVisibleTurnItems,
   useThreadError,
   useThreadStatus,
+  useThreadSynchronized,
   useThreadHistory,
   useQuietThreadShell,
   useThreadCheckpointSummaries,
@@ -563,6 +564,7 @@ export default function ChatView(props: ChatViewProps) {
     ? deriveReportedModelSelection(serverProjection)
     : null;
   const threadStatus = useThreadStatus(routeThreadDetailRef);
+  const threadSynchronized = useThreadSynchronized(routeThreadDetailRef);
   const threadSyncError = useThreadError(routeThreadDetailRef);
   const threadSyncPhase = resolveThreadSyncPhase({
     detailExists: serverProjection !== null,
@@ -2666,7 +2668,10 @@ export default function ChatView(props: ChatViewProps) {
       settings,
       activeProviderInstanceId ?? ProviderInstanceId.make("claudeAgent"),
     ) !== "off" &&
-    !isLegacyIdleCompactionSuppressedByPolicy(serverProjection, pendingHandoffSelection) &&
+    !(
+      threadSynchronized &&
+      isLegacyIdleCompactionSuppressedByPolicy(serverProjection, pendingHandoffSelection)
+    ) &&
     !resumeCompactionPermanentlyDismissed &&
     !nativeResumeCompactionDismissed &&
     !compactDisabled &&

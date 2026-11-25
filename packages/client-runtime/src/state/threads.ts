@@ -226,6 +226,7 @@ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadStat
       value.status === "deleted" || (value.status === "live" && Option.isSome(value.data))
         ? value.status
         : statusWithoutLiveData(value.data),
+    synchronized: false,
     error: Option.none(),
     history: { ...value.history, loading: false, error: null },
   };
@@ -305,6 +306,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     : {
         data: cachedThread,
         status: statusWithoutLiveData(cachedThread),
+        synchronized: false,
         error: Option.none(),
         history: Option.match(cached, {
           onNone: () => EMPTY_THREAD_HISTORY_META,
@@ -326,6 +328,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   };
   if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
   const awaitingCompletion = yield* Ref.make(false);
+  const currentSocketSynchronized = yield* Ref.make(false);
   const applyLock = yield* Semaphore.make(1);
   // Save only completed data/cursor updates. A canceled scope must not cache
   // a cursor whose event has not reached the data yet.
@@ -429,14 +432,21 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 
   yield* runCachePersistence(persistence, persist).pipe(Effect.forkScoped);
 
-  const setConnecting = SubscriptionRef.update(state, (current) =>
-    current.status === "deleted" || Option.isSome(current.error)
-      ? current
-      : {
-          ...current,
-          status: "synchronizing" as const,
-          error: Option.none(),
-        },
+  const setConnecting = Ref.set(currentSocketSynchronized, false).pipe(
+    Effect.andThen(
+      SubscriptionRef.update(state, (current) =>
+        current.status === "deleted" || Option.isSome(current.error)
+          ? current.synchronized === false
+            ? current
+            : { ...current, synchronized: false }
+          : {
+              ...current,
+              status: "synchronizing" as const,
+              synchronized: false,
+              error: Option.none(),
+            },
+      ),
+    ),
   );
   const setReady = SubscriptionRef.update(state, (current) =>
     current.status === "live" || current.status === "deleted" || Option.isSome(current.error)
@@ -444,23 +454,28 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       : {
           ...current,
           status: "synchronizing" as const,
+          synchronized: false,
           error: Option.none(),
         },
   );
   const setDisconnected = Effect.gen(function* () {
     yield* Ref.set(awaitingCompletion, false);
+    yield* Ref.set(currentSocketSynchronized, false);
     yield* SubscriptionRef.update(state, (current) => ({
       ...current,
       status: current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
+      synchronized: false,
     }));
   });
   const setStreamError = (message: string) =>
     Ref.set(awaitingCompletion, false).pipe(
+      Effect.andThen(Ref.set(currentSocketSynchronized, false)),
       Effect.andThen(
         SubscriptionRef.update(state, (current) => ({
           ...current,
           status:
             current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
+          synchronized: false,
           error: Option.some(message),
         })),
       ),
@@ -474,6 +489,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     },
   ) {
     const waiting = yield* Ref.get(awaitingCompletion);
+    const synced = yield* Ref.get(currentSocketSynchronized);
     const sequence = yield* SubscriptionRef.get(lastSequence);
     const threadRowSequence = yield* Ref.get(lastThreadRowSequence);
     // Atomic with concurrent history meta updates: never get-then-set the whole
@@ -494,6 +510,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           : waiting
             ? ("synchronizing" as const)
             : ("live" as const),
+        synchronized: synced && !waiting && Option.isNone(previous.error),
         error: previous.error,
         history,
         sequence,
@@ -524,9 +541,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 
   const setDeleted = Effect.fn("EnvironmentThreadState.setDeleted")(function* () {
     yield* Ref.set(awaitingCompletion, false);
+    yield* Ref.set(currentSocketSynchronized, false);
     yield* SubscriptionRef.set(state, {
       data: Option.none(),
       status: "deleted",
+      synchronized: false,
       error: Option.none(),
       history: EMPTY_THREAD_HISTORY_META,
       sequence: yield* SubscriptionRef.get(lastSequence),
@@ -578,6 +597,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     if (fresh.length === 0) return;
 
     const waiting = yield* Ref.get(awaitingCompletion);
+    const synced = yield* Ref.get(currentSocketSynchronized);
     // Apply against the latest projection/history in one update so a concurrent
     // loadEarlier merge (or history-meta patch) cannot be clobbered by a stale
     // get-then-set rebuild.
@@ -639,6 +659,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         ...current,
         data: Option.some(next),
         status: waiting ? "synchronizing" : "live",
+        synchronized: synced && !waiting,
         error: Option.none(),
         history,
       };
@@ -699,6 +720,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   ) {
     if (item.kind === "synchronized") {
       yield* Ref.set(awaitingCompletion, false);
+      yield* Ref.set(currentSocketSynchronized, true);
       const refreshed = yield* SubscriptionRef.modify(state, (current) => {
         if (
           Option.isNone(current.data) ||
@@ -711,9 +733,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         const projection = applyEffectiveContextPolicyUpdate(existing, item.contextPolicyUpdate);
         return [
           projection === existing ? null : { projection, history: current.history },
-          current.status === "live" && projection === existing
+          current.status === "live" && current.synchronized === true && projection === existing
             ? current
-            : { ...current, status: "live" as const, data: Option.some(projection) },
+            : {
+                ...current,
+                status: "live" as const,
+                synchronized: true,
+                data: Option.some(projection),
+              },
         ] as const;
       });
       if (refreshed !== null && shouldPersistThread(refreshed.projection, refreshed.history)) {
@@ -1063,11 +1090,21 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const resuming = yield* Ref.make(false);
   const forceSnapshot = yield* Ref.make(false);
   const markSynchronizing = Effect.gen(function* () {
-    if (yield* Ref.get(resumingLive)) return;
+    if (yield* Ref.get(resumingLive)) {
+      yield* SubscriptionRef.update(state, (current) =>
+        current.synchronized === false ? current : { ...current, synchronized: false },
+      );
+      return;
+    }
     yield* SubscriptionRef.update(state, (current) =>
       current.status === "deleted"
         ? current
-        : { ...current, status: "synchronizing" as const, error: Option.none() },
+        : {
+            ...current,
+            status: "synchronizing" as const,
+            synchronized: false,
+            error: Option.none(),
+          },
     );
   });
 
@@ -1096,6 +1133,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
 
         const config = yield* Effect.option(session.initialConfig);
         yield* Ref.set(awaitingCompletion, true);
+        yield* Ref.set(currentSocketSynchronized, false);
         yield* markSynchronizing;
         yield* Ref.set(resumingLive, false);
 
