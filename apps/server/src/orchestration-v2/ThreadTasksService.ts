@@ -49,6 +49,7 @@ import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -130,6 +131,7 @@ export class ThreadTasksRemoteChildObserver extends Context.Reference<{
 export class ThreadTasksReceiptReader extends Context.Reference<
   Pick<ThreadTaskStopReader, "recent"> & {
     readonly subscribeChanges: Effect.Effect<Stream.Stream<ThreadId>, never, Scope.Scope>;
+    readonly gateChanges?: Stream.Stream<void>;
   }
 >("t3/orchestration-v2/ThreadTasksReceiptReader", {
   defaultValue: () => ({
@@ -1834,6 +1836,12 @@ const make = Effect.gen(function* () {
           threadIds: [input.owner.threadId],
         });
         const { markDirty, markDirtyAfterCommit } = tasksReader;
+        if (receiptReader.gateChanges !== undefined) {
+          yield* Effect.forkScoped(
+            receiptReader.gateChanges.pipe(Stream.runForEach(() => markDirtyAfterCommit)),
+            { startImmediately: true },
+          );
+        }
         const receiptChanges = yield* receiptReader.subscribeChanges;
         yield* Effect.forkScoped(
           receiptChanges.pipe(
@@ -2126,20 +2134,36 @@ export const layerReceiptReader = Layer.effect(
   ThreadTasksReceiptReader,
   Effect.gen(function* () {
     const store = yield* ThreadTaskStopStore;
+    const gate = Option.getOrUndefined(
+      yield* Effect.serviceOption(ServerEnvironment.ThreadTaskActionsGate),
+    );
+    const enabled = gate?.enabled ?? Effect.succeed(false);
     const recent: ThreadTaskStopReader["recent"] = Effect.fn("ThreadTasksReceiptReader.recent")(
-      ({ owner, authority }) =>
-        store.readRecentSummaries({
+      function* ({ owner, authority }) {
+        if (!(yield* enabled)) return [];
+        return yield* store.readRecentSummaries({
           threadId: owner.threadId,
           audience: authority.audience,
           operationKind: "tasks",
           requireLiveThread: true,
-        }),
+        });
+      },
     );
     return {
       recent,
-      subscribeChanges: store.subscribeChanges.pipe(
-        Effect.map(Stream.map((change) => change.threadId)),
-      ),
+      ...(gate === undefined ? {} : { gateChanges: gate.changes }),
+      subscribeChanges:
+        gate === undefined
+          ? Effect.succeed(Stream.empty)
+          : store.subscribeChanges.pipe(
+              Effect.map((changes) =>
+                changes.pipe(
+                  Stream.filter((change) => change.operationKind === "tasks"),
+                  Stream.filterEffect(() => enabled),
+                  Stream.map((change) => change.threadId),
+                ),
+              ),
+            ),
     };
   }),
 );

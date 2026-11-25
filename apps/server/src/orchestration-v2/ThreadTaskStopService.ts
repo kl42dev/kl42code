@@ -1770,6 +1770,7 @@ export const layer: Layer.Layer<
                       ? store.notifyCommitted({
                           threadId: owner.threadId,
                           operationId: request.requestId,
+                          operationKind: "tasks",
                           hasPendingWork: false,
                         })
                       : Effect.void,
@@ -1901,7 +1902,9 @@ export const layer: Layer.Layer<
           afterCommit: () => {
             const notification = pendingNotification;
             pendingNotification = null;
-            return notification === null ? Effect.void : store.notifyCommitted(notification);
+            return notification === null
+              ? Effect.void
+              : store.notifyCommitted({ ...notification, operationKind: "tasks" });
           },
         })
         .pipe(Effect.mapError((error) => (isThreadTasksError(error) ? error : mapUnavailable())));

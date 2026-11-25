@@ -156,6 +156,7 @@ export interface ClaimedThreadTaskStopTarget {
 export interface ThreadTaskStopChangeEvent {
   readonly threadId: ThreadId;
   readonly operationId: ThreadTaskRequestId;
+  readonly operationKind: ThreadTaskStopOperationKind;
 }
 
 /** @public Outcome transition result returned from an in-transaction update. */
@@ -189,11 +190,11 @@ export interface ThreadTaskStopStoreShape {
   readonly insertOperation: (
     input: InsertThreadTaskStopOperationInput,
   ) => Effect.Effect<InsertThreadTaskStopOperationResult, ThreadTasksError>;
-  readonly notifyCommitted: (input: {
-    readonly threadId: ThreadId;
-    readonly operationId: ThreadTaskRequestId;
-    readonly hasPendingWork: boolean;
-  }) => Effect.Effect<void>;
+  readonly notifyCommitted: (
+    input: ThreadTaskStopChangeEvent & {
+      readonly hasPendingWork: boolean;
+    },
+  ) => Effect.Effect<void>;
   readonly readRecentSummaries: (input: {
     readonly threadId: ThreadId;
     readonly audience: ThreadTaskAudience;
@@ -403,7 +404,7 @@ function toWireTarget(target: ThreadTaskStopTargetRecord): ThreadTaskStopTargetV
 interface OperationRow {
   readonly operation_id: string;
   readonly thread_id: string;
-  readonly operation_kind: string;
+  readonly operation_kind: ThreadTaskStopOperationKind;
   readonly selection_kind: string;
   readonly request_method: string;
   readonly destination_environment_id: string;
@@ -443,6 +444,8 @@ interface TargetRow {
   readonly settled_at: string | null;
 }
 
+type TargetRowWithOperationKind = TargetRow & Pick<OperationRow, "operation_kind">;
+
 const mapUnavailable = () => new ThreadTasksError({ reason: "unavailable" });
 const isThreadTasksError = Schema.is(ThreadTasksError);
 const toThreadTasksError = (error: unknown): ThreadTasksError =>
@@ -456,7 +459,7 @@ function decodeOperationRow(row: OperationRow): ThreadTaskStopOperationRecord {
   return {
     operationId: row.operation_id as ThreadTaskRequestId,
     threadId: ThreadId.make(row.thread_id),
-    operationKind: row.operation_kind as ThreadTaskStopOperationKind,
+    operationKind: row.operation_kind,
     selectionKind: row.selection_kind as "row" | "all",
     requestMethod: row.request_method,
     destinationEnvironmentId: EnvironmentId.make(row.destination_environment_id),
@@ -841,23 +844,18 @@ export class ThreadTaskStopStore extends Context.Service<
           } as const;
         });
 
-        const notifyCommitted = Effect.fn("ThreadTaskStopStore.notifyCommitted")(function* (input: {
-          readonly threadId: ThreadId;
-          readonly operationId: ThreadTaskRequestId;
-          readonly hasPendingWork: boolean;
-        }) {
-          if (input.hasPendingWork) {
+        const notifyCommitted: ThreadTaskStopStoreShape["notifyCommitted"] = Effect.fn(
+          "ThreadTaskStopStore.notifyCommitted",
+        )(function* ({ hasPendingWork, ...event }) {
+          if (hasPendingWork) {
             yield* notifyAvailable;
           }
-          yield* publishChange({
-            threadId: input.threadId,
-            operationId: input.operationId,
-          });
+          yield* publishChange(event);
         });
 
         const applyLeaderOutcomeInTx = Effect.fn("ThreadTaskStopStore.applyLeaderOutcomeInTx")(
           function* (input: {
-            readonly currentRow: TargetRow;
+            readonly currentRow: TargetRowWithOperationKind;
             readonly outcome: ThreadTaskOutcomeV1;
             readonly nextPhase: ThreadTaskStopTargetPhase;
             readonly nowIso: string;
@@ -899,7 +897,11 @@ export class ThreadTaskStopStore extends Context.Service<
 
             yield* recomputeOperationHeaderInTx(operationId, nowIso);
             const changedOps: Array<ThreadTaskStopChangeEvent> = [
-              { threadId: ThreadId.make(currentRow.thread_id), operationId },
+              {
+                threadId: ThreadId.make(currentRow.thread_id),
+                operationId,
+                operationKind: currentRow.operation_kind,
+              },
             ];
 
             // Propagate outcome updates to coalesced followers referencing this leader.
@@ -907,14 +909,16 @@ export class ThreadTaskStopStore extends Context.Service<
               readonly operation_id: string;
               readonly ordinal: number;
               readonly thread_id: string;
+              readonly operation_kind: ThreadTaskStopOperationKind;
             }>`
-              SELECT operation_id, ordinal, thread_id
-              FROM orchestration_v2_thread_task_stop_targets
-              WHERE leader_operation_id = ${operationId}
-                AND leader_ordinal = ${ordinal}
-                AND phase != 'settled'
+              SELECT target.operation_id, target.ordinal, target.thread_id, op.operation_kind
+              FROM orchestration_v2_thread_task_stop_targets AS target
+              JOIN orchestration_v2_thread_task_stop_operations AS op USING (operation_id)
+              WHERE target.leader_operation_id = ${operationId}
+                AND target.leader_ordinal = ${ordinal}
+                AND target.phase != 'settled'
             `;
-            const followerOps = new Map<ThreadTaskRequestId, ThreadId>();
+            const followerOps = new Map<ThreadTaskRequestId, ThreadTaskStopChangeEvent>();
             for (const follower of followers) {
               const followerOpId = follower.operation_id as ThreadTaskRequestId;
               yield* sql`
@@ -929,11 +933,15 @@ export class ThreadTaskStopStore extends Context.Service<
                   AND ordinal = ${follower.ordinal}
                   AND phase != 'settled'
               `;
-              followerOps.set(followerOpId, ThreadId.make(follower.thread_id));
+              followerOps.set(followerOpId, {
+                threadId: ThreadId.make(follower.thread_id),
+                operationId: followerOpId,
+                operationKind: follower.operation_kind,
+              });
             }
-            for (const [followerOpId, followerThreadId] of followerOps) {
-              yield* recomputeOperationHeaderInTx(followerOpId, nowIso);
-              changedOps.push({ threadId: followerThreadId, operationId: followerOpId });
+            for (const follower of followerOps.values()) {
+              yield* recomputeOperationHeaderInTx(follower.operationId, nowIso);
+              changedOps.push(follower);
             }
 
             return { updated: true, changedOps };
@@ -952,11 +960,12 @@ export class ThreadTaskStopStore extends Context.Service<
             const retryAtIso = retryAt !== undefined ? DateTime.formatIso(retryAt) : undefined;
             const terminal = isTerminalThreadTaskOutcome(outcome);
 
-            const rows = yield* sql<TargetRow>`
-                SELECT *
-                FROM orchestration_v2_thread_task_stop_targets
-                WHERE operation_id = ${operationId}
-                  AND ordinal = ${ordinal}
+            const rows = yield* sql<TargetRowWithOperationKind>`
+                SELECT target.*, op.operation_kind
+                FROM orchestration_v2_thread_task_stop_targets AS target
+                JOIN orchestration_v2_thread_task_stop_operations AS op USING (operation_id)
+                WHERE target.operation_id = ${operationId}
+                  AND target.ordinal = ${ordinal}
               `;
             const currentRow = rows[0];
             if (currentRow === undefined) {
@@ -1095,6 +1104,7 @@ export class ThreadTaskStopStore extends Context.Service<
                           notifyCommitted({
                             threadId: result.operation.threadId,
                             operationId: result.operation.operationId,
+                            operationKind: result.operation.operationKind,
                             hasPendingWork: result.hasPendingWork,
                           }),
                         )
@@ -1690,20 +1700,21 @@ export class ThreadTaskStopStore extends Context.Service<
               const summary = yield* sql
                 .withTransaction(
                   Effect.gen(function* () {
-                    const rows = yield* sql<TargetRow>`
-                      SELECT *
-                      FROM orchestration_v2_thread_task_stop_targets
-                      WHERE leader_operation_id IS NULL
-                        AND phase != 'settled'
+                    const rows = yield* sql<TargetRowWithOperationKind>`
+                      SELECT target.*, op.operation_kind
+                      FROM orchestration_v2_thread_task_stop_targets AS target
+                      JOIN orchestration_v2_thread_task_stop_operations AS op USING (operation_id)
+                      WHERE target.leader_operation_id IS NULL
+                        AND target.phase != 'settled'
                     `;
 
                     let settledUnissued = 0;
                     let markedLost = 0;
                     let requeued = 0;
-                    const changedOps = new Map<ThreadTaskRequestId, ThreadId>();
+                    const changedOps = new Map<ThreadTaskRequestId, ThreadTaskStopChangeEvent>();
 
                     const recordTransition = Effect.fnUntraced(function* (
-                      row: TargetRow,
+                      row: TargetRowWithOperationKind,
                       nextPhase: ThreadTaskStopTargetPhase,
                       outcome: ThreadTaskOutcomeV1,
                     ) {
@@ -1714,7 +1725,7 @@ export class ThreadTaskStopStore extends Context.Service<
                         nowIso,
                       });
                       for (const event of applied.changedOps) {
-                        changedOps.set(event.operationId, event.threadId);
+                        changedOps.set(event.operationId, event);
                       }
                       return applied.updated;
                     });
@@ -1791,14 +1802,14 @@ export class ThreadTaskStopStore extends Context.Service<
 
                     if (requeued > 0 || changedOps.size > 0) {
                       const pendingRequeued = requeued;
-                      const pendingOps = Array.from(changedOps.entries());
+                      const pendingOps = Array.from(changedOps.values());
                       yield* sql.afterCommit(
                         Effect.gen(function* () {
                           if (pendingRequeued > 0) {
                             yield* notifyAvailable;
                           }
-                          for (const [operationId, threadId] of pendingOps) {
-                            yield* publishChange({ threadId, operationId });
+                          for (const event of pendingOps) {
+                            yield* publishChange(event);
                           }
                         }),
                       );
