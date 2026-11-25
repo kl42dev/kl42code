@@ -25,6 +25,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
@@ -124,6 +125,30 @@ function handleFrame(frame) {
       });
     if (mode === "hold-hello") {
       connectRendezvous("hello-held", sendReady);
+      return;
+    }
+    if (mode === "ready-then-invalidate") {
+      const ready = {
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion,
+        ompCommit,
+        t3Commit,
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: accountSnapshot(),
+      };
+      credentialGeneration += 1;
+      accountState = "invalidated";
+      const invalidated = {
+        type: "account.updated",
+        childGeneration,
+        account: accountSnapshot({ invalidatedReason: "denied", refresherActive: false }),
+      };
+      process.stdout.write(JSON.stringify(ready) + "\n" + JSON.stringify(invalidated) + "\n");
       return;
     }
     sendReady();
@@ -2901,6 +2926,191 @@ it.live(
             expect((yield* owner.getRuntimeStatus()).phase).toBe("ready");
           }).pipe(Effect.provide(harness));
         }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "reconciles owner account state and emits revocation when invalidation arrives between ready and subscription",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+
+        const realInspector = yield* makePosixProcessInspector();
+        const FAKE_OWNER_PID = 99990;
+        const FAKE_CHILD_PID = 99991;
+        const childHeld = yield* Deferred.make<void>();
+        const childGo = yield* Deferred.make<void>();
+        const lockHeld = yield* Deferred.make<void>();
+        const lockGo = yield* Deferred.make<void>();
+        const invalidatedProcessed = yield* Deferred.make<void>();
+        let childBlocked = false;
+
+        // Seed a valid 0600 PID record for an unrelated preset-2 so removeProfile("preset-2")
+        // parks under stateLock at the inspector barrier while preset-1 completes ready+invalidated.
+        const preset2Dir = path.join(
+          baseDir,
+          "userdata",
+          OMP_GATEWAY_PROTOCOL.privateProfileSubpath,
+          "preset-2",
+        );
+        yield* fs.makeDirectory(preset2Dir, { recursive: true, mode: 0o700 });
+        const preset2Record = path.join(preset2Dir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+        yield* fs.writeFileString(
+          preset2Record,
+          JSON.stringify({
+            version: 1,
+            profileId: "preset-2",
+            childGeneration: 1,
+            pid: FAKE_CHILD_PID,
+            pgid: FAKE_CHILD_PID,
+            startIdentity: "darwin:FAKE-PRESET-2",
+            ownerPid: FAKE_OWNER_PID,
+            ownerStartIdentity: "darwin:FAKE-OWNER-2",
+            hostname: realInspector.hostname,
+          }),
+        );
+        yield* fs.chmod(preset2Record, 0o600);
+
+        const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+        const wrappedSpawnerLayer = Layer.effect(
+          ChildProcessSpawner.ChildProcessSpawner,
+          Effect.gen(function* () {
+            const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+            return ChildProcessSpawner.ChildProcessSpawner.of({
+              ...realSpawner,
+              spawn: (command) =>
+                realSpawner.spawn(command).pipe(
+                  Effect.map((handle) => {
+                    const decoder = new TextDecoder();
+                    let seenText = "";
+                    return {
+                      ...handle,
+                      stdout: handle.stdout.pipe(
+                        Stream.flatMap((chunk) =>
+                          Stream.concat(
+                            Stream.succeed(chunk),
+                            Stream.fromEffect(
+                              Effect.sync(() => {
+                                seenText += decoder.decode(chunk, { stream: true });
+                                if (seenText.includes('"invalidated"')) {
+                                  Deferred.doneUnsafe(invalidatedProcessed, Exit.void);
+                                }
+                              }),
+                            ).pipe(Stream.drain),
+                          ),
+                        ),
+                      ),
+                    };
+                  }),
+                ),
+            });
+          }),
+        ).pipe(Layer.provide(NodeServices.layer));
+
+        const baseDeps = Layer.mergeAll(
+          NodeCryptoService.layer,
+          ServerConfig.ServerConfig.layerTest(baseDir, baseDir),
+          ProviderInstallationGate.layer,
+          ModelGateway.layer,
+          wrappedSpawnerLayer,
+        ).pipe(Layer.provideMerge(NodeServices.layer));
+
+        const ownerLayer = OmpGatewaySignIn.layerWith({
+          enabled: true,
+          hostSupportedOverride: true,
+          verifyManagedReceipt: () => true,
+          profileStateStore: {
+            getState: (id) => Effect.sync(() => states.get(id) ?? null),
+            setState: (id, s) =>
+              Effect.sync(() => {
+                if (s === null) states.delete(id);
+                else states.set(id, s);
+              }),
+          },
+          processInspector: {
+            ...realInspector,
+            observe: (pid) =>
+              Effect.gen(function* () {
+                if (pid === FAKE_OWNER_PID) {
+                  yield* Deferred.succeed(lockHeld, undefined);
+                  yield* Deferred.await(lockGo);
+                  return { status: "not-found" as const };
+                }
+                if (pid === FAKE_CHILD_PID) {
+                  return { status: "not-found" as const };
+                }
+                if (pid !== realInspector.currentOwnerPid && !childBlocked) {
+                  childBlocked = true;
+                  yield* Deferred.succeed(childHeld, undefined);
+                  yield* Deferred.await(childGo);
+                }
+                return yield* realInspector.observe(pid);
+              }),
+          },
+          resolveLaunchSpec: (inspection) => ({
+            command: process.execPath,
+            args: [scriptPath],
+            extraEnv: {
+              SCRIPTED_MODE: "ready-then-invalidate",
+              SCRIPTED_VERSION: inspection.active.version,
+              SCRIPTED_OMP_COMMIT: inspection.active.ompCommit,
+              SCRIPTED_T3_COMMIT: inspection.active.t3Commit,
+            },
+          }),
+        }).pipe(Layer.provideMerge(baseDeps));
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const revocations: Array<string> = [];
+          yield* owner.grantRevocations.pipe(
+            Stream.runForEach((ev) =>
+              Effect.sync(() => {
+                revocations.push(ev.reason);
+              }),
+            ),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          const exFiber = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-p1-2-lock-barrier",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            }),
+          ).pipe(Effect.exit, Effect.forkScoped);
+
+          yield* Deferred.await(childHeld);
+          const removeFiber = yield* owner
+            .removeProfile("preset-2")
+            .pipe(Effect.exit, Effect.forkScoped);
+          yield* Deferred.await(lockHeld);
+
+          // Release child to send ready(signed-in, gen 2) + account.updated(invalidated, gen 3)
+          // while stateLock is still held by removeProfile("preset-2").
+          yield* Deferred.succeed(childGo, undefined);
+          // Wait until the pipe stdout reader has finished processing BOTH frames while stateLock is held.
+          yield* Deferred.await(invalidatedProcessed);
+          // Now release stateLock so attachChildWatchers runs AFTER account.updated was already published.
+          yield* Deferred.succeed(lockGo, undefined);
+
+          const removed = yield* Fiber.join(removeFiber);
+          expect(Exit.isSuccess(removed)).toBe(true);
+          const reply = yield* Fiber.join(exFiber);
+          expect(Exit.isSuccess(reply)).toBe(true);
+
+          const status = yield* owner.getAccountStatus;
+          expect(status.account.state).toBe("invalidated");
+          expect(status.account.credentialGeneration).toBe(3);
+          expect(status.account.invalidatedReason).toBe("denied");
+          expect(revocations).toContain("account-invalidated");
+        }).pipe(Effect.provide(ownerLayer));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

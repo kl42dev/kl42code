@@ -1925,7 +1925,15 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     profileId: options.profileId,
     ready: readyInfo,
     currentAccount: SubscriptionRef.get(currentAccountRef),
-    accountUpdates: Stream.fromPubSub(accountUpdatesPubSub),
+    accountUpdates: Stream.scoped(
+      Stream.unwrap(
+        Effect.gen(function* () {
+          const subscription = yield* PubSub.subscribe(accountUpdatesPubSub);
+          const current = lastPublishedAccount ?? (yield* SubscriptionRef.get(currentAccountRef));
+          return Stream.concat(Stream.succeed(current), Stream.fromSubscription(subscription));
+        }),
+      ),
+    ),
     callbackClosedEvents: Stream.fromPubSub(callbackClosedPubSub),
     activeExchangeCount: Effect.sync(() => activeExchanges.size),
     hasActiveAuthFlow: Effect.sync(() => activeAuthFlows.size > 0),

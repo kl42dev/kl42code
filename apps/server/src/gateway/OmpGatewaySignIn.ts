@@ -773,12 +773,6 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     childScope: Scope.Closeable,
   ) {
     const initialAccount = processHandle.ready.account;
-    yield* publishAccountStatus({
-      profileId,
-      childGeneration,
-      account: initialAccount,
-    });
-
     const record: RunningChildRecord = {
       profileId,
       childGeneration,
@@ -792,14 +786,39 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     };
     runningChild = record;
 
+    // Subscribe to processHandle.accountUpdates (which atomically prepends the child's latest
+    // committed snapshot before subsequent updates) and reconcile before releasing stateLock so
+    // updates arriving between ready and attachChildWatchers are never lost.
+    const firstReconciled = yield* Deferred.make<void>();
+    let sawInitial = false;
     const accountWatcher = yield* processHandle.accountUpdates.pipe(
       Stream.runForEach((nextAccount) =>
-        applyChildAccountSnapshot(record, nextAccount, "account.updated").pipe(Effect.asVoid),
+        Effect.gen(function* () {
+          if (!sawInitial) {
+            sawInitial = true;
+            if (accountSnapshotsEqual(record.lastAccount, nextAccount)) {
+              yield* publishAccountStatus({
+                profileId,
+                childGeneration,
+                account: nextAccount,
+              });
+            } else {
+              yield* applyChildAccountSnapshot(record, nextAccount, "account.updated");
+            }
+            yield* Deferred.succeed(firstReconciled, undefined);
+            return;
+          }
+          yield* stateLock.withPermit(
+            applyChildAccountSnapshot(record, nextAccount, "account.updated").pipe(Effect.asVoid),
+          );
+        }),
       ),
+      Effect.ensuring(Deferred.succeed(firstReconciled, undefined)),
       Effect.ignore,
       Effect.forkIn(ownerScope, { startImmediately: true }),
     );
     record.accountWatcher = accountWatcher;
+    yield* Deferred.await(firstReconciled);
 
     const exitWatcher = yield* processHandle.exited.pipe(
       Effect.exit,
