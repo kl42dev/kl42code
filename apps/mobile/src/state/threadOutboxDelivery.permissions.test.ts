@@ -811,7 +811,7 @@ describe("queued delivery timing", () => {
     expect(remaining()).toEqual([]);
   });
 
-  it("rechecks stale offline compactBeforeSend against current idle compaction settings and applied context policy", async () => {
+  it("keeps the legacy compactBeforeSend path without suppressing it from an optional warm snapshot and leaves ordinary sends untouched", async () => {
     setOperateGrant("secondary", true);
     const claude = ProviderInstanceId.make("claudeAgent");
     const sessionId = ProviderSessionId.make("sess-1");
@@ -831,76 +831,55 @@ describe("queued delivery timing", () => {
     state.thread.modelSelection = selection;
     appAtomRegistry.set(state.threadShells, [state.thread]);
 
-    const makeWarmProjection = (bindingStatus: "applied" | "parked") => ({
-      projection: {
-        thread: {
-          id: ThreadId.make("thread"),
-          activeProviderThreadId: activeThreadId,
-          modelSelection: selection,
-        },
-        effectiveContextPolicy: {
-          key: { source: "thread" as const, revision: cmdId },
-          policy: { mode: "off" as const },
-        },
-        providerThreads: [
-          {
-            id: activeThreadId,
-            driver: ProviderDriverKind.make("claudeAgent"),
-            providerInstanceId: claude,
-            providerSessionId: sessionId,
-            status: "idle" as const,
-            nativeThreadRef: {
-              driver: ProviderDriverKind.make("claudeAgent"),
-              nativeId: "native-1",
-              strength: "strong" as const,
-            },
-            contextPolicyBinding: {
-              key: { source: "thread" as const, revision: cmdId },
-              basis: { modelSelection: selection, windowTokens: 200_000 },
-              attachment: {
-                providerSessionId: sessionId,
-                providerThreadId: activeThreadId,
-                nativeThreadId: "native-1",
-                generation: "gen-1",
-              },
-              result:
-                bindingStatus === "applied"
-                  ? { status: "applied" as const, target: { mode: "off" as const } }
-                  : { status: "parked" as const, reason: "unsupportedOff" as const },
-            },
-          },
-        ],
-      },
-    });
-
-    // 1. Confirmed applied Off suppresses stale queued /compact.
+    // Populate an optional warm snapshot carrying an applied Off binding: outbox delivery
+    // must NOT suppress compactBeforeSend based on this non-authoritative cache.
     state.config.settings = { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "onReturn" };
-    if (state.warmDetail !== null)
-      appAtomRegistry.set(state.warmDetail, makeWarmProjection("applied"));
+    if (state.warmDetail !== null) {
+      appAtomRegistry.set(state.warmDetail, {
+        projection: {
+          thread: {
+            id: ThreadId.make("thread"),
+            activeProviderThreadId: activeThreadId,
+            modelSelection: selection,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread" as const, revision: cmdId },
+            policy: { mode: "off" as const },
+          },
+          providerThreads: [
+            {
+              id: activeThreadId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              providerInstanceId: claude,
+              providerSessionId: sessionId,
+              status: "idle" as const,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                nativeId: "native-1",
+                strength: "strong" as const,
+              },
+              contextPolicyBinding: {
+                key: { source: "thread" as const, revision: cmdId },
+                basis: { modelSelection: selection, windowTokens: 200_000 },
+                attachment: {
+                  providerSessionId: sessionId,
+                  providerThreadId: activeThreadId,
+                  nativeThreadId: "native-1",
+                  generation: "gen-1",
+                },
+                result: { status: "applied" as const, target: { mode: "off" as const } },
+              },
+            },
+          ],
+        },
+      });
+    }
+
     state.start.mockResolvedValue(AsyncResult.success({}));
     await state.manager.enqueue(
       message({
-        messageId: MessageId.make("m-applied"),
-        commandId: CommandId.make("c-applied"),
-        compactBeforeSend: true,
-        modelSelection: selection,
-      }),
-    );
-    await runDrain();
-    expect(state.start).toHaveBeenCalledTimes(1);
-    expect(
-      (state.start.mock.calls[0]![0] as { input: { message: { text: string } } }).input.message
-        .text,
-    ).not.toBe("/compact");
-
-    // 2. Parked (unapplied) Off keeps queued /compact active.
-    state.start.mockClear();
-    if (state.warmDetail !== null)
-      appAtomRegistry.set(state.warmDetail, makeWarmProjection("parked"));
-    await state.manager.enqueue(
-      message({
-        messageId: MessageId.make("m-parked"),
-        commandId: CommandId.make("c-parked"),
+        messageId: MessageId.make("m-compact"),
+        commandId: CommandId.make("c-compact"),
         compactBeforeSend: true,
         modelSelection: selection,
       }),
@@ -912,14 +891,12 @@ describe("queued delivery timing", () => {
         .text,
     ).toBe("/compact");
 
-    // 3. Idle compaction turned off in server settings skips stale queued /compact.
+    // Ordinary send without compactBeforeSend never triggers pre-send compaction.
     state.start.mockClear();
-    state.config.settings = { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "off" };
     await state.manager.enqueue(
       message({
-        messageId: MessageId.make("m-setting-off"),
-        commandId: CommandId.make("c-setting-off"),
-        compactBeforeSend: true,
+        messageId: MessageId.make("m-ordinary"),
+        commandId: CommandId.make("c-ordinary"),
         modelSelection: selection,
       }),
     );

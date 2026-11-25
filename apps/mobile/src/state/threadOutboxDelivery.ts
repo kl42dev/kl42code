@@ -22,10 +22,8 @@ import {
   DEFAULT_RUNTIME_MODE,
   MessageId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  resolveIdleCompaction,
   type EnvironmentId,
 } from "@t3tools/contracts";
-import { isLegacyIdleCompactionSuppressedByPolicy } from "@t3tools/client-runtime/state/context-window";
 import { buildTemporaryWorktreeBranchName } from "@t3tools/shared/git";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -85,12 +83,7 @@ import {
   type ThreadOutboxCommandStage,
   type ThreadOutboxFailureAction,
 } from "./thread-outbox-model";
-import {
-  environmentThreadDetails,
-  environmentThreadShells,
-  threadEnvironment,
-  threadFamilies,
-} from "./threads";
+import { environmentThreadShells, threadEnvironment, threadFamilies } from "./threads";
 import {
   appendComposerDraftAttachments,
   composerDraftsAtom,
@@ -968,25 +961,7 @@ export function createThreadOutboxDelivery(): {
       settings,
       currentConfig.providers,
     );
-    const warmProjection =
-      queuedMessage.compactBeforeSend === true &&
-      typeof environmentThreadDetails.warmQuietThreadAtom === "function"
-        ? (appAtomRegistry.get(
-            environmentThreadDetails.warmQuietThreadAtom({
-              environmentId: queuedMessage.environmentId,
-              threadId: queuedMessage.threadId,
-            }),
-          )?.projection ?? null)
-        : null;
-    const idleCompactionDisabled =
-      currentConfig.settings !== undefined &&
-      resolveIdleCompaction(currentConfig.settings, sendSettings.modelSelection.instanceId) ===
-        "off";
-    const compactBeforeSend =
-      queuedMessage.compactBeforeSend === true &&
-      !idleCompactionDisabled &&
-      !isLegacyIdleCompactionSuppressedByPolicy(warmProjection, sendSettings.modelSelection);
-    if (compactBeforeSend) {
+    if (queuedMessage.compactBeforeSend === true) {
       if (!hasAccess()) return;
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {
