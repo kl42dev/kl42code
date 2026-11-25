@@ -382,7 +382,10 @@ export function ProjectContextPolicySettings() {
   const summary = state.mixed
     ? gt("Mixed across checkouts")
     : formatSavedContextPolicy(state.effective, locale, resolve);
-  const editorKey = `${scope.kind}:${state.revision ?? "none"}:${JSON.stringify(state.effective ?? null)}:${JSON.stringify(state.unstampedRaw ?? null)}`;
+  const scopeMembersKey = scope.members
+    .map((member) => `${member.environmentId}:${member.id}`)
+    .join(",");
+  const editorKey = `${scope.kind}:${scope.group.projectKey}:${scopeMembersKey}:${state.revision ?? "none"}:${JSON.stringify(state.effective ?? null)}:${JSON.stringify(state.unstampedRaw ?? null)}`;
 
   return (
     <SettingsSection id="project-context-policy" title={gt("Context")}>

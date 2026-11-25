@@ -1,7 +1,7 @@
 import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import type { ReactNode } from "react";
-import { act } from "react";
+import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -14,6 +14,10 @@ const { Children, mocks } = vi.hoisted(() => ({
     targets: [] as ReturnType<typeof environment>[],
     readOnly: new Set<string>(),
     projectSelected: false,
+    projectKey: "project",
+    projectContextPolicyScopeKeys: [] as string[],
+    filterVersion: 0,
+    filterListeners: new Set<() => void>(),
   },
 }));
 
@@ -48,7 +52,10 @@ vi.mock("./SessionImportSection", () => ({ SessionImportSection: () => null }));
 vi.mock("./components/AutoSettleDaysField", () => ({ AutoSettleDaysField: () => null }));
 vi.mock("./components/IssueTrackerSection", () => ({ IssueTrackerSection: () => null }));
 vi.mock("./components/ProjectContextPolicySection", () => ({
-  ProjectContextPolicySection: () => null,
+  ProjectContextPolicySection: (props: { readonly scopeKey: string }) => {
+    mocks.projectContextPolicyScopeKeys.push(props.scopeKey);
+    return null;
+  },
 }));
 vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
@@ -134,23 +141,37 @@ vi.mock("./components/BranchNamingSettings", () => ({
   },
 }));
 vi.mock("./settings-environment-filter", () => ({
-  useSettingsEnvironmentFilter: () => ({
-    selectedTargets: mocks.targets,
-    projectGroups: [
-      {
-        key: "project",
-        label: "Project",
-        members: mocks.targets.map((target) => ({
-          project: { environmentId: target.environmentId, id: "project" },
-        })),
+  useSettingsEnvironmentFilter: () => {
+    useSyncExternalStore(
+      (listener) => {
+        mocks.filterListeners.add(listener);
+        return () => mocks.filterListeners.delete(listener);
       },
-    ],
-    selectedProjectKey: mocks.projectSelected ? "project" : null,
-    selectedProjectGroup: mocks.projectSelected ? { key: "project", label: "Project" } : undefined,
-    selectedProjectMembers: mocks.projectSelected
-      ? mocks.targets.map((target) => ({ environmentId: target.environmentId, id: "project" }))
-      : [],
-  }),
+      () => mocks.filterVersion,
+    );
+    return {
+      selectedTargets: mocks.targets,
+      projectGroups: [
+        {
+          key: mocks.projectKey,
+          label: "Project",
+          members: mocks.targets.map((target) => ({
+            project: { environmentId: target.environmentId, id: mocks.projectKey },
+          })),
+        },
+      ],
+      selectedProjectKey: mocks.projectSelected ? mocks.projectKey : null,
+      selectedProjectGroup: mocks.projectSelected
+        ? { key: mocks.projectKey, label: "Project" }
+        : undefined,
+      selectedProjectMembers: mocks.projectSelected
+        ? mocks.targets.map((target) => ({
+            environmentId: target.environmentId,
+            id: mocks.projectKey,
+          }))
+        : [],
+    };
+  },
 }));
 
 import {
@@ -185,6 +206,8 @@ beforeEach(() => {
   root = createRoot(container);
   mocks.targets = [environment("local", "Local")];
   mocks.projectSelected = false;
+  mocks.projectKey = "project";
+  mocks.projectContextPolicyScopeKeys = [];
   mocks.readOnly = new Set();
   mocks.alert.mockReset();
   mocks.updateSettings.mockReset();
@@ -246,5 +269,29 @@ describe("SettingsServerControlsRouteScreen", () => {
       (button) => button.textContent === "Auto-settle merged threads",
     )!;
     expect(autoSettle.disabled).toBe(true);
+  });
+
+  it("changes the ProjectContextPolicySection scopeKey across project and multi-checkout switches", () => {
+    const notifyFilter = () => {
+      mocks.filterVersion += 1;
+      for (const listener of mocks.filterListeners) listener();
+    };
+
+    mocks.projectSelected = true;
+    mocks.projectKey = "project-a";
+    mocks.targets = [environment("local", "Local"), environment("remote", "Remote")];
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+
+    mocks.projectKey = "project-b";
+    act(() => notifyFilter());
+
+    mocks.targets = [environment("local", "Local")];
+    act(() => notifyFilter());
+
+    expect(mocks.projectContextPolicyScopeKeys).toEqual([
+      "project-a|local:project-a,remote:project-a",
+      "project-b|local:project-b,remote:project-b",
+      "project-b|local:project-b",
+    ]);
   });
 });

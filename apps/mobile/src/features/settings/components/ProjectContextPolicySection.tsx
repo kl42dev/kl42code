@@ -414,6 +414,7 @@ function ProjectContextPolicyEditor(props: {
 }
 
 export function ProjectContextPolicySection(props: {
+  readonly scopeKey: string;
   readonly state: MobileProjectContextPolicyState;
   readonly disabled: boolean;
   readonly onSave: (policy: ContextPolicy | null) => void;
@@ -426,7 +427,7 @@ export function ProjectContextPolicySection(props: {
   const summary = props.state.mixed
     ? gt("Mixed across checkouts")
     : formatSavedContextPolicy(props.state.effective, locale, resolve);
-  const editorKey = `${props.state.revision ?? "none"}:${JSON.stringify(props.state.effective ?? null)}:${JSON.stringify(props.state.unstampedRaw ?? null)}`;
+  const editorKey = `${props.scopeKey}:${props.state.revision ?? "none"}:${JSON.stringify(props.state.effective ?? null)}:${JSON.stringify(props.state.unstampedRaw ?? null)}`;
 
   return (
     <SettingsSection

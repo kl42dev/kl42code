@@ -445,6 +445,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
                 {projectContextPolicyState !== null ? (
                   <ProjectContextPolicySection
+                    scopeKey={`${selectedProjectKey ?? "none"}|${targetsKey}`}
                     state={projectContextPolicyState}
                     disabled={disabled}
                     onSave={writeProjectContextPolicy}
