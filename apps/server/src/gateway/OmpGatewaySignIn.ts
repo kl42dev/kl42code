@@ -250,6 +250,7 @@ export interface OmpGatewaySignInOptions {
   readonly hostSupportedOverride?: boolean;
   readonly drainTimeoutMs?: number;
   readonly controlTimeoutMs?: number;
+  readonly cancelTerminalDeadlineMs?: number;
   readonly startupTimeoutMs?: number;
   readonly authTimeoutMs?: number;
   readonly deadlineFactory?: OmpGatewayDeadlineFactory;
@@ -1085,6 +1086,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             ...(options.controlTimeoutMs === undefined
               ? {}
               : { controlTimeoutMs: options.controlTimeoutMs }),
+            ...(options.cancelTerminalDeadlineMs === undefined
+              ? {}
+              : { cancelTerminalDeadlineMs: options.cancelTerminalDeadlineMs }),
             ...(options.deadlineFactory === undefined
               ? {}
               : { deadlineFactory: options.deadlineFactory }),

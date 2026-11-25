@@ -3774,7 +3774,7 @@ process.stdin.on("data", (chunk) => {
         process.stdout.write(jsonLine);
         continue;
       }
-      if (mode === "hold-sse-slots") {
+      if (mode === "hold-sse-slots" || mode === "ignore-cancel-forever") {
         writeFrame({
           type: "exchange.headers",
           childGeneration,
@@ -3799,6 +3799,10 @@ process.stdin.on("data", (chunk) => {
     if (frame.type === "exchange.cancel") {
       if (mode === "hold-headers") {
         connectPort(secondaryPort, "cancel-received:" + frame.exchangeId + ":" + frame.reason);
+        continue;
+      }
+      if (mode === "ignore-cancel-forever") {
+        connectPort(rendezvousPort, "cancel-ignored:" + frame.exchangeId);
         continue;
       }
       if (mode === "hold-sse-slots") {
@@ -4164,6 +4168,114 @@ it.live(
               for (let i = 1; i < slotScopes.length; i += 1) {
                 yield* Scope.close(slotScopes[i]!, Exit.void);
               }
+            }),
+          );
+        }
+
+        // 8. [R-DEADLINE-12] [R-EXCH-7] When a child never sends a terminal frame after
+        // exchange.cancel within cancelTerminalDeadlineMs, parent fails closed (protocol-violation),
+        // terminates the child, removes managed-child.pid.json, and releases the slot via breakChannel.
+        {
+          const cancelRdv = yield* startRendezvous();
+          const cancelTerminalDeadline = yield* Deferred.make<void>();
+          const cancelDeadlineArmed = yield* Deferred.make<void>();
+          const pidFile = path.join(dir, "cancel-terminal-timeout.pid");
+          const profileDir = path.join(dir, "p-cancel-terminal-timeout");
+          let deadlineMsObserved = 0;
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: "cancel-terminal-timeout",
+                profileDir,
+                childGeneration: 8,
+                hostEnv: process.env,
+                extraEnv: {
+                  LIMIT_MODE: "ignore-cancel-forever",
+                  RENDEZVOUS_PORT: String(cancelRdv.port),
+                  PID_FILE: pidFile,
+                },
+                deadlineFactory: (kind, ms) => {
+                  if (kind === "cancel-terminal") {
+                    deadlineMsObserved = ms;
+                    Deferred.doneUnsafe(cancelDeadlineArmed, Exit.void);
+                    return Deferred.await(cancelTerminalDeadline);
+                  }
+                  return undefined;
+                },
+              });
+
+              const slotScope = yield* Scope.make();
+              const reply = yield* child
+                .openExchange({
+                  exchangeId: "ex-cancel-hung",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  initialCredits: 2,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                })
+                .pipe(Scope.provide(slotScope));
+              expect(reply.kind).toBe("sse");
+
+              yield* Scope.close(slotScope, Exit.void);
+              expect(yield* cancelRdv.arrived).toBe("cancel-ignored:ex-cancel-hung");
+              expect(yield* child.activeExchangeCount).toBe(1);
+              expect(deadlineMsObserved).toBe(OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs);
+              yield* Deferred.await(cancelDeadlineArmed);
+
+              yield* Deferred.succeed(cancelTerminalDeadline, undefined);
+              yield* child.exited.pipe(Effect.ignore);
+              const afterErr = yield* child.getStatus().pipe(Effect.flip);
+              expect(afterErr.reason).toBe("protocol-violation");
+              expect(yield* child.activeExchangeCount).toBe(0);
+            }),
+          );
+          const childPid = Number((yield* fs.readFileString(pidFile)).trim());
+          expect(isPidAlive(childPid)).toBe(false);
+          expect(
+            yield* fs.exists(path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName)),
+          ).toBe(false);
+        }
+
+        // 9. [R-DRAIN-2] drain.ack while a cancelled exchange has not emitted a terminal frame
+        // MUST fail closed with drain-failed rather than authorizing replacement.
+        {
+          const cancelRdv = yield* startRendezvous();
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: "drain-dirty-cancel",
+                profileDir: path.join(dir, "p-drain-dirty-cancel"),
+                childGeneration: 9,
+                hostEnv: process.env,
+                extraEnv: {
+                  LIMIT_MODE: "ignore-cancel-forever",
+                  RENDEZVOUS_PORT: String(cancelRdv.port),
+                },
+                deadlineFactory: (kind) => (kind === "cancel-terminal" ? Effect.never : undefined),
+              });
+
+              const slotScope = yield* Scope.make();
+              const reply = yield* child
+                .openExchange({
+                  exchangeId: "ex-dirty-drain",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-limits",
+                  stream: true,
+                  initialCredits: 2,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: true },
+                })
+                .pipe(Scope.provide(slotScope));
+              expect(reply.kind).toBe("sse");
+
+              yield* Scope.close(slotScope, Exit.void);
+              expect(yield* cancelRdv.arrived).toBe("cancel-ignored:ex-dirty-drain");
+              const drainErr = yield* child.drain("maintenance").pipe(Effect.flip);
+              expect(drainErr.reason).toBe("drain-failed");
             }),
           );
         }

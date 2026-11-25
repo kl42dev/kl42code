@@ -53,6 +53,7 @@ export type OmpGatewayDeadlineKind =
   | "drain"
   | "header"
   | "idle"
+  | "cancel-terminal"
   | "terminate-grace";
 
 export type OmpGatewayDeadlineFactory = (
@@ -258,6 +259,7 @@ export interface OmpGatewayProcessSpawnOptions {
   readonly expectedProvenance?: OmpGatewayExpectedProvenance;
   readonly startupTimeoutMs?: number;
   readonly controlTimeoutMs?: number;
+  readonly cancelTerminalDeadlineMs?: number;
   readonly deadlineFactory?: OmpGatewayDeadlineFactory;
   readonly processInspector?: ManagedGatewayProcessInspector;
   readonly onCallbackClosed?: (event: {
@@ -701,7 +703,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   const pendingControls = new Map<string, PendingControlRequest>();
   const activeExchanges = new Map<string, ActiveExchangeState>();
   const usedExchangeIds = new Set<string>();
-  const cancelledExchangeIds = new Set<string>();
+  const cancelledExchanges = new Map<string, Deferred.Deferred<void>>();
   const activeAuthFlows = new Map<string, ActiveAuthFlowState>();
   const flowModes = new Map<string, "local-callback" | "manual-only">();
   const authorizedFlowIds = new Set<string>();
@@ -753,6 +755,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       yield* Deferred.fail(exchange.headersDeferred, error);
       yield* Deferred.fail(exchange.jsonDeferred, error);
       yield* Queue.fail(exchange.sseQueue, error);
+    }
+    for (const [exchangeId, cancelledDeferred] of cancelledExchanges) {
+      cancelledExchanges.delete(exchangeId);
+      Deferred.doneUnsafe(cancelledDeferred, Exit.void);
     }
     for (const [flowId, flow] of activeAuthFlows) {
       activeAuthFlows.delete(flowId);
@@ -901,6 +907,9 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
           }
         }
         if (frame.type === "drain.ack") {
+          if (activeExchanges.size > 0 || cancelledExchanges.size > 0) {
+            return yield* failProtocol();
+          }
           drainAckReceived = true;
           cleanDrainAckReceived =
             frame.refreshPersisted && frame.storeClosed && frame.leaseReleased;
@@ -1040,7 +1049,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       case "exchange.headers": {
         const exchange = activeExchanges.get(frame.exchangeId);
         if (exchange === undefined) {
-          if (cancelledExchangeIds.has(frame.exchangeId)) return;
+          if (cancelledExchanges.has(frame.exchangeId)) return;
           return yield* failProtocol();
         }
         if (exchange.settled || exchange.headersReceived) return yield* failProtocol();
@@ -1066,7 +1075,12 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       case "exchange.json": {
         const exchange = activeExchanges.get(frame.exchangeId);
         if (exchange === undefined) {
-          if (cancelledExchangeIds.delete(frame.exchangeId)) return;
+          const cancelledDeferred = cancelledExchanges.get(frame.exchangeId);
+          if (cancelledDeferred !== undefined) {
+            cancelledExchanges.delete(frame.exchangeId);
+            Deferred.doneUnsafe(cancelledDeferred, Exit.void);
+            return;
+          }
           return yield* failProtocol();
         }
         if (
@@ -1085,7 +1099,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       case "exchange.sse": {
         const exchange = activeExchanges.get(frame.exchangeId);
         if (exchange === undefined) {
-          if (cancelledExchangeIds.has(frame.exchangeId)) return;
+          if (cancelledExchanges.has(frame.exchangeId)) return;
           return yield* failProtocol();
         }
         if (
@@ -1113,7 +1127,12 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       case "exchange.end": {
         const exchange = activeExchanges.get(frame.exchangeId);
         if (exchange === undefined) {
-          if (cancelledExchangeIds.delete(frame.exchangeId)) return;
+          const cancelledDeferred = cancelledExchanges.get(frame.exchangeId);
+          if (cancelledDeferred !== undefined) {
+            cancelledExchanges.delete(frame.exchangeId);
+            Deferred.doneUnsafe(cancelledDeferred, Exit.void);
+            return;
+          }
           return yield* failProtocol();
         }
         if (
@@ -1136,7 +1155,12 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       case "exchange.error": {
         const exchange = activeExchanges.get(frame.exchangeId);
         if (exchange === undefined) {
-          if (cancelledExchangeIds.delete(frame.exchangeId)) return;
+          const cancelledDeferred = cancelledExchanges.get(frame.exchangeId);
+          if (cancelledDeferred !== undefined) {
+            cancelledExchanges.delete(frame.exchangeId);
+            Deferred.doneUnsafe(cancelledDeferred, Exit.void);
+            return;
+          }
           return yield* failProtocol();
         }
         if (
@@ -1549,11 +1573,14 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     },
   );
 
-  // Non-blocking cancellation teardown: never stall on a full outgoing queue when stdin is blocked.
-  const cancelExchangeFrame = Effect.fnUntraced(function* (
+  // Non-blocking cancellation teardown: never stall on a full outgoing queue when stdin is blocked,
+  // and arm cancelTerminalDeadlineMs (R-DEADLINE-12) so a missing child terminal fails closed.
+  const cancelExchangeAndArmTerminalDeadline = Effect.fnUntraced(function* (
     exchangeId: string,
     reason: OmpGatewayCancelReason,
   ) {
+    if (yield* Deferred.isDone(transportDown)) return;
+    if (cancelledExchanges.has(exchangeId)) return;
     const encoded = encodeGatewayParentFrame({
       type: "exchange.cancel",
       childGeneration: options.childGeneration,
@@ -1561,9 +1588,35 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       reason,
     });
     if (Result.isFailure(encoded)) return;
+    const terminalReceived = Deferred.makeUnsafe<void>();
+    cancelledExchanges.set(exchangeId, terminalReceived);
     if (!Queue.offerUnsafe(outgoing, encoded.success)) {
       yield* breakChannel(new OmpGatewayProcessError({ reason: "channel-closed" }), true);
+      return;
     }
+    if (!cancelledExchanges.has(exchangeId) || (yield* Deferred.isDone(transportDown))) {
+      cancelledExchanges.delete(exchangeId);
+      Deferred.doneUnsafe(terminalReceived, Exit.void);
+      return;
+    }
+    const cancelTimeoutMs =
+      options.cancelTerminalDeadlineMs ?? OMP_GATEWAY_PROTOCOL.cancelTerminalDeadlineMs;
+    yield* Effect.raceFirst(
+      Deferred.await(terminalReceived).pipe(Effect.as("resolved" as const)),
+      Effect.raceFirst(
+        Deferred.await(transportDown).pipe(
+          Effect.as("down" as const),
+          Effect.orElseSucceed(() => "down" as const),
+        ),
+        awaitDeadline("cancel-terminal", cancelTimeoutMs).pipe(Effect.as("timeout" as const)),
+      ),
+    ).pipe(
+      Effect.flatMap((outcome) =>
+        outcome === "timeout" && cancelledExchanges.has(exchangeId) ? failProtocol() : Effect.void,
+      ),
+      Effect.ignore,
+      Effect.forkIn(scope, { startImmediately: true }),
+    );
   });
 
   const openExchange: OmpGatewayProcess["openExchange"] = Effect.fn(
@@ -1577,7 +1630,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       });
     }
     if (
-      activeExchanges.size + cancelledExchangeIds.size >=
+      activeExchanges.size + cancelledExchanges.size >=
       OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges
     ) {
       return yield* new OmpGatewayProcessError({ reason: "exchange-limit-reached" });
@@ -1626,9 +1679,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         if (exchangeState.settled) return Effect.void;
         exchangeState.settled = true;
         activeExchanges.delete(input.exchangeId);
-        cancelledExchangeIds.add(input.exchangeId);
         notifyIdleWatchdog(exchangeState);
-        return cancelExchangeFrame(input.exchangeId, "client-disconnected");
+        return cancelExchangeAndArmTerminalDeadline(input.exchangeId, "client-disconnected");
       }),
     );
 
@@ -1666,9 +1718,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         Effect.suspend(() => {
           exchangeState.settled = true;
           activeExchanges.delete(input.exchangeId);
-          cancelledExchangeIds.add(input.exchangeId);
           notifyIdleWatchdog(exchangeState);
-          return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+          return cancelExchangeAndArmTerminalDeadline(input.exchangeId, "timeout").pipe(
             Effect.andThen(
               Effect.fail(
                 new OmpGatewayExchangeError({
@@ -1690,9 +1741,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
           Effect.suspend(() => {
             exchangeState.settled = true;
             activeExchanges.delete(input.exchangeId);
-            cancelledExchangeIds.add(input.exchangeId);
             notifyIdleWatchdog(exchangeState);
-            return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+            return cancelExchangeAndArmTerminalDeadline(input.exchangeId, "timeout").pipe(
               Effect.andThen(
                 Effect.fail(
                   new OmpGatewayExchangeError({
@@ -1744,8 +1794,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         }
         exchangeState.settled = true;
         activeExchanges.delete(input.exchangeId);
-        cancelledExchangeIds.add(input.exchangeId);
-        yield* cancelExchangeFrame(input.exchangeId, "timeout");
+        yield* cancelExchangeAndArmTerminalDeadline(input.exchangeId, "timeout");
         yield* Queue.fail(
           exchangeState.sseQueue,
           new OmpGatewayExchangeError({
@@ -1814,9 +1863,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
             Effect.suspend(() => {
               exchangeState.settled = true;
               activeExchanges.delete(input.exchangeId);
-              cancelledExchangeIds.add(input.exchangeId);
               notifyIdleWatchdog(exchangeState);
-              return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+              return cancelExchangeAndArmTerminalDeadline(input.exchangeId, "timeout").pipe(
                 Effect.andThen(
                   Effect.fail(
                     new OmpGatewayExchangeError({
@@ -1938,7 +1986,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       ),
     ),
     callbackClosedEvents: Stream.fromPubSub(callbackClosedPubSub),
-    activeExchangeCount: Effect.sync(() => activeExchanges.size + cancelledExchangeIds.size),
+    activeExchangeCount: Effect.sync(() => activeExchanges.size + cancelledExchanges.size),
     hasActiveAuthFlow: Effect.sync(() => activeAuthFlows.size > 0),
     getStatus,
     startAuth,

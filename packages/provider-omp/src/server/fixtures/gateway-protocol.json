@@ -626,6 +626,7 @@
       "R-DEADLINE-9",
       "R-DEADLINE-10",
       "R-DEADLINE-11",
+      "R-DEADLINE-12",
       "R-FRAME-1",
       "R-FRAME-2",
       "R-FRAME-3",
@@ -721,6 +722,12 @@
         {
           "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
           "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
+        }
+      ],
+      "R-DEADLINE-12": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
         }
       ],
       "R-FRAME-1": [
@@ -1121,6 +1128,10 @@
           "test": "requires all three drain claims and exit code 0 within one combined deadline"
         },
         {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "enforces startup and header deadlines, control timeout recovery, cumulative 4 MiB SSE budget, U+2028/U+2029 framing, and concurrent exchange slots across cancel"
+        },
+        {
           "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
           "test": "refuses activation and keeps fence closed on failed drain persistence, nonzero exit, or lost ack"
         },
@@ -1173,6 +1184,7 @@
       "R-DEADLINE-7": "Child enforces auth.start.timeoutMs (interactiveAuthDeadlineMs <= 300_000 ms), closes any bound callback listener on expiry, and emits auth.failed { code: \"timed-out\", listenerClosed }.",
       "R-DEADLINE-8": "Child autonomously stops work, closes callback listeners, releases profile.lock, and exits within parentLossExitDeadlineMs (5_000 ms) after stdin EOF, broken stdout, or flushing startup_error.",
       "R-DEADLINE-9": "Child declares parent-pipe loss and executes parent-loss shutdown if a blocked stdout write stalls for stdoutWriteDeadlineMs (15_000 ms).",
+      "R-DEADLINE-12": "Child aborts the upstream request and writes the single terminal frame for a cancelled exchange within cancelTerminalDeadlineMs (default 15_000 ms) of receiving exchange.cancel.",
       "R-FRAME-1": "Child writes protocol frames exclusively to stdout, keeps stderr free of protocol frames/secrets/tokens/raw upstream payloads, and opens no inference or broker listening sockets.",
       "R-FRAME-8": "Child serializes outbound stdout writes so frames never interleave bytes.",
       "R-FRAME-9": "Child fails closed on any invalid parent frame, stops admitting work, aborts active exchanges, closes callback listeners, releases profile.lock, closes stdout without partial trailing bytes, and exits non-zero.",
@@ -1190,7 +1202,7 @@
       "R-EXCH-2": "Child validates exact model anthropic/claude-opus-5-5, store: false, and matching stream flag on exchange.start, rejecting mismatches with model-mismatch or invalid-request.",
       "R-EXCH-4": "Child pauses SSE writes and idleDeadlineMs while remainingCredits === 0 until exchange.pull replenishes credits or exchange.cancel arrives.",
       "R-EXCH-5": "Child suppresses thinking/reasoning blocks, omits usage when upstream reports none (never fabricating zeroes), forbids reasoningTokens/cacheCreationTokens, and runs credential reflection filtering returning reflection-blocked.",
-      "R-EXCH-7": "Child emits exactly one terminal frame (exchange.error { code: \"cancelled\" } or already-settled exchange.json/exchange.end) on exchange.cancel, holds the concurrency slot until that terminal frame is written, rejects a 5th concurrent exchange with exchange.error { phase: \"pre-headers\", code: \"rate-limited\" } without disturbing active exchanges, ignores late exchange.pull/exchange.cancel for terminated exchanges, and selects the normative OmpGatewayExchangeErrorCode for each failure condition.",
+      "R-EXCH-7": "Child emits exactly one terminal frame (exchange.error { code: \"cancelled\" } or already-settled exchange.json/exchange.end) within cancelTerminalDeadlineMs (15_000 ms) of exchange.cancel, holds the concurrency slot until that terminal frame is written, rejects a 5th concurrent exchange with exchange.error { phase: \"pre-headers\", code: \"rate-limited\" } without disturbing active exchanges, ignores late exchange.pull/exchange.cancel for terminated exchanges, and selects the normative OmpGatewayExchangeErrorCode for each failure condition.",
       "R-DRAIN-1": "Child stops admitting new work on drain, terminates every active exchange with a terminal frame before drain.ack, awaits in-flight refresh persistence, closes auth.sqlite, releases profile.lock, writes truthful drain.ack, emits zero further frames or trailing bytes, closes stdout cleanly, and exits with OS code 0."
     }
   }

@@ -18,6 +18,7 @@ export const OMP_GATEWAY_PROTOCOL = {
   oauthAuthorizePath: "/oauth/authorize",
   startupTimeoutMs: 15_000,
   controlTimeoutMs: 15_000,
+  cancelTerminalDeadlineMs: 15_000,
   drainTimeoutMs: 15_000,
   headerDeadlineMs: 30_000,
   idleDeadlineMs: 120_000,
