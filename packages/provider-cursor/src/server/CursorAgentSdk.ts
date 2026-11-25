@@ -135,20 +135,9 @@ export interface CursorAgentSdkRun {
   readonly steer?: (text: string) => Effect.Effect<SteerAckOutcome, CursorAgentSdkRunnerError>;
 }
 
-export interface CursorContextUsageModel {
-  readonly id: string;
-  readonly params?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
-}
-
 export interface CursorContextUsage {
   readonly usedTokens: number;
   readonly maxTokens: number;
-  /** Latest checkpoint blob id that produced this measurement, when known. */
-  readonly checkpointId?: string;
-  /** Cursor run id that wrote `checkpointId`, only when that run advanced past its start checkpoint. */
-  readonly runId?: string;
-  /** Cursor model recorded on the run that wrote `checkpointId`, when available. */
-  readonly model?: CursorContextUsageModel;
 }
 
 // The SDK types a checkpoint as `unknown`; Cursor keeps the conversation's context fill on it.
@@ -164,9 +153,10 @@ export interface CursorAgentSdkSession {
   ) => Effect.Effect<CursorAgentSdkRun, CursorAgentSdkRunnerError>;
   readonly listMessages: Effect.Effect<ReadonlyArray<AgentMessage>, CursorAgentSdkRunnerError>;
   /** Context fill at the latest checkpoint, if Cursor saved one. Absent on test doubles. */
-  readonly readContextUsage?: (options?: {
-    readonly runId?: string;
-  }) => Effect.Effect<CursorContextUsage | undefined, CursorAgentSdkRunnerError>;
+  readonly readContextUsage?: Effect.Effect<
+    CursorContextUsage | undefined,
+    CursorAgentSdkRunnerError
+  >;
   /**
    * Whether a run (the latest when omitted) saved a checkpoint of its own. Cursor keeps a stopped
    * run only from its first checkpoint on; before that the conversation lacks the run's request.
@@ -1055,65 +1045,16 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
             }),
           ),
         ),
-        readContextUsage: (options) =>
-          Effect.tryPromise({
-            try: async () => {
-              const { store, checkpointStore } = await storeView();
-              const targetRunId = options?.runId;
-              let beforeId: string | undefined;
-              if (targetRunId !== undefined) {
-                try {
-                  beforeId = (await store.getAgent(agent.agentId))?.latestCheckpointRef?.blobId;
-                } catch {
-                  beforeId = undefined;
-                }
-              }
-              const checkpoint = await checkpointStore.loadLatest(agent.agentId);
-              const usage = Option.getOrUndefined(decodeCursorCheckpoint(checkpoint))?.tokenDetails;
-              // An unset protobuf message reads as zeros.
-              if (usage === undefined || usage.maxTokens === 0) return undefined;
-              let checkpointId: string | undefined;
-              let runId: string | undefined;
-              let model: CursorContextUsageModel | undefined;
-              if (targetRunId !== undefined && beforeId !== undefined) {
-                try {
-                  const afterId = (await store.getAgent(agent.agentId))?.latestCheckpointRef
-                    ?.blobId;
-                  if (afterId === beforeId) {
-                    checkpointId = afterId;
-                    const run = await store.getRun(agent.agentId, targetRunId);
-                    if (
-                      run !== null &&
-                      run !== undefined &&
-                      run.latestCheckpointRef?.blobId === checkpointId &&
-                      run.latestCheckpointRef.blobId !== run.startCheckpointRef?.blobId
-                    ) {
-                      runId = run.runId;
-                      if (run.model !== null) {
-                        model = {
-                          id: run.model.id,
-                          ...(run.model.params === undefined ? {} : { params: run.model.params }),
-                        };
-                      }
-                    }
-                  }
-                } catch {
-                  // Isolate metadata lookup failure from legacy checkpoint display usage.
-                  checkpointId = undefined;
-                  runId = undefined;
-                  model = undefined;
-                }
-              }
-              return {
-                usedTokens: usage.usedTokens,
-                maxTokens: usage.maxTokens,
-                ...(checkpointId === undefined ? {} : { checkpointId }),
-                ...(runId === undefined ? {} : { runId }),
-                ...(model === undefined ? {} : { model }),
-              };
-            },
-            catch: (cause) => runnerError(cause, "agent.checkpoint.load"),
+        readContextUsage: Effect.tryPromise({
+          try: async () => (await storeView()).checkpointStore.loadLatest(agent.agentId),
+          catch: (cause) => runnerError(cause, "agent.checkpoint.load"),
+        }).pipe(
+          Effect.map((checkpoint) => {
+            const usage = Option.getOrUndefined(decodeCursorCheckpoint(checkpoint))?.tokenDetails;
+            // An unset protobuf message reads as zeros.
+            return usage === undefined || usage.maxTokens === 0 ? undefined : usage;
           }),
+        ),
         runCheckpointed: (runId) =>
           Effect.tryPromise({
             try: async () => {

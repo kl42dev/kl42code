@@ -16,7 +16,6 @@ import {
   defaultInstanceIdForDriver,
   type ChatAttachment,
   type ContextPolicyCapability,
-  type ContextPolicyMeasurement,
   type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
@@ -1252,11 +1251,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         let latestRunId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | undefined;
         // A Stop or rollback bumps this, which drops wakes still queued behind another run.
         let wakeGeneration = 0;
-        let nextPolicySampleOrdinal = 0;
-        let lastQualifiedCheckpoint: {
-          readonly agentId: string;
-          readonly checkpointId: string;
-        } | null = null;
         const publishedProviderThread = yield* Ref.make<OrchestrationV2ProviderThread | null>(null);
         const planIds = yield* Ref.make(new Map<string, OrchestrationV2PlanArtifact["id"]>());
 
@@ -2835,76 +2829,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }),
         });
 
-        const normalizeCursorModelId = (id: string, sdkModels: ReadonlyArray<SDKModel>): string => {
-          const trimmed = id.trim();
-          const aliased = trimmed === "auto" ? "default" : trimmed;
-          const match = sdkModels.find(
-            (model) => model.id === aliased || model.aliases?.includes(aliased),
-          );
-          return match?.id ?? aliased;
-        };
-
-        const cursorModelParamsMap = (
-          params: ReadonlyArray<{ readonly id: string; readonly value: string }> | undefined,
-        ): ReadonlyMap<string, string> => {
-          const map = new Map<string, string>();
-          for (const param of params ?? []) {
-            map.set(param.id.trim(), param.value.trim());
-          }
-          return map;
-        };
-
-        const cursorObservedModelsAgree = (
-          left: CursorAgentSdk.CursorContextUsageModel,
-          right: CursorAgentSdk.CursorContextUsageModel,
-          sdkModels: ReadonlyArray<SDKModel>,
-        ): boolean => {
-          if (
-            normalizeCursorModelId(left.id, sdkModels) !==
-            normalizeCursorModelId(right.id, sdkModels)
-          )
-            return false;
-          const leftParams = cursorModelParamsMap(left.params);
-          const rightParams = cursorModelParamsMap(right.params);
-          for (const [id, value] of leftParams) {
-            const other = rightParams.get(id);
-            if (other !== undefined && other !== value) return false;
-          }
-          return true;
-        };
-
-        const cursorActualModelMatchesAdmitted = (
-          admitted: ModelSelection,
-          runModel: CursorAgentSdk.CursorContextUsageModel | undefined,
-          checkpointModel: CursorAgentSdk.CursorContextUsageModel | undefined,
-        ): boolean => {
-          if (runModel === undefined && checkpointModel === undefined) return false;
-          const models = adapterOptions.getModels?.() ?? [];
-          const sdkModels = adapterOptions.getSdkModels?.() ?? [];
-          if (
-            runModel !== undefined &&
-            checkpointModel !== undefined &&
-            !cursorObservedModelsAgree(runModel, checkpointModel, sdkModels)
-          ) {
-            return false;
-          }
-          const actual = runModel ?? checkpointModel!;
-          const expected = cursorSdkModelSelection(admitted, models, sdkModels);
-          if (
-            normalizeCursorModelId(actual.id, sdkModels) !==
-            normalizeCursorModelId(expected.id, sdkModels)
-          ) {
-            return false;
-          }
-          const expectedParams = cursorModelParamsMap(expected.params);
-          const actualParams = cursorModelParamsMap(actual.params);
-          for (const [id, value] of actualParams) {
-            const exp = expectedParams.get(id);
-            if (exp !== undefined && exp !== value) return false;
-          }
-          return true;
-        };
-
         const finalizeTurn = Effect.fnUntraced(function* (input: {
           readonly context: ActiveCursorTurn;
           readonly status: Extract<
@@ -2913,7 +2837,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           >;
           readonly failure?: OrchestrationV2ProviderFailure;
           readonly threadDisposition?: "reusable" | "broken";
-          readonly runModel?: CursorAgentSdk.CursorContextUsageModel;
         }) {
           if (input.context.finalized) {
             return;
@@ -2952,10 +2875,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             });
           }
           // The turn's billed totals count every step; only the checkpoint knows the context fill.
+          // Cursor's store checkpoint is display-only (store-global, not prompt-bound), so never
+          // attach a policyMeasurement here.
           const contextUsage = yield* (
-            input.context.session.readContextUsage?.(
-              input.context.policyActive ? { runId: input.context.run.runId } : undefined,
-            ) ?? Effect.undefined
+            input.context.session.readContextUsage ?? Effect.undefined
           ).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("orchestration-v2.cursor-context-usage-unavailable", {
@@ -2964,51 +2887,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }).pipe(Effect.as(undefined)),
             ),
           );
-          const attachment = input.context.input.contextPolicyAttachment;
-          const checkpointId = contextUsage?.checkpointId?.trim();
-          let policyMeasurement: ContextPolicyMeasurement | undefined;
-          if (
-            input.context.policyActive &&
-            input.status === "completed" &&
-            contextUsage !== undefined &&
-            contextUsage.maxTokens > 0 &&
-            attachment !== undefined &&
-            attachment.nativeThreadId === input.context.run.agentId &&
-            checkpointId !== undefined &&
-            checkpointId.length > 0 &&
-            contextUsage.runId === input.context.run.runId &&
-            !(
-              lastQualifiedCheckpoint?.agentId === input.context.run.agentId &&
-              lastQualifiedCheckpoint.checkpointId === checkpointId
-            ) &&
-            cursorActualModelMatchesAdmitted(
-              input.context.input.modelSelection,
-              input.runModel,
-              contextUsage.model,
-            )
-          ) {
-            lastQualifiedCheckpoint = {
-              agentId: input.context.run.agentId,
-              checkpointId,
-            };
-            nextPolicySampleOrdinal += 1;
-            policyMeasurement = {
-              boundary: {
-                runId: input.context.input.runId,
-                attemptId: input.context.input.attemptId,
-                providerTurnId: input.context.providerTurnId,
-              },
-              attachment,
-              basis: {
-                modelSelection: input.context.input.modelSelection,
-                windowTokens: contextUsage.maxTokens,
-              },
-              quality: "exact",
-              source: "checkpoint",
-              nativeHeadId: checkpointId,
-              sampleOrdinal: nextPolicySampleOrdinal,
-            };
-          }
           const completedAtIso = DateTime.formatIso(completedAt);
           const turnTokenUsage =
             contextUsage === undefined
@@ -3017,23 +2895,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   usedTokens: contextUsage.usedTokens,
                   maxTokens: contextUsage.maxTokens,
                   updatedAt: completedAtIso,
-                  ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
                 };
-          const threadContextUsage = input.context.policyActive
-            ? policyMeasurement !== undefined && turnTokenUsage !== undefined
-              ? turnTokenUsage
-              : input.context.summaryCompleted
-                ? null
-                : contextUsage !== undefined
-                  ? {
-                      usedTokens: contextUsage.usedTokens,
-                      maxTokens: contextUsage.maxTokens,
-                      updatedAt: completedAtIso,
-                    }
-                  : stripPolicyMeasurement(input.context.input.providerThread.contextUsage)
-            : input.context.input.providerThread.contextUsage?.policyMeasurement !== undefined
-              ? stripPolicyMeasurement(input.context.input.providerThread.contextUsage)
-              : undefined;
+          const threadContextUsage =
+            input.context.policyActive && input.context.summaryCompleted
+              ? null
+              : input.context.input.providerThread.contextUsage?.policyMeasurement !== undefined
+                ? stripPolicyMeasurement(input.context.input.providerThread.contextUsage)
+                : undefined;
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -3591,7 +3459,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     yield* finalizeTurn({
                       context,
                       status,
-                      ...(result.model === undefined ? {} : { runModel: result.model }),
                       ...(status === "failed"
                         ? {
                             failure:
@@ -4015,11 +3882,6 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   }),
                   Ref.set(interruptedPrompt, null),
                   Ref.set(resumedAgent, null),
-                  Effect.sync(() => {
-                    if (lastQualifiedCheckpoint?.agentId === agent) {
-                      lastQualifiedCheckpoint = null;
-                    }
-                  }),
                   // A shell the discarded runs left running must not wake the rewound thread.
                   stopBackgroundShells(rollbackInput.providerThread.id),
                 ]);

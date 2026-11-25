@@ -412,9 +412,7 @@ const runCursorSdkWorkerWithStdio = Effect.fn("CursorAgentSdkWorker.run")(functi
           writeMessage({ type: "response", id: req.id, ok: true, result: null });
           return;
         }
-        const exit = yield* Effect.exit(
-          session.readContextUsage(req.runId === undefined ? undefined : { runId: req.runId }),
-        );
+        const exit = yield* Effect.exit(session.readContextUsage);
         if (Exit.isFailure(exit)) {
           writeMessage({
             type: "response",
