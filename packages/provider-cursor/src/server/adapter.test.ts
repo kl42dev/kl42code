@@ -1055,190 +1055,204 @@ describe("CursorAdapterV2", () => {
       ),
   );
 
-  it.effect("preserves policy-less Cursor baseline behavior when contextPolicy is absent", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const workspace = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "cursor-v2-policyless-",
-      });
-      const instanceId = ProviderInstanceId.make("cursor");
-      const threadId = ThreadId.make("cursor-policyless-thread");
-      const providerSessionId = ProviderSessionId.make("cursor-policyless-session");
-      const modelSelection: ModelSelection = { instanceId, model: "composer-2.5" };
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        cwd: workspace,
-      });
-      let runCounter = 0;
-      let nextDeltas: ReadonlyArray<InteractionUpdate> = [];
-      let nextContextUsage: CursorAgentSdk.CursorContextUsage | undefined;
+  it.effect.each(["absent", "unsupportedThreshold"] as const)(
+    "preserves Cursor baseline behavior when contextPolicy is %s",
+    (policyMode) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-policyless-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make(`cursor-policyless-thread-${policyMode}`);
+        const providerSessionId = ProviderSessionId.make(`cursor-policyless-session-${policyMode}`);
+        const modelSelection: ModelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const parkedPolicy: ContextPolicySnapshot | undefined =
+          policyMode === "absent"
+            ? undefined
+            : {
+                key: { source: "thread", revision: CommandId.make("cmd-cursor-unsupported") },
+                policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                basis: { modelSelection },
+                resolution: { status: "parked", reason: "unsupportedThreshold" },
+              };
+        let runCounter = 0;
+        let nextDeltas: ReadonlyArray<InteractionUpdate> = [];
+        let nextContextUsage: CursorAgentSdk.CursorContextUsage | undefined;
 
-      const adapter = yield* makeCursorAdapterV2({
-        instanceId,
-        environment: { HOME: workspace },
-      }).pipe(
-        Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
-          assertComplete: Effect.void,
-          open: () =>
-            Effect.succeed({
-              agentId: "native-cursor-policyless",
-              listMessages: Effect.succeed([]),
-              readContextUsage: Effect.sync(() => nextContextUsage),
-              close: Effect.void,
-              send: (sendInput) =>
-                Effect.sync(() => {
-                  runCounter += 1;
-                  const runId = `native-cursor-policyless-run-${runCounter}`;
-                  const deltas = nextDeltas;
-                  nextDeltas = [];
-                  return {
-                    agentId: "native-cursor-policyless",
-                    runId,
-                    wait: Effect.gen(function* () {
-                      for (const delta of deltas) {
-                        yield* sendInput.onDelta!(delta).pipe(Effect.orDie);
-                      }
-                      return {
-                        id: runId,
-                        requestId: `native-request-${runCounter}`,
-                        status: "finished" as const,
-                        model: { id: "composer-2.5" },
-                        durationMs: 1,
-                      };
-                    }),
-                    cancel: Effect.void,
-                  };
-                }),
-            }),
-        }),
-        Effect.provide(TestProviderHost.layer({ cwd: workspace })),
-      );
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-policyless",
+                listMessages: Effect.succeed([]),
+                readContextUsage: Effect.sync(() => nextContextUsage),
+                close: Effect.void,
+                send: (sendInput) =>
+                  Effect.sync(() => {
+                    runCounter += 1;
+                    const runId = `native-cursor-policyless-run-${runCounter}`;
+                    const deltas = nextDeltas;
+                    nextDeltas = [];
+                    return {
+                      agentId: "native-cursor-policyless",
+                      runId,
+                      wait: Effect.gen(function* () {
+                        for (const delta of deltas) {
+                          yield* sendInput.onDelta!(delta).pipe(Effect.orDie);
+                        }
+                        return {
+                          id: runId,
+                          requestId: `native-request-${runCounter}`,
+                          status: "finished" as const,
+                          model: { id: "composer-2.5" },
+                          durationMs: 1,
+                        };
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
 
-      const runtime = yield* adapter.openSession({
-        threadId,
-        providerSessionId,
-        modelSelection,
-        runtimePolicy,
-      });
-      let providerThread = yield* runtime.ensureThread({
-        threadId,
-        modelSelection,
-        runtimePolicy,
-      });
-      const now = yield* DateTime.now;
-      const attachment = {
-        providerSessionId,
-        providerThreadId: providerThread.id,
-        nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
-        generation: "gen-cursor-policyless",
-      };
-      const execute = Effect.fnUntraced(function* (input: {
-        readonly ordinal: number;
-        readonly compact?: boolean;
-        readonly deltas?: ReadonlyArray<InteractionUpdate>;
-        readonly usage?: CursorAgentSdk.CursorContextUsage;
-      }) {
-        nextDeltas = input.deltas ?? [];
-        nextContextUsage = input.usage;
-        const turnInput = {
+        const runtime = yield* adapter.openSession({
           threadId,
-          providerThread,
+          providerSessionId,
           modelSelection,
           runtimePolicy,
-          runId: RunId.make(`cursor-policyless-run-${input.ordinal}`),
-          runOrdinal: input.ordinal,
-          providerTurnOrdinal: input.ordinal,
-          attemptId: RunAttemptId.make(`cursor-policyless-attempt-${input.ordinal}`),
-          rootNodeId: NodeId.make(`cursor-policyless-root-${input.ordinal}`),
-          appThread: {
-            id: threadId,
-            projectId: ProjectId.make("cursor-policyless-project"),
-            createdBy: "user" as const,
-            creationSource: "web" as const,
-            title: "Cursor policy-less",
-            providerInstanceId: instanceId,
+        });
+        let providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const attachment = {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-cursor-policyless",
+        };
+        const execute = Effect.fnUntraced(function* (input: {
+          readonly ordinal: number;
+          readonly compact?: boolean;
+          readonly deltas?: ReadonlyArray<InteractionUpdate>;
+          readonly usage?: CursorAgentSdk.CursorContextUsage;
+        }) {
+          nextDeltas = input.deltas ?? [];
+          nextContextUsage = input.usage;
+          const turnInput = {
+            threadId,
+            providerThread,
             modelSelection,
-            runtimeMode: "full-access" as const,
-            interactionMode: "default" as const,
-            branch: null,
-            worktreePath: null,
-            activeProviderThreadId: providerThread.id,
-            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-            forkedFrom: null,
-            createdAt: now,
-            updatedAt: now,
-            archivedAt: null,
-            settledOverride: null,
-            settledAt: null,
-            lastVisitedAt: null,
-            deletedAt: null,
-          },
-          contextPolicyAttachment: attachment,
-          message: {
-            messageId: MessageId.make(`cursor-policyless-message-${input.ordinal}`),
-            createdBy: "user" as const,
-            creationSource: "web" as const,
-            text: input.compact ? "/compact" : `Turn ${input.ordinal}`,
-            attachments: [],
-          },
-        };
-        if (input.compact) {
-          yield* runtime.compactThread!(turnInput);
-        } else {
-          yield* runtime.startTurn(turnInput);
-        }
-        const events = yield* runtime.events.pipe(
-          Stream.takeUntil((e) => e.type === "turn.terminal"),
-          Stream.runCollect,
-        );
-        const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
-        assert(lastThread?.type === "provider_thread.updated");
-        providerThread = lastThread.providerThread;
-        const lastTurn = events.findLast(
-          (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
-        );
-        assert(lastTurn?.type === "provider_turn.updated");
-        const terminal = events.findLast((e) => e.type === "turn.terminal");
-        assert(terminal?.type === "turn.terminal");
-        const compactions = events.flatMap((e) =>
-          e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
-        );
-        return {
-          providerTurn: lastTurn.providerTurn,
-          providerThread: lastThread.providerThread,
-          terminal,
-          compactions,
-        };
-      });
+            runtimePolicy,
+            runId: RunId.make(`cursor-policyless-run-${policyMode}-${input.ordinal}`),
+            runOrdinal: input.ordinal,
+            providerTurnOrdinal: input.ordinal,
+            attemptId: RunAttemptId.make(
+              `cursor-policyless-attempt-${policyMode}-${input.ordinal}`,
+            ),
+            rootNodeId: NodeId.make(`cursor-policyless-root-${policyMode}-${input.ordinal}`),
+            appThread: {
+              id: threadId,
+              projectId: ProjectId.make("cursor-policyless-project"),
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              title: "Cursor policy-less",
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            ...(parkedPolicy === undefined ? {} : { contextPolicy: parkedPolicy }),
+            contextPolicyAttachment: attachment,
+            message: {
+              messageId: MessageId.make(`cursor-policyless-message-${policyMode}-${input.ordinal}`),
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              text: input.compact ? "/compact" : `Turn ${input.ordinal}`,
+              attachments: [],
+            },
+          };
+          if (input.compact) {
+            yield* runtime.compactThread!(turnInput);
+          } else {
+            yield* runtime.startTurn(turnInput);
+          }
+          const events = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+          );
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          providerThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return {
+            providerTurn: lastTurn.providerTurn,
+            providerThread: lastThread.providerThread,
+            terminal,
+            compactions,
+          };
+        });
 
-      // 1. Ordinary turn without contextPolicy does not emit policyMeasurement or populate thread.contextUsage.
-      const turn1 = yield* execute({
-        ordinal: 1,
-        usage: {
-          usedTokens: 90_000,
-          maxTokens: 200_000,
-        },
-      });
-      assert.equal(turn1.terminal.status, "completed");
-      assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 90_000);
-      assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
-      assert.isUndefined(turn1.providerThread.contextUsage);
+        // 1. Ordinary turn without admitted policy does not emit policyMeasurement or populate thread.contextUsage.
+        const turn1 = yield* execute({
+          ordinal: 1,
+          usage: {
+            usedTokens: 90_000,
+            maxTokens: 200_000,
+          },
+        });
+        assert.equal(turn1.terminal.status, "completed");
+        assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 90_000);
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn1.providerThread.contextUsage);
 
-      // 2. Manual compactThread without contextPolicy preserves baseline finished outcome and zero compaction rows.
-      const turn2 = yield* execute({
-        ordinal: 2,
-        compact: true,
-        deltas: [{ type: "summary-started" }, { type: "summary-completed", failed: true }],
-      });
-      assert.equal(turn2.terminal.status, "completed");
-      assert.deepEqual(turn2.compactions, []);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        // 2. Manual compactThread without admitted policy preserves baseline finished outcome and zero compaction rows.
+        const turn2 = yield* execute({
+          ordinal: 2,
+          compact: true,
+          deltas: [{ type: "summary-started" }, { type: "summary-completed", failed: true }],
+        });
+        assert.equal(turn2.terminal.status, "completed");
+        assert.deepEqual(turn2.compactions, []);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
       ),
-    ),
   );
 
   it.effect(

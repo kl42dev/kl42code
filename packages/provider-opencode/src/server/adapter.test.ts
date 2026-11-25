@@ -2134,43 +2134,52 @@ describe("OpenCodeAdapterV2", () => {
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
-  it.effect(
-    "preserves policy-less OpenCode 1.x baseline behavior when contextPolicy is absent",
-    () =>
+  it.effect.each(["absent", "unsupportedThreshold"] as const)(
+    "preserves OpenCode 1.x baseline behavior when contextPolicy is %s",
+    (policyMode) =>
       Effect.gen(function* () {
         const nativeEvents = asyncEventStream();
         let promptId = "";
-        const harness = yield* makeOpenCodeRuntimeHarness("policyless-v1", "root-pl-v1", {
-          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
-          provider: {
-            list: async () => ({
-              data: {
-                all: [
-                  {
-                    id: "anthropic",
-                    models: { "claude-sonnet": { limit: { context: 200_000, output: 8_000 } } },
-                  },
-                ],
-              },
-            }),
-          },
-          session: {
-            create: async () => ({ data: { id: "root-pl-v1", time: { created: 1, updated: 1 } } }),
-            get: async () => ({ data: { id: "root-pl-v1", time: { created: 1, updated: 1 } } }),
-            promptAsync: async (input: { messageID: string }) => {
-              promptId = input.messageID;
-              return { data: true };
+        const harness = yield* makeOpenCodeRuntimeHarness(
+          `policyless-v1-${policyMode}`,
+          `root-pl-v1-${policyMode}`,
+          {
+            event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+            provider: {
+              list: async () => ({
+                data: {
+                  all: [
+                    {
+                      id: "anthropic",
+                      models: { "claude-sonnet": { limit: { context: 200_000, output: 8_000 } } },
+                    },
+                  ],
+                },
+              }),
             },
-            summarize: async () => ({ data: false }),
-            abort: async () => ({ data: true }),
-            children: async () => ({ data: [] }),
+            session: {
+              create: async () => ({
+                data: { id: `root-pl-v1-${policyMode}`, time: { created: 1, updated: 1 } },
+              }),
+              get: async () => ({
+                data: { id: `root-pl-v1-${policyMode}`, time: { created: 1, updated: 1 } },
+              }),
+              promptAsync: async (input: { messageID: string }) => {
+                promptId = input.messageID;
+                return { data: true };
+              },
+              summarize: async () => ({ data: false }),
+              abort: async () => ({ data: true }),
+              children: async () => ({ data: [] }),
+            },
           },
-        });
+        );
+        const sessionId = `root-pl-v1-${policyMode}`;
         let providerThread = harness.providerThread;
         const attachment = {
-          providerSessionId: ProviderSessionId.make("session-opencode-policyless-v1"),
+          providerSessionId: ProviderSessionId.make(`session-opencode-policyless-v1-${policyMode}`),
           providerThreadId: providerThread.id,
-          nativeThreadId: "root-pl-v1",
+          nativeThreadId: sessionId,
           generation: "gen-oc1-pl",
         };
         const modelSelection = {
@@ -2178,9 +2187,18 @@ describe("OpenCodeAdapterV2", () => {
           model: "anthropic/claude-sonnet",
           options: [],
         };
+        const parkedPolicy: ContextPolicySnapshot | undefined =
+          policyMode === "absent"
+            ? undefined
+            : {
+                key: { source: "thread", revision: CommandId.make("cmd-oc1-unsupported") },
+                policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                basis: { modelSelection },
+                resolution: { status: "parked", reason: "unsupportedThreshold" },
+              };
         const status = (type: "busy" | "idle") => ({
           type: "session.status",
-          properties: { sessionID: "root-pl-v1", status: { type } },
+          properties: { sessionID: sessionId, status: { type } },
         });
         let turnNum = 0;
         const startAttached = Effect.fnUntraced(function* (text: string, compact = false) {
@@ -2214,17 +2232,18 @@ describe("OpenCodeAdapterV2", () => {
               deletedAt: null,
             },
             threadId: harness.threadId,
-            runId: RunId.make(`run-oc1-pl-${turnNum}`),
+            runId: RunId.make(`run-oc1-pl-${policyMode}-${turnNum}`),
             runOrdinal: turnNum,
             providerTurnOrdinal: turnNum,
-            attemptId: RunAttemptId.make(`attempt-oc1-pl-${turnNum}`),
-            rootNodeId: NodeId.make(`node-oc1-pl-${turnNum}`),
+            attemptId: RunAttemptId.make(`attempt-oc1-pl-${policyMode}-${turnNum}`),
+            rootNodeId: NodeId.make(`node-oc1-pl-${policyMode}-${turnNum}`),
             providerThread,
+            ...(parkedPolicy === undefined ? {} : { contextPolicy: parkedPolicy }),
             contextPolicyAttachment: attachment,
             message: {
               createdBy: "user" as const,
               creationSource: "web" as const,
-              messageId: MessageId.make(`msg-oc1-pl-${turnNum}`),
+              messageId: MessageId.make(`msg-oc1-pl-${policyMode}-${turnNum}`),
               text,
               attachments: [],
             },
@@ -2269,13 +2288,13 @@ describe("OpenCodeAdapterV2", () => {
           };
         });
 
-        // 1. Ordinary turn without contextPolicy does not emit policyMeasurement or populate thread.contextUsage.
+        // 1. Ordinary turn without admitted policy does not emit policyMeasurement or populate thread.contextUsage.
         const fiber1 = yield* startAttached("policy-less turn");
         yield* Effect.promise(() =>
           nativeEvents.push({
             type: "message.updated",
             properties: {
-              sessionID: "root-pl-v1",
+              sessionID: sessionId,
               info: { id: promptId, role: "user", time: { created: 1 } },
             },
           }),
@@ -2285,7 +2304,7 @@ describe("OpenCodeAdapterV2", () => {
           nativeEvents.push({
             type: "message.updated",
             properties: {
-              sessionID: "root-pl-v1",
+              sessionID: sessionId,
               info: {
                 id: "asst-pl-1",
                 role: "assistant",
@@ -2304,7 +2323,7 @@ describe("OpenCodeAdapterV2", () => {
               part: {
                 type: "step-finish",
                 id: "step-pl-1",
-                sessionID: "root-pl-v1",
+                sessionID: sessionId,
                 messageID: "asst-pl-1",
                 reason: "stop",
                 cost: 0,
@@ -2325,11 +2344,69 @@ describe("OpenCodeAdapterV2", () => {
         assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
         assert.isUndefined(turn1.providerThread.contextUsage);
 
-        // 2. Manual compactThread without contextPolicy preserves baseline completed outcome on { data: false }.
+        // 2. Manual compactThread without admitted policy preserves baseline completed outcome on { data: false }.
         const fiber2 = yield* startAttached("ignored", true);
         const turn2 = yield* collectTurn(fiber2);
         assert.equal(turn2.terminal.status, "completed");
         assert.equal(turn2.compactions.length, 1);
+
+        // 3. Delayed pre-compaction step resolved after session.compacted preserves 0cbb7ab0ba display usage (145,500).
+        const fiber3 = yield* startAttached("delayed pre-compaction step");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: sessionId,
+              info: { id: promptId, role: "user", time: { created: 3 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-pl-3",
+                sessionID: sessionId,
+                messageID: "asst-pl-3",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 145_000,
+                  output: 500,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.compacted", properties: { sessionID: sessionId } }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: sessionId,
+              info: {
+                id: "asst-pl-3",
+                role: "assistant",
+                time: { created: 3 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn3 = yield* collectTurn(fiber3);
+        assert.equal(turn3.terminal.status, "completed");
+        assert.equal(turn3.providerTurn.tokenUsage?.usedTokens, 145_500);
+        assert.isUndefined(turn3.providerTurn.tokenUsage?.policyMeasurement);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

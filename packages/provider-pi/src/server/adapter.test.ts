@@ -7097,86 +7097,109 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("preserves policy-less Pi baseline behavior when contextPolicy is absent", () =>
-    Effect.gen(function* () {
-      const fake = yield* makeFakePi;
-      fake.queueState({
-        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
-      });
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("anthropic/claude-sonnet"),
-        runtimePolicy,
-      });
-      const attachment = {
-        providerSessionId: SESSION_ID,
-        providerThreadId: providerThread.id,
-        nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
-        generation: "gen-pi-policyless",
-      };
-      const appThread = yield* makeAppThread("anthropic/claude-sonnet", THREAD_ID);
+  it.effect.each(["absent", "unsupportedThreshold"] as const)(
+    "preserves Pi baseline behavior when contextPolicy is %s",
+    (policyMode) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
+        const { runtime, takeEvent } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("anthropic/claude-sonnet"),
+          runtimePolicy,
+        });
+        const attachment = {
+          providerSessionId: SESSION_ID,
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-pi-policyless",
+        };
+        const appThread = yield* makeAppThread("anthropic/claude-sonnet", THREAD_ID);
+        const parkedPolicy: ContextPolicySnapshot | undefined =
+          policyMode === "absent"
+            ? undefined
+            : {
+                key: { source: "thread", revision: CommandId.make("cmd-pi-unsupported") },
+                policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                basis: { modelSelection: modelSelection("anthropic/claude-sonnet") },
+                resolution: { status: "parked", reason: "unsupportedThreshold" },
+              };
 
-      fake.queueEntries({
-        entries: [
-          sessionMessage("pl-u1", null, "user", 10),
-          sessionMessage("pl-a1", "pl-u1", "assistant", 20),
-        ],
-        leafId: "pl-a1",
-      });
-      fake.queueStats({
-        sessionFile: FAKE_SESSION_FILE,
-        contextUsage: { tokens: 120_000, contextWindow: 200_000 },
-      });
-      const runId = RunId.make(`run:${THREAD_ID}:policyless:1`);
-      yield* runtime.startTurn({
-        appThread,
-        threadId: THREAD_ID,
-        runId,
-        runOrdinal: 1,
-        providerTurnOrdinal: 1,
-        attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
-        rootNodeId: NodeId.make(`node:${runId}:root`),
-        providerThread,
-        contextPolicyAttachment: attachment,
-        message: {
-          messageId: MessageId.make(`message:${THREAD_ID}:policyless:1`),
-          text: "Policy-less turn",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-        modelSelection: modelSelection("anthropic/claude-sonnet"),
-        runtimePolicy,
-      });
-      yield* fake.takeRequest("prompt");
-      yield* fake.emit({ type: "agent_start" });
-      yield* fake.emit({
-        type: "message_end",
-        message: {
-          role: "assistant",
-          provider: "anthropic",
-          model: "claude-sonnet",
-          stopReason: "stop",
-        },
-      });
-      fake.queueState({
-        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
-      });
-      yield* fake.emit({ type: "agent_settled" });
-      const turn1 = yield* takeEvent(
-        (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
-      );
-      const thread1 = yield* takeEvent(
-        (e) => e.type === "provider_thread.updated" && e.providerThread.status === "idle",
-      );
-      yield* takeEvent((e) => e.type === "turn.terminal");
-      assert(turn1.type === "provider_turn.updated");
-      assert(thread1.type === "provider_thread.updated");
-      assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 120_000);
-      assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
-      assert.isUndefined(thread1.providerThread.contextUsage);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+        fake.queueEntries({
+          entries: [
+            sessionMessage("pl-u1", null, "user", 10),
+            sessionMessage("pl-a1", "pl-u1", "assistant", 20),
+          ],
+          leafId: "pl-a1",
+        });
+        fake.queueStats({
+          sessionFile: FAKE_SESSION_FILE,
+          contextUsage: { tokens: 120_000, contextWindow: 200_000 },
+        });
+        const runId = RunId.make(`run:${THREAD_ID}:policyless:${policyMode}:1`);
+        yield* runtime.startTurn({
+          appThread,
+          threadId: THREAD_ID,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
+          rootNodeId: NodeId.make(`node:${runId}:root`),
+          providerThread,
+          ...(parkedPolicy === undefined ? {} : { contextPolicy: parkedPolicy }),
+          contextPolicyAttachment: attachment,
+          message: {
+            messageId: MessageId.make(`message:${THREAD_ID}:policyless:${policyMode}:1`),
+            text: "Policy-less turn",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: modelSelection("anthropic/claude-sonnet"),
+          runtimePolicy,
+        });
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            usage: { input: 100, output: 20 },
+            stopReason: "toolUse",
+          },
+        });
+        // A later model-less assistant message_end must preserve the prior reportedModel (0cbb7ab0ba parity).
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            usage: { input: 50, output: 10 },
+            stopReason: "stop",
+          },
+        });
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const turn1 = yield* takeEvent(
+          (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+        );
+        const thread1 = yield* takeEvent(
+          (e) => e.type === "provider_thread.updated" && e.providerThread.status === "idle",
+        );
+        yield* takeEvent((e) => e.type === "turn.terminal");
+        assert(turn1.type === "provider_turn.updated");
+        assert(thread1.type === "provider_thread.updated");
+        assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread1.providerThread.contextUsage);
+        assert.equal(turn1.providerTurn.model, "anthropic/claude-sonnet");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("retires Pi policy evidence across passive snapshots and forked rollback", () =>

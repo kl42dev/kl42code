@@ -1668,7 +1668,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               ? params.modelId.trim()
               : undefined;
           if (changedModelId !== undefined) {
-            session = { ...session, model: changedModelId };
             if (active !== undefined && changedModelId !== active.expectedModelId) {
               active.modelChangedAway = true;
               active.qualifiedContextUsage = undefined;

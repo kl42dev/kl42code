@@ -987,9 +987,9 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }),
   );
 
-  it.effect(
-    "preserves policy-less OpenCode 2.x baseline behavior when contextPolicy is absent",
-    () =>
+  it.effect.each(["absent", "unsupportedThreshold"] as const)(
+    "preserves OpenCode 2.x baseline behavior when contextPolicy is %s",
+    (policyMode) =>
       Effect.gen(function* () {
         const attachment = {
           providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
@@ -997,6 +997,15 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           nativeThreadId: SESSION,
           generation: "gen-oc2-policyless",
         };
+        const parkedPolicy: ContextPolicySnapshot | undefined =
+          policyMode === "absent"
+            ? undefined
+            : {
+                key: { source: "thread", revision: CommandId.make("cmd-oc2-unsupported") },
+                policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                basis: { modelSelection: bigPickle },
+                resolution: { status: "parked", reason: "unsupportedThreshold" },
+              };
         const compactAccepted = replyData("session.compact", {
           id: PROMPT_ID,
           sessionID: SESSION,
@@ -1006,7 +1015,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           delivery: "steer",
         });
         const { runtime, thread: initialThread } = yield* resumed([
-          // Turn 1: ordinary turn without contextPolicy
+          // Turn 1: ordinary turn without admitted policy
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
           event("session.step.started", {
@@ -1024,7 +1033,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             tokens: { input: 39_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
           }),
           event("session.execution.succeeded", { sessionID: SESSION }),
-          // Turn 2: manual compact without contextPolicy succeeds even without session.compaction.ended
+          // Turn 2: manual compact without admitted policy succeeds even without session.compaction.ended
           out("session.compact", { sessionID: SESSION, id: "<any>" }),
           compactAccepted,
           event("session.execution.succeeded", { sessionID: SESSION }),
@@ -1054,11 +1063,12 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           );
           const input = {
             ...turnInput(currentThread),
-            runId: RunId.make(`run:oc2-policyless-${ordinal}`),
+            runId: RunId.make(`run:oc2-policyless-${policyMode}-${ordinal}`),
             runOrdinal: ordinal,
             providerTurnOrdinal: ordinal,
-            attemptId: RunAttemptId.make(`attempt:oc2-policyless-${ordinal}`),
-            rootNodeId: NodeId.make(`node:oc2-policyless-${ordinal}`),
+            attemptId: RunAttemptId.make(`attempt:oc2-policyless-${policyMode}-${ordinal}`),
+            rootNodeId: NodeId.make(`node:oc2-policyless-${policyMode}-${ordinal}`),
+            ...(parkedPolicy === undefined ? {} : { contextPolicy: parkedPolicy }),
             contextPolicyAttachment: { ...attachment, providerThreadId: currentThread.id },
           };
           if (compact) {
