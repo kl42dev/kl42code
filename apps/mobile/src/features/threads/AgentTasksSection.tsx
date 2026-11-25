@@ -5,8 +5,10 @@ import {
   canPageThreadTaskReceipts,
   classifyThreadTaskStopSummary,
   flattenThreadTaskRows,
+  receiptNeedsTargetDetail,
   resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
+  selectThreadTaskReceiptTargetOutcome,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
   type ThreadTaskActionFeedback,
@@ -533,7 +535,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       threadId: props.threadId,
       selection: stopAllRetry.selection,
       expectedAccessKey: sessionAccessKey,
-      ...(stopAllRetry.mode === "replay" ? { requestId: stopAllRetry.requestId } : {}),
+      ...(stopAllRetry.mode === "replay"
+        ? { requestId: stopAllRetry.requestId }
+        : { freshRequestId: true }),
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
@@ -873,6 +877,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   row={item.row}
                   selection={item.selection}
                   nested={item.nested}
+                  canPageTargets={canPageHistory}
                   receipts={view.receipts}
                   onSubmitRowAction={submitRowAction}
                   registerFocusTarget={registerRowFocusTarget}
@@ -1007,6 +1012,7 @@ function TaskRow(props: {
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly nested: boolean;
+  readonly canPageTargets: boolean;
   readonly receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>;
   readonly onSubmitRowAction: (input: {
     readonly rowKey: ThreadTaskKey;
@@ -1107,7 +1113,7 @@ function TaskRow(props: {
       : lastSubmittedMatchesAuthority && (lastFeedback !== null || liveRowReceipt !== null)
         ? lastSubmitted.selection
         : selection;
-  const outcome =
+  const matchingRowStopOutcome =
     row.stop !== undefined &&
     (localFeedback?.kind === "receipt"
       ? row.stop.operationId === localFeedback.receipt.operationId
@@ -1118,6 +1124,43 @@ function TaskRow(props: {
           : capturedSelectionForRetry === selection)
       ? row.stop.outcome
       : null;
+  const rowReceiptForTargets =
+    localFeedback?.kind === "receipt" &&
+    matchingRowStopOutcome === null &&
+    receiptNeedsTargetDetail(localFeedback.receipt)
+      ? localFeedback.receipt
+      : null;
+  const rowTargetsPage = useEnvironmentQuery(
+    props.mode === "direct" &&
+      props.canPageTargets &&
+      props.accessKey !== null &&
+      rowReceiptForTargets !== null
+      ? threadTasksEnvironment.receiptPage({
+          environmentId: props.environmentId,
+          authorityKey: props.accessKey,
+          revision: rowReceiptForTargets.revision,
+          input: {
+            threadId: props.threadId,
+            page: { kind: "targets", operationId: rowReceiptForTargets.operationId },
+          },
+        })
+      : null,
+  );
+  const rowTargets =
+    rowTargetsPage.data?.kind === "targets" &&
+    rowReceiptForTargets !== null &&
+    rowTargetsPage.data.operationId === rowReceiptForTargets.operationId &&
+    rowTargetsPage.data.revision >= rowReceiptForTargets.revision
+      ? rowTargetsPage.data.targets
+      : null;
+  const targetOutcome =
+    rowTargets !== null
+      ? selectThreadTaskReceiptTargetOutcome({
+          targets: rowTargets,
+          selection: capturedSelectionForRetry,
+        })
+      : null;
+  const outcome = matchingRowStopOutcome ?? targetOutcome;
   const outcomeText =
     outcome !== null
       ? threadTaskOutcomeLabel(outcome, messages)
@@ -1139,7 +1182,7 @@ function TaskRow(props: {
     feedback: localFeedback,
     rowStop: row.stop ?? null,
     rowSelection: selection,
-    receiptTargets: null,
+    receiptTargets: rowTargets,
   });
   const canRetryPermission = useThreadTaskActionPermission(
     props.mode === "direct" ? props.environmentId : null,
@@ -1149,6 +1192,7 @@ function TaskRow(props: {
     props.mode === "direct" &&
     props.ready &&
     props.authorityKey !== null &&
+    props.accessKey !== null &&
     retryAction !== null &&
     canRetryPermission &&
     !pending;
@@ -1200,6 +1244,7 @@ function TaskRow(props: {
   const runRetry = async () => {
     if (
       props.mode !== "direct" ||
+      !props.ready ||
       props.authorityKey === null ||
       props.accessKey === null ||
       retryAction === null ||
@@ -1224,7 +1269,9 @@ function TaskRow(props: {
       pendingKey: submittedKey,
       selection: retryAction.selection,
       ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
-      ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
+      ...(retryAction.mode === "replay"
+        ? { requestId: retryAction.requestId }
+        : { freshRequestId: true }),
     });
     if (result.kind === "discarded") {
       setLastSubmitted((current) => (current?.pendingKey === submittedKey ? null : current));

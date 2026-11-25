@@ -512,13 +512,7 @@ export function resolveThreadTaskRetryAction(input: {
   readonly receiptTargets?: ReadonlyArray<ThreadTaskStopTargetV1> | null;
 }): ThreadTaskRetryAction | null {
   if (!input.ready) return null;
-  const {
-    capturedSelection,
-    feedback,
-    rowStop = null,
-    rowSelection = null,
-    receiptTargets = null,
-  } = input;
+  const { capturedSelection, feedback, rowStop = null, receiptTargets = null } = input;
   if (feedback?.kind === "ambiguous") {
     return {
       mode: "replay",
@@ -563,19 +557,6 @@ export function resolveThreadTaskRetryAction(input: {
       }
     }
     return null;
-  }
-  if (rowStop !== null && rowStop.outcome.state === "failed" && rowStop.outcome.retryable) {
-    const targetSelection =
-      rowSelection ?? (capturedSelection?.kind === "row" ? capturedSelection : null);
-    if (
-      targetSelection !== null &&
-      (capturedSelection === null ||
-        (capturedSelection.kind === "row" &&
-          capturedSelection.expectedGeneration === targetSelection.expectedGeneration &&
-          capturedSelection.action === targetSelection.action))
-    ) {
-      return { mode: "new-request", selection: targetSelection };
-    }
   }
   return null;
 }

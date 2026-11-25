@@ -844,6 +844,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
       threadId: owner.threadId,
       expectedAccessKey: "test-session-access",
       selection: selectionA,
+      freshRequestId: true,
     });
 
     // 3. Definite stale refusal hides Try again; pressing main Remove uses the new generation B.
@@ -2421,6 +2422,133 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     expect(container.textContent).not.toContain("Older request: Removed");
     expect(mocks.announceForAccessibility).not.toHaveBeenCalledWith(
       expect.stringContaining("Older request"),
+    );
+  });
+
+  it("uses shared receipt targets for captured mobile row presentation and Retry with freshRequestId, and rejects uncaptured inline Retry (R2-6)", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const initialState = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const queuedRowA = selectThreadTasks(initialState).rows.find(
+      (row) => row.kind === "queue" && row.control.kind === "row",
+    );
+    if (!queuedRowA || queuedRowA.control.kind !== "row") throw new Error("missing queued row");
+    const selectionA = queuedRowA.control;
+    const opA = "aaaa6666-1111-4111-8111-111111111111";
+    const failedReceiptA = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      operationId: opA,
+      revision: 2,
+      selectionKind: "row" as const,
+      settled: true,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 1,
+      },
+    };
+    const selectionB = { ...selectionA, expectedGeneration: "b".repeat(64) };
+
+    // Uncaptured inline retryable failure MUST NOT offer Retry before the user captures/submits it.
+    const uncapturedInlineCut = reduceThreadTasksFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) => {
+        if (frame.kind !== "rows") return frame;
+        return {
+          ...frame,
+          entries: frame.entries.map((entry) =>
+            entry.kind === "row" && entry.row.key === queuedRowA.key
+              ? {
+                  ...entry,
+                  row: {
+                    ...entry.row,
+                    stop: {
+                      operationId: "cccc6666-1111-4111-8111-111111111111",
+                      outcome: { state: "failed", reason: "execution_failed", retryable: true },
+                    },
+                  },
+                }
+              : entry,
+          ),
+        };
+      }),
+    });
+    registry.set(directStateAtom, uncapturedInlineCut);
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(buttonByLabel(/Try again/)).toBeUndefined();
+
+    // Capture selectionA, then update row to generation B without inline row.stop while keeping A's failed receipt + target page.
+    act(() => registry.set(directStateAtom, initialState));
+    mocks.receiptResponseByOperation = new Map([
+      [
+        opA,
+        {
+          version: 1,
+          kind: "targets",
+          operationId: opA,
+          revision: 2,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: queuedRowA.key,
+              action: selectionA.action,
+              expectedGeneration: selectionA.expectedGeneration,
+              outcome: { state: "failed", reason: "unissued_runtime_lost", retryable: true },
+            },
+          ],
+        },
+      ],
+    ]);
+    mocks.applyTaskAction.mockResolvedValueOnce({ kind: "receipt", receipt: failedReceiptA });
+    await act(async () => buttonByLabel("Remove Scheduled message")!.click());
+
+    const cutGenBNoInlineStop = reduceThreadTasksFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) => {
+        if (frame.kind !== "rows") return frame;
+        return {
+          ...frame,
+          entries: [
+            ...frame.entries.map((entry) =>
+              entry.kind === "row" && entry.row.key === queuedRowA.key
+                ? { ...entry, row: { ...entry.row, control: selectionB, stop: undefined } }
+                : entry,
+            ),
+            { kind: "receipt" as const, receipt: failedReceiptA },
+          ],
+        };
+      }),
+    });
+    act(() => registry.set(directStateAtom, cutGenBNoInlineStop));
+
+    // Row MUST show the typed target outcome from opA's target page AND offer Try again.
+    expect(container.textContent).toContain("Runtime disconnected before stop was sent");
+    const retryBtn = buttonByLabel(/Try again/);
+    expect(retryBtn).toBeDefined();
+
+    // Pressing Try again MUST dispatch captured selectionA with freshRequestId: true.
+    mocks.applyTaskAction.mockClear();
+    mocks.applyTaskAction.mockResolvedValueOnce({ kind: "skipped" });
+    await act(async () => retryBtn!.click());
+    expect(mocks.applyTaskAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selection: selectionA,
+        freshRequestId: true,
+        expectedAccessKey: "test-session-access",
+      }),
     );
   });
 });
