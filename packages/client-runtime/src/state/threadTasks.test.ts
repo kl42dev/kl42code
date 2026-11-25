@@ -4499,9 +4499,9 @@ describe("Thread Tasks environment atoms", () => {
       }),
   );
 
-  it.effect(
-    "drops local feedback as soon as the committed stream publishes its operationId and bounds all retained entries while readers are closed (R2-4)",
-    () =>
+  it.effect.each(["stream first", "reply first"] as const)(
+    "clears local feedback in %s order and bounds retained entries after close",
+    (order) =>
       Effect.gen(function* () {
         const pendingStore = createThreadTaskPendingStore();
         const opId = ThreadTaskRequestId.make("44444444-1111-4111-8111-111111111111");
@@ -4581,29 +4581,34 @@ describe("Thread Tasks environment atoms", () => {
           selection,
         );
 
-        const outcome = yield* Effect.promise(() =>
-          executeThreadTaskAction({
-            registry,
-            pendingStore,
-            environmentId: local.owner.environmentId,
-            threadId: local.owner.threadId,
-            selection,
-            expectedAccessKey: accessKey,
-            accessSnapshotAtom: atoms.accessSnapshotAtom(local.owner.environmentId),
-            createRequestId: () => opId,
-            run: async () => ({
-              _tag: "Success",
-              value: { version: 1, receipt: inProgressReceipt },
-            }),
-          }),
-        );
-        expect(outcome.kind).toBe("receipt");
-        expect(registry.get(pendingStore.feedbackAtom(key, accessKey))?.kind).toBe("receipt");
+        const reply = Promise.withResolvers<{
+          readonly _tag: "Success";
+          readonly value: ApplyThreadTaskActionResultV1;
+        }>();
+        const inFlight = executeThreadTaskAction({
+          registry,
+          pendingStore,
+          ...selectThreadTaskAction(readyState, queuedRow.key)!,
+          accessSnapshotAtom: atoms.accessSnapshotAtom(local.owner.environmentId),
+          createRequestId: () => opId,
+          run: () => reply.promise,
+        });
+        expect(registry.get(pendingStore.isPendingAtom(key, accessKey))).toBe(true);
+        const publish = Effect.gen(function* () {
+          yield* Deferred.succeed(publishSettled, undefined);
+          yield* awaitAtom(registry, direct, (s) => s.cut?.receipts.get(opId)?.settled === true);
+        });
+        if (order === "stream first") yield* publish;
 
-        // Once the committed stream publishes opId, local keep-alive feedback MUST be dropped.
-        yield* Deferred.succeed(publishSettled, undefined);
-        yield* awaitAtom(registry, direct, (s) => s.cut?.receipts.get(opId)?.settled === true);
+        reply.resolve({ _tag: "Success", value: { version: 1, receipt: inProgressReceipt } });
+        const outcome = yield* Effect.promise(() => inFlight);
+        expect(outcome).toMatchObject({ kind: "receipt", requestId: opId });
+        if (order === "reply first") {
+          expect(registry.get(pendingStore.feedbackAtom(key, accessKey))?.kind).toBe("receipt");
+          yield* publish;
+        }
         expect(registry.get(pendingStore.feedbackAtom(key, accessKey))).toBeNull();
+        expect(registry.get(pendingStore.isPendingAtom(key, accessKey))).toBe(false);
         unmount();
 
         // With no reader open, inserting 40 unsettled (settled: false) receipts MUST stay bounded <= 32.

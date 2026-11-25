@@ -440,6 +440,8 @@ export interface ThreadTaskOperationTicket {
   readonly authorityKey: string | null;
   readonly selection?: ThreadTaskSelectionV1;
   readonly sourceKey?: ThreadTaskKey;
+  readonly requestId?: ThreadTaskRequestId;
+  readonly receiptPublished?: true;
 }
 
 /** @public */
@@ -820,6 +822,7 @@ export function createThreadTaskPendingStore() {
         readonly authorityKey?: string | null;
         readonly selection?: ThreadTaskSelectionV1;
         readonly sourceKey?: ThreadTaskKey;
+        readonly requestId?: ThreadTaskRequestId;
       },
     ): ThreadTaskOperationTicket | null => {
       const current = registry.get(pendingByKeyAtom);
@@ -830,6 +833,7 @@ export function createThreadTaskPendingStore() {
         authorityKey: options?.authorityKey ?? null,
         ...(options?.selection === undefined ? {} : { selection: options.selection }),
         ...(options?.sourceKey === undefined ? {} : { sourceKey: options.sourceKey }),
+        ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
       };
       const envId = environmentFromPendingKey(key);
       if (envId !== null) {
@@ -867,7 +871,7 @@ export function createThreadTaskPendingStore() {
       const nextPending = new Map(current);
       nextPending.delete(ticket.key);
       registry.set(pendingByKeyAtom, nextPending);
-      if (feedback !== undefined) {
+      if (feedback !== undefined && active.receiptPublished !== true) {
         writeFeedbackEntry(registry, ticket.key, {
           authorityKey: ticket.authorityKey,
           ...(ticket.sourceKey === undefined ? {} : { sourceKey: ticket.sourceKey }),
@@ -976,12 +980,14 @@ export function createThreadTaskPendingStore() {
         [...cut.rows.values()].some(
           (row) => row.control.kind === "readOnly" && row.control.reason === "permission_denied",
         );
-      if (checkFencing) {
+      const hasPublishedReceipts = cut.ownerAvailability === "complete" && cut.receipts.size > 0;
+      if (checkFencing || hasPublishedReceipts) {
         const currentPending = registry.get(pendingByKeyAtom);
         let nextPending: Map<string, ThreadTaskOperationTicket> | null = null;
         for (const [key, ticket] of currentPending.entries()) {
+          if (!threadMatchesPendingKey(key, environmentId, threadId)) continue;
           if (
-            threadMatchesPendingKey(key, environmentId, threadId) &&
+            checkFencing &&
             isEntryFencedByCut(
               ticket.selection,
               ticket.sourceKey,
@@ -993,6 +999,14 @@ export function createThreadTaskPendingStore() {
           ) {
             nextPending ??= new Map(currentPending);
             nextPending.delete(key);
+          } else if (
+            hasPublishedReceipts &&
+            ticket.receiptPublished !== true &&
+            ticket.requestId !== undefined &&
+            cut.receipts.has(ticket.requestId)
+          ) {
+            nextPending ??= new Map(currentPending);
+            nextPending.set(key, { ...ticket, receiptPublished: true });
           }
         }
         if (nextPending !== null) {
@@ -1029,11 +1043,7 @@ export function createThreadTaskPendingStore() {
             : entry.feedback.kind === "ambiguous"
               ? entry.feedback.request.requestId
               : null;
-        if (
-          cut.ownerAvailability === "complete" &&
-          operationId !== null &&
-          cut.receipts.has(operationId)
-        ) {
+        if (hasPublishedReceipts && operationId !== null && cut.receipts.has(operationId)) {
           nextFeedback ??= new Map(currentFeedback);
           nextFeedback.delete(key);
         }
@@ -1219,6 +1229,7 @@ export async function executeThreadTaskAction(input: {
     };
     const ticket = store.begin(input.registry, key, {
       authorityKey,
+      requestId,
       selection: input.selection,
       ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
     });
