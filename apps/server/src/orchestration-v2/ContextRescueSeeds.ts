@@ -549,16 +549,18 @@ export function buildHandoff(
 }
 
 const SoftFactKind = Schema.Literals(["constraint", "fact", "change", "remaining"]);
-const SoftSourceId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1_024));
 const SoftText = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4_096));
 const decodeSoftResponse = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
-      goal: Schema.Struct({ sourceId: SoftSourceId, text: SoftText }),
+      goal: Schema.Struct({ sourceId: Schema.String, text: SoftText }),
       facts: Schema.Array(
         Schema.Struct({
           kind: SoftFactKind,
-          sourceIds: Schema.Array(SoftSourceId).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
+          sourceIds: Schema.Array(Schema.String).check(
+            Schema.isMinLength(1),
+            Schema.isMaxLength(8),
+          ),
           text: SoftText,
         }),
       ).check(Schema.isMaxLength(24)),
@@ -585,40 +587,53 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
   }
   const { goal, ids } = core;
   const limit = Math.min(inputLimit, RESCUE_SUMMARY_INPUT_BYTES);
-  const required = history.filter((message) => ids.has(message.itemId));
-  const label = (message: OrchestrationV2HistoricalMessage) =>
+  const sources = history.map((message, index) => ({
+    sourceId: `s${(index + 1).toString(36)}`,
+    message,
+  }));
+  const goalSourceId = sources.find(({ message }) => message === goal)?.sourceId;
+  const required = sources.filter(({ message }) => ids.has(message.itemId));
+  if (
+    goalSourceId === undefined ||
+    new Set(history.map(({ itemId }) => itemId)).size !== history.length ||
+    required.some(({ message }) => !message.text.isWellFormed())
+  )
+    return undefined;
+  const label = ({ sourceId, message }: (typeof sources)[number]) =>
     JSON.stringify({
-      sourceId: message.itemId,
+      sourceId,
       role: message.role,
       text: message.text,
     });
-  const protectedConstraints = required.filter((message) => message.itemId !== goal.itemId);
+  const protectedConstraints = required
+    .filter(({ sourceId }) => sourceId !== goalSourceId)
+    .map(({ sourceId }) => sourceId);
   const header = `${SOFT_INSTRUCTIONS}\n${JSON.stringify({
-    goalSourceId: goal.itemId,
-    protectedConstraintSourceIds: protectedConstraints.map((message) => message.itemId),
+    goalSourceId,
+    protectedConstraintSourceIds: protectedConstraints,
   })}`;
-  const selected = new Map(required.map((message) => [message.itemId, label(message)]));
+  const selected = new Map(required.map((source) => [source.sourceId, label(source)]));
   let bytes =
     Buffer.byteLength(header) +
     [...selected.values()].reduce((sum, row) => sum + 1 + Buffer.byteLength(row), 0);
   if (bytes > limit) return undefined;
-  for (const message of history.toReversed()) {
-    if (selected.has(message.itemId) || message.text.length >= limit - bytes) continue;
-    const row = label(message);
+  for (const source of sources.toReversed()) {
+    if (selected.has(source.sourceId) || source.message.text.length >= limit - bytes) continue;
+    const row = label(source);
     const cost = 1 + Buffer.byteLength(row);
     if (bytes + cost > limit) continue;
-    selected.set(message.itemId, row);
+    selected.set(source.sourceId, row);
     bytes += cost;
   }
   const omitted = omittedBeforeWindow + (history.length - selected.size);
   const minConstraintLines: string[] = [];
   for (let index = 0; index < protectedConstraints.length; index += 8) {
-    const idsChunk = protectedConstraints.slice(index, index + 8).map((message) => message.itemId);
+    const idsChunk = protectedConstraints.slice(index, index + 8);
     minConstraintLines.push(`constraint [${idsChunk.join(", ")}] x`);
   }
   const minSummary = [
     HISTORY_CONTEXT,
-    `Last user goal [${goal.itemId}]\n${goal.text}`,
+    `Last user goal [${goalSourceId}]\n${goal.text}`,
     minConstraintLines.join("\n"),
     `Selected ${selected.size} eligible records. Omitted ${omitted} eligible records.`,
   ]
@@ -630,14 +645,13 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
   ) {
     return undefined;
   }
-  const prompt = [header, ...history.flatMap((message) => selected.get(message.itemId) ?? [])].join(
-    "\n",
-  );
+  const included = sources.filter(({ sourceId }) => selected.has(sourceId));
   return {
-    prompt,
+    prompt: [header, ...included.map(({ sourceId }) => selected.get(sourceId))].join("\n"),
     goal,
-    protectedConstraintIds: new Set<string>(protectedConstraints.map((message) => message.itemId)),
-    sourceIds: new Set<string>(selected.keys()),
+    goalSourceId,
+    protectedConstraintIds: new Set(protectedConstraints),
+    sourceItems: new Map(included.map(({ sourceId, message }) => [sourceId, message.itemId])),
     omitted,
   };
 }
@@ -652,7 +666,7 @@ export function validateSoftSummary(
   const decoded = Option.getOrUndefined(
     decodeSoftResponse(response, { onExcessProperty: "error" }),
   );
-  if (decoded?.goal.sourceId !== plan.goal.itemId || decoded.goal.text !== plan.goal.text)
+  if (decoded?.goal.sourceId !== plan.goalSourceId || decoded.goal.text !== plan.goal.text)
     return undefined;
   const redact = makeRescueRedactor(knownCredentials);
   const constraints = new Set<string>();
@@ -661,7 +675,7 @@ export function validateSoftSummary(
     if (
       !fact.text.isWellFormed() ||
       fact.text.trim() === "" ||
-      fact.sourceIds.some((id) => !plan.sourceIds.has(id))
+      fact.sourceIds.some((id) => !plan.sourceItems.has(id))
     )
       return undefined;
     if (fact.kind === "constraint") for (const id of fact.sourceIds) constraints.add(id);
@@ -670,9 +684,9 @@ export function validateSoftSummary(
   if (![...plan.protectedConstraintIds].every((id) => constraints.has(id))) return undefined;
   const summary = [
     HISTORY_CONTEXT,
-    `Last user goal [${plan.goal.itemId}]\n${plan.goal.text}`,
+    `Last user goal [${plan.goalSourceId}]\n${plan.goal.text}`,
     lines.join("\n"),
-    `Selected ${plan.sourceIds.size} eligible records. Omitted ${plan.omitted} eligible records.`,
+    `Selected ${plan.sourceItems.size} eligible records. Omitted ${plan.omitted} eligible records.`,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -909,7 +923,7 @@ const make = Effect.gen(function* () {
             targetWindow: fit.current.windowTokens,
             route: destination,
             coverage: {
-              records: input.sourceIds.size,
+              records: input.sourceItems.size,
               omitted: input.omitted,
               bytes: Buffer.byteLength(input.prompt),
             },
@@ -919,7 +933,7 @@ const make = Effect.gen(function* () {
             ...captured,
             route: { ...routeIdentity, destination },
             digest: contextRescueDigest(input.prompt),
-            sources: [...input.sourceIds],
+            sourcesDigest: contextRescueJsonDigest([...input.sourceItems]),
             estimatedPrice,
           },
         },

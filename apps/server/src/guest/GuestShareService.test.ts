@@ -66,6 +66,7 @@ import {
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import {
   ingestRealOmpTurns,
+  softSourceId,
   REAL_OMP_DRIVER,
   REAL_OMP_INSTANCE_ID,
   REAL_OMP_SELECTION,
@@ -697,7 +698,6 @@ it.effect(
   () => {
     const seedCanary = "GUEST_REAL_SEEDS_PRIVATE_SUMMARY_CANARY";
     const configuredCredential = "guest-real-seeds-sensitive-provider-credential";
-    let goalSourceId = "";
     const ompRescueAdapter = {
       instanceId: REAL_OMP_INSTANCE_ID,
       driver: REAL_OMP_DRIVER,
@@ -759,23 +759,23 @@ it.effect(
                     maxInputBytes: 6_144,
                     maxOutputTokens: 1_024,
                   },
-                  generateRescueSummary: () =>
-                    Effect.succeed({
+                  generateRescueSummary: (prompt) =>
+                    Effect.sync(() => ({
                       type: "accepted",
                       text: JSON.stringify({
                         goal: {
-                          sourceId: goalSourceId,
+                          sourceId: softSourceId(prompt, "user"),
                           text: "Fix the date export for guest privacy check.",
                         },
                         facts: [
                           {
                             kind: "fact",
-                            sourceIds: [goalSourceId],
+                            sourceIds: [softSourceId(prompt, "user")],
                             text: `${seedCanary} ${configuredCredential}`,
                           },
                         ],
                       }),
-                    }),
+                    })),
                 },
               }),
           }),
@@ -806,7 +806,7 @@ it.effect(
       const sink = yield* EventSink.EventSinkV2;
 
       const realThreadId = ThreadId.make("thread:guest-real-seeds");
-      const ingested = yield* ingestRealOmpTurns({
+      yield* ingestRealOmpTurns({
         name: "guest-real-seeds",
         threadId: realThreadId,
         projectId: ProjectId.make("project:guest-share-service"),
@@ -818,7 +818,6 @@ it.effect(
           },
         ],
       });
-      goalSourceId = ingested.userItemIds[0]!;
 
       const { url } = yield* guestShares.create({ threadId: realThreadId });
       const credential = url.slice(url.indexOf("#") + 1);

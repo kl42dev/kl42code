@@ -291,3 +291,20 @@ export function ingestRealOmpTurns(input: {
     };
   });
 }
+
+const decodeSoftInputRecord = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      sourceId: Schema.String,
+      role: Schema.Literals(["user", "assistant"]),
+    }),
+  ),
+);
+
+export function softSourceId(prompt: string, role: "user" | "assistant"): string {
+  for (const line of prompt.split("\n")) {
+    const row = decodeSoftInputRecord(line);
+    if (row._tag === "Some" && row.value.role === role) return row.value.sourceId;
+  }
+  throw new Error(`Expected a Soft input record for ${role}.`);
+}

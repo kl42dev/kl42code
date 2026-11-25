@@ -123,6 +123,9 @@ const isPiQueuedPromptReply = Schema.is(
     data: Schema.Struct({ disposition: Schema.Literal("queued") }),
   }),
 );
+const decodeSoftSource = Schema.decodeSync(
+  Schema.fromJsonString(Schema.Struct({ sourceId: Schema.String, text: Schema.String })),
+);
 
 function record(
   id: string,
@@ -1092,10 +1095,10 @@ it("Soft retains whole sourced records and validates the verbatim goal and the s
   expect(soft.omitted).toBe(1);
   expect(Buffer.byteLength(soft.prompt)).toBeLessThanOrEqual(6_144);
   const reply = {
-    goal: { sourceId: "goal", text: goal.text },
+    goal: { sourceId: soft.goalSourceId, text: goal.text },
     facts: [
-      { kind: "constraint", sourceIds: ["constraints"], text: "Keep UTC." },
-      { kind: "remaining", sourceIds: ["recent"], text: "Check src/export.ts." },
+      { kind: "constraint", sourceIds: ["s1"], text: "Keep UTC." },
+      { kind: "remaining", sourceIds: ["s4"], text: "Check src/export.ts." },
     ],
   };
   const summary = validateSoftSummary(soft, JSON.stringify(reply), []);
@@ -1114,7 +1117,7 @@ it("Soft retains whole sourced records and validates the verbatim goal and the s
       soft,
       JSON.stringify({
         ...reply,
-        facts: [...reply.facts, { kind: "fact", sourceIds: ["too-long"], text: "Invented claim." }],
+        facts: [...reply.facts, { kind: "fact", sourceIds: ["s2"], text: "Invented claim." }],
       }),
       [],
     ),
@@ -1124,12 +1127,14 @@ it("Soft retains whole sourced records and validates the verbatim goal and the s
       soft,
       JSON.stringify({
         ...reply,
-        facts: [...reply.facts, { kind: "fact", sourceIds: ["recent"], text: "A".repeat(4_096) }],
+        facts: [...reply.facts, { kind: "fact", sourceIds: ["s4"], text: "A".repeat(4_096) }],
       }),
       [],
     ),
   ).toBeUndefined();
   expect(planSoft(history, 300)).toBeUndefined();
+  expect(planSoft([rules, { ...goal, itemId: rules.itemId }], 6_144)).toBeUndefined();
+  expect(planSoft([record("goal", "user", "\ud800")], 6_144)).toBeUndefined();
 
   // P2-1: wrapper + protected constraints + JSON-escaping overhead must fit within 4,096 bytes
   // before planning Soft so a billable request cannot be guaranteed to fail validation/delivery.
@@ -1149,13 +1154,60 @@ it("Soft retains whole sourced records and validates the verbatim goal and the s
   const tightSummary = validateSoftSummary(
     tightSoft,
     JSON.stringify({
-      goal: { sourceId: "u1", text: "Tight delivery budget." },
-      facts: [{ kind: "fact", sourceIds: ["u1"], text: quoteHeavyFact }],
+      goal: { sourceId: tightSoft.goalSourceId, text: "Tight delivery budget." },
+      facts: [{ kind: "fact", sourceIds: [tightSoft.goalSourceId], text: quoteHeavyFact }],
     }),
     [],
   );
   expect(tightSummary).toBeUndefined();
 });
+
+effectIt.effect("Soft round-trips a long source ID from the real OMP adapter", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make(`thread:fixture:${"scope:é:%".repeat(40)}`);
+    const ingested = yield* ingestRealOmpTurns({
+      name: "long-soft-source",
+      threadId,
+      turns: [{ user: "Retain UTC.", assistant: "Export logic is in export.ts." }],
+    });
+    const history = yield* readRescueHistory({
+      threadId,
+      providerThreadId: ingested.providerThread.id,
+      instanceId: ingested.instanceId,
+      nativeThreadId: ingested.nativeThreadId,
+      boundaryOrdinal: 1,
+      knownCredentials: [],
+    });
+    const assistant = history?.messages.find(({ role }) => role === "assistant");
+    expect(assistant?.itemId.length).toBeGreaterThan(1_024);
+    const plan = planSoft(history?.messages ?? [], 6_144);
+    if (plan === undefined) throw new Error("Expected a Soft plan.");
+    const [goal, source] = plan.prompt
+      .split("\n")
+      .slice(-2)
+      .map((row) => decodeSoftSource(row));
+    if (goal === undefined || source === undefined) throw new Error("Missing Soft records.");
+    const reply = {
+      goal,
+      facts: [{ kind: "fact", sourceIds: [source.sourceId], text: source.text }],
+    };
+    expect(validateSoftSummary(plan, JSON.stringify(reply), [])).toContain(source.text);
+    expect(plan.sourceItems.get(source.sourceId)).toBe(assistant?.itemId);
+    expect(plan.sourceItems.get(goal.sourceId)).toBe(history?.messages[0]?.itemId);
+    expect(plan.prompt).not.toContain(assistant?.itemId);
+    expect(
+      validateSoftSummary(
+        plan,
+        JSON.stringify({
+          ...reply,
+          facts: [{ ...reply.facts[0], sourceIds: [assistant?.itemId] }],
+        }),
+        [],
+      ),
+    ).toBeUndefined();
+    expect(planSoft(history?.messages ?? [], 6_144)?.prompt).toBe(plan.prompt);
+  }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
+);
 
 describe("bounded rescue planning on long and oversized conversations", () => {
   const planLongHistory = (

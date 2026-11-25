@@ -84,6 +84,7 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import {
   ingestRealOmpTurns,
+  softSourceId,
   REAL_OMP_DRIVER,
   REAL_OMP_INSTANCE_ID,
   REAL_OMP_SELECTION,
@@ -1344,7 +1345,6 @@ effectIt.effect.each([
   let generations = 0;
   let bindings = 0;
   let generatorRouteKey = "summary-fixture";
-  let goalSourceId = "";
   const seedCanary = "fixture-private-generated-summary";
   const configuredCredential = "synthetic-sensitive-provider-variable";
   const sourceCredential = "synthetic-source-provider-variable";
@@ -1390,7 +1390,8 @@ effectIt.effect.each([
                         return { type: "unknown" } as const;
                       case "invalid-summary":
                         return { type: "accepted", text: "Invalid reply" } as const;
-                      default:
+                      default: {
+                        const goalSourceId = softSourceId(prompt, "user");
                         return {
                           type: "accepted",
                           text: JSON.stringify({
@@ -1407,6 +1408,7 @@ effectIt.effect.each([
                             ],
                           }),
                         } as const;
+                      }
                     }
                   }),
               },
@@ -1454,7 +1456,6 @@ effectIt.effect.each([
       userSuffix: ` ${sourceCredential} {"api_key": "json-only-secret"}`,
     });
     const threadId = ingested.threadId;
-    goalSourceId = ingested.userItemIds[0]!;
     const preflight = yield* service.preflight({ threadId, route: "fresh" }, human);
     const cut = requiredCut(preflight);
     expect(generations).toBe(0);
@@ -1828,8 +1829,6 @@ effectIt.effect.each([
   },
 ])("real Seeds.layer end-to-end: $name", (fixture) => {
   const access = fixture.actor === "agent" ? agent : human;
-  let userSourceId = "";
-  let assistantSourceId = "";
   const summary = TextGeneration.RescueSummary.of({
     resolve: () =>
       Effect.succeed(
@@ -1849,18 +1848,18 @@ effectIt.effect.each([
                   maxInputBytes: 6_144,
                   maxOutputTokens: 1_024,
                 },
-                generateRescueSummary: () =>
+                generateRescueSummary: (prompt) =>
                   Effect.succeed({
                     type: "accepted",
                     text: JSON.stringify({
                       goal: {
-                        sourceId: userSourceId,
+                        sourceId: softSourceId(prompt, "user"),
                         text: "Fix the date export without changing UTC.",
                       },
                       facts: [
                         {
                           kind: "remaining",
-                          sourceIds: [assistantSourceId],
+                          sourceIds: [softSourceId(prompt, "assistant")],
                           text: "Finish tests in src/export.ts.",
                         },
                       ],
@@ -1912,8 +1911,6 @@ effectIt.effect.each([
       assistantSuffix: fixture.assistantSuffix,
     });
     const threadId = ingested.threadId;
-    userSourceId = ingested.userItemIds[0]!;
-    assistantSourceId = ingested.assistantItemIds[0]!;
     const preflight = yield* service.preflight({ threadId, route: "fresh" }, access);
     expect(preflight.orderSource).toBe("default");
     expect(preflight.order).toEqual(ContextRescueMethod.literals);
@@ -3485,7 +3482,9 @@ effectIt.effect(
   () =>
     Effect.gen(function* () {
       const makeSoftLayer = (
-        onGenerate: () => Effect.Effect<
+        onGenerate: (
+          prompt: string,
+        ) => Effect.Effect<
           { readonly type: "accepted"; readonly text: string } | { readonly type: "unknown" },
           never
         >,
@@ -3509,7 +3508,7 @@ effectIt.effect(
                         maxInputBytes: 6_144,
                         maxOutputTokens: 1_024,
                       },
-                      generateRescueSummary: () => onGenerate(),
+                      generateRescueSummary: onGenerate,
                     },
                   }),
               }),
@@ -3608,7 +3607,6 @@ effectIt.effect(
 
       // 3. Restart after Soft accepted, mid-fresh.prepare -> outcome-unknown preserving confirmed Soft transfer.
       const freshEntered = yield* Deferred.make<void>();
-      let recoverGoalSourceId = "";
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -3616,7 +3614,6 @@ effectIt.effect(
           first: "soft",
         });
         const threadId = ingested.threadId;
-        recoverGoalSourceId = ingested.userItemIds[0]!;
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const started = yield* service.start(
           { threadId, cut, requestId: CommandId.make("recover-confirmed-req") },
@@ -3640,12 +3637,12 @@ effectIt.effect(
           layerFixture({
             instanceId: REAL_OMP_INSTANCE_ID,
             driver: REAL_OMP_DRIVER,
-            methods: makeSoftLayer(() =>
+            methods: makeSoftLayer((prompt) =>
               Effect.succeed({
                 type: "accepted" as const,
                 text: JSON.stringify({
                   goal: {
-                    sourceId: recoverGoalSourceId,
+                    sourceId: softSourceId(prompt, "user"),
                     text: "Fix the date export without changing UTC.",
                   },
                   facts: [],
