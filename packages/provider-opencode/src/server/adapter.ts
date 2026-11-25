@@ -261,25 +261,124 @@ type OpenCodeStepUsage = Pick<
   "id" | "tokens" | "cost"
 >;
 
+const OPENCODE_MAX_POLICY_TRACKED_ENTRIES = 256;
+
+interface OpenCodeStepTokenSnapshot {
+  readonly input: number;
+  readonly output: number;
+  readonly reasoning: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}
+
 interface OpenCodeOwnedStepCandidate {
   readonly partId: string;
   readonly messageId: string;
+  readonly parentId: string;
   readonly reason: string;
   readonly model: string;
+  readonly tokens: OpenCodeStepTokenSnapshot;
+}
+
+interface OpenCodePolicyTurnTracking {
+  readonly assistantModelByMessageId: Map<string, string>;
+  readonly assistantParentByMessageId: Map<string, string>;
+  readonly assistantCreatedAtByMessageId: Map<string, number>;
+  readonly ownedAssistantIds: Set<string>;
+  readonly unknownAssistantIds: Set<string>;
+  readonly erroredOrSummaryAssistantIds: Set<string>;
+  readonly ownedStepsByMessageId: Map<string, OpenCodeOwnedStepCandidate>;
+  readonly stepByPartId: Map<string, OpenCodeOwnedStepCandidate>;
+  readonly toolMessageIds: Set<string>;
+  disqualified: boolean;
+}
+
+function makeOpenCodePolicyTurnTracking(): OpenCodePolicyTurnTracking {
+  return {
+    assistantModelByMessageId: new Map(),
+    assistantParentByMessageId: new Map(),
+    assistantCreatedAtByMessageId: new Map(),
+    ownedAssistantIds: new Set(),
+    unknownAssistantIds: new Set(),
+    erroredOrSummaryAssistantIds: new Set(),
+    ownedStepsByMessageId: new Map(),
+    stepByPartId: new Map(),
+    toolMessageIds: new Set(),
+    disqualified: false,
+  };
+}
+
+function disqualifyPolicyTracking(policy: OpenCodePolicyTurnTracking): void {
+  policy.disqualified = true;
+  policy.assistantModelByMessageId.clear();
+  policy.assistantParentByMessageId.clear();
+  policy.assistantCreatedAtByMessageId.clear();
+  policy.ownedAssistantIds.clear();
+  policy.unknownAssistantIds.clear();
+  policy.erroredOrSummaryAssistantIds.clear();
+  policy.ownedStepsByMessageId.clear();
+  policy.stepByPartId.clear();
+  policy.toolMessageIds.clear();
+}
+
+function addBoundedPolicySet(
+  policy: OpenCodePolicyTurnTracking,
+  set: Set<string>,
+  value: string,
+): boolean {
+  if (policy.disqualified) return false;
+  if (set.has(value)) return true;
+  if (set.size >= OPENCODE_MAX_POLICY_TRACKED_ENTRIES) {
+    disqualifyPolicyTracking(policy);
+    return false;
+  }
+  set.add(value);
+  return true;
+}
+
+function setBoundedPolicyMap<V>(
+  policy: OpenCodePolicyTurnTracking,
+  map: Map<string, V>,
+  key: string,
+  value: V,
+): boolean {
+  if (policy.disqualified) return false;
+  if (!map.has(key) && map.size >= OPENCODE_MAX_POLICY_TRACKED_ENTRIES) {
+    disqualifyPolicyTracking(policy);
+    return false;
+  }
+  map.set(key, value);
+  return true;
+}
+
+function openCodeStepTokenSnapshot(tokens: OpenCodeStepUsage["tokens"]): OpenCodeStepTokenSnapshot {
+  return {
+    input: tokens.input,
+    output: tokens.output,
+    reasoning: tokens.reasoning,
+    cacheRead: tokens.cache.read,
+    cacheWrite: tokens.cache.write,
+  };
+}
+
+function openCodeStepTokensEqual(
+  left: OpenCodeStepTokenSnapshot,
+  right: OpenCodeStepUsage["tokens"],
+): boolean {
+  return (
+    left.input === right.input &&
+    left.output === right.output &&
+    left.reasoning === right.reasoning &&
+    left.cacheRead === right.cache.read &&
+    left.cacheWrite === right.cache.write
+  );
 }
 
 interface OpenCodeTurnTokenUsageAccumulator {
   readonly partIds: Set<string>;
   readonly promptMessageIds: Set<string>;
   readonly assistantOwnershipByMessageId: Map<string, "owned" | "other" | "unknown">;
-  readonly assistantModelByMessageId: Map<string, string>;
-  readonly assistantCreatedAtByMessageId: Map<string, number>;
-  readonly erroredOrSummaryAssistantIds: Set<string>;
   readonly unresolvedStepsByMessageId: Map<string, Map<string, OpenCodeStepUsage>>;
-  readonly ownedStepsByMessageId: Map<string, OpenCodeOwnedStepCandidate>;
-  readonly toolMessageIds: Set<string>;
-  compactedInTurn: boolean;
-  policyDisqualified: boolean;
   inputTokens: number;
   cachedInputTokens: number;
   cacheCreationTokens: number;
@@ -296,14 +395,7 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     partIds: new Set(),
     promptMessageIds: new Set(),
     assistantOwnershipByMessageId: new Map(),
-    assistantModelByMessageId: new Map(),
-    assistantCreatedAtByMessageId: new Map(),
-    erroredOrSummaryAssistantIds: new Set(),
     unresolvedStepsByMessageId: new Map(),
-    ownedStepsByMessageId: new Map(),
-    toolMessageIds: new Set(),
-    compactedInTurn: false,
-    policyDisqualified: false,
     inputTokens: 0,
     cachedInputTokens: 0,
     cacheCreationTokens: 0,
@@ -383,6 +475,7 @@ interface ActiveOpenCodeTurn {
   readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
   readonly attemptId: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"] | null;
   readonly policyActive: boolean;
+  readonly policyTracking: OpenCodePolicyTurnTracking | null;
   readonly contextPolicyAttachment?: ContextPolicyAttachment;
   readonly rootNodeId: ProviderAdapter.ProviderAdapterV2TurnInput["rootNodeId"];
   readonly appThread: OrchestrationV2AppThread;
@@ -401,6 +494,7 @@ interface ActiveOpenCodeTurn {
   readonly providerTurn: OrchestrationV2ProviderTurn;
   nextItemOrdinal: number;
   nativeUserMessageId: string | null;
+  readonly initialAdmissionMessageId: string | null;
   admissionMessageId: string | null;
   readonly priorWakePromptIds: Set<string>;
   priorWakeSettled: Deferred.Deferred<void> | null;
@@ -2449,39 +2543,42 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 ).pipe(Effect.exit);
               }
               const selectQualifiedFinalStep = (): OpenCodeOwnedStepCandidate | undefined => {
+                const policy = turn.policyTracking;
                 if (
+                  policy === null ||
+                  policy.disqualified ||
                   !turn.policyActive ||
                   !turn.isRoot ||
                   turn.isCompaction ||
                   turn.isContinuation ||
                   status !== "completed" ||
-                  turn.usage.compactedInTurn ||
-                  turn.usage.policyDisqualified ||
                   !turn.usage.complete ||
                   turn.usage.unresolvedStepsByMessageId.size > 0 ||
+                  policy.unknownAssistantIds.size > 0 ||
                   turn.runId === null ||
                   turn.attemptId === null ||
+                  turn.initialAdmissionMessageId === null ||
                   turn.nativeUserMessageId === null ||
+                  turn.nativeUserMessageId !== turn.initialAdmissionMessageId ||
                   turn.contextPolicyAttachment === undefined ||
                   turn.contextPolicyAttachment.nativeThreadId !== state.nativeSessionId ||
                   turn.usage.lastStep === null ||
-                  turn.usage.ownedStepsByMessageId.size === 0
+                  policy.ownedAssistantIds.size === 0
                 ) {
                   return undefined;
                 }
-                const ownedSteps = Array.from(turn.usage.ownedStepsByMessageId.values());
-                let candidate: OpenCodeOwnedStepCandidate | undefined;
-                if (ownedSteps.length === 1) {
-                  candidate = ownedSteps[0];
+                let newestAssistantId: string | undefined;
+                if (policy.ownedAssistantIds.size === 1) {
+                  newestAssistantId = policy.ownedAssistantIds.values().next().value;
                 } else {
                   let bestCreatedAt = -Infinity;
                   let tied = false;
-                  for (const step of ownedSteps) {
-                    const createdAt = turn.usage.assistantCreatedAtByMessageId.get(step.messageId);
+                  for (const assistantId of policy.ownedAssistantIds) {
+                    const createdAt = policy.assistantCreatedAtByMessageId.get(assistantId);
                     if (createdAt === undefined) return undefined;
                     if (createdAt > bestCreatedAt) {
                       bestCreatedAt = createdAt;
-                      candidate = step;
+                      newestAssistantId = assistantId;
                       tied = false;
                     } else if (createdAt === bestCreatedAt) {
                       tied = true;
@@ -2489,30 +2586,33 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   }
                   if (tied) return undefined;
                 }
+                if (newestAssistantId === undefined) return undefined;
+                const candidate = policy.ownedStepsByMessageId.get(newestAssistantId);
                 if (
                   candidate === undefined ||
+                  candidate.parentId !== turn.nativeUserMessageId ||
                   candidate.partId !== turn.usage.lastStep.id ||
                   candidate.reason !== "stop" ||
-                  turn.usage.erroredOrSummaryAssistantIds.has(candidate.messageId)
+                  policy.erroredOrSummaryAssistantIds.has(candidate.messageId)
                 ) {
                   return undefined;
                 }
                 const expectedModel = turn.modelSelection.model.trim();
                 if (
                   candidate.model !== expectedModel ||
-                  turn.usage.assistantModelByMessageId.get(candidate.messageId) !== expectedModel
+                  policy.assistantModelByMessageId.get(candidate.messageId) !== expectedModel
                 ) {
                   return undefined;
                 }
-                const candidateCreatedAt = turn.usage.assistantCreatedAtByMessageId.get(
+                const candidateCreatedAt = policy.assistantCreatedAtByMessageId.get(
                   candidate.messageId,
                 );
-                for (const toolMessageId of turn.usage.toolMessageIds) {
+                for (const toolMessageId of policy.toolMessageIds) {
                   if (turn.usage.assistantOwnershipByMessageId.get(toolMessageId) === "other") {
                     continue;
                   }
                   if (toolMessageId === candidate.messageId) return undefined;
-                  const toolCreatedAt = turn.usage.assistantCreatedAtByMessageId.get(toolMessageId);
+                  const toolCreatedAt = policy.assistantCreatedAtByMessageId.get(toolMessageId);
                   if (
                     candidateCreatedAt === undefined ||
                     toolCreatedAt === undefined ||
@@ -2528,12 +2628,19 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 qualifiedStep === undefined
                   ? undefined
                   : variantCache.get(qualifiedStep.model)?.contextWindow;
+              const provedNativeHeadId =
+                qualifiedStep !== undefined &&
+                turn.nativeUserMessageId !== null &&
+                turn.nativeUserMessageId === turn.initialAdmissionMessageId &&
+                qualifiedStep.parentId === turn.nativeUserMessageId
+                  ? turn.nativeUserMessageId
+                  : undefined;
               let policyMeasurement: ContextPolicyMeasurement | undefined;
               if (
                 qualifiedStep !== undefined &&
+                provedNativeHeadId !== undefined &&
                 turn.runId !== null &&
                 turn.attemptId !== null &&
-                turn.nativeUserMessageId !== null &&
                 turn.contextPolicyAttachment !== undefined &&
                 contextWindow !== undefined &&
                 Number.isSafeInteger(contextWindow) &&
@@ -2553,9 +2660,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   },
                   quality: "exact",
                   source: "modelStep",
-                  nativeHeadId: turn.nativeUserMessageId,
+                  nativeHeadId: provedNativeHeadId,
                   sampleOrdinal: nextPolicySampleOrdinal,
                 };
+              }
+              if (turn.policyTracking !== null) {
+                disqualifyPolicyTracking(turn.policyTracking);
               }
               yield* emitProviderTurn(state, turn, status, completedAt, policyMeasurement);
               const threadDisposition = terminal?.threadDisposition ?? "reusable";
@@ -2571,13 +2681,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   : state.providerThread.contextUsage?.policyMeasurement !== undefined
                     ? stripPolicyMeasurement(state.providerThread.contextUsage)
                     : undefined;
+              const nextNativeHeadId = provedNativeHeadId ?? turn.nativeUserMessageId;
               yield* updateProviderThread(state, {
                 status: turn.isRoot ? "active" : threadDisposition === "broken" ? "error" : "idle",
                 ...(nextContextUsage === undefined ? {} : { contextUsage: nextContextUsage }),
                 nativeConversationHeadRef:
-                  turn.nativeUserMessageId === null
+                  nextNativeHeadId === null
                     ? state.providerThread.nativeConversationHeadRef
-                    : providerRef(turn.nativeUserMessageId, "weak"),
+                    : providerRef(nextNativeHeadId, "weak"),
               });
               state.activeTurn = null;
               if (!turn.isRoot) {
@@ -2771,6 +2882,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             runId: null,
             attemptId: null,
             policyActive: false,
+            policyTracking: null,
             rootNodeId,
             appThread: state.appThread,
             modelSelection: state.appThread.modelSelection,
@@ -2787,6 +2899,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             providerTurn,
             nextItemOrdinal: 1,
             nativeUserMessageId: message.id,
+            initialAdmissionMessageId: null,
             admissionMessageId: null,
             priorWakePromptIds: new Set(),
             priorWakeSettled: null,
@@ -2943,7 +3056,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           turn.contextOverflow = null;
           // OpenCode 1.x session.compacted carries no event ID or causal order; park policy
           // qualification for this turn while preserving legacy billing and display behavior.
-          turn.usage.compactedInTurn = true;
+          if (turn.policyTracking !== null) {
+            disqualifyPolicyTracking(turn.policyTracking);
+          }
           yield* emitCompactionItem(state, turn);
         });
 
@@ -2955,25 +3070,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           const message = event.properties.info;
           state.messageRoles.set(message.id, message.role);
           if (message.role === "assistant") {
-            const usage = state.activeTurn?.usage;
-            if (usage === undefined) return;
-            const providerId =
-              typeof message.providerID === "string" ? message.providerID.trim() : "";
-            const modelId = typeof message.modelID === "string" ? message.modelID.trim() : "";
-            if (providerId.length > 0 && modelId.length > 0) {
-              usage.assistantModelByMessageId.set(message.id, `${providerId}/${modelId}`);
-            } else {
-              usage.assistantModelByMessageId.delete(message.id);
-            }
-            if (
-              typeof message.time?.created === "number" &&
-              Number.isFinite(message.time.created)
-            ) {
-              usage.assistantCreatedAtByMessageId.set(message.id, message.time.created);
-            }
-            if (message.error !== undefined || message.summary === true) {
-              usage.erroredOrSummaryAssistantIds.add(message.id);
-            }
+            const turn = state.activeTurn;
+            const usage = turn?.usage;
+            if (turn === null || turn === undefined || usage === undefined) return;
             const prior = usage.assistantOwnershipByMessageId.get(message.id);
             const ownership =
               prior !== undefined && prior !== "unknown"
@@ -2984,13 +3083,77 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     ? "owned"
                     : "other";
             usage.assistantOwnershipByMessageId.set(message.id, ownership);
+            const policy = turn.policyTracking;
+            if (policy !== null && !policy.disqualified) {
+              if (ownership === "owned") {
+                policy.unknownAssistantIds.delete(message.id);
+                if (
+                  turn.initialAdmissionMessageId === null ||
+                  message.parentID !== turn.initialAdmissionMessageId
+                ) {
+                  disqualifyPolicyTracking(policy);
+                } else if (
+                  addBoundedPolicySet(policy, policy.ownedAssistantIds, message.id) &&
+                  setBoundedPolicyMap(
+                    policy,
+                    policy.assistantParentByMessageId,
+                    message.id,
+                    message.parentID,
+                  )
+                ) {
+                  const providerId =
+                    typeof message.providerID === "string" ? message.providerID.trim() : "";
+                  const modelId = typeof message.modelID === "string" ? message.modelID.trim() : "";
+                  if (providerId.length > 0 && modelId.length > 0) {
+                    setBoundedPolicyMap(
+                      policy,
+                      policy.assistantModelByMessageId,
+                      message.id,
+                      `${providerId}/${modelId}`,
+                    );
+                  } else {
+                    policy.assistantModelByMessageId.delete(message.id);
+                  }
+                  if (
+                    typeof message.time?.created === "number" &&
+                    Number.isFinite(message.time.created)
+                  ) {
+                    const existingCreatedAt = policy.assistantCreatedAtByMessageId.get(message.id);
+                    if (
+                      existingCreatedAt !== undefined &&
+                      existingCreatedAt !== message.time.created
+                    ) {
+                      disqualifyPolicyTracking(policy);
+                    } else {
+                      setBoundedPolicyMap(
+                        policy,
+                        policy.assistantCreatedAtByMessageId,
+                        message.id,
+                        message.time.created,
+                      );
+                    }
+                  } else {
+                    policy.assistantCreatedAtByMessageId.delete(message.id);
+                  }
+                  if (message.error !== undefined || message.summary === true) {
+                    addBoundedPolicySet(policy, policy.erroredOrSummaryAssistantIds, message.id);
+                  }
+                }
+              } else if (ownership === "other") {
+                policy.unknownAssistantIds.delete(message.id);
+              } else {
+                addBoundedPolicySet(policy, policy.unknownAssistantIds, message.id);
+              }
+            }
             if (ownership !== "unknown") {
               if (ownership === "owned") {
                 const bufferedSteps = usage.unresolvedStepsByMessageId.get(message.id);
                 if (bufferedSteps !== undefined && bufferedSteps.size > 0) {
                   // A late-resolved buffered step still counts for billing/display, but disqualifies
                   // policy qualification for this turn so arrival order can never fabricate exactness.
-                  usage.policyDisqualified = true;
+                  if (policy !== null) {
+                    disqualifyPolicyTracking(policy);
+                  }
                   for (const step of bufferedSteps.values()) {
                     accumulateOpenCodeStepUsage(usage, step);
                   }
@@ -3012,6 +3175,15 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             turn !== null &&
             (turn.admissionMessageId === null || turn.admissionMessageId === message.id);
           if (turn !== null && matchesAdmission) turn.usage.promptMessageIds.add(message.id);
+          if (
+            turn !== null &&
+            matchesAdmission &&
+            turn.nativeUserMessageId !== null &&
+            message.id !== turn.nativeUserMessageId &&
+            turn.policyTracking !== null
+          ) {
+            disqualifyPolicyTracking(turn.policyTracking);
+          }
           if (turn !== null && matchesAdmission && turn.nativeUserMessageId === null) {
             turn.nativeUserMessageId = message.id;
             yield* emitProviderTurn(state, turn, "running", null);
@@ -3040,25 +3212,47 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             if (ownership === "owned") {
               const alreadySeen = usage.partIds.has(part.id);
               accumulateOpenCodeStepUsage(usage, part);
-              if (!alreadySeen) {
-                const resolvedModel = usage.assistantModelByMessageId.get(part.messageID);
-                if (
-                  resolvedModel === undefined ||
-                  usage.ownedStepsByMessageId.has(part.messageID)
-                ) {
-                  usage.policyDisqualified = true;
+              const policy = turn.policyTracking;
+              if (policy !== null && !policy.disqualified) {
+                if (!alreadySeen) {
+                  const resolvedModel = policy.assistantModelByMessageId.get(part.messageID);
+                  const resolvedParent = policy.assistantParentByMessageId.get(part.messageID);
+                  if (
+                    resolvedModel === undefined ||
+                    resolvedParent === undefined ||
+                    policy.ownedStepsByMessageId.has(part.messageID)
+                  ) {
+                    disqualifyPolicyTracking(policy);
+                  } else {
+                    const candidate: OpenCodeOwnedStepCandidate = {
+                      partId: part.id,
+                      messageId: part.messageID,
+                      parentId: resolvedParent,
+                      reason: part.reason,
+                      model: resolvedModel,
+                      tokens: openCodeStepTokenSnapshot(part.tokens),
+                    };
+                    if (
+                      setBoundedPolicyMap(
+                        policy,
+                        policy.ownedStepsByMessageId,
+                        part.messageID,
+                        candidate,
+                      )
+                    ) {
+                      setBoundedPolicyMap(policy, policy.stepByPartId, part.id, candidate);
+                    }
+                  }
                 } else {
-                  usage.ownedStepsByMessageId.set(part.messageID, {
-                    partId: part.id,
-                    messageId: part.messageID,
-                    reason: part.reason,
-                    model: resolvedModel,
-                  });
-                }
-              } else {
-                const existing = usage.ownedStepsByMessageId.get(part.messageID);
-                if (existing?.partId === part.id && existing.reason !== part.reason) {
-                  usage.policyDisqualified = true;
+                  const existing = policy.stepByPartId.get(part.id);
+                  if (
+                    existing === undefined ||
+                    existing.messageId !== part.messageID ||
+                    existing.reason !== part.reason ||
+                    !openCodeStepTokensEqual(existing.tokens, part.tokens)
+                  ) {
+                    disqualifyPolicyTracking(policy);
+                  }
                 }
               }
             } else if (
@@ -3075,7 +3269,17 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           }
           if (part.type === "tool") {
             turn.toolNamesByCallId.set(part.callID, part.tool);
-            turn.usage.toolMessageIds.add(part.messageID);
+            if (
+              turn.policyTracking !== null &&
+              !turn.policyTracking.disqualified &&
+              turn.usage.assistantOwnershipByMessageId.get(part.messageID) !== "other"
+            ) {
+              addBoundedPolicySet(
+                turn.policyTracking,
+                turn.policyTracking.toolMessageIds,
+                part.messageID,
+              );
+            }
           } else {
             turn.parts.set(part.id, part);
             const ids = turn.partIdsByMessage.get(part.messageID) ?? new Set<string>();
@@ -4133,12 +4337,17 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const admissionMessageId = continuation
                 ? null
                 : yield* makeOpenCodeMessageId(messageIdClock);
+              const policyActive = hasAdmittedContextPolicy(turnInput.contextPolicy);
               const turn: ActiveOpenCodeTurn = {
                 isRoot: true,
                 threadId: turnInput.threadId,
                 runId: turnInput.runId,
                 attemptId: turnInput.attemptId,
-                policyActive: hasAdmittedContextPolicy(turnInput.contextPolicy),
+                policyActive,
+                policyTracking:
+                  policyActive && !isCompaction && !continuation
+                    ? makeOpenCodePolicyTurnTracking()
+                    : null,
                 ...(turnInput.contextPolicyAttachment === undefined
                   ? {}
                   : { contextPolicyAttachment: turnInput.contextPolicyAttachment }),
@@ -4161,12 +4370,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 providerTurn,
                 nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
                 nativeUserMessageId: null,
+                initialAdmissionMessageId: admissionMessageId,
                 admissionMessageId,
                 priorWakePromptIds: new Set(),
                 priorWakeSettled: null,
                 isCompaction,
                 isContinuation: continuation,
-                summarizePending: isCompaction && hasAdmittedContextPolicy(turnInput.contextPolicy),
+                summarizePending: isCompaction && policyActive,
                 interrupted: false,
                 finalized: false,
                 contextOverflow: null,
@@ -4555,6 +4765,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   }
                   // OpenCode may have taken this or an earlier attempt: wait for its output or Stop.
                   turn.admissionUncertain = true;
+                  if (turn.policyTracking !== null) {
+                    disqualifyPolicyTracking(turn.policyTracking);
+                  }
                   return acceptAdmission;
                 }),
                 Effect.ensuring(
@@ -4568,6 +4781,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   ]).pipe(Effect.asVoid),
                 ),
               );
+              if (turn.policyTracking !== null) {
+                disqualifyPolicyTracking(turn.policyTracking);
+              }
               yield* acceptAdmission;
             },
             (effect, steerInput) =>

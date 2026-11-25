@@ -1267,7 +1267,11 @@ describe("OpenCodeAdapterV2", () => {
           properties: { sessionID: "root-v1", status: { type } },
         });
         let turnNum = 0;
-        const startAttached = Effect.fnUntraced(function* (text: string, compact = false) {
+        const startAttached = Effect.fnUntraced(function* (
+          text: string,
+          compact = false,
+          onRunningTurn?: Deferred.Deferred<OrchestrationV2ProviderTurn>,
+        ) {
           turnNum += 1;
           const turnInput = {
             appThread: {
@@ -1322,6 +1326,13 @@ describe("OpenCodeAdapterV2", () => {
             runtimePolicy: harness.policy,
           };
           const collected = yield* harness.runtime.events.pipe(
+            Stream.tap((event) =>
+              onRunningTurn !== undefined &&
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.status === "running"
+                ? Deferred.succeed(onRunningTurn, event.providerTurn)
+                : Effect.void,
+            ),
             Stream.takeUntil((event) => event.type === "turn.terminal"),
             Stream.runCollect,
             Effect.forkScoped,
@@ -1428,6 +1439,7 @@ describe("OpenCodeAdapterV2", () => {
           turn1.providerThread.contextUsage?.policyMeasurement,
           turn1.providerTurn.tokenUsage?.policyMeasurement,
         );
+        assert.equal(turn1.providerThread.nativeConversationHeadRef?.nativeId, promptId);
 
         // 2. Non-final step (reason: "tool-calls") followed by a tool part stays display-only (never exact or lowerBound).
         const fiber2 = yield* startAttached("turn 2");
@@ -2131,6 +2143,362 @@ describe("OpenCodeAdapterV2", () => {
         assert.equal(turn13.terminal.status, "completed");
         assert.equal(turn13.providerTurn.tokenUsage?.usedTokens, 52_500);
         assert.isUndefined(turn13.providerTurn.tokenUsage?.policyMeasurement);
+
+        // 14. P1-1: A later owned assistant message without an observed step-finish disqualifies the turn.
+        const fiber14 = yield* startAttached("turn 14 later assistant without step");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 50 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-14-a",
+                role: "assistant",
+                time: { created: 51 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-14-a",
+                sessionID: "root-v1",
+                messageID: "asst-14-a",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 110_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 9_000, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-14-later",
+                sessionID: "root-v1",
+                role: "assistant",
+                time: { created: 52, completed: 53 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn14 = yield* collectTurn(fiber14);
+        assert.equal(turn14.terminal.status, "completed");
+        assert.equal(turn14.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.equal(turn14.providerTurn.turnTokenUsage?.inputTokens, 119_000);
+        assert.isUndefined(turn14.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn14.providerThread.contextUsage?.policyMeasurement);
+
+        // 15a. P1-1: Identical replay of the same step-finish keeps exact measurement and single billing.
+        const fiber15a = yield* startAttached("turn 15a identical step replay");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 60 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-15a",
+                role: "assistant",
+                time: { created: 61 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        const step15a = {
+          type: "message.part.updated" as const,
+          properties: {
+            part: {
+              type: "step-finish" as const,
+              id: "step-15a",
+              sessionID: "root-v1",
+              messageID: "asst-15a",
+              reason: "stop",
+              cost: 0,
+              tokens: {
+                input: 110_000,
+                output: 1_000,
+                reasoning: 0,
+                cache: { read: 9_000, write: 0 },
+              },
+            },
+          },
+        };
+        yield* Effect.promise(() => nativeEvents.push(step15a));
+        yield* Effect.promise(() => nativeEvents.push(step15a));
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn15a = yield* collectTurn(fiber15a);
+        assert.equal(turn15a.terminal.status, "completed");
+        assert.equal(turn15a.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.equal(turn15a.providerTurn.turnTokenUsage?.inputTokens, 119_000);
+        assert.equal(turn15a.providerTurn.tokenUsage?.policyMeasurement?.quality, "exact");
+        assert.equal(turn15a.providerTurn.tokenUsage?.policyMeasurement?.nativeHeadId, promptId);
+        assert.equal(turn15a.providerThread.nativeConversationHeadRef?.nativeId, promptId);
+        assert.deepEqual(
+          turn15a.providerThread.contextUsage?.policyMeasurement,
+          turn15a.providerTurn.tokenUsage?.policyMeasurement,
+        );
+
+        // 15b. P1-1: Conflicting token payload on a repeated step ID disqualifies while keeping display/billing.
+        const fiber15b = yield* startAttached("turn 15b conflicting step replay");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 70 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-15b",
+                role: "assistant",
+                time: { created: 71 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-15b",
+                sessionID: "root-v1",
+                messageID: "asst-15b",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 110_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 9_000, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-15b",
+                sessionID: "root-v1",
+                messageID: "asst-15b",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 170_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 9_000, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn15b = yield* collectTurn(fiber15b);
+        assert.equal(turn15b.terminal.status, "completed");
+        assert.equal(turn15b.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.equal(turn15b.providerTurn.turnTokenUsage?.inputTokens, 119_000);
+        assert.isUndefined(turn15b.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn15b.providerThread.contextUsage?.policyMeasurement);
+
+        // 16. P1-1: Any accepted steer makes the entire turn display-only (no mismatched native head).
+        const runningTurn16 = yield* Deferred.make<OrchestrationV2ProviderTurn>();
+        const fiber16 = yield* startAttached("turn 16 steered", false, runningTurn16);
+        const initialPromptId16 = promptId;
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: initialPromptId16, role: "user", time: { created: 80 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        const running16 = yield* Deferred.await(runningTurn16);
+        yield* harness.runtime.steerTurn!({
+          threadId: harness.threadId,
+          providerThread,
+          providerTurnId: running16.id,
+          runId: RunId.make(`run-oc1-${turnNum}`),
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make("steer-oc1-16"),
+            text: "Use the latest instructions.",
+            attachments: [],
+          },
+        });
+        assert.notEqual(promptId, initialPromptId16);
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 81 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-16-steered",
+                role: "assistant",
+                time: { created: 82 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-16-steered",
+                sessionID: "root-v1",
+                messageID: "asst-16-steered",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 110_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 9_000, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn16 = yield* collectTurn(fiber16);
+        assert.equal(turn16.terminal.status, "completed");
+        assert.equal(turn16.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.equal(turn16.providerTurn.turnTokenUsage?.inputTokens, 119_000);
+        assert.isUndefined(turn16.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn16.providerThread.contextUsage?.policyMeasurement);
+
+        // 17. Policy assistant tracking fails closed to display-only when the per-turn bound is exceeded.
+        const fiber17 = yield* startAttached("turn 17 bounded policy maps");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 90 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        for (let i = 1; i <= 260; i += 1) {
+          yield* Effect.promise(() =>
+            nativeEvents.push({
+              type: "message.updated",
+              properties: {
+                sessionID: "root-v1",
+                info: {
+                  id: `asst-17-${i}`,
+                  role: "assistant",
+                  time: { created: 100 + i },
+                  parentID: promptId,
+                  providerID: "anthropic",
+                  modelID: "claude-sonnet",
+                },
+              },
+            }),
+          );
+        }
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-17-260",
+                sessionID: "root-v1",
+                messageID: "asst-17-260",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 79_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn17 = yield* collectTurn(fiber17);
+        assert.equal(turn17.terminal.status, "completed");
+        assert.equal(turn17.providerTurn.tokenUsage?.usedTokens, 80_000);
+        assert.equal(turn17.providerTurn.turnTokenUsage?.inputTokens, 79_000);
+        assert.isUndefined(turn17.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn17.providerThread.contextUsage?.policyMeasurement);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
