@@ -37,11 +37,13 @@ import type { RpcSession } from "../rpc/session.ts";
 import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 import type { DeferredShellSnapshot } from "./shellPullRequests.ts";
 import {
+  advanceShellThreadSequences,
   applyShellStreamEvents,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
   sameThreadPullRequests,
+  shellThreadSequencesFromSnapshot,
 } from "./shellReducer.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
@@ -60,9 +62,12 @@ export interface EnvironmentShellState {
   readonly generation: number;
   /** Sequences of the thread removals applied since the latest authoritative snapshot. */
   readonly removedAt: ReadonlyMap<ThreadId, number>;
+  /** Last shell sequence that actually observed each thread row (authoritative snapshot or that thread's delta). */
+  readonly threadSequences?: ReadonlyMap<ThreadId, number> | undefined;
 }
 
 const EMPTY_REMOVALS: ReadonlyMap<ThreadId, number> = new Map();
+const EMPTY_THREAD_SEQUENCES: ReadonlyMap<ThreadId, number> = new Map();
 // Shared by every shell state, so a rebuilt one never reuses a generation another already used.
 let lastShellGeneration = 0;
 
@@ -72,6 +77,7 @@ export const EMPTY_SHELL_STATE: EnvironmentShellState = {
   error: Option.none(),
   generation: 0,
   removedAt: EMPTY_REMOVALS,
+  threadSequences: EMPTY_THREAD_SEQUENCES,
 };
 
 function shellStatusForSnapshot(
@@ -203,6 +209,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     ...EMPTY_SHELL_STATE,
     snapshot: cachedSnapshot,
     status: shellStatusForSnapshot(cachedSnapshot),
+    threadSequences: Option.match(cachedSnapshot, {
+      onNone: () => EMPTY_THREAD_SEQUENCES,
+      onSome: shellThreadSequencesFromSnapshot,
+    }),
   });
   const awaitingCompletion = yield* Ref.make(false);
   const activeSubscription = yield* Ref.make<ShellSubscription | null>(null);
@@ -344,9 +354,15 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           }
           sequence = delta.sequence;
         }
+        const nextThreadSequences = advanceShellThreadSequences(
+          next.threadSequences ?? EMPTY_THREAD_SEQUENCES,
+          next.snapshot.value.snapshotSequence,
+          deltas,
+        );
         next = {
           ...next,
           removedAt: removedAt ?? next.removedAt,
+          threadSequences: nextThreadSequences,
           snapshot: Option.some(applyShellStreamEvents(next.snapshot.value, deltas)),
           status: waiting ? "synchronizing" : "live",
           error: Option.none(),
@@ -394,6 +410,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         error: Option.none(),
         generation: authoritative ? ++lastShellGeneration : next.generation,
         removedAt: authoritative ? EMPTY_REMOVALS : next.removedAt,
+        threadSequences: authoritative
+          ? shellThreadSequencesFromSnapshot(nextSnapshot)
+          : (next.threadSequences ?? EMPTY_THREAD_SEQUENCES),
       };
     }
     flushDeltas();

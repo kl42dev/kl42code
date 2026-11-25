@@ -16,6 +16,8 @@ export interface EnvironmentThreadState {
   readonly history: ThreadHistoryMeta;
   /** The last server sequence `data` reflects, so readers can tell a write has landed without searching paged-out history. */
   readonly sequence: number;
+  /** The last server sequence that observed `data.thread` (snapshot or full app-thread row event). */
+  readonly threadRowSequence?: number | undefined;
 }
 
 export const EMPTY_ENVIRONMENT_THREAD_STATE: EnvironmentThreadState = {
@@ -24,6 +26,7 @@ export const EMPTY_ENVIRONMENT_THREAD_STATE: EnvironmentThreadState = {
   error: Option.none(),
   history: EMPTY_THREAD_HISTORY_META,
   sequence: 0,
+  threadRowSequence: 0,
 };
 
 /**

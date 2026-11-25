@@ -41,7 +41,10 @@ import {
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyOrchestrationV2ProjectionEvent,
+  isAppThreadRowEvent,
+} from "./orchestrationV2Projection.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
@@ -293,6 +296,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const initialSequence =
     retained?.sequence ??
     Option.match(cached, { onNone: () => 0, onSome: (snapshot) => snapshot.snapshotSequence });
+  const initialThreadRowSequence = retained
+    ? (retained.state.threadRowSequence ?? retained.sequence)
+    : initialSequence;
   const initialState: EnvironmentThreadState = retained
     ? cachedThreadState(retained.state)
     : {
@@ -304,11 +310,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           onSome: historyMetaFromCachedSnapshot,
         }),
         sequence: initialSequence,
+        threadRowSequence: initialThreadRowSequence,
       };
   const state = yield* SubscriptionRef.make(initialState);
   const canLoadHistory = Option.isSome(httpClient) && Option.isSome(historyController);
   const acceptsBoundedSocketSnapshots = yield* Ref.make(canLoadHistory);
   const lastSequence = yield* SubscriptionRef.make(initialSequence);
+  const lastThreadRowSequence = yield* Ref.make(initialThreadRowSequence);
   let committed: ThreadResumeSnapshot = {
     state: initialState,
     sequence: initialSequence,
@@ -466,6 +474,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   ) {
     const waiting = yield* Ref.get(awaitingCompletion);
     const sequence = yield* SubscriptionRef.get(lastSequence);
+    const threadRowSequence = yield* Ref.get(lastThreadRowSequence);
     // Atomic with concurrent history meta updates: never get-then-set the whole
     // state when only the projection changes. Bounded installs pass history so
     // projection + cursor persist together in one enqueue.
@@ -487,6 +496,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         error: previous.error,
         history,
         sequence,
+        threadRowSequence,
       };
     });
     // Active projections can update many times per second and retain large tool
@@ -519,6 +529,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       error: Option.none(),
       history: EMPTY_THREAD_HISTORY_META,
       sequence: yield* SubscriptionRef.get(lastSequence),
+      threadRowSequence: yield* Ref.get(lastThreadRowSequence),
     });
     yield* remember;
     if (resumeCache !== undefined && resumeCache.owner !== owner) return;
@@ -628,20 +639,37 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       return [{ _tag: "applied", projection: next, history: updated.history }, updated];
     };
 
+    const appliedThreadRowSequence = yield* Ref.get(lastThreadRowSequence);
+    let nextThreadRowSequence = appliedThreadRowSequence;
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
         let result: EventApplyResult = { _tag: "noop" };
+        let rowSequence = appliedThreadRowSequence;
         for (const item of fresh) {
           const [applied, next] = applyEvent(current, item);
           current = next;
-          if (applied._tag !== "noop") result = applied;
+          if (applied._tag !== "noop") {
+            result = applied;
+            if (isAppThreadRowEvent(item.event)) {
+              rowSequence = Math.max(rowSequence, item.sequence);
+            }
+          }
           if (applied._tag === "delete") break;
         }
+        nextThreadRowSequence = rowSequence;
         // A batch that changed nothing keeps its state object, so readers do not re-render.
-        return [result, result._tag === "noop" ? current : { ...current, sequence }];
+        return [
+          result,
+          result._tag === "noop"
+            ? current
+            : { ...current, sequence, threadRowSequence: rowSequence },
+        ];
       },
     );
+    if (nextThreadRowSequence !== appliedThreadRowSequence) {
+      yield* Ref.set(lastThreadRowSequence, nextThreadRowSequence);
+    }
 
     if (result._tag === "delete") {
       yield* setDeleted();
@@ -676,6 +704,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     if (item.kind === "snapshot") {
       yield* Ref.set(forceSnapshot, false);
       yield* SubscriptionRef.set(lastSequence, item.snapshotSequence);
+      yield* Ref.set(lastThreadRowSequence, item.snapshotSequence);
       const hasProgressiveHistory =
         item.historyCursor !== undefined ||
         item.hasMoreHistory !== undefined ||
@@ -1080,6 +1109,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               yield* applyLock.withPermits(1)(
                 Effect.gen(function* () {
                   yield* SubscriptionRef.set(lastSequence, httpResult.snapshot.snapshotSequence);
+                  yield* Ref.set(lastThreadRowSequence, httpResult.snapshot.snapshotSequence);
                   const history: ThreadHistoryMeta =
                     httpResult.history !== undefined
                       ? {

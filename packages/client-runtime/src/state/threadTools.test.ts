@@ -5,6 +5,9 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentAuthorizationError,
   EnvironmentId,
+  EventId,
+  MessageId,
+  ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -15,6 +18,8 @@ import {
   ThreadToolsReadError,
   authScopeRequiredResponse,
   type AuthSessionState,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadStreamItem,
   type ServerConfig,
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
@@ -49,22 +54,37 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { vi } from "vite-plus/test";
 import {
   AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as Persistence from "../platform/persistence.ts";
 import { EnvironmentRpcUnavailableError, requestThreadToolsRead } from "../rpc/client.ts";
 import { RemoteEnvironmentAuthUndeclaredStatusError } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
-import { provideSessionRpcPermissionGuard } from "./runtime.ts";
+import { presentThreadShell, type EnvironmentThreadShell, type ThreadStructure } from "./models.ts";
+import {
+  v2Now,
+  v2Projection,
+  v2ShellSnapshot,
+  v2ThreadId,
+  v2ThreadShell,
+} from "./orchestrationV2TestFixtures.ts";
+import { createEnvironmentShellAtoms } from "./shell.ts";
+import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
+import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
+import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
+import { createEnvironmentThreadStateAtoms } from "./threads.ts";
+import { environmentSessionGenerationAtom, provideSessionRpcPermissionGuard } from "./runtime.ts";
 
 const ENV_A = EnvironmentId.make("tools-owner");
 const ENV_B = EnvironmentId.make("tools-other-host");
@@ -2610,6 +2630,367 @@ describe("threadTools state", () => {
           );
         }
         expect(wireCalls).toEqual([{ threadId: THREAD_ID }]);
+      }),
+  );
+
+  it.effect(
+    "preserves direct policy summary removal across unrelated shell deltas and unrelated detail events while accepting later genuine updates",
+    () =>
+      Effect.gen(function* () {
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const rev3Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 3,
+          off: ["devices"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const makeSnapshot = (
+          summary: ToolkitPolicySummary | undefined,
+          sampledAt: number,
+        ): ThreadToolsSnapshot => ({
+          ...ownerWarmSnapshot,
+          threadId: v2ThreadId,
+          sampledAt,
+          policy:
+            summary === undefined
+              ? {
+                  revision: 0,
+                  off: [],
+                  unknownOffCount: 0,
+                  restrictedWork: "inactive",
+                  edit: "read_only",
+                }
+              : {
+                  revision: summary.revision,
+                  off: summary.off,
+                  unknownOffCount: summary.unknownOffCount,
+                  restrictedWork: summary.restrictedWork,
+                  edit: "read_only",
+                },
+        });
+
+        const runDirectStreamScenario = (order: "detail-removes" | "shell-removes") =>
+          Effect.gen(function* () {
+            const registry = yield* makeRegistry;
+            const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+            const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+            const target = new PrimaryConnectionTarget({
+              environmentId: ENV_A,
+              label: "Direct Host",
+              httpBaseUrl: "https://direct.example.test",
+              wsBaseUrl: "wss://direct.example.test",
+            });
+            const prepared: PreparedConnection = {
+              environmentId: ENV_A,
+              label: target.label,
+              httpBaseUrl: target.httpBaseUrl,
+              socketUrl: target.wsBaseUrl,
+              httpAuthorization: null,
+              target,
+            };
+            const supportedConfig = {
+              environment: {
+                environmentId: ENV_A,
+                label: "Direct Host",
+                platform: { os: "linux", arch: "x64" },
+                serverVersion: "1.0.0",
+                capabilities: { threadToolsReadVersion: 1 },
+              },
+              settings: DEFAULT_SERVER_SETTINGS,
+            } as unknown as ServerConfig;
+            const rpcSession = {
+              client: {
+                [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromQueue(shellItems),
+                [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () => Stream.fromQueue(threadItems),
+              },
+              initialConfig: Effect.succeed(supportedConfig),
+              subscribeServerConfig: () => Stream.never,
+              ready: Effect.void,
+              probe: Effect.void,
+              inboundFrames: Effect.succeed(0),
+              closed: Effect.never,
+            } as unknown as RpcSession;
+            const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+              target,
+              state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+                ...AVAILABLE_CONNECTION_STATE,
+                phase: "connected",
+                generation: 1,
+              }),
+              session: yield* SubscriptionRef.make(Option.some(rpcSession)),
+              prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+              connect: Effect.void,
+              disconnect: Effect.void,
+              retryNow: Effect.void,
+            });
+            const envRegistryService: Partial<EnvironmentRegistry.EnvironmentRegistry["Service"]> =
+              {
+                run: (_id, effect) =>
+                  Effect.provideService(
+                    effect,
+                    EnvironmentSupervisor.EnvironmentSupervisor,
+                    supervisor,
+                  ),
+                followStream: (_id, stream) =>
+                  Stream.provideService(
+                    stream,
+                    EnvironmentSupervisor.EnvironmentSupervisor,
+                    supervisor,
+                  ),
+              };
+            const envRegistryLayer = Layer.succeed(
+              EnvironmentRegistry.EnvironmentRegistry,
+              envRegistryService as EnvironmentRegistry.EnvironmentRegistry["Service"],
+            );
+            const cacheLayer = Layer.succeed(Persistence.EnvironmentCacheStore, {
+              loadShell: () => Effect.succeedNone,
+              saveShell: () => Effect.void,
+              loadThread: () => Effect.succeedNone,
+              saveThread: () => Effect.void,
+              removeThread: () => Effect.void,
+            } as unknown as Persistence.EnvironmentCacheStore["Service"]);
+            const shellLoaderLayer = Layer.succeed(ShellSnapshotLoader.ShellSnapshotLoader, {
+              load: () => Effect.succeedNone,
+            });
+            const threadLoaderLayer = Layer.succeed(ThreadSnapshotLoader.ThreadSnapshotLoader, {
+              load: () => Effect.succeed({ _tag: "unavailable" as const }),
+            });
+            const runtime = Atom.runtime(
+              Layer.mergeAll(envRegistryLayer, cacheLayer, shellLoaderLayer, threadLoaderLayer),
+            );
+
+            const envShell = createEnvironmentShellAtoms(runtime);
+            const envThreads = createEnvironmentThreadStateAtoms(runtime);
+            const envDetails = createEnvironmentThreadDetailAtoms(envThreads.stateAtom);
+
+            let currentSummary: ToolkitPolicySummary | undefined = rev2Summary;
+            let reads = 0;
+            const allowedSession = AsyncResult.success({
+              authenticated: true,
+              sessionMethod: "bearer",
+              permissions: AuthStandardClientScopes,
+            } as unknown as AuthSessionState);
+            const structureAtomFamily = Atom.family((id: ThreadId) =>
+              Atom.map(
+                envDetails.quietThreadAtom({ environmentId: ENV_A, threadId: id }),
+                (entry) => entry?.projection ?? null,
+              ).pipe(Atom.setIdleTTL(0)),
+            );
+            const shellRowAtomFamily = Atom.family((id: ThreadId) =>
+              Atom.map(envShell.stateValueAtom(ENV_A), (state) => {
+                const raw =
+                  Option.getOrNull(state.snapshot)?.threads.find(
+                    (candidate) => candidate.id === id,
+                  ) ?? null;
+                return raw === null ? null : presentThreadShell(ENV_A, raw);
+              }).pipe(Atom.setIdleTTL(0)),
+            );
+            const shellSeqAtomFamily = Atom.family((id: ThreadId) =>
+              Atom.map(envShell.stateValueAtom(ENV_A), (state) =>
+                state.threadSequences?.get(id),
+              ).pipe(Atom.setIdleTTL(0)),
+            );
+            const tools = createEnvironmentThreadToolsAtoms(runtime, {
+              serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+              sessionStateAtom: () => Atom.make(allowedSession),
+              threadStructureAtom: (ref) => structureAtomFamily(ref.threadId),
+              threadShellAtom: (ref) => shellRowAtomFamily(ref.threadId),
+              threadSequenceAtom: envDetails.threadRowSequenceAtom,
+              threadShellSequenceAtom: (ref) => shellSeqAtomFamily(ref.threadId),
+              read: () =>
+                Effect.sync(() =>
+                  makeSnapshot(currentSummary, 1_700_000_700_000 + ++reads * 1_000),
+                ),
+            });
+
+            yield* Queue.offer(shellItems, {
+              kind: "snapshot",
+              snapshot: {
+                ...v2ShellSnapshot,
+                snapshotSequence: 10,
+                threads: [
+                  { ...v2ThreadShell, toolkitPolicySummary: rev2Summary } as typeof v2ThreadShell,
+                ],
+              },
+            });
+            yield* Queue.offer(threadItems, {
+              kind: "snapshot",
+              snapshotSequence: 10,
+              projection: {
+                ...v2Projection,
+                thread: {
+                  ...v2Projection.thread,
+                  toolkitPolicySummary: rev2Summary,
+                } as typeof v2Projection.thread,
+              },
+            });
+
+            const ref = { environmentId: ENV_A, threadId: v2ThreadId };
+            const sessionGenAtom = environmentSessionGenerationAtom(runtime, ENV_A);
+            yield* AtomRegistry.mount(registry, sessionGenAtom);
+            yield* AtomRegistry.toStream(registry, sessionGenAtom).pipe(
+              Stream.filter((generation) => generation >= 1),
+              Stream.runHead,
+            );
+            yield* AtomRegistry.mount(registry, envShell.stateAtom(ENV_A));
+            yield* AtomRegistry.mount(registry, envThreads.stateAtom(ENV_A, v2ThreadId));
+            yield* AtomRegistry.toStream(registry, envShell.stateValueAtom(ENV_A)).pipe(
+              Stream.filter((state) => Option.getOrNull(state.snapshot)?.snapshotSequence === 10),
+              Stream.runHead,
+            );
+            yield* AtomRegistry.toStream(registry, envDetails.sequenceAtom(ref)).pipe(
+              Stream.filter((sequence) => sequence === 10),
+              Stream.runHead,
+            );
+            const summaryAtom = tools.summaryAtom(ref);
+            yield* AtomRegistry.mount(registry, summaryAtom);
+            expect(registry.get(summaryAtom).present).toBe(true);
+            const directAtom = tools.directAtom({ ...ref, expanded: true });
+            yield* AtomRegistry.mount(registry, directAtom);
+            yield* AtomRegistry.toStream(registry, directAtom).pipe(
+              Stream.filter((state) => state.status === "ready"),
+              Stream.runHead,
+            );
+            expect(reads).toBe(1);
+
+            // Remove policy on the chosen stream at seq 20.
+            currentSummary = undefined;
+            if (order === "detail-removes") {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 20,
+                event: {
+                  id: EventId.make("evt-direct-remove-20"),
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: v2Projection.thread,
+                },
+              });
+            } else {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                location: "active",
+                sequence: 20,
+                thread: v2ThreadShell,
+              });
+            }
+            yield* AtomRegistry.toStream(registry, directAtom).pipe(
+              Stream.filter(
+                (state) =>
+                  state.status === "ready" && state.snapshot.sampledAt === 1_700_000_702_000,
+              ),
+              Stream.runHead,
+            );
+            expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+            expect(reads).toBe(2);
+
+            if (order === "detail-removes") {
+              // Unrelated shell delta at seq 21 must not revive the removed policy even if summary recomputes.
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                location: "active",
+                sequence: 21,
+                thread: { ...v2ThreadShell, id: ThreadId.make("direct-unrelated") },
+              });
+              yield* AtomRegistry.toStream(registry, envShell.stateValueAtom(ENV_A)).pipe(
+                Stream.filter((state) => Option.getOrNull(state.snapshot)?.snapshotSequence === 21),
+                Stream.runHead,
+              );
+              expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+              expect(registry.get(directAtom).status).toBe("ready");
+              expect(reads).toBe(2);
+
+              // Later genuine shell update at seq 25 revives/updates the summary cleanly.
+              currentSummary = rev3Summary;
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                location: "active",
+                sequence: 25,
+                thread: {
+                  ...v2ThreadShell,
+                  toolkitPolicySummary: rev3Summary,
+                } as typeof v2ThreadShell,
+              });
+            } else {
+              // Detail receives unknown-event (seq 21) and message.updated (seq 22) without a fresh app-thread row:
+              // threadRowSequence stays at 10, so removal at seq 20 survives!
+              yield* Queue.offer(threadItems, {
+                kind: "unknown-event",
+                sequence: 21,
+                eventType: "future.event",
+              });
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 22,
+                event: {
+                  id: EventId.make("evt-direct-msg-22"),
+                  type: "message.updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: {
+                    id: MessageId.make("direct-unrelated-msg-22"),
+                    threadId: v2ThreadId,
+                    runId: null,
+                    nodeId: null,
+                    role: "assistant",
+                    text: "unrelated",
+                    streaming: false,
+                    createdBy: "agent",
+                    creationSource: "server",
+                    createdAt: v2Now,
+                    updatedAt: v2Now,
+                    attachments: [],
+                  },
+                },
+              });
+              yield* AtomRegistry.toStream(registry, envDetails.sequenceAtom(ref)).pipe(
+                Stream.filter((sequence) => sequence >= 22),
+                Stream.runHead,
+              );
+              expect(registry.get(envDetails.threadRowSequenceAtom(ref))).toBe(10);
+              expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+              expect(registry.get(directAtom).status).toBe("ready");
+              expect(reads).toBe(2);
+
+              // Later genuine detail thread-row update at seq 25 revives/updates the summary cleanly.
+              currentSummary = rev3Summary;
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 25,
+                event: {
+                  id: EventId.make("evt-direct-meta-25"),
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: {
+                    ...v2Projection.thread,
+                    toolkitPolicySummary: rev3Summary,
+                  } as typeof v2Projection.thread,
+                },
+              });
+            }
+
+            yield* AtomRegistry.toStream(registry, directAtom).pipe(
+              Stream.filter(
+                (state) =>
+                  state.status === "ready" && state.snapshot.sampledAt === 1_700_000_703_000,
+              ),
+              Stream.runHead,
+            );
+            expect(registry.get(summaryAtom).summary).toEqual(rev3Summary);
+            expect(reads).toBe(3);
+          });
+
+        yield* runDirectStreamScenario("detail-removes");
+        yield* runDirectStreamScenario("shell-removes");
       }),
   );
 

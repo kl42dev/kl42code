@@ -1343,8 +1343,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     readonly archivedThreadRowAtom?: (
       ref: ScopedThreadRef,
     ) => Atom.Atom<ThreadToolsLineageLookupRow | null>;
-    readonly threadSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number>;
-    readonly shellSequenceAtom?: (environmentId: EnvironmentId) => Atom.Atom<number>;
+    readonly threadSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
+    readonly threadShellSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
     readonly read?: ThreadToolsReadFn;
   },
 ) {
@@ -1481,8 +1481,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       const shellSequence =
         shellSource === null
           ? undefined
-          : ((options.shellSequenceAtom !== undefined
-              ? get.once(options.shellSequenceAtom(environmentId))
+          : ((options.threadShellSequenceAtom !== undefined
+              ? get.once(options.threadShellSequenceAtom(ref))
               : undefined) ??
             (shell as { readonly sequence?: number } | null)?.sequence ??
             (archivedRow as { readonly sequence?: number } | null)?.sequence);

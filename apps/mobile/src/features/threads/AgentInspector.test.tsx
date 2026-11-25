@@ -4,6 +4,7 @@ import type { EnvironmentThreadStructure } from "@t3tools/client-runtime/state/m
 import {
   EMPTY_SHELL_STATE,
   presentThreadShell,
+  shellThreadSequencesFromSnapshot,
   type EnvironmentShellState,
 } from "@t3tools/client-runtime/state/shell";
 import {
@@ -303,6 +304,7 @@ vi.mock("../../state/threads", () => ({
   environmentThreadDetails: {
     quietThreadAtom: (ref: ScopedThreadRef) => getDetailStructureAtom(ref),
     sequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
+    threadRowSequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
   },
   environmentThreads: {
     stateAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
@@ -468,14 +470,17 @@ function setupMocks() {
       readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
       readonly archivedThreads?: ReadonlyArray<OrchestrationV2ThreadShell>;
       readonly sequence?: number;
+      readonly threadSequences?: ReadonlyMap<ThreadId, number>;
     },
   ) => {
+    const snapshot = makeShellSnapshot(input);
     const index = new Map(input.threads.map((thread) => [thread.id, thread] as const));
     registry.set(getIndexAtom(environmentId), index);
     registry.set(getShellStateAtom(environmentId), {
       ...EMPTY_SHELL_STATE,
       status: "live",
-      snapshot: Option.some(makeShellSnapshot(input)),
+      snapshot: Option.some(snapshot),
+      threadSequences: input.threadSequences ?? shellThreadSequencesFromSnapshot(snapshot),
     });
   };
 
@@ -1199,4 +1204,70 @@ it("resolves provider-native child attribution through the real resolver and blo
     expect(screen.container.textContent).not.toContain("No active T3 tool connection");
     expect(screen.container.textContent).not.toContain("Default");
   }
+});
+
+it("keeps a removed collapsed Tools policy badge cleared across unrelated shell deltas", () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("tools-direct-seq");
+  const threadId = ThreadId.make("thread-policy-seq");
+  const unrelatedId = ThreadId.make("thread-unrelated-seq");
+  const ref = { environmentId, threadId };
+  const restrictedSummary: ToolkitPolicySummary = {
+    version: 1,
+    revision: 2,
+    off: ["browser"],
+    unknownOffCount: 0,
+    restrictedWork: "active",
+  };
+  const threadWithPolicy = makeThreadShell({
+    id: threadId,
+    title: "Policy thread",
+    toolkitPolicySummary: restrictedSummary,
+  });
+  const threadWithoutPolicy = makeThreadShell({
+    id: threadId,
+    title: "Policy thread",
+  });
+  const unrelatedThread = makeThreadShell({
+    id: unrelatedId,
+    title: "Other thread",
+  });
+
+  screen.setEnvironmentThreads(environmentId, {
+    threads: [threadWithPolicy, unrelatedThread],
+    sequence: 10,
+  });
+  screen.setThreadDetail(ref, threadWithPolicy, 10);
+  const fixturePort = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+  screen.render(
+    <AgentInspector
+      threadRef={ref}
+      projectPath="/repo"
+      compactDisabled
+      onSendCommand={async () => null}
+      directToolsPort={fixturePort.port}
+    />,
+  );
+  const disclosure = () =>
+    screen.container.querySelector('button[aria-expanded="false"]') as HTMLButtonElement | null;
+  expect(disclosure()?.getAttribute("aria-label")).toBe("Tools, 1 off");
+
+  // Detail removes policy at seq 20 while shell still holds the seq-10 row.
+  act(() => {
+    screen.setThreadDetail(ref, threadWithoutPolicy, 20);
+  });
+  expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
+
+  // Unrelated shell delta advances snapshotSequence to 21 without updating threadId's sequence (stays 10).
+  act(() => {
+    screen.setEnvironmentThreads(environmentId, {
+      threads: [threadWithPolicy, { ...unrelatedThread, title: "Other thread updated" }],
+      sequence: 21,
+      threadSequences: new Map([
+        [threadId, 10],
+        [unrelatedId, 21],
+      ]),
+    });
+  });
+  expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
 });

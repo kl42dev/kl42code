@@ -51,7 +51,7 @@ import {
 } from "./wsConnectTeamLabels.ts";
 import {
   sendTeamHostMessage,
-  teamHostShell,
+  teamHostShellState,
   teamHostThreadState,
   type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
@@ -206,7 +206,11 @@ export function createTeamHostSettings<R, E>(
   function makeHandleState(handle: TeamHostConnection) {
     const createWorkspace = (profile: TeamHostProfile) => {
       const key = ++nextWorkspaceKey;
-      const shellAtom = runtime.atom(handle.follow(teamHostShell));
+      const shellStateAtom = runtime.atom(handle.follow(teamHostShellState));
+      const shellAtom = Atom.map(
+        shellStateAtom,
+        AsyncResult.map((state) => state.snapshot),
+      ).pipe(Atom.withLabel(`team-host-shell:${key}`));
       const detailInputs = new Map<
         ThreadId,
         {
@@ -235,14 +239,22 @@ export function createTeamHostSettings<R, E>(
         id: ThreadId,
         next: {
           readonly projection: OrchestrationV2ThreadProjection;
-          readonly sequence: number;
+          readonly threadRowSequence: number;
         } | null,
       ) => {
         const entry = getDetailEntry(id);
         const nextSummaryInput: ToolkitPolicySummaryStreamInput | null =
-          next === null ? null : { source: next.projection.thread, sequence: next.sequence };
+          next === null
+            ? null
+            : { source: next.projection.thread, sequence: next.threadRowSequence };
         const nextProjection = next?.projection ?? null;
-        if (entry.summaryInput !== nextSummaryInput) {
+        const summaryUnchanged =
+          entry.summaryInput === nextSummaryInput ||
+          (entry.summaryInput !== null &&
+            nextSummaryInput !== null &&
+            entry.summaryInput.source === nextSummaryInput.source &&
+            entry.summaryInput.sequence === nextSummaryInput.sequence);
+        if (!summaryUnchanged) {
           entry.summaryInput = nextSummaryInput;
           for (const listener of Array.from(entry.summaryListeners)) listener(nextSummaryInput);
         }
@@ -281,19 +293,19 @@ export function createTeamHostSettings<R, E>(
       const toolsSummaryFamily = Atom.family((id: ThreadId) => {
         let tracker = INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER;
         return Atom.make((get): ToolkitPolicySummaryObservation => {
-          const shellResult = get(shellAtom);
-          const shellSnapshot = shellResult._tag === "Success" ? shellResult.value : null;
+          const shellResult = get(shellStateAtom);
+          const shellState = shellResult._tag === "Success" ? shellResult.value : null;
+          const shellSnapshot = shellState?.snapshot ?? null;
           const shellThread =
             shellSnapshot?.threads.find((candidate) => candidate.id === id) ??
             shellSnapshot?.archivedThreads.find((candidate) => candidate.id === id) ??
             null;
+          const shellSequence =
+            shellThread === null ? undefined : shellState?.threadSequences.get(id);
           const detailInput = get(detailSummaryInputFamily(id));
           tracker = advanceToolkitPolicySummaryTracker(tracker, {
             detail: detailInput,
-            shell:
-              shellThread === null
-                ? null
-                : { source: shellThread, sequence: shellSnapshot?.snapshotSequence },
+            shell: shellThread === null ? null : { source: shellThread, sequence: shellSequence },
           });
           latestSummaryVersionKeys.set(id, tracker.observation.versionKey);
           return tracker.observation;
@@ -314,7 +326,10 @@ export function createTeamHostSettings<R, E>(
                       id,
                       state.projection === null
                         ? null
-                        : { projection: state.projection, sequence: state.sequence },
+                        : {
+                            projection: state.projection,
+                            threadRowSequence: state.threadRowSequence,
+                          },
                     ),
                   ),
                 ),

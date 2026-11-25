@@ -42,34 +42,55 @@ import {
 import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import type { ThreadToolsReadBinding } from "./agentTools.logic";
 
+function parseScopedKey(key: string): ScopedThreadRef {
+  const separator = key.indexOf("\u0000");
+  return {
+    environmentId: key.slice(0, separator) as EnvironmentId,
+    threadId: key.slice(separator + 1) as ThreadId,
+  };
+}
+
+const scopedKey = (ref: ScopedThreadRef): string => `${ref.environmentId}\u0000${ref.threadId}`;
+
+const mobileThreadStructureAtom = Atom.family((key: string) => {
+  const ref = parseScopedKey(key);
+  return Atom.map(
+    environmentThreadDetails.quietThreadAtom(ref),
+    (entry) => entry?.projection ?? null,
+  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:structure:${key}`));
+});
+
+const mobileArchivedThreadRowAtom = Atom.family((key: string) => {
+  const ref = parseScopedKey(key);
+  return Atom.map(
+    environmentShell.stateValueAtom(ref.environmentId),
+    (state) =>
+      Option.getOrNull(state.snapshot)?.archivedThreads.find(
+        (candidate) => candidate.id === ref.threadId,
+      ) ?? null,
+  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:archived-row:${key}`));
+});
+
+const mobileThreadShellSequenceAtom = Atom.family((key: string) => {
+  const ref = parseScopedKey(key);
+  return Atom.map(environmentShell.stateValueAtom(ref.environmentId), (state) =>
+    state.threadSequences?.get(ref.threadId),
+  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:shell-sequence:${key}`));
+});
+
 const mobileThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, {
   serverConfigAtom: serverEnvironment.configValueAtom,
   sessionStateAtom: environmentSession.sessionStateAtom,
-  threadStructureAtom: (ref) =>
-    Atom.map(
-      environmentThreadDetails.quietThreadAtom(ref),
-      (entry) => entry?.projection ?? null,
-    ).pipe(Atom.setIdleTTL(0)),
+  threadStructureAtom: (ref) => mobileThreadStructureAtom(scopedKey(ref)),
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
   peekWarmThreadStructure: (ref, registry) => {
     const stateAtom = environmentThreads.stateAtom(ref.environmentId, ref.threadId);
     if (!registry.getNodes().has(stateAtom)) return null;
     return registry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null;
   },
-  archivedThreadRowAtom: (ref) =>
-    Atom.map(
-      environmentShell.stateValueAtom(ref.environmentId),
-      (state) =>
-        Option.getOrNull(state.snapshot)?.archivedThreads.find(
-          (candidate) => candidate.id === ref.threadId,
-        ) ?? null,
-    ).pipe(Atom.setIdleTTL(0)),
-  threadSequenceAtom: environmentThreadDetails.sequenceAtom,
-  shellSequenceAtom: (environmentId) =>
-    Atom.map(
-      environmentShell.stateValueAtom(environmentId),
-      (state) => Option.getOrNull(state.snapshot)?.snapshotSequence ?? 0,
-    ).pipe(Atom.setIdleTTL(0)),
+  archivedThreadRowAtom: (ref) => mobileArchivedThreadRowAtom(scopedKey(ref)),
+  threadSequenceAtom: environmentThreadDetails.threadRowSequenceAtom,
+  threadShellSequenceAtom: (ref) => mobileThreadShellSequenceAtom(scopedKey(ref)),
 });
 
 interface ScopedLineageSnapshot {

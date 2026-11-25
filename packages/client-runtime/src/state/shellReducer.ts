@@ -6,6 +6,7 @@ import {
   ToolkitPolicySummary,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -285,4 +286,63 @@ export function applyShellStreamEvents(
     threads: threads.finish(),
     archivedThreads: archivedThreads.finish(),
   };
+}
+
+const EMPTY_SHELL_THREAD_SEQUENCES: ReadonlyMap<ThreadId, number> = new Map();
+
+/** Records the authoritative snapshot sequence for each thread row in a shell snapshot. */
+export function shellThreadSequencesFromSnapshot(
+  snapshot: OrchestrationV2ShellSnapshot,
+): ReadonlyMap<ThreadId, number> {
+  if (
+    snapshot.snapshotSequence <= 0 ||
+    (snapshot.threads.length === 0 && snapshot.archivedThreads.length === 0)
+  ) {
+    return EMPTY_SHELL_THREAD_SEQUENCES;
+  }
+  const sequences = new Map<ThreadId, number>();
+  for (const thread of snapshot.threads) sequences.set(thread.id, snapshot.snapshotSequence);
+  for (const thread of snapshot.archivedThreads)
+    sequences.set(thread.id, snapshot.snapshotSequence);
+  return sequences;
+}
+
+/**
+ * Advances per-thread shell observation positions strictly for rows named in relevant deltas.
+ * Unrelated thread or project deltas never advance another thread's position.
+ */
+export function advanceShellThreadSequences(
+  previous: ReadonlyMap<ThreadId, number>,
+  snapshotSequence: number,
+  events: ReadonlyArray<ShellStreamEvent>,
+): ReadonlyMap<ThreadId, number> {
+  let sequence = snapshotSequence;
+  let next: Map<ThreadId, number> | undefined;
+  for (const event of events) {
+    if (event.sequence <= sequence) continue;
+    switch (event.kind) {
+      case "thread.updated":
+        if (event.location === "active") {
+          next ??= new Map(previous);
+          next.set(event.thread.id, event.sequence);
+        } else if ((next ?? previous).has(event.thread.id)) {
+          next ??= new Map(previous);
+          next.delete(event.thread.id);
+        }
+        break;
+      case "thread.removed":
+        if ((next ?? previous).has(event.threadId)) {
+          next ??= new Map(previous);
+          next.delete(event.threadId);
+        }
+        break;
+      case "project.updated":
+      case "project.removed":
+        break;
+      default:
+        continue;
+    }
+    sequence = event.sequence;
+  }
+  return next ?? previous;
 }

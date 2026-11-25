@@ -2130,4 +2130,302 @@ describe("team host settings", () => {
         expect(subscribeThreadIds).toEqual([grandchildId]);
       }),
   );
+
+  it.effect(
+    "preserves policy summary removal on Team Host across unrelated shell deltas and unrelated detail events, and accepts later genuine updates",
+    () =>
+      Effect.gen(function* () {
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const rev3Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 3,
+          off: ["devices"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const makeSnapshot = (
+          summary: ToolkitPolicySummary | undefined,
+          sampledAt: number,
+        ): ThreadToolsSnapshot => ({
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          threadId: v2ThreadId,
+          sampledAt,
+          policy:
+            summary === undefined
+              ? {
+                  revision: 0,
+                  off: [],
+                  unknownOffCount: 0,
+                  restrictedWork: "inactive",
+                  edit: "read_only",
+                }
+              : {
+                  revision: summary.revision,
+                  off: summary.off,
+                  unknownOffCount: summary.unknownOffCount,
+                  restrictedWork: summary.restrictedWork,
+                  edit: "read_only",
+                },
+        });
+
+        // Case 1: detail removes summary at seq 20, then an unrelated shell delta arrives at seq 21.
+        {
+          const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+          const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+          let currentSummary: ToolkitPolicySummary | undefined = rev2Summary;
+          let calls = 0;
+          const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+            rpcReadThreadTools: () =>
+              Effect.sync(() => makeSnapshot(currentSummary, 1_700_000_500_000 + ++calls * 1_000)),
+          });
+          yield* queueLease({ permissions: viewerAccess.permissions, shellItems, threadItems });
+          const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+            .rows[0]!;
+          yield* Effect.promise(() => settings.connect(registry, listed.target));
+          const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+          const workspace = settings.workspace(registry, row)!;
+
+          yield* Queue.offer(shellItems, {
+            kind: "snapshot",
+            snapshot: {
+              ...v2ShellSnapshot,
+              snapshotSequence: 10,
+              threads: [
+                { ...v2ThreadShell, toolkitPolicySummary: rev2Summary } as typeof v2ThreadShell,
+              ],
+            },
+          });
+          yield* Queue.offer(threadItems, {
+            kind: "snapshot",
+            snapshotSequence: 10,
+            projection: {
+              ...v2Projection,
+              thread: {
+                ...v2Projection.thread,
+                toolkitPolicySummary: rev2Summary,
+              } as typeof v2Projection.thread,
+            },
+          });
+          yield* AtomRegistry.mount(registry, workspace.shell);
+          yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+          const summaryAtom = workspace.toolsSummary(v2ThreadId);
+          yield* AtomRegistry.mount(registry, summaryAtom);
+          yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+            Stream.filter((obs) => obs.present),
+            Stream.runHead,
+          );
+          const toolsAtom = workspace.tools(v2ThreadId, true);
+          yield* AtomRegistry.mount(registry, toolsAtom);
+          yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+            Stream.filter((state) => state.status === "ready"),
+            Stream.runHead,
+          );
+          expect(calls).toBe(1);
+
+          // Detail removes summary at seq 20 while shell row still holds old summary from seq 10.
+          currentSummary = undefined;
+          yield* Queue.offer(threadItems, {
+            kind: "event",
+            sequence: 20,
+            event: {
+              id: EventId.make("evt-remove-20"),
+              type: "thread.metadata-updated",
+              threadId: v2ThreadId,
+              occurredAt: v2Now,
+              payload: v2Projection.thread,
+            },
+          });
+          yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+            Stream.filter(
+              (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_502_000,
+            ),
+            Stream.runHead,
+          );
+          expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+          expect(calls).toBe(2);
+
+          // Unrelated thread shell delta at seq 21 must NOT revive the removed policy or trigger reads.
+          yield* Queue.offer(shellItems, {
+            kind: "thread.updated",
+            location: "active",
+            sequence: 21,
+            thread: { ...v2ThreadShell, id: ThreadId.make("qa-unrelated") },
+          });
+          yield* AtomRegistry.toStream(registry, workspace.shell).pipe(
+            Stream.filter((item) => item._tag === "Success" && item.value?.snapshotSequence === 21),
+            Stream.runHead,
+          );
+          expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+          expect(registry.get(summaryAtom).present).toBe(false);
+          expect(registry.get(toolsAtom).status).toBe("ready");
+          expect(calls).toBe(2);
+
+          // A later genuine shell update for the target thread at seq 25 IS accepted.
+          currentSummary = rev3Summary;
+          yield* Queue.offer(shellItems, {
+            kind: "thread.updated",
+            location: "active",
+            sequence: 25,
+            thread: { ...v2ThreadShell, toolkitPolicySummary: rev3Summary } as typeof v2ThreadShell,
+          });
+          yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+            Stream.filter(
+              (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_503_000,
+            ),
+            Stream.runHead,
+          );
+          expect(registry.get(summaryAtom).summary).toEqual(rev3Summary);
+          expect(calls).toBe(3);
+        }
+
+        // Case 2 (mirrored): shell removes summary at seq 20, then detail receives unknown-event (seq 21)
+        // and an unrelated message event (seq 22) without a fresh app-thread row.
+        {
+          const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+          const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+          let currentSummary: ToolkitPolicySummary | undefined = rev2Summary;
+          let calls = 0;
+          const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+            rpcReadThreadTools: () =>
+              Effect.sync(() => makeSnapshot(currentSummary, 1_700_000_600_000 + ++calls * 1_000)),
+          });
+          yield* queueLease({ permissions: viewerAccess.permissions, shellItems, threadItems });
+          const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+            .rows[0]!;
+          yield* Effect.promise(() => settings.connect(registry, listed.target));
+          const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+          const workspace = settings.workspace(registry, row)!;
+
+          yield* Queue.offer(shellItems, {
+            kind: "snapshot",
+            snapshot: {
+              ...v2ShellSnapshot,
+              snapshotSequence: 10,
+              threads: [
+                { ...v2ThreadShell, toolkitPolicySummary: rev2Summary } as typeof v2ThreadShell,
+              ],
+            },
+          });
+          yield* Queue.offer(threadItems, {
+            kind: "snapshot",
+            snapshotSequence: 10,
+            projection: {
+              ...v2Projection,
+              thread: {
+                ...v2Projection.thread,
+                toolkitPolicySummary: rev2Summary,
+              } as typeof v2Projection.thread,
+            },
+          });
+          yield* AtomRegistry.mount(registry, workspace.shell);
+          yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+          const summaryAtom = workspace.toolsSummary(v2ThreadId);
+          yield* AtomRegistry.mount(registry, summaryAtom);
+          yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+            Stream.filter((obs) => obs.present),
+            Stream.runHead,
+          );
+          const toolsAtom = workspace.tools(v2ThreadId, true);
+          yield* AtomRegistry.mount(registry, toolsAtom);
+          yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+            Stream.filter((state) => state.status === "ready"),
+            Stream.runHead,
+          );
+          expect(calls).toBe(1);
+
+          // Shell removes summary at seq 20 while detail still holds seq 10.
+          currentSummary = undefined;
+          yield* Queue.offer(shellItems, {
+            kind: "thread.updated",
+            location: "active",
+            sequence: 20,
+            thread: v2ThreadShell,
+          });
+          yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+            Stream.filter(
+              (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_602_000,
+            ),
+            Stream.runHead,
+          );
+          expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+          expect(calls).toBe(2);
+
+          // Detail receives unknown-event at seq 21 and a message update at seq 22 -> must NOT revive removed policy!
+          yield* Queue.offer(threadItems, {
+            kind: "unknown-event",
+            sequence: 21,
+            eventType: "future.event",
+          });
+          yield* Queue.offer(threadItems, {
+            kind: "event",
+            sequence: 22,
+            event: {
+              id: EventId.make("evt-msg-22"),
+              type: "message.updated",
+              threadId: v2ThreadId,
+              occurredAt: v2Now,
+              payload: {
+                id: MessageId.make("msg-unrelated-22"),
+                threadId: v2ThreadId,
+                runId: null,
+                nodeId: null,
+                role: "assistant",
+                text: "unrelated text",
+                streaming: false,
+                createdBy: "agent",
+                creationSource: "server",
+                createdAt: v2Now,
+                updatedAt: v2Now,
+                attachments: [],
+              },
+            },
+          });
+          yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
+            Stream.filter(
+              (item) =>
+                item._tag === "Success" &&
+                item.value?.messages.some(
+                  (msg) => msg.id === MessageId.make("msg-unrelated-22"),
+                ) === true,
+            ),
+            Stream.runHead,
+          );
+          expect(registry.get(summaryAtom).versionKey).toBe("removed:1");
+          expect(registry.get(summaryAtom).present).toBe(false);
+          expect(registry.get(toolsAtom).status).toBe("ready");
+          expect(calls).toBe(2);
+
+          // Later genuine detail thread-row update at seq 25 IS accepted.
+          currentSummary = rev3Summary;
+          yield* Queue.offer(threadItems, {
+            kind: "event",
+            sequence: 25,
+            event: {
+              id: EventId.make("evt-meta-25"),
+              type: "thread.metadata-updated",
+              threadId: v2ThreadId,
+              occurredAt: v2Now,
+              payload: {
+                ...v2Projection.thread,
+                toolkitPolicySummary: rev3Summary,
+              } as typeof v2Projection.thread,
+            },
+          });
+          yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+            Stream.filter(
+              (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_603_000,
+            ),
+            Stream.runHead,
+          );
+          expect(registry.get(summaryAtom).summary).toEqual(rev3Summary);
+          expect(calls).toBe(3);
+        }
+      }),
+  );
 });
