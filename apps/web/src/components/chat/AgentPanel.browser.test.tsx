@@ -1983,3 +1983,149 @@ it("reports hold-only Stop all disposition, refreshes expanded receipt targets o
   await expect.element(screen.getByText("Held in queue")).toBeVisible();
   expect(screen.getByText("Waiting for the agent").query()).toBeNull();
 });
+
+it("windows paginated Recent stops receipts and targets and keeps focus inside the disclosure across page loads (P2-4)", async () => {
+  setup();
+  const environmentId = EnvironmentId.make("local-owner");
+  const threadId = ThreadId.make("thread");
+  const threadRef = scopeThreadRef(environmentId, threadId);
+  const localState = buildStateFromFixture(threadTasksFixtures.local);
+
+  const makeReceipt = (index: number): ThreadTaskStopSummaryV1 => ({
+    operationId: `${index.toString(16).padStart(8, "0")}-1111-4111-8111-111111111111`,
+    revision: 1,
+    requestedAt: DateTime.makeUnsafe("2026-01-01T09:00:00Z"),
+    selectionKind: "all",
+    settled: true,
+    totals: {
+      accepted: 0,
+      outstanding: 0,
+      confirmed: index + 1,
+      ended: 0,
+      refused: 0,
+      unsupported: 0,
+      failed: 0,
+    },
+  });
+  const makeTarget = (ordinal: number) => ({
+    ordinal,
+    rowKey: (ordinal + 1).toString(16).padStart(64, "0"),
+    action: "removeQueued" as const,
+    expectedGeneration: (ordinal + 100).toString(16).padStart(64, "0"),
+    outcome: { state: "confirmed" as const, disposition: "removed" as const },
+  });
+
+  const historyPage1 = Array.from({ length: 30 }, (_, index) => makeReceipt(index + 1));
+  const historyPage2 = Array.from({ length: 30 }, (_, index) => makeReceipt(index + 31));
+  const targetPage1 = Array.from({ length: 35 }, (_, index) => makeTarget(index));
+  const targetPage2 = Array.from({ length: 35 }, (_, index) => makeTarget(index + 35));
+
+  const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({ request }) => {
+    if (request.page.kind === "history") {
+      if (request.page.cursor === "hist-2") {
+        return {
+          _tag: "Success",
+          value: { version: 1, kind: "history", receipts: historyPage2 },
+        };
+      }
+      return {
+        _tag: "Success",
+        value: { version: 1, kind: "history", cursor: "hist-2", receipts: historyPage1 },
+      };
+    }
+    if (request.page.cursor === "tgt-2") {
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          kind: "targets",
+          operationId: request.page.operationId,
+          revision: 5,
+          targets: targetPage2,
+        },
+      };
+    }
+    return {
+      _tag: "Success",
+      value: {
+        version: 1,
+        kind: "targets",
+        operationId: request.page.operationId,
+        revision: 5,
+        cursor: "tgt-2",
+        targets: targetPage1,
+      },
+    };
+  };
+
+  await using screen = await render(
+    <div style={{ height: 520, width: 380, display: "flex", flexDirection: "column" }}>
+      <AppAtomRegistryProvider>
+        <ThreadTasksOverrideProvider
+          value={{
+            getDirectState: () => localState,
+            isActionAllowed: () => true,
+            fetchStopPage,
+          }}
+        >
+          <AgentPanel
+            threadRef={threadRef}
+            config={null}
+            projectPath={null}
+            environmentLabel="Local"
+            compactDisabled
+            compactTarget={null}
+            onCompact={() => undefined}
+          />
+        </ThreadTasksOverrideProvider>
+      </AppAtomRegistryProvider>
+    </div>,
+  );
+
+  await screen.getByRole("button", { name: /Recent stops/ }).click();
+  const loadHistoryBtn = screen.getByRole("button", { name: "Load history", exact: true });
+  await loadHistoryBtn.click();
+  const loadEarlierBtn = screen.getByRole("button", { name: "Load earlier stops", exact: true });
+  await expect.element(loadEarlierBtn).toBeVisible();
+  // Focus stays inside Recent stops after loading intermediate history page.
+  const disclosure = screen.container.querySelector("[data-tasks-recent-stops]");
+  expect(disclosure).not.toBeNull();
+  expect(disclosure!.contains(document.activeElement)).toBe(true);
+
+  await loadEarlierBtn.click();
+  await vi.waitFor(() => {
+    expect(
+      screen.getByRole("button", { name: "Load earlier stops", exact: true }).query(),
+    ).toBeNull();
+  });
+  // Focus MUST NOT drop to document.body when the final history page removes the button.
+  expect(disclosure!.contains(document.activeElement)).toBe(true);
+  // History list MUST be windowed instead of mounting all 62 receipts at once.
+  const mountedReceipts = disclosure!.querySelectorAll(
+    "[data-tasks-receipt-item], :scope > ul > li",
+  ).length;
+  expect(mountedReceipts).toBeGreaterThan(0);
+  expect(mountedReceipts).toBeLessThan(30);
+
+  // Expand the first receipt and load two pages of targets (70 total).
+  await screen.getByRole("button", { name: "Details", exact: true }).first().click();
+  const loadMoreTargetsBtn = screen.getByRole("button", {
+    name: "Load more outcomes",
+    exact: true,
+  });
+  await expect.element(loadMoreTargetsBtn).toBeVisible();
+  await loadMoreTargetsBtn.click();
+  await vi.waitFor(() => {
+    expect(
+      screen.getByRole("button", { name: "Load more outcomes", exact: true }).query(),
+    ).toBeNull();
+  });
+  // Focus MUST NOT drop to document.body when the final target page removes the button.
+  expect(disclosure!.contains(document.activeElement)).toBe(true);
+  // Target list MUST be windowed instead of mounting all 70 targets at once.
+  const mountedTargets = disclosure!.querySelectorAll(
+    "[data-tasks-receipt-target], ul ul > li",
+  ).length;
+  expect(mountedTargets).toBeGreaterThan(0);
+  expect(mountedTargets).toBeLessThan(35);
+});

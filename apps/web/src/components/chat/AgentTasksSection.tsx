@@ -32,7 +32,7 @@ import type {
 import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, ChevronRightIcon, PlugIcon } from "lucide-react";
-import { memo, useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useRef, useState, type RefObject } from "react";
 
 import { openLinkedThreadRead } from "../../lib/sideChatPane";
 import { isWorkspaceElementVisible } from "../../lib/workspaceFocus";
@@ -152,6 +152,156 @@ interface ReceiptDetailsState {
   readonly error: string | null;
 }
 
+const receiptItemKey = (receipt: ThreadTaskStopSummaryV1) => receipt.operationId;
+const targetItemKey = (target: ThreadTaskStopTargetV1) => String(target.ordinal);
+
+function RecentStopItem(props: {
+  readonly receipt: ThreadTaskStopSummaryV1;
+  readonly detail: ReceiptDetailsState | undefined;
+  readonly mode: "direct" | "linked" | "targeted";
+  readonly disclosureRef: RefObject<HTMLDivElement | null>;
+  readonly onLoadTargets: (
+    operationId: ThreadTaskRequestId,
+    cursor?: string,
+    targetRevision?: number,
+  ) => Promise<void>;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const { receipt, detail, disclosureRef } = props;
+  const refreshButtonRef = useRef<HTMLButtonElement>(null);
+  const loadMoreButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingRestoreRef = useRef<"targets" | "refresh" | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus inside the receipt or disclosure once a target page load commits
+  useEffect(() => {
+    const pending = pendingRestoreRef.current;
+    if (pending === null || detail === undefined || detail.loading) return;
+    pendingRestoreRef.current = null;
+    const active = document.activeElement;
+    const focusLost =
+      active === null || active === document.body || active === document.documentElement;
+    if (!focusLost) return;
+    const target =
+      pending === "targets" &&
+      loadMoreButtonRef.current !== null &&
+      !loadMoreButtonRef.current.disabled
+        ? loadMoreButtonRef.current
+        : refreshButtonRef.current !== null && !refreshButtonRef.current.disabled
+          ? refreshButtonRef.current
+          : disclosureRef.current;
+    target?.focus({ preventScroll: true });
+  }, [detail, disclosureRef]);
+
+  const detailMatchesRevision = detail !== undefined && detail.revision >= receipt.revision;
+  const summary = presentThreadTaskStopSummary(
+    receipt,
+    resolve,
+    detailMatchesRevision ? { targets: detail.targets } : undefined,
+  );
+  const targetsListHeight =
+    detail !== undefined ? Math.min(Math.max(detail.targets.length * 22, 32), 140) : 0;
+
+  return (
+    <div
+      role="listitem"
+      data-tasks-receipt-item={receipt.operationId}
+      className="space-y-1.5 border-b border-border/60 py-1.5 first:pt-0 last:border-b-0 last:pb-0"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <span className="font-medium text-foreground">{summary.title}</span>
+          <span className="ms-1.5 text-muted-foreground">{summary.counts}</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {!receipt.settled ? (
+            <Badge variant="warning" size="sm">
+              {gt("In progress")}
+            </Badge>
+          ) : null}
+          {props.mode !== "linked" ? (
+            <Button
+              ref={refreshButtonRef}
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={detail?.loading === true}
+              onClick={() => {
+                if (
+                  refreshButtonRef.current !== null &&
+                  document.activeElement === refreshButtonRef.current
+                ) {
+                  pendingRestoreRef.current = "refresh";
+                }
+                void props.onLoadTargets(receipt.operationId, undefined, receipt.revision);
+              }}
+            >
+              {detail ? gt("Refresh") : gt("Details")}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      {detail ? (
+        <div className="space-y-1 border-s border-border ps-2">
+          {detail.error ? (
+            <p role="alert" className="text-destructive-foreground">
+              {detail.error}
+            </p>
+          ) : !detailMatchesRevision || (detail.loading && detail.targets.length === 0) ? (
+            <p className="text-muted-foreground">{gt("Loading outcomes…")}</p>
+          ) : (
+            <div style={{ height: targetsListHeight }} className="flex min-h-0 flex-col">
+              <LegendList<ThreadTaskStopTargetV1>
+                data={detail.targets}
+                keyExtractor={targetItemKey}
+                extraData={detail.revision}
+                estimatedItemSize={20}
+                drawDistance={60}
+                recycleItems={false}
+                role="list"
+                className="min-h-0 flex-1 overscroll-contain pe-1"
+                renderItem={({ item: target }) => {
+                  const targetView = presentThreadTaskStopTarget(target, resolve);
+                  return (
+                    <div
+                      role="listitem"
+                      data-tasks-receipt-target={`${receipt.operationId}:${target.ordinal}`}
+                      className="flex flex-wrap items-baseline justify-between gap-2 py-0.5"
+                    >
+                      <span className="font-medium text-foreground">{targetView.actionLabel}</span>
+                      <span className="text-muted-foreground">{targetView.outcome.text}</span>
+                    </div>
+                  );
+                }}
+              />
+            </div>
+          )}
+          {detailMatchesRevision && detail.cursor ? (
+            <Button
+              ref={loadMoreButtonRef}
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={detail.loading}
+              onClick={() => {
+                if (
+                  loadMoreButtonRef.current !== null &&
+                  document.activeElement === loadMoreButtonRef.current
+                ) {
+                  pendingRestoreRef.current = "targets";
+                }
+                void props.onLoadTargets(receipt.operationId, detail.cursor!, receipt.revision);
+              }}
+            >
+              {gt("Load more outcomes")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function RecentStopsDisclosure(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -160,10 +310,12 @@ function RecentStopsDisclosure(props: {
   readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
 }) {
   const gt = useGT();
-  const resolve = useMessages();
   const fetchStopPage = useFetchThreadTaskStopPage();
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+  const disclosureRef = useRef<HTMLDivElement>(null);
+  const historyButtonRef = useRef<HTMLButtonElement>(null);
+  const pendingHistoryFocusRef = useRef(false);
   const [olderReceipts, setOlderReceipts] = useState<ReadonlyArray<ThreadTaskStopSummaryV1>>([]);
   const [historyCursor, setHistoryCursor] = useState<string | null | undefined>(undefined);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -179,6 +331,21 @@ function RecentStopsDisclosure(props: {
       mountedRef.current = false;
     };
   }, []);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus inside Recent stops after a history page load disables or removes the button on the final page
+  useEffect(() => {
+    if (!pendingHistoryFocusRef.current || historyLoading) return;
+    pendingHistoryFocusRef.current = false;
+    const active = document.activeElement;
+    const focusLost =
+      active === null || active === document.body || active === document.documentElement;
+    if (!focusLost) return;
+    const target =
+      historyButtonRef.current !== null && !historyButtonRef.current.disabled
+        ? historyButtonRef.current
+        : disclosureRef.current;
+    target?.focus({ preventScroll: true });
+  });
 
   const allReceipts: ThreadTaskStopSummaryV1[] = [...props.receipts];
   const seenIds = new Set(allReceipts.map((receipt) => receipt.operationId));
@@ -264,7 +431,13 @@ function RecentStopsDisclosure(props: {
         existing !== undefined &&
         result.value.revision < existing.revision
       ) {
-        return current;
+        return {
+          ...current,
+          [operationId]: {
+            ...existing,
+            loading: false,
+          },
+        };
       }
       const resetForNewerRevision =
         cursor !== undefined &&
@@ -311,6 +484,9 @@ function RecentStopsDisclosure(props: {
 
   const loadHistoryPage = async (cursor?: string) => {
     if (props.mode === "linked" || historyLoading) return;
+    if (historyButtonRef.current !== null && document.activeElement === historyButtonRef.current) {
+      pendingHistoryFocusRef.current = true;
+    }
     setHistoryLoading(true);
     setHistoryError(null);
     const result = await fetchStopPage({
@@ -337,103 +513,43 @@ function RecentStopsDisclosure(props: {
     }
   };
 
+  const hasExpandedDetail = Object.keys(detailsByOperation).length > 0;
+  const receiptsListHeight = hasExpandedDetail
+    ? Math.min(Math.max(allReceipts.length * 40 + 180, 220), 300)
+    : Math.min(Math.max(allReceipts.length * 40, 52), 220);
+
   return (
     <div
+      ref={disclosureRef}
+      tabIndex={-1}
       data-tasks-recent-stops
-      className="space-y-2 rounded-md border border-border bg-muted/20 p-2.5 text-xs"
+      className="space-y-2 rounded-md border border-border bg-muted/20 p-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       {allReceipts.length === 0 ? (
         <p className="text-muted-foreground">{gt("No recent stops recorded.")}</p>
       ) : (
-        <ul className="m-0 list-none space-y-2 p-0">
-          {allReceipts.map((receipt) => {
-            const detail = detailsByOperation[receipt.operationId];
-            const detailMatchesRevision =
-              detail !== undefined && detail.revision >= receipt.revision;
-            const summary = presentThreadTaskStopSummary(
-              receipt,
-              resolve,
-              detailMatchesRevision ? { targets: detail.targets } : undefined,
-            );
-            return (
-              <li
-                key={receipt.operationId}
-                className="space-y-1.5 border-b border-border/60 pb-2 last:border-b-0 last:pb-0"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="font-medium text-foreground">{summary.title}</span>
-                    <span className="ms-1.5 text-muted-foreground">{summary.counts}</span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {!receipt.settled ? (
-                      <Badge variant="warning" size="sm">
-                        {gt("In progress")}
-                      </Badge>
-                    ) : null}
-                    {props.mode !== "linked" ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        disabled={detail?.loading === true}
-                        onClick={() =>
-                          void loadTargets(receipt.operationId, undefined, receipt.revision)
-                        }
-                      >
-                        {detail ? gt("Refresh") : gt("Details")}
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-                {detail ? (
-                  <div className="space-y-1 ps-2 border-s border-border">
-                    {detail.error ? (
-                      <p role="alert" className="text-destructive-foreground">
-                        {detail.error}
-                      </p>
-                    ) : !detailMatchesRevision ||
-                      (detail.loading && detail.targets.length === 0) ? (
-                      <p className="text-muted-foreground">{gt("Loading outcomes…")}</p>
-                    ) : (
-                      <ul className="m-0 list-none space-y-1 p-0">
-                        {detail.targets.map((target) => {
-                          const targetView = presentThreadTaskStopTarget(target, resolve);
-                          return (
-                            <li
-                              key={`${receipt.operationId}:${target.ordinal}`}
-                              className="flex flex-wrap items-baseline justify-between gap-2"
-                            >
-                              <span className="font-medium text-foreground">
-                                {targetView.actionLabel}
-                              </span>
-                              <span className="text-muted-foreground">
-                                {targetView.outcome.text}
-                              </span>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                    {detailMatchesRevision && detail.cursor ? (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="xs"
-                        disabled={detail.loading}
-                        onClick={() =>
-                          void loadTargets(receipt.operationId, detail.cursor!, receipt.revision)
-                        }
-                      >
-                        {gt("Load more outcomes")}
-                      </Button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
+        <div style={{ height: receiptsListHeight }} className="flex min-h-0 flex-col">
+          <LegendList<ThreadTaskStopSummaryV1>
+            data={allReceipts}
+            keyExtractor={receiptItemKey}
+            extraData={{ detailsByOperation, mode: props.mode }}
+            estimatedItemSize={32}
+            drawDistance={100}
+            recycleItems={false}
+            role="list"
+            aria-label={gt("Recent stops")}
+            className="min-h-0 flex-1 overscroll-contain pe-1"
+            renderItem={({ item: receipt }) => (
+              <RecentStopItem
+                receipt={receipt}
+                detail={detailsByOperation[receipt.operationId]}
+                mode={props.mode}
+                disclosureRef={disclosureRef}
+                onLoadTargets={loadTargets}
+              />
+            )}
+          />
+        </div>
       )}
       {props.mode === "linked" ? (
         <p className="text-muted-foreground">
@@ -448,6 +564,7 @@ function RecentStopsDisclosure(props: {
           ) : null}
           {historyCursor !== null ? (
             <Button
+              ref={historyButtonRef}
               type="button"
               variant="ghost"
               size="xs"
