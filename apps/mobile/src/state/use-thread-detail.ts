@@ -19,6 +19,9 @@ const EMPTY_THREAD_PROJECTION_ATOM = Atom.make<EnvironmentThread | null>(null).p
 const EMPTY_THREAD_STRUCTURE_ATOM = Atom.make<EnvironmentThreadStructure | null>(null).pipe(
   Atom.withLabel("mobile-thread-structure:empty"),
 );
+const EMPTY_THREAD_SYNCHRONIZED_ATOM = Atom.make<boolean>(false).pipe(
+  Atom.withLabel("mobile-thread-synchronized:empty"),
+);
 const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make<
   OrchestrationV2ThreadProjection["visibleTurnItems"]
 >(Object.freeze([])).pipe(Atom.withLabel("mobile-thread-visible-turn-items:empty"));
@@ -53,6 +56,12 @@ export function useQuietThreadStructure(
 ): EnvironmentThreadStructure | null {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_STRUCTURE_ATOM : environmentThreadDetails.quietThreadAtom(ref),
+  );
+}
+
+export function useThreadSynchronized(ref: ScopedThreadRef | null): boolean {
+  return useAtomValue(
+    ref === null ? EMPTY_THREAD_SYNCHRONIZED_ATOM : environmentThreadDetails.synchronizedAtom(ref),
   );
 }
 

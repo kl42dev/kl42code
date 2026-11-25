@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { deadlineAfter } from "@t3tools/client-runtime/clock";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
@@ -13,8 +14,10 @@ import {
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools";
 import type {
+  CommandId,
   MessageId,
   ScopedThreadRef,
+  ThreadContextPolicy,
   ThreadToolsSnapshot,
   ToolkitPolicySummary,
 } from "@t3tools/contracts";
@@ -30,9 +33,18 @@ import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { useDirectThreadTools, useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
+import { environmentSession } from "../../state/session";
+import {
+  useDirectThreadTools,
+  useLinkedAgentPanel,
+  useMobileAgentPanel,
+  useMobileContextPolicyActions,
+  type SaveMobileContextPolicyResult,
+} from "./agentPanel.logic";
 import type { UseDirectThreadToolsPort } from "./agentTools.logic";
+import { AgentTasksSection } from "./AgentTasksSection";
 import { AgentToolsSection } from "./AgentToolsSection";
+import { MobileContextPolicySection } from "./ContextPolicySection";
 
 function InspectorSection(props: {
   readonly title: string;
@@ -323,6 +335,10 @@ export function AgentInspector({
     compactTarget,
     compactDisabled || submitting,
   );
+  const contextPolicyActions = useMobileContextPolicyActions(
+    threadRef,
+    active && panel?.context.policy?.editable.canWriteAnyAction === true,
+  );
   const compact = async () => {
     if (compaction !== "enabled") return;
     setSubmitting(true);
@@ -334,11 +350,24 @@ export function AgentInspector({
     setSubmitting(false);
   };
 
+  const config = useAtomValue(environmentSession.initialConfigValueAtom(threadRef.environmentId));
+  const tasks =
+    active && config?.environment.capabilities.threadTasksV1 === true ? (
+      <AgentTasksSection
+        mode="direct"
+        environmentId={threadRef.environmentId}
+        threadId={threadRef.threadId}
+      />
+    ) : null;
+
   return (
     <>
       <AppBar title={gt("Agent")} />
       <AgentInspectorDetails
+        tasks={tasks}
         panel={panel}
+        canEditContextPolicy={contextPolicyActions.canEdit}
+        onSaveContextPolicy={contextPolicyActions.savePolicy}
         compactAction={
           compaction === "hidden" ? null : (
             <Button
@@ -383,8 +412,20 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
     expanded: toolsExpanded,
     summary: toolkitPolicySummary,
   });
+  const config = useAtomValue(environmentSession.initialConfigValueAtom(target.viaEnvironmentId));
+  const tasks =
+    config?.environment.capabilities.peerThreadTasksRelayV1 === true ? (
+      <AgentTasksSection
+        mode="linked"
+        viaEnvironmentId={target.viaEnvironmentId}
+        environmentId={target.environmentId}
+        threadId={target.threadId}
+        environmentLabel={target.label}
+      />
+    ) : null;
   return (
     <AgentInspectorDetails
+      tasks={tasks}
       panel={panel}
       connectionNote={linkedAgentPanelNote(target.label, resolve)}
       toolsSection={
@@ -404,13 +445,22 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
 }
 
 function AgentInspectorDetails({
+  tasks,
   panel,
   compactAction,
+  canEditContextPolicy = false,
+  onSaveContextPolicy,
   connectionNote,
   toolsSection,
 }: {
+  readonly tasks?: ReactNode;
   readonly panel: AgentPanel | null;
   readonly compactAction?: ReactNode;
+  readonly canEditContextPolicy?: boolean;
+  readonly onSaveContextPolicy?: (
+    contextPolicy: ThreadContextPolicy | null,
+    commandId: CommandId,
+  ) => Promise<SaveMobileContextPolicyResult>;
   readonly connectionNote?: string;
   readonly toolsSection?: ReactNode;
 }) {
@@ -424,6 +474,7 @@ function AgentInspectorDetails({
       contentContainerClassName="px-4 pb-8"
       className="flex-1 bg-screen"
     >
+      {tasks}
       {rows === null ? (
         <Text className="py-4 text-sm text-foreground-muted">
           {gt("Agent details are unavailable.")}
@@ -438,25 +489,47 @@ function AgentInspectorDetails({
           </InspectorSection>
           <InspectorSection title={gt("Context")} action={compactAction}>
             {rows.contextMeter.used === null ? null : (
-              <View
-                accessibilityElementsHidden
-                importantForAccessibility="no-hide-descendants"
-                className="relative h-1 rounded-full bg-subtle-strong"
-              >
+              <View className="gap-1.5">
                 <View
-                  className="h-full rounded-full bg-foreground/65"
-                  style={{ width: `${rows.contextMeter.used}%` }}
-                />
-                {rows.contextMeter.ticks.map((tick) => (
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                  className="relative h-1 rounded-full bg-subtle-strong"
+                >
                   <View
-                    key={tick}
-                    className="absolute -top-0.5 h-2 w-px bg-foreground"
-                    style={{ left: `${tick}%` }}
+                    className="h-full rounded-full bg-foreground/65"
+                    style={{ width: `${rows.contextMeter.used}%` }}
                   />
-                ))}
+                  {rows.contextMeter.ticks.map((tick) => (
+                    <View
+                      key={tick}
+                      className="absolute -top-0.5 h-2 w-px bg-foreground"
+                      style={{ left: `${tick}%` }}
+                    />
+                  ))}
+                </View>
+                {rows.contextMeter.markers.length > 0 ? (
+                  <View className="gap-0.5">
+                    {rows.contextMeter.markers.map((marker) => (
+                      <Text
+                        key={`${marker.kind}:${marker.tokens}`}
+                        className="text-xs text-foreground-muted tabular-nums"
+                      >
+                        {marker.label}
+                      </Text>
+                    ))}
+                  </View>
+                ) : null}
               </View>
             )}
             <InspectorRows rows={rows.contextRows} />
+            {panel !== null && panel.context.policy !== null && rows.contextPolicy !== null ? (
+              <MobileContextPolicySection
+                policy={panel.context.policy}
+                presented={rows.contextPolicy}
+                canEdit={canEditContextPolicy}
+                {...(onSaveContextPolicy === undefined ? {} : { onSave: onSaveContextPolicy })}
+              />
+            ) : null}
           </InspectorSection>
           <InspectorSection title={gt("Stats")}>
             <InspectorStats rows={rows.statsRows} />

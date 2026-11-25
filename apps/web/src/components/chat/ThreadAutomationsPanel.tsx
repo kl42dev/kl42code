@@ -10,6 +10,7 @@ import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type ScheduledTask,
+  type ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
@@ -73,12 +74,22 @@ function taskScheduleLine(
   );
 }
 
+export function scheduledTasksSettingsSearch(
+  environmentId: EnvironmentId,
+  taskId?: ScheduledTaskId,
+) {
+  return taskId === undefined ? { environmentId } : { environmentId, taskId };
+}
+
 export function ThreadAutomationsPanel(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
 }) {
   const canOperate = useAtomValue(
     serverEnvironment.runScheduledTaskNow.permissionAtom(props.environmentId),
+  );
+  const canEditSchedules = useAtomValue(
+    serverEnvironment.upsertScheduledTask.permissionAtom(props.environmentId),
   );
   const tasksQuery = useEnvironmentQuery(
     serverEnvironment.scheduledTasksLive({ environmentId: props.environmentId, input: {} }),
@@ -152,29 +163,31 @@ export function ThreadAutomationsPanel(props: {
       title={gt("Automations")}
       data-thread-automations-panel
       actions={
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <ThreadDetailsControl
-                size="icon-xs"
-                variant="ghost"
-                part="icon"
-                aria-label={gt("Manage scheduled tasks")}
-                onClick={() =>
-                  void navigate({
-                    to: "/settings/scheduled-tasks",
-                    search: { environmentId: props.environmentId },
-                  })
-                }
-              >
-                <Settings2Icon className="size-3.5" />
-              </ThreadDetailsControl>
-            }
-          />
-          <TooltipPopup>
-            <T>Manage scheduled tasks</T>
-          </TooltipPopup>
-        </Tooltip>
+        canEditSchedules ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  aria-label={gt("Manage scheduled tasks")}
+                  onClick={() =>
+                    void navigate({
+                      to: "/settings/scheduled-tasks",
+                      search: scheduledTasksSettingsSearch(props.environmentId),
+                    })
+                  }
+                >
+                  <Settings2Icon className="size-3.5" />
+                </ThreadDetailsControl>
+              }
+            />
+            <TooltipPopup>
+              <T>Manage scheduled tasks</T>
+            </TooltipPopup>
+          </Tooltip>
+        ) : null
       }
     >
       <ul className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0">
@@ -212,29 +225,31 @@ export function ThreadAutomationsPanel(props: {
                 </p>
               </TooltipPopup>
             </Tooltip>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <ThreadDetailsControl
-                    size="icon-xs"
-                    variant="ghost"
-                    part="icon"
-                    aria-label={gt("Edit {title}", { title: task.title })}
-                    onClick={() =>
-                      void navigate({
-                        to: "/settings/scheduled-tasks",
-                        search: { environmentId: props.environmentId, taskId: task.id },
-                      })
-                    }
-                  >
-                    <PencilIcon className="size-3.5" />
-                  </ThreadDetailsControl>
-                }
-              />
-              <TooltipPopup>
-                <T>Edit automation</T>
-              </TooltipPopup>
-            </Tooltip>
+            {canEditSchedules ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <ThreadDetailsControl
+                      size="icon-xs"
+                      variant="ghost"
+                      part="icon"
+                      aria-label={gt("Edit {title}", { title: task.title })}
+                      onClick={() =>
+                        void navigate({
+                          to: "/settings/scheduled-tasks",
+                          search: scheduledTasksSettingsSearch(props.environmentId, task.id),
+                        })
+                      }
+                    >
+                      <PencilIcon className="size-3.5" />
+                    </ThreadDetailsControl>
+                  }
+                />
+                <TooltipPopup>
+                  <T>Edit automation</T>
+                </TooltipPopup>
+              </Tooltip>
+            ) : null}
             {/* Webhook tasks need a request from their URL. */}
             {task.schedule.type === "webhook" ? null : (
               <Tooltip>

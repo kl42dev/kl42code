@@ -31,7 +31,7 @@ function workspaceArea(element: Element): HTMLElement | null {
   return root instanceof ShadowRoot ? workspaceArea(root.host) : null;
 }
 
-function isWorkspaceElementVisible(element: HTMLElement): boolean {
+export function isWorkspaceElementVisible(element: HTMLElement): boolean {
   if (
     !element.isConnected ||
     element.closest(
@@ -222,18 +222,30 @@ export function createWorkspaceFocusController(doc: Document) {
           areas.find((element) => element.dataset.workspaceArea === "conversation") ??
           areas.find((element) => element.dataset.workspaceArea === "panel"))
         : areas.find((element) => element.dataset.workspaceArea === name);
+    if (selector) {
+      const candidates =
+        name === "content"
+          ? area
+            ? [area]
+            : []
+          : areas.filter((element) => element.dataset.workspaceArea === name);
+      for (const candidate of candidates) {
+        const candidateSurface = candidate.querySelector("[data-right-panel-surface-content]");
+        if (candidateSurface && !candidateSurface.hasChildNodes()) continue;
+        const target = candidate.querySelector<HTMLElement>(selector);
+        if (!target || !isWorkspaceElementVisible(target)) continue;
+        target.scrollIntoView({ block: "nearest" });
+        target.focus({ preventScroll: true });
+        if (doc.activeElement === target) return true;
+      }
+      return false;
+    }
     if (!area) return false;
     const surface = area.querySelector("[data-right-panel-surface-content]");
     // A lazy surface's Suspense fallback is empty. Wait for its content instead
     // of claiming focus on the tab strip before the useful controls mount.
     if (surface && !surface.hasChildNodes()) return false;
-    if (!selector && surface?.contains(doc.activeElement)) return true;
-    if (selector) {
-      const target = area.querySelector<HTMLElement>(selector);
-      if (!target || !isWorkspaceElementVisible(target)) return false;
-      target.focus({ preventScroll: true });
-      return doc.activeElement === target;
-    }
+    if (surface?.contains(doc.activeElement)) return true;
     return focusArea(area, restore);
   };
   const move = (direction: 1 | -1, fromArea?: string, closingPalette = false) => {

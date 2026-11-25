@@ -23,7 +23,7 @@ import {
 } from "@t3tools/shared/paletteSearch";
 import { searchMatchHintLabel } from "@t3tools/shared/paletteSearchCopy";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   KeyboardAvoidingView,
   Modal,
@@ -75,7 +75,14 @@ import {
   type CommandPaletteItem,
   type CommandPaletteResult,
 } from "./commandPaletteItems";
-import { parseActiveThreadPath, type HardwareKeyboardCommand } from "./hardwareKeyboardCommands";
+import {
+  getFocusedThreadTasksOpenerVersion,
+  hasFocusedThreadTasksOpener,
+  openFocusedThreadTasks,
+  parseActiveThreadPath,
+  subscribeToFocusedThreadTasksOpeners,
+  type HardwareKeyboardCommand,
+} from "./hardwareKeyboardCommands";
 import { threadJumpIndex } from "./threadKeyboardShortcuts";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { openSettings } from "../settings/settings-navigation";
@@ -106,6 +113,7 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   files: "doc.text",
   terminal: "terminal",
   review: PullRequestGlyph.pullRequest,
+  tasks: "info.circle",
   copyThreadReference: "link",
 };
 
@@ -297,6 +305,13 @@ export function CommandPalette(props: {
     triageEnvironmentId !== null &&
     serverConfigs.get(triageEnvironmentId)?.environment.capabilities.triage === true;
   const canShareWithGuest = useCanShareWithGuest(activeThreadRef?.environmentId ?? null);
+  const focusedTasksVersion = useSyncExternalStore(
+    subscribeToFocusedThreadTasksOpeners,
+    getFocusedThreadTasksOpenerVersion,
+    getFocusedThreadTasksOpenerVersion,
+  );
+  const canOpenFocusedTasks =
+    focusedTasksVersion >= 0 && hasFocusedThreadTasksOpener(activeThreadRef);
   const contentMatchByKey = new Map(
     search.matches
       .filter((match) => match.source === "user" || match.source === "assistant")
@@ -443,6 +458,17 @@ export function CommandPalette(props: {
           run: () => runCommand(command),
         })),
       );
+      if (canOpenFocusedTasks) {
+        actions.push({
+          key: "tasks",
+          kind: "action",
+          title: gt("Tasks"),
+          searchTerms: ["agent", "tasks", "running", "queue", "stop", "inspector"],
+          run: () => {
+            openFocusedThreadTasks(activeThreadRef);
+          },
+        });
+      }
       if (canShareWithGuest) {
         actions.push({
           key: "shareWithGuest",
@@ -529,6 +555,7 @@ export function CommandPalette(props: {
     activeThreadRef,
     environments.length,
     canTriage,
+    canOpenFocusedTasks,
     canShareWithGuest,
     navigation,
     projects,

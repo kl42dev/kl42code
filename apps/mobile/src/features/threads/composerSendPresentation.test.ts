@@ -7,6 +7,7 @@ import {
 
 import {
   resolveComposerSendPresentation,
+  resolveComposerStopAccessibilityLabel,
   resolveMobileComposerActions,
 } from "./composerSendPresentation";
 
@@ -194,5 +195,37 @@ describe("resolveMobileComposerActions", () => {
       showStopAction: false,
       showStopBesideSend: false,
     });
+  });
+});
+
+describe("resolveComposerStopAccessibilityLabel", () => {
+  it("announces Cancel worktree setup while awaiting bootstrap regardless of threadStop capability", () => {
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: true,
+        supportsThreadStop: true,
+      }),
+    ).toBe("Cancel worktree setup");
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: true,
+        supportsThreadStop: false,
+      }),
+    ).toBe("Cancel worktree setup");
+  });
+
+  it("keeps Stop thread on servers with threadStop and Stop agent on older servers", () => {
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: false,
+        supportsThreadStop: true,
+      }),
+    ).toBe("Stop thread");
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: false,
+        supportsThreadStop: false,
+      }),
+    ).toBe("Stop agent");
   });
 });

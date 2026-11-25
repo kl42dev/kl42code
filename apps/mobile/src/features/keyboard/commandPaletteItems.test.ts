@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vite-plus/test";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { filterCommandPaletteItems, type CommandPaletteItem } from "./commandPaletteItems";
+import {
+  hasFocusedThreadTasksOpener,
+  openFocusedThreadTasks,
+  registerFocusedThreadTasksOpener,
+} from "./hardwareKeyboardCommands";
 
 const NOW = Date.UTC(2026, 9, 23);
 
@@ -52,5 +58,51 @@ describe("filterCommandPaletteItems", () => {
       ["siva:one", true],
     ]);
     expect(filterCommandPaletteItems(items, "> layout", ["siva:one"], NOW)).toEqual([]);
+  });
+
+  it("matches the Tasks action when searching tasks or agent", () => {
+    const withTasks = [
+      ...items,
+      item("tasks", "Tasks", "action", ["agent", "tasks", "running", "queue", "stop", "inspector"]),
+    ];
+    expect(keys(filterCommandPaletteItems(withTasks, "tasks", [], NOW))).toContain("tasks");
+    expect(keys(filterCommandPaletteItems(withTasks, "agent", [], NOW))).toContain("tasks");
+  });
+});
+
+describe("focused thread Tasks palette opener", () => {
+  it("opens Tasks only while the same (environmentId, threadId) remains focused", () => {
+    const threadA = {
+      environmentId: EnvironmentId.make("env-a"),
+      threadId: ThreadId.make("thread-a"),
+    };
+    const threadB = {
+      environmentId: EnvironmentId.make("env-a"),
+      threadId: ThreadId.make("thread-b"),
+    };
+    const openA = vi.fn();
+    const openB = vi.fn();
+
+    expect(hasFocusedThreadTasksOpener(threadA)).toBe(false);
+    expect(openFocusedThreadTasks(threadA)).toBe(false);
+
+    const disposeA = registerFocusedThreadTasksOpener(threadA, openA);
+    expect(hasFocusedThreadTasksOpener(threadA)).toBe(true);
+    expect(hasFocusedThreadTasksOpener(threadB)).toBe(false);
+    expect(openFocusedThreadTasks(threadB)).toBe(false);
+    expect(openFocusedThreadTasks(threadA)).toBe(true);
+    expect(openA).toHaveBeenCalledTimes(1);
+
+    // Switching focus to thread B prevents a late thread-A invocation from firing.
+    const disposeB = registerFocusedThreadTasksOpener(threadB, openB);
+    expect(openFocusedThreadTasks(threadA)).toBe(false);
+    expect(openA).toHaveBeenCalledTimes(1);
+    expect(openFocusedThreadTasks(threadB)).toBe(true);
+    expect(openB).toHaveBeenCalledTimes(1);
+
+    disposeB();
+    disposeA();
+    expect(hasFocusedThreadTasksOpener(threadA)).toBe(false);
+    expect(openFocusedThreadTasks(threadA)).toBe(false);
   });
 });

@@ -34,6 +34,7 @@ const reactTests = [
   "src/features/files/ZipArchiveView.test.tsx",
   "src/features/pull-requests/guide/useReviewGuide.test.tsx",
   "src/features/settings/SettingsServerControlsRouteScreen.test.tsx",
+  "src/features/settings/components/ProjectContextPolicySection.test.tsx",
   "src/features/settings/SettingsScheduledTasksRouteScreen.test.tsx",
   "src/features/settings/components/GatewayKeyField.test.tsx",
   "src/features/settings/ModelGatewayPresetSettings.test.tsx",
@@ -70,6 +71,12 @@ const reactTests = [
   "src/features/connection/LinkedEnvironmentsSection.test.tsx",
   "src/features/devices/device-stream.browser.test.ts",
   "src/features/keyboard/keyboardControllerState.test.tsx",
+  "src/features/threads/SubagentStopButton.test.tsx",
+  "src/features/threads/NativeChildWorkSheet.test.tsx",
+  "src/features/threads/ThreadDetailScreen.test.tsx",
+  "src/features/threads/AgentTasksSection.test.tsx",
+  "src/features/threads/LinkedThreadSheet.test.tsx",
+  "src/features/threads/ThreadAgentsSheet.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

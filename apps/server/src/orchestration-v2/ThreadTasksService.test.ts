@@ -10,6 +10,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
   PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
   PeerThreadChildStatusFrameV1,
   type PeerThreadChildStatusV1,
@@ -36,6 +37,17 @@ import {
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import type { ProviderAdapterV2SessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { EnvironmentRegistry } from "../../../../packages/client-runtime/src/connection/registry.ts";
+import { EnvironmentSupervisor } from "../../../../packages/client-runtime/src/connection/supervisor.ts";
+import type { RpcSession } from "../../../../packages/client-runtime/src/rpc/session.ts";
+import {
+  canPageThreadTaskReceipts,
+  createThreadTasksEnvironmentAtoms,
+  selectThreadTaskAction,
+  selectThreadTasks,
+} from "../../../../packages/client-runtime/src/state/threadTasks.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -286,6 +298,123 @@ function makeHarness<ReceiptError = never>(options?: {
 }
 
 describe("ThreadTasksService", () => {
+  it.effect(
+    "assembles a live Tasks cut with a roster and no controls before action proofs are published",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:tasks-client-cut");
+        const owner = { environmentId: envId, threadId };
+        const runId = RunId.make("run:tasks-client-cut");
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const tasks = yield* ThreadTasksService.ThreadTasksService;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("event:tasks-client-thread"),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: makeThread(threadId, now),
+            },
+            {
+              id: EventId.make("event:tasks-client-queue"),
+              type: "run.created",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                providerInstanceId: instanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make("message:tasks-client-queue"),
+                rootNodeId: NodeId.make("node:tasks-client-queue"),
+                activeAttemptId: null,
+                status: "queued",
+                queuePosition: 1,
+                requestedAt: now,
+                startedAt: null,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+        let subscriptions = 0;
+        let actionRequests = 0;
+        let pageRequests = 0;
+        const socket = {
+          initialConfig: Effect.succeed({
+            environment: { capabilities: { threadTasksV1: true } },
+          }),
+          client: {
+            [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: () => {
+              subscriptions += 1;
+              return tasks.subscribe({ owner, authority: ordinaryOperator });
+            },
+            [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: () => {
+              actionRequests += 1;
+              return Effect.die("Read-only Tasks must not send an action");
+            },
+            [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: () => {
+              pageRequests += 1;
+              return Effect.die("Read-only Tasks must not request receipt pages");
+            },
+          },
+        } as unknown as RpcSession;
+        const supervisor = {
+          target: { environmentId: envId, label: "Local fixture" },
+          session: yield* SubscriptionRef.make(Option.some(socket)),
+        } as unknown as EnvironmentSupervisor["Service"];
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+          } as unknown as EnvironmentRegistry["Service"]),
+        );
+        const atoms = createThreadTasksEnvironmentAtoms(runtime);
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+        const direct = atoms.directTasksAtom(owner);
+        yield* AtomRegistry.mount(registry, direct);
+        const state = yield* AtomRegistry.toStream(registry, direct).pipe(
+          Stream.filter((current) => current.sync.kind === "ready"),
+          Stream.runHead,
+        );
+        const ready = Option.getOrThrow(state);
+        const view = selectThreadTasks(ready);
+        assert.strictEqual(view.rowCount, 1);
+        const row = view.rows[0]!;
+        assert.strictEqual(row.kind, "queue");
+        assert.isNull(selectThreadTaskAction(ready, row.key));
+        assert.isNull(view.stopAllAction);
+        const access = registry.get(atoms.readAccessAtom(envId));
+        assert.isTrue(access.readable);
+        assert.isFalse(canPageThreadTaskReceipts(ready, access));
+        const page = yield* Effect.promise(() =>
+          atoms.fetchReceiptPage(registry, {
+            environmentId: envId,
+            input: { threadId, page: { kind: "history" } },
+            expectedAccessKey: access.accessKey,
+            state: ready,
+          }),
+        );
+        assert.strictEqual(page._tag, "Failure");
+        assert.deepStrictEqual(
+          { subscriptions, actionRequests, pageRequests },
+          {
+            subscriptions: 1,
+            actionRequests: 0,
+            pageRequests: 0,
+          },
+        );
+      }).pipe(Effect.provide(makeHarness())),
+  );
+
   it.effect("publishes committed receipt-only revisions to the mounted owner reader", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread:tasks-receipt-owner");

@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 import type { NavigationState, PartialState } from "@react-navigation/native";
 import { Atom } from "effect/reactivity";
 
@@ -13,11 +13,18 @@ export type ScheduledTaskEditor = {
   readonly draft: ScheduledTaskDraft;
 };
 
+export type ScheduledTaskEditorTarget = {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly scheduleId: ScheduledTaskId;
+};
+
 type ScheduledTaskEditorSession = {
   readonly id: number;
   readonly initial: ScheduledTaskEditor | null;
   readonly current: ScheduledTaskEditor | null;
   readonly saving: boolean;
+  readonly pendingTarget: ScheduledTaskEditorTarget | null;
 };
 
 export const scheduledTaskEditorSessionAtom = Atom.make<ScheduledTaskEditorSession | null>(
@@ -45,7 +52,40 @@ export function startScheduledTaskEditor(next: ScheduledTaskEditor | null): void
     initial: next,
     current: next,
     saving: false,
+    pendingTarget: null,
   });
+}
+
+/** Opens the editor for a schedule identified only by destination and id, without falling back to another environment. */
+export function startScheduledTaskEditorById(target: ScheduledTaskEditorTarget): void {
+  newTaskLinkAwaitsDiscard = false;
+  appAtomRegistry.set(scheduledTaskEditorSessionAtom, {
+    id: ++nextEditorId,
+    initial: null,
+    current: null,
+    saving: false,
+    pendingTarget: target,
+  });
+}
+
+/** Populates a pending deep-link session once its destination's task list has loaded. */
+export function hydrateScheduledTaskEditor(sessionId: number, next: ScheduledTaskEditor): boolean {
+  const session = appAtomRegistry.get(scheduledTaskEditorSessionAtom);
+  if (
+    !session ||
+    session.id !== sessionId ||
+    session.pendingTarget === null ||
+    session.current !== null
+  ) {
+    return false;
+  }
+  appAtomRegistry.set(scheduledTaskEditorSessionAtom, {
+    ...session,
+    initial: next,
+    current: next,
+    pendingTarget: null,
+  });
+  return true;
 }
 
 export function updateScheduledTaskEditor(
@@ -62,6 +102,7 @@ export function updateScheduledTaskEditor(
     initial: session ? session.initial : previous,
     current: typeof update === "function" ? update(previous) : update,
     saving: session?.saving ?? false,
+    pendingTarget: session?.pendingTarget ?? null,
   });
 }
 
@@ -75,7 +116,7 @@ export function setScheduledTaskEditorSaving(
     scheduledTaskEditorSessionAtom,
     session
       ? { ...session, saving }
-      : { id: 0, initial: defaultEditor, current: defaultEditor, saving },
+      : { id: 0, initial: defaultEditor, current: defaultEditor, saving, pendingTarget: null },
   );
 }
 

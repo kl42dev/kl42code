@@ -347,16 +347,27 @@ Claude instances can also compact idle threads for you. See
 
 ## Inspect a thread's agent
 
-On web and desktop, choose **Agent** from the right panel's add menu or search for **Open agent
-panel** (or **tools**) in the command palette. You can assign a shortcut in **Settings →
-Keybindings**. On mobile, choose **Open agent panel** from the thread header. The inspector opens
-beside the conversation on wide screens and in a sheet on narrower screens.
+On web and desktop, pick **Agent** from the right panel's add menu or search for **Open agent
+panel**, **context policy**, or **tools** in the command palette. Where the server supports Tasks,
+you can also choose **Tasks** in the thread header or search for **Tasks**. Assign a shortcut in
+**Settings → Keybindings**. On mobile, choose **Open agent panel** from the thread header. The
+inspector opens beside the conversation on wide screens and in a sheet on narrower screens.
+
+When available, **Tasks** appears at the top of the panel. It lists the thread’s work and shows
+recent stop summaries when available. Use the existing thread controls to stop work.
 
 **Session** shows the environment, provider account, model, and native session ID. **Context**
-shows the window and last compaction when the provider reports them. **Compact now** sends
-`/compact` to the current session and keeps your draft. **Stats** shows recorded totals and the
-last finished turn. Costs stay in their reported currencies, and T3 labels its own estimates.
-A total marked **At least** excludes finished turns whose costs are unknown.
+shows the window, compaction policy, and last compaction when the provider reports them. **Compact
+now** sends `/compact` to the current session and keeps your draft. You can set a default
+compaction policy per project in **Settings → Projects** (on mobile, select a project in
+**Settings → Threads**) and override or bypass it for a thread in the Agent panel when the
+thread's provider supports it. Saved policies show whether they are **Applied** or **Saved, not
+applied** along with the reason (for example, when a provider or model version does not yet
+support custom compaction thresholds). A linked preview shows the saved policy with status
+unknown; open the thread directly on its owning environment to see whether it applies or to edit it.
+**Stats** shows recorded totals and the last finished
+turn. Costs stay in their reported currencies, and T3 labels its own estimates. A total marked
+**At least** excludes finished turns whose costs are unknown.
 
 **Tools** starts collapsed at the bottom of the Agent panel and is read-only. Expand it on a direct
 thread to inspect the thread's T3 tool groups, active tool connection, capability access, catalog

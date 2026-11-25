@@ -6,9 +6,16 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  initialThreadTasksState,
+  reduceThreadTasks,
+  type ThreadTasksState,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import { threadTasksFixtures } from "@t3tools/client-runtime/state/thread-tasks-fixtures";
+import { EnvironmentId, ProjectId, ThreadId, type ServerConfig } from "@t3tools/contracts";
+import { GTProvider } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -17,18 +24,44 @@ import { openCommandPalette } from "../commandPaletteBus";
 import { useCommandPaletteStore } from "../commandPaletteStore";
 import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
 import { removeLocalStorageItem } from "../hooks/useLocalStorage";
+import deTranslations from "../i18n/translations/de.json";
+import koTranslations from "../i18n/translations/ko.json";
+import { startWorkspaceFocus, workspaceAreaProps } from "../lib/workspaceFocus";
 import { useRightPanelStore } from "../rightPanelStore";
+import { ThreadTasksOverrideProvider } from "../state/threadTasks";
 import { makeThreadFixture } from "../test-fixtures";
+import type { ThreadRouteTarget } from "../threadRoutes";
 import type { Project, Thread } from "../types";
+import { AgentPanel } from "./chat/AgentPanel";
+import { openAgentTasks } from "./chat/agentPanel.logic";
 import { CommandPalette } from "./CommandPalette";
 
 const entities = vi.hoisted(() => ({
   projects: [] as ReadonlyArray<Project>,
   threads: [] as ReadonlyArray<Thread>,
   activeThread: undefined as Thread | undefined,
+  routeTarget: null as ThreadRouteTarget | null,
   delegatedUnderParent: new Set<string>() as ReadonlySet<string>,
+  tasksEnvironment: null as EnvironmentId | null,
   handleNewThread: vi.fn(async () => undefined),
 }));
+vi.mock("../state/session", async (original) => {
+  const actual = await original<typeof import("../state/session")>();
+  const { Atom } = await import("effect/reactivity");
+  const tasksConfig = Atom.make<ServerConfig | null>({
+    environment: { capabilities: { threadTasksV1: true } },
+  } as ServerConfig);
+  return {
+    ...actual,
+    environmentSession: {
+      ...actual.environmentSession,
+      initialConfigValueAtom: (environmentId: EnvironmentId) =>
+        environmentId === entities.tasksEnvironment
+          ? tasksConfig
+          : actual.environmentSession.initialConfigValueAtom(environmentId),
+    },
+  };
+});
 vi.mock("../state/server", async (original) => {
   const actual = await original<typeof import("../state/server")>();
   const { Atom } = await import("effect/reactivity");
@@ -60,6 +93,13 @@ vi.mock("../state/entities", async (original) => ({
   useVisibleThreadShells: () => entities.threads,
   useDelegatedUnderParent: () => entities.delegatedUnderParent,
 }));
+vi.mock("../hooks/useThreadRouteTarget", async (original) => {
+  const actual = await original<typeof import("../hooks/useThreadRouteTarget")>();
+  return {
+    ...actual,
+    useThreadRouteTarget: () => entities.routeTarget ?? actual.useThreadRouteTarget(),
+  };
+});
 
 function setup(state: Partial<typeof entities> = {}) {
   // Earlier browser test files share this origin's localStorage; a remembered project
@@ -69,6 +109,8 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.projects = state.projects ?? [];
   entities.threads = state.threads ?? [];
   entities.activeThread = state.activeThread;
+  entities.routeTarget = state.routeTarget ?? null;
+  entities.tasksEnvironment = state.tasksEnvironment ?? null;
   entities.delegatedUnderParent = state.delegatedUnderParent ?? new Set();
   entities.handleNewThread.mockClear();
 }
@@ -304,6 +346,204 @@ describe("CommandPalette open intents", () => {
       }),
     );
   });
+
+  it("restores focus to the real pre-palette opener when opening Tasks via Enter and closing Agent, and scopes heading focus to the target thread (P2-4)", async () => {
+    const environmentId = EnvironmentId.make("local");
+    const otherThreadId = ThreadId.make("thread-a");
+    const targetThreadId = ThreadId.make("thread-b");
+    const targetRef = scopeThreadRef(environmentId, targetThreadId);
+    const otherRef = scopeThreadRef(environmentId, otherThreadId);
+    const idleState: ThreadTasksState = threadTasksFixtures.idle.frames.reduce(
+      (acc, frame) => reduceThreadTasks(acc, { kind: "frame", connectionId: "c1", frame }),
+      reduceThreadTasks(initialThreadTasksState, {
+        kind: "connect",
+        connectionId: "c1",
+        owner: { environmentId, threadId: targetThreadId },
+        mode: "direct",
+      }),
+    );
+
+    setup({
+      threads: [
+        makeThreadFixture({ environmentId, id: otherThreadId, title: "Other thread" }),
+        makeThreadFixture({ environmentId, id: targetThreadId, title: "Target thread" }),
+      ],
+      routeTarget: { kind: "server", threadRef: targetRef },
+    });
+    useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
+
+    function Harness() {
+      const targetPanel = useRightPanelStore(
+        (store) => store.byThreadKey[scopedThreadKey(targetRef)],
+      );
+      const isTargetAgentOpen =
+        targetPanel?.isOpen === true &&
+        targetPanel.surfaces.some(
+          (surface) => surface.id === targetPanel.activeSurfaceId && surface.kind === "agent",
+        );
+
+      return (
+        <ThreadTasksOverrideProvider value={{ getDirectState: () => idleState }}>
+          <CommandPalette>
+            <div {...workspaceAreaProps("content", 1)}>
+              <button type="button">Fallback content button</button>
+              <button type="button">Composer toolbar opener</button>
+              <button type="button" onClick={() => openAgentTasks(targetRef)}>
+                Keyboard shortcut opener
+              </button>
+            </div>
+            {/* A hidden surface for the same thread must NOT consume the heading focus request. */}
+            <div {...workspaceAreaProps("panel", 2)} hidden data-testid="hidden-target-panel">
+              <div data-right-panel-surface-content>
+                <AgentPanel
+                  threadRef={targetRef}
+                  config={null}
+                  projectPath={null}
+                  environmentLabel="Local"
+                  compactDisabled
+                  compactTarget={null}
+                  onCompact={() => undefined}
+                />
+              </div>
+            </div>
+            {/* Another thread's Tasks heading already mounted first in DOM order. */}
+            <div {...workspaceAreaProps("panel", 3)} data-testid="other-thread-panel">
+              <div data-right-panel-surface-content>
+                <AgentPanel
+                  threadRef={otherRef}
+                  config={null}
+                  projectPath={null}
+                  environmentLabel="Local"
+                  compactDisabled
+                  compactTarget={null}
+                  onCompact={() => undefined}
+                />
+              </div>
+            </div>
+            {isTargetAgentOpen ? (
+              <div {...workspaceAreaProps("panel", 4)} data-testid="target-thread-panel">
+                <button
+                  type="button"
+                  onClick={() => useRightPanelStore.getState().closeSurface(targetRef, "agent")}
+                >
+                  Close panel
+                </button>
+                <div data-right-panel-surface-content>
+                  <AgentPanel
+                    threadRef={targetRef}
+                    config={null}
+                    projectPath={null}
+                    environmentLabel="Local"
+                    compactDisabled
+                    compactTarget={null}
+                    onCompact={() => undefined}
+                  />
+                </div>
+              </div>
+            ) : null}
+          </CommandPalette>
+        </ThreadTasksOverrideProvider>
+      );
+    }
+
+    await using screen = await render(<Harness />, {
+      router: `/${environmentId}/${targetThreadId}`,
+    });
+    const stopWorkspaceFocus = startWorkspaceFocus(screen.router!);
+    using _workspaceFocus = { [Symbol.dispose]: stopWorkspaceFocus };
+
+    const opener = screen.getByRole("button", { name: "Composer toolbar opener", exact: true });
+    (opener.element() as HTMLElement).focus();
+    expect(document.activeElement).toBe(opener.element());
+
+    openCommandPalette();
+    const searchInput = page.getByPlaceholder("Search commands, projects, and threads...");
+    await expect.element(searchInput).toHaveFocus();
+    await userEvent.fill(searchInput, "Open agent panel");
+    await expect.element(page.getByRole("option", { name: /Open agent panel/ })).toBeVisible();
+    await userEvent.keyboard("{Enter}");
+
+    // Target thread's visible Tasks heading (NOT the hidden or other thread's heading) receives focus.
+    const targetPanel = screen.getByTestId("target-thread-panel");
+    await expect.element(targetPanel).toBeVisible();
+    const targetHeading = targetPanel.getByRole("heading", { name: "Tasks", exact: true });
+    await vi.waitFor(() => expect(document.activeElement).toBe(targetHeading.element()));
+    expect(
+      useRightPanelStore.getState().agentSectionTargetByThreadKey[scopedThreadKey(targetRef)],
+    ).toBeUndefined();
+
+    // Closing the Agent panel must return focus to the real pre-palette opener button.
+    await targetPanel.getByRole("button", { name: "Close panel", exact: true }).click();
+    await expect.element(targetPanel).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(document.activeElement).toBe(opener.element()));
+
+    // Opening via direct keyboard action and closing via store close restores that opener too.
+    const keyboardOpener = screen.getByRole("button", {
+      name: "Keyboard shortcut opener",
+      exact: true,
+    });
+    (keyboardOpener.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(targetPanel).toBeVisible();
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(
+        targetPanel.getByRole("heading", { name: "Tasks", exact: true }).element(),
+      ),
+    );
+    await act(() => {
+      useRightPanelStore.getState().close(targetRef);
+    });
+    await expect.element(targetPanel).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(document.activeElement).toBe(keyboardOpener.element()));
+  });
+
+  it.each([
+    ["de", "Aufgaben", deTranslations],
+    ["ko", "작업", koTranslations],
+  ] as const)(
+    "matches the localized Tasks label (%s: %s) in Command Palette search and opens the Agent panel (P3-2)",
+    async (locale, localizedTasksLabel, translations) => {
+      const environmentId = EnvironmentId.make("local");
+      const targetThreadId = ThreadId.make("thread-localized");
+      const targetRef = scopeThreadRef(environmentId, targetThreadId);
+
+      setup({
+        threads: [
+          makeThreadFixture({ environmentId, id: targetThreadId, title: "Localized thread" }),
+        ],
+        routeTarget: { kind: "server", threadRef: targetRef },
+        tasksEnvironment: environmentId,
+      });
+      useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
+
+      await using screen = await render(
+        <GTProvider locale={locale} translations={{ [locale]: translations as never }}>
+          <CommandPalette>{null}</CommandPalette>
+        </GTProvider>,
+        { router: `/${environmentId}/${targetThreadId}` },
+      );
+
+      try {
+        openCommandPalette({ query: localizedTasksLabel });
+        const option = page.getByRole("option", { name: /Open agent panel/ });
+        await expect.element(option).toBeVisible();
+        await option.click();
+
+        await vi.waitFor(() => {
+          const panel = useRightPanelStore.getState().byThreadKey[scopedThreadKey(targetRef)];
+          expect(panel?.isOpen).toBe(true);
+          expect(panel?.activeSurfaceId).toBe("agent");
+        });
+      } finally {
+        // GTProvider updates a module-level locale singleton; restore English before subsequent tests.
+        await screen.rerender(
+          <GTProvider locale="en" translations={{ en: {} }}>
+            {null}
+          </GTProvider>,
+        );
+      }
+    },
+  );
 
   it("numbers filtered New thread in... rows from 1 and jumps to them", async () => {
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");

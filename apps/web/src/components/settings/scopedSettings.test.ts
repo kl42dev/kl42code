@@ -18,8 +18,10 @@ import {
   createScopedSettingsWriter,
   persistScopedSettingsPatch,
   planProjectOverridesClear,
+  planScopedProjectContextPolicyPatch,
   planScopedSettingsClear,
   planScopedSettingsPatch,
+  readScopedProjectContextPolicy,
   scopedIdleCompaction,
   resolveScopedSettingsTargets,
   scopedSettingsAreMixed,
@@ -998,5 +1000,418 @@ describe("model selection patches at project scope", () => {
       optionsPlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]
         ?.textGenerationModelSelection,
     ).toEqual({ ...saved, options });
+  });
+});
+
+describe("project context policy defaults", () => {
+  const withCapability = (env: ReturnType<typeof environment>, projectContextPolicy: boolean) => ({
+    ...env,
+    serverConfig:
+      env.serverConfig === null
+        ? null
+        : {
+            ...env.serverConfig,
+            environment: { capabilities: { projectContextPolicy } },
+          },
+  });
+
+  it("refuses environment-wide or all-scope writes and older servers without projectContextPolicy", () => {
+    const capServer = withCapability(server, true);
+    const oldServer = withCapability(server, false);
+
+    expect(planScopedProjectContextPolicyPatch(all, [capServer], { mode: "off" })).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("per project"),
+    });
+    expect(planScopedProjectContextPolicyPatch(named, [capServer], { mode: "off" })).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("per project"),
+    });
+    expect(
+      planScopedProjectContextPolicyPatch(checkout, [oldServer], { mode: "off" }),
+    ).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("Update"),
+    });
+  });
+
+  it("plans projectContextDefaults patches only for supporting checkouts and never touches projectSettingsOverrides", () => {
+    const capServer = withCapability(server, true);
+    const oldLaptop = withCapability(laptop, false);
+    const policy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 8_000 },
+    };
+    const plan = planScopedProjectContextPolicyPatch(project, [capServer, oldLaptop], policy);
+    expect(plan.unavailableReason).toBeNull();
+    expect(plan.serverWrites).toHaveLength(1);
+    expect(plan.serverWrites[0]?.environmentId).toBe(server.environmentId);
+    expect(plan.serverWrites[0]?.patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy: policy } },
+    });
+    expect(plan.serverWrites[0]?.patch.projectSettingsOverrides).toBeUndefined();
+  });
+
+  it("does not report projectContextDefaults as dropped when the server stamps a revision, and flags dropped writes on older servers", async () => {
+    const capServer = withCapability(server, true);
+    const policy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 7_500 },
+    };
+    const savePlan = planScopedProjectContextPolicyPatch(checkout, [capServer], policy);
+    const stampedResult = await persistScopedSettingsPatch(
+      savePlan,
+      async () => ({
+        _tag: "Success" as const,
+        value: {
+          ...DEFAULT_SERVER_SETTINGS,
+          projectSettingsOverrides: {
+            [projectId]: { contextPolicy: policy, contextPolicyRevision: "rev-1" },
+          },
+        },
+      }),
+      () => {},
+    );
+    expect(stampedResult.failedEnvironments).toEqual([]);
+    expect(stampedResult.savedEnvironmentCount).toBe(1);
+
+    // An older server that ignores projectContextDefaults leaves projectSettingsOverrides empty -> flagged as dropped.
+    const droppedResult = await persistScopedSettingsPatch(
+      savePlan,
+      async () => ({ _tag: "Success" as const, value: DEFAULT_SERVER_SETTINGS }),
+      () => {},
+    );
+    expect(droppedResult.failedEnvironments).toHaveLength(1);
+    expect(droppedResult.savedEnvironmentCount).toBe(0);
+
+    // Reset (null) succeeds when server clears both contextPolicy and contextPolicyRevision.
+    const clearPlan = planScopedProjectContextPolicyPatch(checkout, [capServer], null);
+    const clearedResult = await persistScopedSettingsPatch(
+      clearPlan,
+      async () => ({ _tag: "Success" as const, value: DEFAULT_SERVER_SETTINGS }),
+      () => {},
+    );
+    expect(clearedResult.failedEnvironments).toEqual([]);
+    expect(clearedResult.savedEnvironmentCount).toBe(1);
+  });
+
+  it("reads stamped values, mixed state across checkouts, and unstamped hand-edited entries", () => {
+    const stampedServer = withCapability(
+      environment("Server", {
+        settings: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "rev-1",
+            },
+          },
+        },
+      }),
+      true,
+    );
+    const unstampedLaptop = withCapability(
+      environment("Laptop", {
+        settings: {
+          projectSettingsOverrides: {
+            [laptopProjectId]: {
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+            },
+          },
+        },
+      }),
+      true,
+    );
+    const state = readScopedProjectContextPolicy(project, [stampedServer, unstampedLaptop]);
+    expect(state).toMatchObject({
+      supportedCount: 2,
+      totalConnectedCount: 2,
+      isAggregate: true,
+      writableCount: 1,
+      anySupported: true,
+      allSupported: true,
+      effective: { mode: "off" },
+      revision: "rev-1",
+      mixed: true,
+      hasAnyEffective: true,
+      hasUnstampedRaw: true,
+      unstampedRaw: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+      unstampedCheckoutLabels: ["Laptop"],
+    });
+
+    // Aggregate save skips the checkout with a hand-edited unstamped entry instead of stamping/overwriting it.
+    const nextPolicy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 7_000 },
+    };
+    const aggregatePlan = planScopedProjectContextPolicyPatch(
+      project,
+      [stampedServer, unstampedLaptop],
+      nextPolicy,
+    );
+    expect(aggregatePlan.unavailableReason).toBeNull();
+    expect(aggregatePlan.serverWrites).toHaveLength(1);
+    expect(aggregatePlan.serverWrites[0]?.environmentId).toBe(stampedServer.environmentId);
+    expect(aggregatePlan.serverWrites[0]?.patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy: nextPolicy } },
+    });
+
+    // When every checkout in an aggregate has an unstamped entry, aggregate save writes nothing and directs to a single checkout.
+    const unstampedServer = withCapability(
+      environment("Server", {
+        settings: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 110_000 } },
+            },
+          },
+        },
+      }),
+      true,
+    );
+    expect(
+      readScopedProjectContextPolicy(project, [unstampedServer, unstampedLaptop]),
+    ).toMatchObject({
+      isAggregate: true,
+      writableCount: 0,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Server", "Laptop"],
+    });
+    expect(
+      planScopedProjectContextPolicyPatch(project, [unstampedServer, unstampedLaptop], nextPolicy),
+    ).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("individual checkout"),
+    });
+
+    // Empty checkout + unstamped checkout must also be flagged as mixed in aggregate view.
+    const cleanServer = withCapability(environment("Server"), true);
+    const mixedWithEmpty = readScopedProjectContextPolicy(project, [cleanServer, unstampedLaptop]);
+    expect(mixedWithEmpty).toMatchObject({
+      isAggregate: true,
+      writableCount: 1,
+      mixed: true,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Laptop"],
+    });
+
+    // Single checkout view is not an aggregate and allows activating its own unstamped policy.
+    const singleCheckout = readScopedProjectContextPolicy(checkout, [unstampedServer]);
+    expect(singleCheckout).toMatchObject({
+      isAggregate: false,
+      writableCount: 1,
+      mixed: false,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["Server"],
+    });
+    const singleCheckoutPlan = planScopedProjectContextPolicyPatch(
+      checkout,
+      [unstampedServer],
+      nextPolicy,
+    );
+    expect(singleCheckoutPlan.unavailableReason).toBeNull();
+    expect(singleCheckoutPlan.serverWrites).toHaveLength(1);
+    expect(singleCheckoutPlan.serverWrites[0]?.patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy: nextPolicy } },
+    });
+
+    // Multi-checkout aggregate with the second checkout offline keeps aggregate protection for save and reset.
+    const offlineLaptop = withCapability(environment("Laptop", { connected: false }), true);
+    expect(readScopedProjectContextPolicy(project, [unstampedServer, offlineLaptop])).toMatchObject(
+      {
+        isAggregate: true,
+        writableCount: 0,
+        hasUnstampedRaw: true,
+        unstampedCheckoutLabels: ["Server"],
+      },
+    );
+    expect(
+      planScopedProjectContextPolicyPatch(project, [unstampedServer, offlineLaptop], nextPolicy)
+        .serverWrites,
+    ).toEqual([]);
+    expect(
+      planScopedProjectContextPolicyPatch(project, [unstampedServer, offlineLaptop], null)
+        .serverWrites,
+    ).toEqual([]);
+
+    // Two checkouts sharing one environment label the unstamped checkout unambiguously with machine and path.
+    const sameEnvSecondId = ProjectId.make("project-second-checkout");
+    const sameEnvScope = {
+      ...project,
+      members: [
+        member,
+        {
+          ...member,
+          id: sameEnvSecondId,
+          workspaceRoot: "/repo-b",
+          physicalProjectKey: `${server.environmentId}:/repo-b`,
+        },
+      ],
+      environmentIds: [server.environmentId],
+    };
+    expect(
+      readScopedProjectContextPolicy(sameEnvScope, [unstampedServer]).unstampedCheckoutLabels,
+    ).toEqual(["Server · /repo"]);
+  });
+
+  it.each([
+    {
+      name: "two machines with the same display name and different paths",
+      members: [
+        {
+          environmentId: EnvironmentId.make("env-a"),
+          id: ProjectId.make("proj-a"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/a/project",
+          displayUrl: "https://alpha.ts.net:3773",
+          unstamped: true,
+        },
+        {
+          environmentId: EnvironmentId.make("env-b"),
+          id: ProjectId.make("proj-b"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/b/project",
+          displayUrl: "https://beta.ts.net:3773",
+          unstamped: true,
+        },
+      ],
+      expected: ["QA Desktop · /work/a/project", "QA Desktop · /work/b/project"],
+    },
+    {
+      name: "two machines with the same display name and the same path (distinct host URLs)",
+      members: [
+        {
+          environmentId: EnvironmentId.make("env-a"),
+          id: ProjectId.make("proj-a"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: "https://alpha.ts.net:3773",
+          unstamped: true,
+        },
+        {
+          environmentId: EnvironmentId.make("env-b"),
+          id: ProjectId.make("proj-b"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: "https://beta.ts.net:3773",
+          unstamped: true,
+        },
+      ],
+      expected: [
+        "QA Desktop · alpha.ts.net:3773 · /work/project",
+        "QA Desktop · beta.ts.net:3773 · /work/project",
+      ],
+    },
+    {
+      name: "two machines with the same display name and the same path (no displayUrl)",
+      members: [
+        {
+          environmentId: EnvironmentId.make("env-a"),
+          id: ProjectId.make("proj-a"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: null,
+          unstamped: true,
+        },
+        {
+          environmentId: EnvironmentId.make("env-b"),
+          id: ProjectId.make("proj-b"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: null,
+          unstamped: true,
+        },
+      ],
+      expected: ["QA Desktop · env-a · /work/project", "QA Desktop · env-b · /work/project"],
+    },
+    {
+      name: "one machine with two checkouts",
+      members: [
+        {
+          environmentId: EnvironmentId.make("env-a"),
+          id: ProjectId.make("proj-a"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/a/project",
+          displayUrl: "https://alpha.ts.net:3773",
+          unstamped: true,
+        },
+        {
+          environmentId: EnvironmentId.make("env-a"),
+          id: ProjectId.make("proj-b"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/b/project",
+          displayUrl: "https://alpha.ts.net:3773",
+          unstamped: true,
+        },
+      ],
+      expected: ["QA Desktop · /work/a/project", "QA Desktop · /work/b/project"],
+    },
+    {
+      name: "three members of which two collide",
+      members: [
+        {
+          environmentId: EnvironmentId.make("env-a"),
+          id: ProjectId.make("proj-a"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/a/project",
+          displayUrl: "https://alpha.ts.net:3773",
+          unstamped: true,
+        },
+        {
+          environmentId: EnvironmentId.make("env-b"),
+          id: ProjectId.make("proj-b"),
+          label: "QA Desktop",
+          workspaceRoot: "/work/b/project",
+          displayUrl: "https://beta.ts.net:3773",
+          unstamped: true,
+        },
+        {
+          environmentId: EnvironmentId.make("env-c"),
+          id: ProjectId.make("proj-c"),
+          label: "Build Box",
+          workspaceRoot: "/work/c/project",
+          displayUrl: "https://build.ts.net:3773",
+          unstamped: true,
+        },
+      ],
+      expected: ["QA Desktop · /work/a/project", "QA Desktop · /work/b/project", "Build Box"],
+    },
+  ])("disambiguates unstamped aggregate checkout labels: $name", ({ members, expected }) => {
+    const raw = { mode: "off" as const };
+    const envById = new Map<
+      EnvironmentId,
+      ReturnType<typeof withCapability> & { label: string; displayUrl: string | null }
+    >();
+    for (const entry of members) {
+      const existing = envById.get(entry.environmentId);
+      const overrides = {
+        ...existing?.serverConfig?.settings.projectSettingsOverrides,
+        ...(entry.unstamped ? { [entry.id]: { contextPolicy: raw } } : {}),
+      };
+      envById.set(entry.environmentId, {
+        ...withCapability(
+          environment(entry.environmentId, {
+            settings: { projectSettingsOverrides: overrides },
+          }),
+          true,
+        ),
+        label: entry.label,
+        displayUrl: entry.displayUrl,
+      });
+    }
+    const scope = {
+      ...project,
+      members: members.map((entry) => ({
+        ...member,
+        id: entry.id,
+        environmentId: entry.environmentId,
+        environmentLabel: entry.label,
+        workspaceRoot: entry.workspaceRoot,
+        physicalProjectKey: `${entry.environmentId}:${entry.workspaceRoot}`,
+      })),
+      environmentIds: Array.from(envById.keys()),
+    };
+    expect(
+      readScopedProjectContextPolicy(scope, Array.from(envById.values())).unstampedCheckoutLabels,
+    ).toEqual(expected);
   });
 });

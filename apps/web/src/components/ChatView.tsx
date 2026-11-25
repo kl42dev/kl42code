@@ -7,7 +7,7 @@ import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
-import { workspaceAreaProps } from "../lib/workspaceFocus";
+import { isWorkspaceElementVisible, workspaceAreaProps } from "../lib/workspaceFocus";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-edit";
@@ -58,6 +58,12 @@ import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { derivePendingUserInputProgress } from "../pendingUserInput";
+import {
+  usePendingUserInputAnswers,
+  usePendingUserInputQuestionIndex,
+} from "../questionAttachments";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -89,6 +95,7 @@ import {
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
+  type RuntimeRequestId,
 } from "@t3tools/contracts";
 import {
   managedThreadRecovery,
@@ -1344,6 +1351,7 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const supportsTasks = serverConfig?.environment.capabilities.threadTasksV1 === true;
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -1481,6 +1489,35 @@ export default function ChatView(props: ChatViewProps) {
     setLocalServerErrorsByThreadKey,
     setLocalDraftErrorsByDraftId,
   });
+  const chatColumnRef = useRef<HTMLDivElement>(null);
+  const [focusedPendingRequest, setFocusedPendingRequest] = useState<{
+    readonly threadKey: string;
+    readonly requestId: RuntimeRequestId;
+    readonly kind: "approval" | "question" | "link" | undefined;
+    readonly token: symbol;
+    readonly delivered?: true;
+  } | null>(null);
+  const activeFocusedPendingRequest =
+    focusedPendingRequest?.threadKey === routeThreadKey ? focusedPendingRequest : null;
+  const focusPendingRequest = (
+    requestId: RuntimeRequestId,
+    kind?: "approval" | "question" | "link",
+  ) => {
+    if (!embedded && activeThreadRef !== null) {
+      const panel = useRightPanelStore.getState();
+      panel.setMaximized(activeThreadRef, false);
+      if (prefersPlanSidebarSheet) panel.close(activeThreadRef);
+    }
+    setFocusedPendingRequest({ threadKey: routeThreadKey, requestId, kind, token: Symbol() });
+  };
+  const focusPendingRequestStable = useStableCallback(focusPendingRequest);
+  const markPendingRequestFocusHandled = useStableCallback((token: symbol) => {
+    setFocusedPendingRequest((current) =>
+      current?.token === token && current.delivered !== true
+        ? { ...current, delivered: true }
+        : current,
+    );
+  });
   const {
     pendingApprovals,
     pendingUserInputs,
@@ -1505,6 +1542,7 @@ export default function ChatView(props: ChatViewProps) {
     promptRef,
     composerRef,
     setThreadError,
+    focusedRequestId: activeFocusedPendingRequest?.requestId ?? null,
   });
   const [heldApprovalRequestIds, setHeldApprovalRequestIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -2553,6 +2591,7 @@ export default function ChatView(props: ChatViewProps) {
     canMaximizeRightPanel,
     rightPanelMaximized,
     supportsPullRequests,
+    supportsTasks,
     pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
@@ -2614,6 +2653,7 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     persistThreadSettingsForNextTurn,
     releaseSentInteractionMode: releaseComposerInteractionMode,
+    onOpenTasks: agentPanelAvailable ? addAgentSurfaceStable : undefined,
   });
   const activeThreadHasCompactableConversation = hasCompactableConversation({
     visibleTurnItems: serverVisibleTurnItems,
@@ -3454,6 +3494,128 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommand: runSideChatShellCommandStable,
   };
 
+  const focusRequestStatus =
+    activeFocusedPendingRequest === null
+      ? undefined
+      : serverProjection?.runtimeRequests.find(
+          (request) => request.id === activeFocusedPendingRequest.requestId,
+        )?.status;
+  const focusRequestEnded =
+    focusedPendingRequest !== null &&
+    (activeFocusedPendingRequest === null ||
+      (focusRequestStatus !== undefined && focusRequestStatus !== "pending"));
+  if (focusRequestEnded) {
+    setFocusedPendingRequest(null);
+  }
+  const pendingFocusRequest =
+    !focusRequestEnded &&
+    activeThread &&
+    !rightPanelMaximized &&
+    !(prefersPlanSidebarSheet && rightPanelPresent) &&
+    activeFocusedPendingRequest?.delivered !== true
+      ? activeFocusedPendingRequest
+      : null;
+  const pendingFocusTargetKind = (() => {
+    if (pendingFocusRequest === null) return null;
+    if (pendingFocusRequest.kind !== undefined) return pendingFocusRequest.kind;
+    if (pendingUserInputs.some((q) => q.requestId === pendingFocusRequest.requestId)) {
+      return "question" as const;
+    }
+    if (pendingApprovals.some((a) => a.requestId === pendingFocusRequest.requestId)) {
+      return "approval" as const;
+    }
+    return "link" as const;
+  })();
+  const focusedApprovalRequest =
+    pendingFocusRequest !== null &&
+    pendingFocusTargetKind === "approval" &&
+    pendingApprovals.some((approval) => approval.requestId === pendingFocusRequest.requestId)
+      ? { requestId: pendingFocusRequest.requestId, token: pendingFocusRequest.token }
+      : null;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- waits for the promoted question's actionable control inside this pane and consumes the request only after focus lands
+  useEffect(() => {
+    if (pendingFocusRequest === null || pendingFocusTargetKind === "approval") return;
+    const chatColumn = chatColumnRef.current;
+    if (chatColumn === null) return;
+    const { requestId, token } = pendingFocusRequest;
+    const tryFocus = () => {
+      const question =
+        pendingFocusTargetKind === "question"
+          ? pendingUserInputs.find((input) => input.requestId === requestId)
+          : undefined;
+      if (pendingFocusTargetKind === "question" && question === undefined) return false;
+      if (question !== undefined) {
+        const panel = chatColumn.querySelector<HTMLElement>(
+          `[data-pending-user-input-request-id="${CSS.escape(requestId)}"]`,
+        );
+        if (panel === null) return false;
+        const draftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
+        const questionIndex = draftKey
+          ? (usePendingUserInputQuestionIndex.getState()[draftKey] ?? 0)
+          : 0;
+        const draftAnswers = draftKey
+          ? (usePendingUserInputAnswers.getState()[draftKey] ?? {})
+          : {};
+        const currentStep = derivePendingUserInputProgress(
+          question.questions,
+          draftAnswers,
+          questionIndex,
+        ).activeQuestion;
+        if (currentStep?.allowCustomAnswer === false) {
+          const action =
+            panel.querySelector<HTMLElement>(
+              'button[data-pending-user-input-toggle="collapsed"]:not(:disabled)',
+            ) ??
+            panel.querySelector<HTMLElement>(
+              "button:not(:disabled):not([aria-disabled='true']):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss])",
+            );
+          if (action === null || !isWorkspaceElementVisible(action)) return false;
+          action.scrollIntoView({ block: "nearest" });
+          action.focus({ preventScroll: true });
+          return action.ownerDocument.activeElement === action;
+        }
+      }
+      const editor = chatColumn.querySelector<HTMLElement>(
+        '[data-composer-delivery-key] [contenteditable="true"]:not([aria-disabled="true"])',
+      );
+      if (editor === null || !isWorkspaceElementVisible(editor)) return false;
+      focusComposerStable();
+      return editor.ownerDocument.activeElement === editor;
+    };
+    if (tryFocus()) {
+      markPendingRequestFocusHandled(token);
+      return;
+    }
+    const observer = new MutationObserver(() => {
+      if (!tryFocus()) return;
+      observer.disconnect();
+      markPendingRequestFocusHandled(token);
+    });
+    observer.observe(chatColumn, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        "disabled",
+        "aria-disabled",
+        "aria-hidden",
+        "hidden",
+        "inert",
+        "contenteditable",
+      ],
+    });
+    return () => observer.disconnect();
+  }, [
+    activeThreadId,
+    environmentId,
+    focusComposerStable,
+    markPendingRequestFocusHandled,
+    pendingFocusRequest,
+    pendingFocusTargetKind,
+    pendingUserInputs,
+  ]);
+
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
   }
@@ -3478,12 +3640,18 @@ export default function ChatView(props: ChatViewProps) {
         config:
           serverConfig === null
             ? null
-            : { environment: serverConfig.environment, providers: providerStatuses },
+            : {
+                environment: serverConfig.environment,
+                providers: providerStatuses,
+                settings: serverConfig.settings,
+              },
         projectPath: activeProject?.workspaceRoot ?? null,
         environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
         compactDisabled: agentCompactDisabled,
         compactTarget: pendingHandoffSelection,
         onCompact: onAgentCompactContext,
+        onOpenThread: onOpenRelatedThreadStable,
+        onFocusRequest: focusPendingRequestStable,
       }}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
@@ -3576,6 +3744,7 @@ export default function ChatView(props: ChatViewProps) {
       )}
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
+        ref={chatColumnRef}
         className={cn(
           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
           rightPanelMaximized ? "w-0 flex-none" : "flex-1",
@@ -3625,6 +3794,9 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              {...(agentPanelAvailable && supportsTasks
+                ? { onOpenTasks: addAgentSurfaceStable }
+                : {})}
             />
           </header>
         )}
@@ -3711,6 +3883,8 @@ export default function ChatView(props: ChatViewProps) {
                   awaitingRequestId={
                     activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? null
                   }
+                  focusedApprovalRequest={focusedApprovalRequest}
+                  onFocusedApprovalHandled={markPendingRequestFocusHandled}
                   activeTurnStartedAt={activeWorkStartedAt}
                   providerStartingLabel={
                     activeActivityRun?.providerStartingLabelMsg

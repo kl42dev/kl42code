@@ -1,4 +1,4 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   EnvironmentId,
   ProjectId,
@@ -13,7 +13,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const { Children, mocks } = vi.hoisted(() => ({
   Children: ({ children }: { children?: ReactNode }) => children,
-  mocks: { upsert: vi.fn(), alert: vi.fn(), tasks: [] as ScheduledTask[] },
+  mocks: {
+    upsert: vi.fn(),
+    alert: vi.fn(),
+    refresh: vi.fn(),
+    tasksByEnv: new Map<string, ScheduledTask[] | null>(),
+    errorByEnv: new Map<string, string | null>(),
+    queriedEnvs: [] as string[],
+  },
 }));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
@@ -30,6 +37,7 @@ vi.mock("@react-navigation/native", () => ({
 vi.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }));
 vi.mock("@expo/ui/community/datetime-picker", () => ({ DateTimePicker: () => null }));
 vi.mock("../../components/ui/Dialog", () => ({ alert: mocks.alert }));
+vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
 vi.mock("../../components/ui/AppText", () => ({ AppText: Children }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/EnvironmentMachineSymbol", () => ({
@@ -125,13 +133,29 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
-    scheduledTasksLive: () => ({}),
+    scheduledTasksLive: ({ environmentId }: { environmentId: string }) => {
+      mocks.queriedEnvs.push(environmentId);
+      return { environmentId };
+    },
     upsertScheduledTask: { permissionAtom: () => Atom.make(true) },
   },
 }));
 vi.mock("../../state/query", () => ({
-  useEnvironmentQuery: () => ({ data: { tasks: mocks.tasks, threads: [] } }),
+  useEnvironmentQuery: (atom: { environmentId: string } | null) => {
+    useAtomValue(queryRevisionAtom);
+    const env = atom?.environmentId ?? "";
+    const tasks = mocks.tasksByEnv.has(env) ? mocks.tasksByEnv.get(env)! : null;
+    const error = mocks.errorByEnv.get(env) ?? null;
+    return {
+      data: tasks === null ? null : { tasks, threads: [] },
+      error,
+      isPending: false,
+      refresh: mocks.refresh,
+    };
+  },
 }));
+
+const queryRevisionAtom = Atom.make(0).pipe(Atom.keepAlive);
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => mocks.upsert }));
 vi.mock("../../state/queries", () => ({
   usePaginatedBranches: () => ({ refs: [], data: null, error: null }),
@@ -142,6 +166,7 @@ import { editDraft } from "./scheduledTaskDraft";
 import {
   scheduledTaskEditorSessionAtom,
   startScheduledTaskEditor,
+  startScheduledTaskEditorById,
 } from "./scheduled-task-editor-state";
 import { SettingsScheduledTaskEditRouteScreen } from "./SettingsScheduledTasksRouteScreen";
 
@@ -153,6 +178,10 @@ beforeEach(() => {
   root = createRoot(container);
   mocks.alert.mockReset();
   mocks.upsert.mockReset();
+  mocks.refresh.mockReset();
+  mocks.tasksByEnv.clear();
+  mocks.errorByEnv.clear();
+  mocks.queriedEnvs.length = 0;
   mocks.upsert.mockResolvedValue({ _tag: "Success" });
   const task: ScheduledTask = {
     id: ScheduledTaskId.make("task"),
@@ -179,7 +208,7 @@ beforeEach(() => {
     lastRunError: null,
     runCount: 0,
   };
-  mocks.tasks = [task];
+  mocks.tasksByEnv.set("environment", [task]);
   const draft = editDraft(task);
   startScheduledTaskEditor({
     environmentId: EnvironmentId.make("environment"),
@@ -263,6 +292,60 @@ describe("scheduled task batched edits", () => {
     expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current).toMatchObject({
       environmentId: "target",
       draft: { projectId: "target-project", schedule: { mode: "interval" } },
+    });
+  });
+
+  it("loads a bound schedule strictly from its destination without falling back to defaultEditor", async () => {
+    const targetTask: ScheduledTask = {
+      ...mocks.tasksByEnv.get("environment")![0]!,
+      id: ScheduledTaskId.make("target-schedule"),
+      title: "Nightly audit",
+      projectId: ProjectId.make("target-project"),
+    };
+
+    // Failed load on target destination shows error + Try again, never falls back to "environment".
+    mocks.queriedEnvs.length = 0;
+    mocks.tasksByEnv.set("target", null);
+    mocks.errorByEnv.set("target", "Destination offline");
+    act(() => {
+      startScheduledTaskEditorById({
+        environmentId: EnvironmentId.make("target"),
+        environmentLabel: "Target",
+        scheduleId: targetTask.id,
+      });
+    });
+    expect(mocks.queriedEnvs).toEqual(["target"]);
+    expect(container.textContent).toContain("Destination offline");
+    expect(container.textContent).not.toContain("Save changes");
+    act(() => button("Try again").click());
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+
+    // Missing schedule on target destination shows missing state, never falls back to defaultEditor.
+    mocks.errorByEnv.set("target", null);
+    mocks.tasksByEnv.set("target", []);
+    act(() => {
+      appAtomRegistry.set(queryRevisionAtom, 1);
+    });
+    expect(container.textContent).toContain("no longer on Target");
+    expect(container.textContent).not.toContain("Save changes");
+
+    // Once the target destination provides the schedule, it hydrates and saves strictly there.
+    mocks.tasksByEnv.set("target", [targetTask]);
+    act(() => {
+      appAtomRegistry.set(queryRevisionAtom, 2);
+    });
+    expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current).toMatchObject({
+      environmentId: "target",
+      draft: { task: { id: "target-schedule" }, projectId: "target-project" },
+    });
+    await act(async () => button("Save changes").click());
+    expect(mocks.upsert).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "target",
+      input: expect.objectContaining({
+        id: "target-schedule",
+        requireExisting: true,
+        projectId: "target-project",
+      }),
     });
   });
 });

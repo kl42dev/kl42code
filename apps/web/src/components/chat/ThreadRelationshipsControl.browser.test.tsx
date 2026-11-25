@@ -1,33 +1,93 @@
 import "~/index.css";
 import * as DateTime from "effect/DateTime";
-import { EnvironmentId, NodeId, ThreadId } from "@t3tools/contracts";
+import {
+  reduceThreadTasksFixture,
+  type ThreadTasksState,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  threadTaskStopReceiptFixtures,
+  threadTasksFixtures,
+} from "@t3tools/client-runtime/state/thread-tasks-fixtures";
+import {
+  EnvironmentId,
+  NodeId,
+  ProviderDriverKind,
+  RunId,
+  ThreadId,
+  type ThreadTaskGeneration,
+  type ThreadTaskSelectionV1,
+  type ThreadTasksFrameV1,
+  type ThreadTasksRowV1,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import "~/index.css";
-
 const state = vi.hoisted(() => ({
   projection: null as unknown,
   commandSucceeds: false,
+  commandImpl: null as ((input: unknown, command?: unknown) => Promise<unknown>) | null,
+  commandCalls: [] as Array<{ readonly command: unknown; readonly input: unknown }>,
+  confirmDialogSpy: vi.fn((..._args: unknown[]) => Promise.resolve(true)),
   relatedShells: [] as unknown[],
   threadTitles: {} as Record<string, string>,
   archivedThreads: [] as unknown[],
+  nativeChildWork: null as unknown,
+  nativeChildWorkListeners: new Set<() => void>(),
+  refreshNativeChildWork: vi.fn(),
+  atomValue: false as unknown,
+  atomResolver: null as ((atom: unknown) => unknown) | null,
+  useRealAtomValue: false,
 }));
 
-vi.mock(import("../../state/query"), async (original) => ({
+vi.mock(import("../../confirmDialog"), async (original) => ({
   ...(await original()),
-  useEnvironmentQuery: ((atom: unknown) =>
-    atom === null
-      ? { data: null, isSuccess: false, isPending: false }
-      : { data: state.threadTitles, isSuccess: true, isPending: false }) as never,
+  requestConfirmDialog: ((
+    ...args: Parameters<typeof import("../../confirmDialog").requestConfirmDialog>
+  ) => state.confirmDialogSpy(...args)) as never,
 }));
 
-vi.mock(import("@effect/atom-react"), async (original) => ({
-  ...(await original()),
-  useAtomValue: (() => false) as never,
-}));
+vi.mock(import("../../state/query"), async (original) => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (listener: () => void) => {
+    state.nativeChildWorkListeners.add(listener);
+    return () => {
+      state.nativeChildWorkListeners.delete(listener);
+    };
+  };
+  return {
+    ...(await original()),
+    useEnvironmentQuery: ((atom: unknown) => {
+      const nativeChildWork = useSyncExternalStore(subscribe, () => state.nativeChildWork);
+      return nativeChildWork !== null
+        ? {
+            data: nativeChildWork,
+            error: null,
+            isSuccess: true,
+            isPending: false,
+            refresh: state.refreshNativeChildWork,
+          }
+        : atom === null
+          ? { data: null, isSuccess: false, isPending: false }
+          : { data: state.threadTitles, isSuccess: true, isPending: false };
+    }) as never,
+  };
+});
+
+vi.mock(import("@effect/atom-react"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useAtomValue: ((atom: unknown) => {
+      if (state.atomResolver !== null) {
+        const resolved = state.atomResolver(atom);
+        if (resolved !== undefined) return resolved;
+      }
+      return state.useRealAtomValue ? actual.useAtomValue(atom as never) : state.atomValue;
+    }) as never,
+  };
+});
 
 vi.mock(import("../../state/entities"), () => ({
   useQuietThreadShell: (() => null) as never,
@@ -58,10 +118,14 @@ vi.mock(import("../../lib/archivedThreadsState"), () => ({
   })) as never,
 }));
 vi.mock(import("../../state/use-atom-command"), () => ({
-  useAtomCommand: (() => async () =>
-    state.commandSucceeds
-      ? AsyncResult.success(undefined)
-      : AsyncResult.failure(Cause.fail(new Error("Connection lost")))) as never,
+  useAtomCommand: ((command: unknown) => async (input: unknown) => {
+    state.commandCalls.push({ command, input });
+    return state.commandImpl !== null
+      ? state.commandImpl(input, command)
+      : state.commandSucceeds
+        ? AsyncResult.success(undefined)
+        : AsyncResult.failure(Cause.fail(new Error("Connection lost")));
+  }) as never,
 }));
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -69,9 +133,19 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { orchestrationEnvironment } from "../../state/orchestration";
+import { serverEnvironment } from "../../state/server";
+import { threadEnvironment } from "../../state/threads";
+import {
+  clearPendingThreadTaskActionsForTests,
+  ThreadTasksOverrideProvider,
+  type ThreadTasksOverride,
+} from "../../state/threadTasks";
 import { makeThreadProjectionFixture } from "../../test-fixtures";
 import { ScrollArea } from "../ui/scroll-area";
 import { ToastProvider } from "../ui/toast";
+import { NativeChildWorkDialog } from "./NativeChildWorkDialog";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 
 const environmentId = EnvironmentId.make("environment");
@@ -79,10 +153,20 @@ const threadId = ThreadId.make("fork");
 
 function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
+  clearPendingThreadTaskActionsForTests();
   state.commandSucceeds = false;
+  state.commandImpl = null;
+  state.commandCalls = [];
+  state.confirmDialogSpy.mockClear();
   state.relatedShells = [];
   state.threadTitles = { source: "Source" };
   state.archivedThreads = [];
+  state.nativeChildWork = null;
+  state.nativeChildWorkListeners.clear();
+  state.refreshNativeChildWork = vi.fn();
+  state.atomValue = false;
+  state.atomResolver = null;
+  state.useRealAtomValue = false;
   state.projection = {
     thread: {
       id: threadId,
@@ -499,4 +583,847 @@ it.each([1, 18])("continues scrolling the panel past a list of %i subagents", as
   viewport.scrollTop = 0;
   await userEvent.wheel(list, { delta: { y: 300 } });
   await vi.waitFor(() => expect(viewport.scrollTop).toBeGreaterThan(0));
+});
+
+function buildTasksFixtureState(fixture: {
+  readonly owner: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+  readonly mode: "direct" | "linked" | "targeted";
+  readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
+}): ThreadTasksState {
+  return reduceThreadTasksFixture(
+    fixture,
+    "fixture-conn",
+    `override:${fixture.owner.environmentId}`,
+  );
+}
+
+it("dispatches NativeChildWorkDialog base Stop immediately without confirmation and stays usable while steering", async () => {
+  setup();
+  const subagentId = NodeId.make("omp-native-child");
+  const localEnv = EnvironmentId.make("local-owner");
+  const localThread = ThreadId.make("thread");
+  const tasksState = buildTasksFixtureState(threadTasksFixtures.local);
+
+  const steerPermAtom = orchestrationEnvironment.steerNativeChild.permissionAtom(localEnv);
+  state.useRealAtomValue = true;
+  state.atomResolver = (atom) => (atom === steerPermAtom ? true : undefined);
+  state.nativeChildWork = {
+    children: [
+      {
+        conversationId: "omp-native-child",
+        role: "OMP subagent",
+        prompt: "Inspect repo",
+        canSteer: true,
+        truncated: false,
+        steps: [],
+      },
+    ],
+  };
+
+  let finishSteer!: (value: unknown) => void;
+  state.commandImpl = (_input, command) => {
+    if (command === orchestrationEnvironment.steerNativeChild) {
+      return new Promise((resolve) => {
+        finishSteer = resolve;
+      });
+    }
+    return Promise.resolve(AsyncResult.success(undefined));
+  };
+
+  const dispatched: Array<ThreadTaskSelectionV1> = [];
+  const getTargetedState = vi.fn(() => tasksState);
+  const override: ThreadTasksOverride = {
+    supportsActions: true,
+    getTargetedState,
+    isActionAllowed: () => true,
+    dispatchAction: async (input) => {
+      dispatched.push(input.selection);
+      return {
+        _tag: "Success",
+        value: { version: 1, receipt: threadTaskStopReceiptFixtures.history.receipts[0] },
+      };
+    },
+  };
+
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
+  );
+
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  expect(getTargetedState).not.toHaveBeenCalled();
+
+  // Start steering and hold the steer request open; base Stop must remain clickable and immediate.
+  await userEvent.type(page.getByRole("textbox", { name: "Message subagent" }), "Check tests");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect.element(page.getByRole("button", { name: "Working…" })).toBeDisabled();
+
+  const stopButton = page.getByRole("button", { name: "Stop subagent" });
+  await expect.element(stopButton).toBeEnabled();
+  await stopButton.click();
+
+  // Dispatches legacy interruptTurn immediately with zero confirmation and zero exact Tasks calls.
+  expect(state.confirmDialogSpy).not.toHaveBeenCalled();
+  expect(page.getByRole("alertdialog").query()).toBeNull();
+  expect(dispatched).toEqual([]);
+  expect(
+    state.commandCalls.filter((call) => call.command === threadEnvironment.interruptTurn),
+  ).toEqual([
+    {
+      command: threadEnvironment.interruptTurn,
+      input: { environmentId: localEnv, input: { threadId: localThread, subagentId } },
+    },
+  ]);
+  expect(state.refreshNativeChildWork).toHaveBeenCalledTimes(1);
+
+  finishSteer(AsyncResult.success(undefined));
+  void screen;
+});
+
+it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop when runId is missing", async () => {
+  setup();
+  state.useRealAtomValue = true;
+  const projection = makeThreadProjectionFixture();
+  const workflowId = NodeId.make("omlx-wf");
+  const missingRunChildId = NodeId.make("missing-run-child");
+  const workflowChildThreadId = ThreadId.make("omlx-wf-thread");
+  const missingRunThreadId = ThreadId.make("missing-run-thread");
+  const now = projection.thread.updatedAt;
+  const key = (n: number) => n.toString(16).padStart(64, "0");
+  const epoch = "a3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+
+  state.projection = {
+    ...projection,
+    subagents: [
+      {
+        id: workflowId,
+        threadId: projection.thread.id,
+        runId: RunId.make("run-omlx"),
+        parentNodeId: NodeId.make("parent"),
+        origin: "provider_native",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("omlx"),
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: workflowChildThreadId,
+        nativeTaskRef: {
+          driver: ProviderDriverKind.make("omlx"),
+          nativeId: "wf-1",
+          strength: "strong",
+        },
+        prompt: "Run oMLX workflow",
+        title: "oMLX workflow",
+        workflow: {
+          name: "oMLX workflow",
+          phases: [{ index: 0, title: "Build", state: "running" }],
+          agents: [],
+          runHandles: null,
+        },
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      },
+      {
+        id: missingRunChildId,
+        threadId: projection.thread.id,
+        runId: null,
+        parentNodeId: NodeId.make("parent"),
+        origin: "provider_native",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: missingRunThreadId,
+        nativeTaskRef: {
+          driver: ProviderDriverKind.make("claudeAgent"),
+          nativeId: "child-1",
+          strength: "strong",
+        },
+        prompt: "Child without run",
+        title: "Missing run child",
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      },
+    ],
+  };
+
+  const tasksState = buildTasksFixtureState({
+    owner: { environmentId, threadId: projection.thread.id },
+    mode: "targeted",
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: 2,
+      },
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: [
+          {
+            kind: "row",
+            row: {
+              key: key(1),
+              kind: "native",
+              work: "workflow",
+              status: "running",
+              subagent: { kind: "subagent", taskId: workflowId },
+              control: {
+                kind: "row",
+                action: "stopWorkflow",
+                locator: { kind: "subagent", taskId: workflowId },
+                expectedGeneration: key(501),
+              },
+            },
+          },
+          {
+            kind: "row",
+            row: {
+              key: key(2),
+              kind: "native",
+              work: "subagent",
+              status: "running",
+              subagent: { kind: "subagent", taskId: missingRunChildId },
+              control: {
+                kind: "row",
+                action: "stopNativeChild",
+                locator: { kind: "subagent", taskId: missingRunChildId },
+                expectedGeneration: key(502),
+              },
+            },
+          },
+        ],
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 2, finalChunkIndex: 0 },
+    ],
+  });
+
+  const remoteDelegateId = NodeId.make("remote-queued-delegate");
+  const provenGenerations = new Map<NodeId, ThreadTaskGeneration>([
+    [workflowId, key(501) as ThreadTaskGeneration],
+    [missingRunChildId, key(502) as ThreadTaskGeneration],
+    [remoteDelegateId, key(503) as ThreadTaskGeneration],
+  ]);
+  state.projection = {
+    ...(state.projection as Record<string, unknown>),
+    subagents: [
+      ...(state.projection as { subagents: unknown[] }).subagents,
+      {
+        id: remoteDelegateId,
+        threadId: projection.thread.id,
+        runId: null,
+        parentNodeId: NodeId.make("parent"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "Remote queued task",
+        title: "Remote worker",
+        model: null,
+        status: "pending",
+        result: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: now,
+        remoteChild: {
+          environmentId: EnvironmentId.make("remote-env"),
+          threadId: ThreadId.make("remote-thread"),
+          label: "Studio",
+        },
+      },
+    ],
+  };
+
+  const remoteDelegateRow: ThreadTasksRowV1 = {
+    key: key(3),
+    kind: "delegate",
+    status: "queued",
+    subagent: { kind: "subagent", taskId: remoteDelegateId },
+    control: {
+      kind: "row",
+      action: "removeQueuedRemoteDelegate",
+      locator: { kind: "subagent", taskId: remoteDelegateId },
+      expectedGeneration: key(503),
+    },
+  };
+  const tasksStateWithRemote = buildTasksFixtureState({
+    owner: { environmentId, threadId: projection.thread.id },
+    mode: "targeted",
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: 3,
+      },
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: [...tasksState.cut!.rows.values(), remoteDelegateRow].map((row) => ({
+          kind: "row" as const,
+          row,
+        })),
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 3, finalChunkIndex: 0 },
+    ],
+  });
+
+  const dispatched: Array<ThreadTaskSelectionV1> = [];
+  const getTargetedState = vi.fn(() => tasksStateWithRemote);
+  const override: ThreadTasksOverride = {
+    getTargetedState,
+    isActionAllowed: () => true,
+    dispatchAction: async (input) => {
+      dispatched.push(input.selection);
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          receipt: {
+            ...threadTaskStopReceiptFixtures.history.receipts[0],
+            selectionKind: "row",
+            totals: {
+              accepted: 1,
+              outstanding: 0,
+              confirmed: 1,
+              ended: 0,
+              refused: 0,
+              unsupported: 0,
+              failed: 0,
+            },
+          },
+        },
+      };
+    },
+  };
+
+  // Without generation proof, remote delegate row has no Stop and zero targeted Tasks streams mount.
+  await using screen = await render(
+    <ToastProvider timeout={0}>
+      <ThreadTasksOverrideProvider value={override}>
+        <ThreadRelationshipsPanel
+          environmentId={environmentId}
+          threadId={projection.thread.id}
+          showLineage
+          showSideChats={false}
+        />
+      </ThreadTasksOverrideProvider>
+    </ToastProvider>,
+  );
+  expect(getTargetedState).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: /Remote worker/ }).query()).not.toBeNull();
+  expect(
+    screen.getByRole("button", { name: /Remove queued delegate Remote worker/ }).query(),
+  ).toBeNull();
+
+  await screen.rerender(
+    <ToastProvider timeout={0}>
+      <ThreadTasksOverrideProvider value={override}>
+        <ThreadRelationshipsPanel
+          environmentId={environmentId}
+          threadId={projection.thread.id}
+          showLineage
+          showSideChats={false}
+          provenGenerations={provenGenerations}
+        />
+      </ThreadTasksOverrideProvider>
+    </ToastProvider>,
+  );
+
+  // Both rows render in Lineage before asserting action availability.
+  await expect.element(screen.getByText("oMLX workflow")).toBeVisible();
+  await expect.element(screen.getByText("Missing run child")).toBeVisible();
+
+  // Missing runId denies Stop on the provider-native child row.
+  expect(
+    screen.getByRole("button", { name: "Stop subagent Missing run child" }).query(),
+  ).toBeNull();
+
+  // Remote queued delegate shows its exact action label rather than generic "Stop subagent".
+  await screen.getByText("Remote worker").hover();
+  await screen.getByRole("button", { name: "Remove queued delegate Remote worker" }).click();
+
+  // oMLX workflow Stop dispatches exact stopWorkflow with captured expectedGeneration.
+  await screen.getByText("oMLX workflow").hover();
+  await screen.getByRole("button", { name: "Stop workflow oMLX workflow" }).click();
+  expect(dispatched).toEqual([
+    {
+      kind: "row",
+      action: "removeQueuedRemoteDelegate",
+      locator: { kind: "subagent", taskId: remoteDelegateId },
+      expectedGeneration: key(503),
+    },
+    {
+      kind: "row",
+      action: "stopWorkflow",
+      locator: { kind: "subagent", taskId: workflowId },
+      expectedGeneration: key(501),
+    },
+  ]);
+});
+
+it.each([
+  ["absent Tasks capabilities", {}],
+  ["read-only Tasks capabilities", { threadTasksV1: true, threadTaskActionsV1: false }],
+] as const)(
+  "preserves legacy confirmation-free NativeChildWorkDialog Stop with %s (P1-2)",
+  async (_label, capabilities) => {
+    setup();
+    const subagentId = NodeId.make("native-child-legacy");
+    const localEnv = EnvironmentId.make("local-owner");
+    const localThread = ThreadId.make("thread");
+
+    const configAtom = serverEnvironment.configValueAtom(localEnv);
+    const steerPermAtom = orchestrationEnvironment.steerNativeChild.permissionAtom(localEnv);
+    state.atomResolver = (atom) => {
+      if (atom === configAtom) {
+        return { environment: { capabilities } };
+      }
+      if (atom === steerPermAtom) return true;
+      return false;
+    };
+    state.commandSucceeds = true;
+    state.nativeChildWork = {
+      children: [
+        {
+          conversationId: "native-child-legacy",
+          role: "Legacy child",
+          prompt: "Check repo",
+          canSteer: true,
+          truncated: false,
+          steps: [],
+        },
+      ],
+    };
+
+    const getTargetedState = vi.fn(() => buildTasksFixtureState(threadTasksFixtures.idle));
+    await using screen = await render(
+      <ThreadTasksOverrideProvider value={{ getTargetedState }}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>,
+    );
+
+    expect(getTargetedState).not.toHaveBeenCalled();
+    const stopButton = page.getByRole("button", { name: "Stop subagent" });
+    await expect.element(stopButton).toBeVisible();
+    await stopButton.click();
+
+    expect(page.getByRole("alertdialog").query()).toBeNull();
+    expect(state.commandCalls).toEqual([
+      {
+        command: threadEnvironment.interruptTurn,
+        input: {
+          environmentId: localEnv,
+          input: { threadId: localThread, subagentId },
+        },
+      },
+    ]);
+    expect(state.refreshNativeChildWork).toHaveBeenCalledTimes(1);
+    void screen;
+  },
+);
+
+it.each([
+  ["absent Tasks capabilities", {}],
+  ["read-only Tasks capabilities", { threadTasksV1: true, threadTaskActionsV1: false }],
+] as const)(
+  "preserves legacy Lineage Stops for app-owned, eligible native, and Claude workflow children with %s and never falls back once exact actions are enabled (P1-2)",
+  async (_label, capabilities) => {
+    setup();
+    const projection = makeThreadProjectionFixture();
+    const now = projection.thread.updatedAt;
+    const appChildId = NodeId.make("app-child");
+    const appChildThreadId = ThreadId.make("app-child-thread");
+    const nativeChildId = NodeId.make("native-child");
+    const nativeChildThreadId = ThreadId.make("native-child-thread");
+    const wfId = NodeId.make("claude-wf");
+    const wfThreadId = ThreadId.make("claude-wf-thread");
+
+    state.projection = {
+      ...projection,
+      subagents: [
+        {
+          id: appChildId,
+          threadId: projection.thread.id,
+          runId: RunId.make("run-app"),
+          parentNodeId: NodeId.make("parent"),
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: projection.thread.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: appChildThreadId,
+          nativeTaskRef: null,
+          prompt: "App work",
+          title: "App worker",
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+        {
+          id: nativeChildId,
+          threadId: projection.thread.id,
+          runId: RunId.make("run-native"),
+          parentNodeId: NodeId.make("parent"),
+          origin: "provider_native",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("omp"),
+          providerInstanceId: projection.thread.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: nativeChildThreadId,
+          nativeTaskRef: {
+            driver: ProviderDriverKind.make("omp"),
+            nativeId: "omp-1",
+            strength: "strong",
+          },
+          prompt: "Native work",
+          title: "OMP worker",
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+        {
+          id: wfId,
+          threadId: projection.thread.id,
+          runId: RunId.make("run-wf"),
+          parentNodeId: NodeId.make("parent"),
+          origin: "provider_native",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: projection.thread.providerInstanceId,
+          providerThreadId: null,
+          childThreadId: wfThreadId,
+          nativeTaskRef: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            nativeId: "wf-1",
+            strength: "strong",
+          },
+          prompt: "Run workflow",
+          title: "Claude workflow",
+          workflow: {
+            name: "Claude workflow",
+            phases: [{ index: 0, title: "Plan", state: "running" }],
+            agents: [],
+            runHandles: null,
+          },
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        },
+      ],
+    };
+
+    const configAtom = serverEnvironment.configValueAtom(environmentId);
+    const stopWorkflowPermAtom =
+      orchestrationEnvironment.stopWorkflow.permissionAtom(environmentId);
+    let currentCapabilities: Record<string, boolean> = { ...capabilities };
+    state.atomResolver = (atom) => {
+      if (atom === configAtom) {
+        return { environment: { capabilities: currentCapabilities } };
+      }
+      if (atom === stopWorkflowPermAtom) return true;
+      return false;
+    };
+    state.commandSucceeds = true;
+
+    const idleTasks = buildTasksFixtureState(threadTasksFixtures.idle);
+    await using screen = await render(
+      <ToastProvider timeout={0}>
+        <ThreadTasksOverrideProvider value={{ getTargetedState: () => idleTasks }}>
+          <ThreadRelationshipsPanel
+            environmentId={environmentId}
+            threadId={projection.thread.id}
+            showLineage
+            showSideChats={false}
+          />
+        </ThreadTasksOverrideProvider>
+      </ToastProvider>,
+    );
+
+    await screen.getByText("App worker").hover();
+    await screen.getByRole("button", { name: "Stop subagent App worker" }).click();
+    await screen.getByText("OMP worker").hover();
+    await screen.getByRole("button", { name: "Stop subagent OMP worker" }).click();
+    await screen.getByText("Claude workflow").hover();
+    await screen.getByRole("button", { name: "Stop workflow Claude workflow" }).click();
+
+    expect(state.commandCalls).toEqual([
+      {
+        command: threadEnvironment.interruptTurn,
+        input: {
+          environmentId,
+          input: { threadId: projection.thread.id, subagentId: appChildId },
+        },
+      },
+      {
+        command: threadEnvironment.interruptTurn,
+        input: {
+          environmentId,
+          input: { threadId: projection.thread.id, subagentId: nativeChildId },
+        },
+      },
+      {
+        command: orchestrationEnvironment.stopWorkflow,
+        input: {
+          environmentId,
+          input: { threadId: projection.thread.id, subagentId: wfId },
+        },
+      },
+    ]);
+
+    // Once exact actions are advertised AND generations are proved, missing exact rows MUST stay unavailable (no legacy fallback).
+    currentCapabilities = { threadTasksV1: true, threadTaskActionsV1: true };
+    const provenGenerations = new Map<NodeId, ThreadTaskGeneration>([
+      [appChildId, "a".repeat(64) as ThreadTaskGeneration],
+      [nativeChildId, "b".repeat(64) as ThreadTaskGeneration],
+      [wfId, "c".repeat(64) as ThreadTaskGeneration],
+    ]);
+    await screen.rerender(
+      <ToastProvider timeout={0}>
+        <ThreadTasksOverrideProvider
+          value={{ getTargetedState: () => idleTasks, isActionAllowed: () => true }}
+        >
+          <ThreadRelationshipsPanel
+            environmentId={environmentId}
+            threadId={projection.thread.id}
+            showLineage
+            showSideChats={false}
+            provenGenerations={provenGenerations}
+          />
+        </ThreadTasksOverrideProvider>
+      </ToastProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Stop subagent App worker" }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop subagent OMP worker" }).query()).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Stop workflow Claude workflow" }).query(),
+    ).toBeNull();
+  },
+);
+
+it("prioritizes displayed Lineage children ahead of unrendered provider-native roster entries within the 16-target cap (P2-3)", async () => {
+  setup();
+  state.useRealAtomValue = true;
+  const projection = makeThreadProjectionFixture();
+  const now = projection.thread.updatedAt;
+  const unrenderedRoster = Array.from({ length: 18 }, (_, index) => ({
+    id: NodeId.make(`roster-only-${index}`),
+    threadId: projection.thread.id,
+    runId: RunId.make(`run-${index}`),
+    parentNodeId: NodeId.make("parent"),
+    origin: "provider_native" as const,
+    createdBy: "agent" as const,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    providerInstanceId: projection.thread.providerInstanceId,
+    providerThreadId: null,
+    childThreadId: null,
+    nativeTaskRef: null,
+    prompt: `Roster entry ${index}`,
+    title: `Roster entry ${index}`,
+    model: null,
+    status: "running" as const,
+    result: null,
+    startedAt: now,
+    completedAt: null,
+    updatedAt: now,
+  }));
+  const visibleChildId = NodeId.make("visible-child-19");
+  const visibleChildThreadId = ThreadId.make("visible-child-thread-19");
+  state.projection = {
+    ...projection,
+    subagents: [
+      ...unrenderedRoster,
+      {
+        id: visibleChildId,
+        threadId: projection.thread.id,
+        runId: RunId.make("run-visible"),
+        parentNodeId: NodeId.make("parent"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: visibleChildThreadId,
+        nativeTaskRef: null,
+        prompt: "Visible child",
+        title: "Displayed child 19",
+        model: null,
+        status: "running",
+        result: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      },
+    ],
+  };
+
+  const provenGenerations = new Map<NodeId, ThreadTaskGeneration>([
+    ...unrenderedRoster.map(
+      (entry, index) =>
+        [entry.id, (index + 1).toString(16).padStart(64, "0") as ThreadTaskGeneration] as const,
+    ),
+    [visibleChildId, (99).toString(16).padStart(64, "0") as ThreadTaskGeneration],
+  ]);
+
+  let requestedTargets: ReadonlyArray<unknown> = [];
+  const idleTasks = buildTasksFixtureState(threadTasksFixtures.idle);
+  await using screen = await render(
+    <ThreadTasksOverrideProvider
+      value={{
+        supportsActions: true,
+        isActionAllowed: () => true,
+        getTargetedState: (_env, _thread, targets) => {
+          requestedTargets = targets;
+          return idleTasks;
+        },
+      }}
+    >
+      <ThreadRelationshipsPanel
+        environmentId={environmentId}
+        threadId={projection.thread.id}
+        showLineage
+        showSideChats={false}
+        provenGenerations={provenGenerations}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+
+  await expect.element(screen.getByText("Displayed child 19")).toBeVisible();
+  expect(requestedTargets.length).toBeLessThanOrEqual(16);
+  expect(requestedTargets).toContainEqual({ kind: "subagent", taskId: visibleChildId });
+});
+
+it("never offers exact Tasks Stop beside an independent getNativeChildWork transcript even when Tasks holds observation B (P1-3)", async () => {
+  setup();
+  const subagentId = NodeId.make("omp-native-child");
+  const localEnv = EnvironmentId.make("local-owner");
+  const localThread = ThreadId.make("thread");
+  const genB = (103).toString(16).padStart(64, "0");
+  const tasksStateB = buildTasksFixtureState(threadTasksFixtures.local);
+
+  const steerPermAtom = orchestrationEnvironment.steerNativeChild.permissionAtom(localEnv);
+  state.useRealAtomValue = true;
+  state.atomResolver = (atom) => (atom === steerPermAtom ? true : undefined);
+  state.nativeChildWork = {
+    children: [
+      {
+        conversationId: "conv-a",
+        role: "OMP subagent A",
+        prompt: "Prompt from observation A",
+        canSteer: false,
+        truncated: false,
+        steps: [],
+      },
+    ],
+  };
+
+  const dispatched: Array<ThreadTaskSelectionV1> = [];
+  const getTargetedState = vi.fn(() => tasksStateB);
+  const override: ThreadTasksOverride = {
+    supportsActions: true,
+    getTargetedState,
+    isActionAllowed: () => true,
+    dispatchAction: async (input) => {
+      dispatched.push(input.selection);
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          receipt: threadTaskStopReceiptFixtures.history.receipts[0],
+        },
+      };
+    },
+  };
+
+  const DialogAny = NativeChildWorkDialog as unknown as (
+    props: Record<string, unknown>,
+  ) => React.JSX.Element;
+  await using _screen = await render(
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <DialogAny
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          provenGeneration={genB}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
+  );
+
+  await expect.element(page.getByText("Prompt from observation A")).toBeVisible();
+  expect(getTargetedState).not.toHaveBeenCalled();
+  expect(page.getByRole("button", { name: "Stop subagent" }).query()).toBeNull();
+  expect(dispatched).toEqual([]);
+
+  // Even after the delayed transcript refreshes in place to steerable observation B, only the base Stop is offered.
+  state.commandSucceeds = true;
+  state.nativeChildWork = {
+    children: [
+      {
+        conversationId: "conv-b",
+        role: "OMP subagent B",
+        prompt: "Prompt from observation B",
+        canSteer: true,
+        truncated: false,
+        steps: [],
+      },
+    ],
+  };
+  for (const listener of state.nativeChildWorkListeners) listener();
+  await expect.element(page.getByText("Prompt from observation B")).toBeVisible();
+  expect(getTargetedState).not.toHaveBeenCalled();
+  await page.getByRole("button", { name: "Stop subagent" }).click();
+  expect(dispatched).toEqual([]);
+  expect(
+    state.commandCalls.filter((call) => call.command === threadEnvironment.interruptTurn),
+  ).toHaveLength(1);
 });
