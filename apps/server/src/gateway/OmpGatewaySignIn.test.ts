@@ -43,14 +43,15 @@ const ompCommit = process.env.SCRIPTED_OMP_COMMIT ?? "1".repeat(40);
 const t3Commit = process.env.SCRIPTED_T3_COMMIT ?? "2".repeat(40);
 const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
 const spawnLogPath = process.env.SPAWN_LOG_PATH ?? "";
+const signOutLogPath = process.env.SIGN_OUT_LOG_PATH ?? "";
 if (spawnLogPath) {
   fs.appendFileSync(spawnLogPath, String(process.pid) + "\n");
 }
 
 let childGeneration = 1;
 let profileId = "preset-1";
-let credentialGeneration = 2;
 let accountState = process.env.SCRIPTED_INITIAL_STATE ?? "signed-in";
+let credentialGeneration = accountState === "signed-out" ? 0 : 2;
 let activeFlowId = null;
 let activeFlowMode = null;
 
@@ -255,9 +256,42 @@ function handleFrame(frame) {
   }
 
   if (frame.type === "auth.cancel") {
-    const cancelled = activeFlowId === frame.flowId;
     const flowId = frame.flowId;
     activeFlowId = null;
+    if (
+      mode === "cancel-after-commit-signout-ok" ||
+      mode === "cancel-after-commit-signout-timeout" ||
+      mode === "cancel-after-commit-signout-lies"
+    ) {
+      credentialGeneration += 1;
+      accountState = "signed-in";
+      const committed = accountSnapshot({
+        accountLabel: "committed-before-cancel@example.invalid",
+      });
+      if (mode !== "cancel-after-commit-signout-timeout") {
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: committed,
+        });
+      }
+      writeFrame({
+        type: "auth.completed",
+        childGeneration,
+        flowId,
+        account: committed,
+      });
+      writeFrame({
+        type: "auth.cancel_result",
+        childGeneration,
+        requestId: frame.requestId,
+        flowId,
+        cancelled: false,
+        listenerClosed: true,
+      });
+      return;
+    }
+    const cancelled = true;
     writeFrame({
       type: "auth.cancel_result",
       childGeneration,
@@ -280,7 +314,10 @@ function handleFrame(frame) {
   }
 
   if (frame.type === "auth.sign_out") {
-    if (mode === "hold-sign-out") {
+    if (signOutLogPath) {
+      fs.appendFileSync(signOutLogPath, frame.requestId + "\n");
+    }
+    if (mode === "hold-sign-out" || mode === "cancel-after-commit-signout-timeout") {
       connectRendezvous("sign-out-held", () => {
         credentialGeneration += 1;
         accountState = "signed-out";
@@ -293,7 +330,7 @@ function handleFrame(frame) {
       });
       return;
     }
-    if (mode === "sign-out-lies-signed-in") {
+    if (mode === "sign-out-lies-signed-in" || mode === "cancel-after-commit-signout-lies") {
       credentialGeneration += 1;
       accountState = "signed-in";
       writeFrame({
@@ -306,11 +343,17 @@ function handleFrame(frame) {
     }
     credentialGeneration += 1;
     accountState = "signed-out";
+    const signedOutSnap = accountSnapshot();
+    writeFrame({
+      type: "account.updated",
+      childGeneration,
+      account: signedOutSnap,
+    });
     writeFrame({
       type: "auth.sign_out_result",
       childGeneration,
       requestId: frame.requestId,
-      account: accountSnapshot(),
+      account: signedOutSnap,
     });
     return;
   }
@@ -804,7 +847,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        // Enforces: [R-ACCT-4] [R-AUTH-5]
+        // Enforces: [R-ACCT-4] [R-AUTH-5] [R-AUTH-6]
         const { baseDir, scriptPath } = yield* writeScriptedChild();
         yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
         const harness = makeHarness({
@@ -950,6 +993,158 @@ it.live(
           expect((yield* owner.getAccountStatus).account.state).toBe("signed-out");
           expect(published).toEqual([]);
         }).pipe(Effect.provide(badProvHarness));
+
+        // [R-AUTH-6] On auth.cancel_result { cancelled: false } (grant committed before cancel),
+        // owner MUST send auth.sign_out and report cancelled ONLY when sign-out confirms signed-out;
+        // if sign-out cannot be confirmed, owner reports the truth (signed-in) and NEVER "cancelled".
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        // (a) Commit-before-cancel + auth.sign_out confirms signed-out -> flow cancelled, account signed-out.
+        {
+          const { baseDir: cBaseDir, scriptPath: cScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: cBaseDir, version: "19.1.0-ws.900012.1" });
+          const signOutLogPath = path.join(cBaseDir, "cancel-undo-signout.log");
+          const cHarness = makeHarness({
+            baseDir: cBaseDir,
+            scriptPath: cScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-signout-ok",
+              SIGN_OUT_LOG_PATH: signOutLogPath,
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-undo-ok",
+              mode: "manual-only",
+              flowId: "flow-undo-ok",
+            });
+            yield* owner.cancelSignIn({ flowId: started.flowId, ownerSessionId: "s-undo-ok" });
+            expect(yield* fs.exists(signOutLogPath)).toBe(true);
+            expect(yield* started.outcome).toEqual({ status: "cancelled" });
+            const status = yield* owner.getAccountStatus;
+            expect(status.account.state).toBe("signed-out");
+            expect(status.account.credentialGeneration).toBe(2);
+          }).pipe(Effect.provide(cHarness));
+        }
+
+        // (b) Commit-before-cancel + auth.sign_out times out -> owner reconciles live grant via status.get,
+        // fails cancelSignIn with cleanup-failed, reports signed-in account state, and NEVER reports "cancelled".
+        {
+          const { baseDir: tBaseDir, scriptPath: tScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: tBaseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const signOutDeadline = yield* Deferred.make<void>();
+          let controlCalls = 0;
+          const tHarness = makeHarness({
+            baseDir: tBaseDir,
+            scriptPath: tScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-signout-timeout",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+            deadlineFactory: (kind) => {
+              if (kind === "control") {
+                controlCalls += 1;
+                // 1 = auth.start, 2 = auth.cancel, 3 = auth.sign_out, 4 = status.get
+                return controlCalls === 3 ? Deferred.await(signOutDeadline) : Effect.never;
+              }
+              return undefined;
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-undo-timeout",
+              mode: "manual-only",
+              flowId: "flow-undo-timeout",
+            });
+            const cancelFiber = yield* owner
+              .cancelSignIn({ flowId: started.flowId, ownerSessionId: "s-undo-timeout" })
+              .pipe(Effect.flip, Effect.forkScoped);
+            expect(yield* rdv.arrived).toBe("sign-out-held");
+            yield* Deferred.succeed(signOutDeadline, undefined);
+            const cancelErr = yield* Fiber.join(cancelFiber);
+            expect(cancelErr.reason).toBe("cleanup-failed");
+            const outcome = yield* started.outcome;
+            expect(outcome.status).toBe("completed");
+            if (outcome.status === "completed") {
+              expect(outcome.account.state).toBe("signed-in");
+              expect(outcome.account.credentialGeneration).toBe(1);
+            }
+            const status = yield* owner.getAccountStatus;
+            expect(status.account.state).toBe("signed-in");
+            expect(status.account.credentialGeneration).toBe(1);
+          }).pipe(Effect.provide(tHarness));
+        }
+
+        // (c) Commit-before-cancel + auth.sign_out lies signed-in (breaks channel) -> owner reports
+        // truth (signed-in) from account state, fails cancelSignIn, and NEVER reports "cancelled".
+        {
+          const { baseDir: lBaseDir, scriptPath: lScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: lBaseDir, version: "19.1.0-ws.900012.1" });
+          const lHarness = makeHarness({
+            baseDir: lBaseDir,
+            scriptPath: lScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-signout-lies",
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-undo-lies",
+              mode: "manual-only",
+              flowId: "flow-undo-lies",
+            });
+            const cancelErr = yield* owner
+              .cancelSignIn({ flowId: started.flowId, ownerSessionId: "s-undo-lies" })
+              .pipe(Effect.flip);
+            expect(cancelErr.reason).toBe("cleanup-failed");
+            const outcome = yield* started.outcome;
+            expect(outcome.status).toBe("completed");
+            const status = yield* owner.getAccountStatus;
+            expect(status.account.state).toBe("signed-in");
+            expect(status.account.credentialGeneration).toBe(1);
+          }).pipe(Effect.provide(lHarness));
+        }
+
+        // (d) Lifecycle cancel (disableProfile) on commit-before-cancel also honours cancel with auth.sign_out.
+        {
+          const { baseDir: dBaseDir, scriptPath: dScriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: dBaseDir, version: "19.1.0-ws.900012.1" });
+          const signOutLogPath = path.join(dBaseDir, "disable-cancel-undo-signout.log");
+          const dHarness = makeHarness({
+            baseDir: dBaseDir,
+            scriptPath: dScriptPath,
+            extraEnv: {
+              SCRIPTED_INITIAL_STATE: "signed-out",
+              SCRIPTED_MODE: "cancel-after-commit-signout-ok",
+              SIGN_OUT_LOG_PATH: signOutLogPath,
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-disable-undo",
+              mode: "manual-only",
+              flowId: "flow-disable-undo",
+            });
+            yield* owner.disableProfile("preset-1");
+            expect(yield* fs.exists(signOutLogPath)).toBe(true);
+            expect(yield* started.outcome).toEqual({ status: "cancelled" });
+            const status = yield* owner.getAccountStatus;
+            expect(status.account.state).toBe("signed-out");
+          }).pipe(Effect.provide(dHarness));
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

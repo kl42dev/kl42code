@@ -464,6 +464,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   const inFlightChildScopes = new Set<Scope.Closeable>();
   let activeSignIn: ActiveSignInRecord | null = null;
   let startingSignIn: StartingSignInClaim | null = null;
+  let cancellingSignIn: { readonly flowId: string; readonly profileId: string } | null = null;
   let heldCallbackPortLease: HeldCallbackPortLease | null = null;
   const activeRunLeases = new Set<symbol>();
   const profileFences = new Map<string, OmpGatewayProfileAdmissionState>();
@@ -503,6 +504,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       activeRunLeases.size > 0 ||
       activeSignIn !== null ||
       startingSignIn !== null ||
+      cancellingSignIn !== null ||
       startingChild !== null
     ) {
       return true;
@@ -585,6 +587,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     if (activeRunLeases.size > 0) return true;
     if (activeSignIn !== null && activeSignIn.childGeneration === child.childGeneration)
       return true;
+    if (cancellingSignIn !== null && cancellingSignIn.profileId === child.profileId) return true;
     if ((yield* child.process.activeExchangeCount) > 0) return true;
     return false;
   });
@@ -1311,7 +1314,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         if (activeProfileId !== null && activeProfileId !== input.presetId) {
           return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
         }
-        if (activeSignIn !== null || startingSignIn !== null) {
+        if (activeSignIn !== null || startingSignIn !== null || cancellingSignIn !== null) {
           return yield* new OmpGatewaySignInError({ reason: "sign-in-in-progress" });
         }
         startingSignIn = signInClaim;
@@ -1463,6 +1466,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
       if (!installDecision.ok) {
         const cancelResult = yield* child.process.cancelAuth(flowId).pipe(Effect.exit);
+        if (Exit.isSuccess(cancelResult) && !cancelResult.value.cancelled) {
+          yield* child.process.signOut().pipe(Effect.exit);
+        }
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
         if (heldLease !== null && !heldLease.released) {
           if (Exit.isSuccess(cancelResult) && cancelResult.value.listenerClosed) {
@@ -1653,6 +1659,139 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     return { accepted: true } satisfies OmpGatewayManualCallbackResult;
   });
 
+  // R-AUTH-6: honour cancel on auth.cancel_result { cancelled: false } by sending auth.sign_out;
+  // report "cancelled" ONLY when cancel or sign-out is confirmed, otherwise publish live truth.
+  const settleCancelledAuthFlow = Effect.fnUntraced(function* (input: {
+    readonly flow: ActiveSignInRecord;
+    readonly child: RunningChildRecord | null;
+    readonly holdsStateLock: boolean;
+  }): Effect.fn.Return<
+    { readonly ok: true } | { readonly ok: false; readonly error: OmpGatewaySignInError }
+  > {
+    const { flow, child, holdsStateLock } = input;
+    const withStateLock = <A, E, R>(eff: Effect.Effect<A, E, R>) =>
+      holdsStateLock ? eff : stateLock.withPermit(eff);
+
+    if (child === null || child.childGeneration !== flow.childGeneration) {
+      yield* releaseCallbackPortLease({
+        flowId: flow.flowId,
+        childGeneration: flow.childGeneration,
+      });
+      yield* Deferred.succeed(flow.completion, { status: "cancelled" });
+      yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
+      return { ok: true as const };
+    }
+
+    const cancelReply = yield* child.process.cancelAuth(flow.flowId).pipe(Effect.exit);
+    if (Exit.isSuccess(cancelReply) && cancelReply.value.listenerClosed) {
+      yield* releaseCallbackPortLease({
+        flowId: flow.flowId,
+        childGeneration: flow.childGeneration,
+      });
+    } else if (
+      Exit.isFailure(cancelReply) &&
+      heldCallbackPortLease !== null &&
+      heldCallbackPortLease.flowId === flow.flowId
+    ) {
+      // Ensure the child exits before releasing port 54545 when cancelAuth fails/times out (R-AUTH-7).
+      yield* child.process.terminate;
+      yield* child.process.exited.pipe(Effect.ignore);
+      yield* releaseCallbackPortLease({
+        flowId: flow.flowId,
+        childGeneration: flow.childGeneration,
+      });
+    }
+    // If cancelReply succeeded with listenerClosed: false, keep heldCallbackPortLease held until
+    // onCallbackClosed or child OS exit releases it (R-AUTH-7).
+
+    if (Exit.isFailure(cancelReply)) {
+      yield* Deferred.succeed(flow.completion, { status: "failed", code: "profile-error" });
+      yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
+      return {
+        ok: false as const,
+        error: new OmpGatewaySignInError({
+          reason: "child-failed",
+          detail: "Could not confirm sign-in cancellation.",
+          cause: Cause.squash(cancelReply.cause),
+        }),
+      };
+    }
+
+    if (cancelReply.value.cancelled) {
+      yield* Deferred.succeed(flow.completion, { status: "cancelled" });
+      yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
+      return { ok: true as const };
+    }
+
+    // Grant committed before cancel reached the child: send auth.sign_out and report cancelled
+    // ONLY when auth.sign_out_result confirms signed-out.
+    const signOutExit = yield* child.process.signOut().pipe(Effect.exit);
+    if (Exit.isSuccess(signOutExit)) {
+      yield* withStateLock(
+        runningChild === child
+          ? applyChildAccountSnapshot(child, signOutExit.value, "auth.sign_out_result").pipe(
+              Effect.asVoid,
+            )
+          : publishAccountStatus({
+              profileId: child.profileId,
+              childGeneration: null,
+              account: signOutExit.value,
+            }),
+      );
+      yield* Deferred.succeed(flow.completion, { status: "cancelled" });
+      yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
+      return { ok: true as const };
+    }
+
+    // Sign-out could not be confirmed: reconcile and publish the truth (account remains signed in),
+    // never reporting "cancelled" over a live or unconfirmed grant.
+    const statusExit = yield* child.process.getStatus().pipe(Effect.exit);
+    yield* withStateLock(
+      Effect.gen(function* () {
+        const latest = Exit.isSuccess(statusExit)
+          ? statusExit.value
+          : yield* child.process.currentAccount;
+        if (runningChild === child) {
+          yield* applyChildAccountSnapshot(child, latest, "status.result");
+        } else if (latest.state === "signed-in") {
+          yield* publishAccountStatus({
+            profileId: child.profileId,
+            childGeneration: null,
+            account: {
+              ...latest,
+              refresherActive: false,
+            },
+          });
+        }
+      }),
+    );
+
+    const currentStatus = yield* SubscriptionRef.get(accountStatusRef);
+    if (currentStatus.account.state === "signed-in") {
+      yield* Deferred.succeed(flow.completion, {
+        status: "completed",
+        account: currentStatus.account,
+      });
+    } else {
+      yield* Deferred.succeed(flow.completion, {
+        status: "failed",
+        code: "profile-error",
+      });
+    }
+    yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
+    return {
+      ok: false as const,
+      error: new OmpGatewaySignInError({
+        reason: "cleanup-failed",
+        detail:
+          currentStatus.account.state === "signed-in"
+            ? "Sign-in completed before cancel and sign-out could not be confirmed; the account remains signed in."
+            : "Sign-in completed before cancel and sign-out could not be confirmed.",
+        cause: Cause.squash(signOutExit.cause),
+      }),
+    };
+  });
+
   const cancelSignIn: OmpGatewaySignInShape["cancelSignIn"] = Effect.fn(
     "OmpGatewaySignIn.cancelSignIn",
   )(function* (input) {
@@ -1670,6 +1809,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         flow.cancelled = true;
         flow.settled = true;
         activeSignIn = null;
+        cancellingSignIn = { flowId: flow.flowId, profileId: flow.profileId };
         if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
           runningChild.process.discardAuthFlow(flow.flowId);
         }
@@ -1677,38 +1817,22 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       }),
     );
 
-    yield* Deferred.succeed(target.flow.completion, { status: "cancelled" });
-    if (target.child !== null && target.child.childGeneration === target.flow.childGeneration) {
-      const cancelReply = yield* target.child.process
-        .cancelAuth(target.flow.flowId)
-        .pipe(Effect.exit);
-      if (Exit.isSuccess(cancelReply) && cancelReply.value.listenerClosed) {
-        yield* releaseCallbackPortLease({
-          flowId: target.flow.flowId,
-          childGeneration: target.flow.childGeneration,
-        });
-      } else if (
-        Exit.isFailure(cancelReply) &&
-        heldCallbackPortLease !== null &&
-        heldCallbackPortLease.flowId === target.flow.flowId
-      ) {
-        // Ensure the child exits before releasing port 54545 when cancelAuth fails/times out.
-        yield* target.child.process.terminate;
-        yield* target.child.process.exited.pipe(Effect.ignore);
-        yield* releaseCallbackPortLease({
-          flowId: target.flow.flowId,
-          childGeneration: target.flow.childGeneration,
-        });
-      }
-      // If cancelReply succeeded with listenerClosed: false, keep heldCallbackPortLease held until
-      // onCallbackClosed or child OS exit releases it (R-AUTH-7).
-    } else {
-      yield* releaseCallbackPortLease({
-        flowId: target.flow.flowId,
-        childGeneration: target.flow.childGeneration,
-      });
+    const settled = yield* settleCancelledAuthFlow({
+      flow: target.flow,
+      child: target.child,
+      holdsStateLock: false,
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (cancellingSignIn?.flowId === target.flow.flowId) {
+            cancellingSignIn = null;
+          }
+        }),
+      ),
+    );
+    if (!settled.ok) {
+      return yield* settled.error;
     }
-    yield* Scope.close(target.flow.flowScope, Exit.void).pipe(Effect.ignore);
   });
 
   const cancelActiveFlowForLifecycle = Effect.fnUntraced(function* (presetId: string) {
@@ -1720,17 +1844,11 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
       runningChild.process.discardAuthFlow(flow.flowId);
     }
-    yield* Deferred.succeed(flow.completion, { status: "cancelled" });
-    if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
-      const cancelled = yield* runningChild.process.cancelAuth(flow.flowId).pipe(Effect.exit);
-      if (Exit.isSuccess(cancelled) && cancelled.value.listenerClosed) {
-        yield* releaseCallbackPortLease({
-          flowId: flow.flowId,
-          childGeneration: flow.childGeneration,
-        });
-      }
-    }
-    yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
+    yield* settleCancelledAuthFlow({
+      flow,
+      child: runningChild,
+      holdsStateLock: true,
+    });
   });
 
   const removePathIgnoringNotFound = Effect.fnUntraced(function* (

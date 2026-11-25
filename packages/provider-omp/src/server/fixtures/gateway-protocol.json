@@ -1016,6 +1016,10 @@
         {
           "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
           "test": "enforces listener mode invariants in both directions and delivers post-settlement auth.callback_closed events"
+        },
+        {
+          "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
+          "test": "runs manual-only OAuth with zero port reservation, enforces P3-1 input validation, keeps flow open on invalid input, and ignores late completions after cancel"
         }
       ],
       "R-AUTH-7": [
