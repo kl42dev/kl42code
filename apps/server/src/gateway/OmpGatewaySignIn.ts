@@ -382,11 +382,14 @@ interface HeldCallbackPortLease {
 interface StartingChildClaim {
   readonly profileId: string;
   readonly result: Deferred.Deferred<RunningChildRecord, OmpGatewaySignInError>;
+  fenced: boolean;
+  fenceDrainReason: "disable" | "remove" | null;
 }
 
 interface StartingSignInClaim {
   readonly flowId: string;
   readonly profileId: string;
+  fenced: boolean;
 }
 
 function accountSnapshotsEqual(
@@ -550,6 +553,32 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       });
     }
   });
+
+  const assertProfileAdmissibleForChild = Effect.fnUntraced(function* (
+    presetId: string,
+    bypassFenceForSignOut: boolean,
+  ) {
+    const fence = yield* readProfileFence(presetId);
+    if (fence === null) return;
+    if (bypassFenceForSignOut && fence === "signing-out") return;
+    return yield* new OmpGatewaySignInError({
+      reason: "profile-fenced",
+      detail: `Managed gateway profile cannot admit work while in state '${fence}'.`,
+    });
+  });
+
+  const fenceStartingClaimsForProfile = (
+    presetId: string,
+    drainReason: "disable" | "remove",
+  ): void => {
+    if (startingChild !== null && startingChild.profileId === presetId) {
+      startingChild.fenced = true;
+      startingChild.fenceDrainReason = drainReason;
+    }
+    if (startingSignIn !== null && startingSignIn.profileId === presetId) {
+      startingSignIn.fenced = true;
+    }
+  };
 
   const hasLiveWorkForChild = Effect.fnUntraced(function* (child: RunningChildRecord) {
     if (activeRunLeases.size > 0) return true;
@@ -893,9 +922,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     // stateLock BEFORE any I/O so concurrent callers join one startup and maintenance sees busy.
     const claimDecision = yield* stateLock.withPermit(
       Effect.gen(function* () {
-        if (!bypassFenceForSignOut) {
-          yield* assertProfileAdmissible(presetId);
-        }
+        yield* assertProfileAdmissibleForChild(presetId, bypassFenceForSignOut);
         if (maintenanceFence === "drain-deferred") {
           return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
         }
@@ -914,6 +941,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         const claim: StartingChildClaim = {
           profileId: presetId,
           result: yield* Deferred.make<RunningChildRecord, OmpGatewaySignInError>(),
+          fenced: false,
+          fenceDrainReason: null,
         };
         startingChild = claim;
         return { kind: "owner" as const, claim };
@@ -953,6 +982,13 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
         const existingOrSpawn = yield* stateLock.withPermit(
           Effect.gen(function* () {
+            if (claim.fenced) {
+              return yield* new OmpGatewaySignInError({
+                reason: "profile-fenced",
+                detail: "Managed gateway profile was fenced while child startup was in flight.",
+              });
+            }
+            yield* assertProfileAdmissibleForChild(presetId, bypassFenceForSignOut);
             if (maintenanceFence === "drain-deferred") {
               return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
             }
@@ -1079,25 +1115,54 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           );
 
           // Commit atomically under stateLock (uninterruptible so spawned handle is never leaked).
-          return yield* stateLock
+          const commitDecision = yield* stateLock
             .withPermit(
               Effect.gen(function* () {
+                const fence = yield* readProfileFence(presetId);
+                const fencedByProfile =
+                  claim.fenced ||
+                  (fence !== null && !(bypassFenceForSignOut && fence === "signing-out"));
+                if (fencedByProfile) {
+                  return {
+                    kind: "abort" as const,
+                    drainReason:
+                      claim.fenceDrainReason ??
+                      (fence === "removing" || fence === "remove-pending-cleanup"
+                        ? ("remove" as const)
+                        : ("disable" as const)),
+                    error: new OmpGatewaySignInError({
+                      reason: "profile-fenced",
+                      detail:
+                        fence !== null
+                          ? `Managed gateway profile cannot admit work while in state '${fence}'.`
+                          : "Managed gateway profile was fenced while child startup was in flight.",
+                    }),
+                  };
+                }
                 if (maintenanceFence !== "open") {
-                  yield* spawned.terminate;
-                  return yield* new OmpGatewaySignInError({
-                    reason:
-                      maintenanceFence === "drain-deferred" ? "drain-deferred" : "runtime-changing",
-                  });
+                  return {
+                    kind: "abort" as const,
+                    drainReason: "maintenance" as const,
+                    error: new OmpGatewaySignInError({
+                      reason:
+                        maintenanceFence === "drain-deferred"
+                          ? "drain-deferred"
+                          : "runtime-changing",
+                    }),
+                  };
                 }
                 if (runningChild !== null) {
-                  yield* spawned.terminate;
                   if (
                     runningChild.profileId === presetId &&
                     receiptsMatch(runningChild.receipt, inspection.active)
                   ) {
-                    return runningChild;
+                    return { kind: "reuse-and-drop" as const, child: runningChild };
                   }
-                  return yield* new OmpGatewaySignInError({ reason: "profile-conflict" });
+                  return {
+                    kind: "abort" as const,
+                    drainReason: "shutdown" as const,
+                    error: new OmpGatewaySignInError({ reason: "profile-conflict" }),
+                  };
                 }
                 activeProfileId = presetId;
                 const attached = yield* attachChildWatchers(
@@ -1110,10 +1175,31 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
                 runningChild = attached;
                 inFlightChildScopes.delete(childScope);
                 committed = true;
-                return attached;
+                return { kind: "committed" as const, child: attached };
               }),
             )
             .pipe(Effect.uninterruptible);
+
+          if (commitDecision.kind === "committed") {
+            return commitDecision.child;
+          }
+          // Drain or stop the uncommitted child outside stateLock and confirm OS exit
+          // (removing managed-child.pid.json) before releasing the startingChild claim.
+          yield* Effect.gen(function* () {
+            const drainReason =
+              commitDecision.kind === "abort" ? commitDecision.drainReason : "shutdown";
+            const drained = yield* spawned.drain(drainReason, drainTimeoutMs).pipe(Effect.exit);
+            if (Exit.isFailure(drained)) {
+              yield* spawned.terminate;
+              yield* spawned.exited.pipe(Effect.ignore);
+            }
+            yield* Scope.close(childScope, Exit.void).pipe(Effect.ignore);
+            inFlightChildScopes.delete(childScope);
+          }).pipe(Effect.uninterruptible);
+          if (commitDecision.kind === "reuse-and-drop") {
+            return commitDecision.child;
+          }
+          return yield* commitDecision.error;
         }).pipe(
           Effect.onExit(() => {
             inFlightChildScopes.delete(childScope);
@@ -1204,7 +1290,11 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
     // Claim a single starting sign-in under stateLock BEFORE any I/O so concurrent sign-in
     // attempts fail immediately and maintenance sees busy while auth.start is in flight.
-    const signInClaim: StartingSignInClaim = { flowId, profileId: input.presetId };
+    const signInClaim: StartingSignInClaim = {
+      flowId,
+      profileId: input.presetId,
+      fenced: false,
+    };
     yield* stateLock.withPermit(
       Effect.gen(function* () {
         yield* assertProfileAdmissible(input.presetId);
@@ -1226,6 +1316,25 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
     return yield* Effect.gen(function* () {
       const child = yield* ensureReadyChild(input.presetId);
+      yield* stateLock.withPermit(
+        Effect.gen(function* () {
+          if (signInClaim.fenced) {
+            return yield* new OmpGatewaySignInError({
+              reason: "profile-fenced",
+              detail: "Managed gateway profile was fenced while sign-in startup was in flight.",
+            });
+          }
+          yield* assertProfileAdmissible(input.presetId);
+          if (maintenanceFence !== "open") {
+            return yield* new OmpGatewaySignInError({
+              reason: maintenanceFence === "drain-deferred" ? "drain-deferred" : "runtime-changing",
+            });
+          }
+          if (runningChild !== child) {
+            return yield* new OmpGatewaySignInError({ reason: "runtime-changing" });
+          }
+        }),
+      );
 
       // Reserve port 54545 BEFORE instructing the child to bind the local callback server,
       // and track the lease independently of activeSignIn so post-settlement closure is honored.
@@ -1259,12 +1368,18 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
       if (Exit.isFailure(startedExit)) {
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        if (heldLease !== null) {
+        if (heldLease !== null && !heldLease.released) {
           // auth.start may have bound port 54545 before timing out or breaking the pipe:
           // confirm child OS exit BEFORE releasing the port 54545 reservation (R-AUTH-7).
           yield* child.process.terminate;
           yield* child.process.exited.pipe(Effect.ignore);
           yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
+        }
+        if (signInClaim.fenced) {
+          return yield* new OmpGatewaySignInError({
+            reason: "profile-fenced",
+            detail: "Managed gateway profile was fenced while sign-in startup was in flight.",
+          });
         }
         return yield* new OmpGatewaySignInError({
           reason: "child-failed",
@@ -1275,7 +1390,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       const started = startedExit.value;
       if (!started.ok) {
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        if (heldLease !== null) {
+        if (heldLease !== null && !heldLease.released) {
           if (started.listenerClosed) {
             yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
           } else {
@@ -1283,6 +1398,12 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             yield* child.process.exited.pipe(Effect.ignore);
             yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
           }
+        }
+        if (signInClaim.fenced) {
+          return yield* new OmpGatewaySignInError({
+            reason: "profile-fenced",
+            detail: "Managed gateway profile was fenced while sign-in startup was in flight.",
+          });
         }
         return yield* new OmpGatewaySignInError({
           reason: started.code === "port-in-use" ? "port-in-use" : "child-failed",
@@ -1307,23 +1428,39 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         settled: false,
       };
 
-      const installed = yield* stateLock.withPermit(
-        Effect.sync(() => {
-          if (activeSignIn !== null || maintenanceFence !== "open" || runningChild !== child) {
-            return false;
+      const installDecision = yield* stateLock.withPermit(
+        Effect.gen(function* () {
+          const fence = yield* readProfileFence(input.presetId);
+          if (signInClaim.fenced || fence !== null) {
+            return { ok: false as const, reason: "profile-fenced" as const };
+          }
+          if (activeSignIn !== null) {
+            return { ok: false as const, reason: "sign-in-in-progress" as const };
+          }
+          if (maintenanceFence !== "open") {
+            return {
+              ok: false as const,
+              reason:
+                maintenanceFence === "drain-deferred"
+                  ? ("drain-deferred" as const)
+                  : ("runtime-changing" as const),
+            };
+          }
+          if (runningChild !== child) {
+            return { ok: false as const, reason: "runtime-changing" as const };
           }
           if (startingSignIn === signInClaim) {
             startingSignIn = null;
           }
           activeSignIn = flowRecord;
-          return true;
+          return { ok: true as const };
         }),
       );
 
-      if (!installed) {
+      if (!installDecision.ok) {
         const cancelResult = yield* child.process.cancelAuth(flowId).pipe(Effect.exit);
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        if (heldLease !== null) {
+        if (heldLease !== null && !heldLease.released) {
           if (Exit.isSuccess(cancelResult) && cancelResult.value.listenerClosed) {
             yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
           } else {
@@ -1332,9 +1469,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
           }
         }
-        return yield* new OmpGatewaySignInError({
-          reason: activeSignIn !== null ? "sign-in-in-progress" : "runtime-changing",
-        });
+        return yield* new OmpGatewaySignInError({ reason: installDecision.reason });
       }
 
       // Pump child auth events; port 54545 is released ONLY by explicit listener close or OS child exit.
@@ -1659,8 +1794,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             detail: `Cannot disable profile while in state '${existingFence}'.`,
           });
         }
-        // Persist the disabled admission fence BEFORE revoking grants or stopping the child.
+        // Persist the disabled admission fence BEFORE revoking grants, fencing in-flight starts, or stopping the child.
         yield* writeProfileFence(presetId, "disabled");
+        fenceStartingClaimsForProfile(presetId, "disable");
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (runningChild !== null && runningChild.profileId === presetId) {
@@ -1730,7 +1866,19 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             detail: `Cannot sign out profile while in state '${existingFence}'.`,
           });
         }
+        if (startingChild !== null && startingChild.profileId === presetId) {
+          // Fence admission durably and mark the in-flight start so it aborts at commit;
+          // refuse busy rather than mutating credentials while a child start is still in flight.
+          yield* writeProfileFence(presetId, "sign-out-pending-cleanup");
+          fenceStartingClaimsForProfile(presetId, "disable");
+          return yield* new OmpGatewaySignInError({
+            reason: "busy",
+            detail:
+              "Managed gateway child startup is in flight; admission is fenced for sign-out. Retry sign-out once startup aborts.",
+          });
+        }
         yield* writeProfileFence(presetId, "signing-out");
+        fenceStartingClaimsForProfile(presetId, "disable");
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (flow !== null && flow.profileId === presetId && runningChild === null) {
@@ -1847,6 +1995,14 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         // Persist remove-pending-cleanup BEFORE revoking grants or touching disk so any failure
         // leaves a retryable fenced state that survives server restart.
         yield* writeProfileFence(presetId, "remove-pending-cleanup");
+        fenceStartingClaimsForProfile(presetId, "remove");
+        if (startingChild !== null && startingChild.profileId === presetId) {
+          return yield* new OmpGatewaySignInError({
+            reason: "busy",
+            detail:
+              "Managed gateway child startup is in flight; admission is fenced for removal. Retry removal once startup aborts.",
+          });
+        }
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (runningChild !== null && runningChild.profileId === presetId) {

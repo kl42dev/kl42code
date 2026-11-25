@@ -3114,3 +3114,358 @@ it.live(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live(
+  "fences in-flight child and sign-in starts across disable, sign-out, and removal at claim, hello, and auth.start barriers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const isPidAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        const makeClaimBarrierHarness = (input: {
+          readonly baseDir: string;
+          readonly scriptPath: string;
+          readonly spawnLogPath: string;
+          readonly states: Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>;
+          readonly gateEntered: Deferred.Deferred<void>;
+          readonly releaseGate: Deferred.Deferred<void>;
+        }) => {
+          let blockedOnce = false;
+          const baseDeps = Layer.mergeAll(
+            NodeCryptoService.layer,
+            ServerConfig.ServerConfig.layerTest(input.baseDir, input.baseDir),
+            ModelGateway.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer));
+          const wrappedGateLayer = Layer.effect(
+            ProviderInstallationGate.ProviderInstallationGate,
+            Effect.gen(function* () {
+              const realGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+              return ProviderInstallationGate.ProviderInstallationGate.of({
+                ...realGate,
+                executeSharedRoot: (rootKey, eff) =>
+                  realGate.executeSharedRoot(
+                    rootKey,
+                    Effect.gen(function* () {
+                      if (!blockedOnce) {
+                        blockedOnce = true;
+                        yield* Deferred.succeed(input.gateEntered, undefined);
+                        yield* Deferred.await(input.releaseGate);
+                      }
+                      return yield* eff;
+                    }),
+                  ),
+              });
+            }),
+          ).pipe(Layer.provide(ProviderInstallationGate.layer));
+          return OmpGatewaySignIn.layerWith({
+            enabled: true,
+            hostSupportedOverride: true,
+            verifyManagedReceipt: () => true,
+            profileStateStore: {
+              getState: (id) => Effect.sync(() => input.states.get(id) ?? null),
+              setState: (id, s) =>
+                Effect.sync(() => {
+                  if (s === null) input.states.delete(id);
+                  else input.states.set(id, s);
+                }),
+            },
+            resolveLaunchSpec: (inspection) => ({
+              command: process.execPath,
+              args: [input.scriptPath],
+              extraEnv: {
+                SCRIPTED_VERSION: inspection.active.version,
+                SCRIPTED_OMP_COMMIT: inspection.active.ompCommit,
+                SCRIPTED_T3_COMMIT: inspection.active.t3Commit,
+                SPAWN_LOG_PATH: input.spawnLogPath,
+              },
+            }),
+          }).pipe(Layer.provideMerge(Layer.mergeAll(baseDeps, wrappedGateLayer)));
+        };
+
+        // 1. Barrier at the claim (held under shared-root gate BEFORE spawn):
+        // disable, signOut, and remove MUST prevent spawn and refuse the claimed start.
+        for (const op of ["disable", "sign-out", "remove"] as const) {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+          const spawnLogPath = path.join(baseDir, `claim-${op}-spawns.log`);
+          const gateEntered = yield* Deferred.make<void>();
+          const releaseGate = yield* Deferred.make<void>();
+          const harness = makeClaimBarrierHarness({
+            baseDir,
+            scriptPath,
+            spawnLogPath,
+            states,
+            gateEntered,
+            releaseGate,
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const profileDir = yield* owner.profileDirFor("preset-1");
+            yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+            const authPath = path.join(profileDir, "auth.sqlite");
+            yield* fs.writeFileString(authPath, "claim-test-db");
+
+            const joinedStartFiber = yield* Effect.suspend(() =>
+              op === "sign-out"
+                ? owner
+                    .startSignIn({
+                      presetId: "preset-1",
+                      ownerSessionId: "s-claim",
+                      mode: "manual-only",
+                      flowId: "flow-claim-signout",
+                    })
+                    .pipe(Effect.asVoid)
+                : Effect.scoped(
+                    owner.openExchange("preset-1", {
+                      exchangeId: `ex-claim-${op}`,
+                      credentialGeneration: 2,
+                      lineageTag: "lineage-fixture-a",
+                      stream: false,
+                      body: {
+                        model: OMP_GATEWAY_PROTOCOL.targetModel,
+                        store: false,
+                        stream: false,
+                      },
+                    }),
+                  ).pipe(Effect.asVoid),
+            ).pipe(Effect.exit, Effect.forkScoped);
+
+            yield* Deferred.await(gateEntered);
+            if (op === "disable") {
+              yield* owner.disableProfile("preset-1");
+              expect(states.get("preset-1")).toBe("disabled");
+            } else if (op === "sign-out") {
+              const busyErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+              expect(busyErr.reason).toBe("busy");
+              expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+            } else {
+              const busyErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+              expect(busyErr.reason).toBe("busy");
+              expect(states.get("preset-1")).toBe("remove-pending-cleanup");
+            }
+
+            yield* Deferred.succeed(releaseGate, undefined);
+            const startOutcome = yield* Fiber.join(joinedStartFiber);
+            expect(Exit.isFailure(startOutcome)).toBe(true);
+            if (Exit.isFailure(startOutcome)) {
+              expect(startOutcome.cause).toBeDefined();
+            }
+            // No child was spawned after the claim was fenced, and owner is not signed in.
+            expect(yield* fs.exists(spawnLogPath)).toBe(false);
+            const status = yield* owner.getAccountStatus;
+            expect(status.account.state).toBe("signed-out");
+            expect(status.childGeneration).toBeNull();
+
+            if (op === "sign-out") {
+              const signedOut = yield* owner.signOutProfile("preset-1");
+              expect(signedOut.state).toBe("signed-out");
+              expect(yield* fs.exists(authPath)).toBe(false);
+            } else if (op === "remove") {
+              yield* owner.removeProfile("preset-1");
+              expect(yield* fs.exists(profileDir)).toBe(false);
+            }
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 2. Barrier at hello (child spawned, PID record written, waiting before ready):
+        // disable (child start & sign-in start), signOut, and remove MUST refuse at commit,
+        // drain/stop the spawned child (clearing its PID record), and never leave owner signed in.
+        for (const scenario of [
+          "disable-exchange",
+          "disable-signin",
+          "signout-exchange",
+          "remove-exchange",
+        ] as const) {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+          const rdv = yield* startRendezvous();
+          const spawnLogPath = path.join(baseDir, `hello-${scenario}-spawns.log`);
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              SCRIPTED_MODE: "hold-hello",
+              RENDEZVOUS_PORT: String(rdv.port),
+              SPAWN_LOG_PATH: spawnLogPath,
+            },
+            profileStateStore: {
+              getState: (id) => Effect.sync(() => states.get(id) ?? null),
+              setState: (id, s) =>
+                Effect.sync(() => {
+                  if (s === null) states.delete(id);
+                  else states.set(id, s);
+                }),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const profileDir = yield* owner.profileDirFor("preset-1");
+            yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+            const authPath = path.join(profileDir, "auth.sqlite");
+            yield* fs.writeFileString(authPath, "hello-test-db");
+
+            const inFlight = yield* Effect.suspend(() =>
+              scenario === "disable-signin"
+                ? owner
+                    .startSignIn({
+                      presetId: "preset-1",
+                      ownerSessionId: "s-hello",
+                      mode: "manual-only",
+                      flowId: "flow-hello-disable",
+                    })
+                    .pipe(Effect.asVoid)
+                : Effect.scoped(
+                    owner.openExchange("preset-1", {
+                      exchangeId: `ex-hello-${scenario}`,
+                      credentialGeneration: 2,
+                      lineageTag: "lineage-fixture-a",
+                      stream: false,
+                      body: {
+                        model: OMP_GATEWAY_PROTOCOL.targetModel,
+                        store: false,
+                        stream: false,
+                      },
+                    }),
+                  ).pipe(Effect.asVoid),
+            ).pipe(Effect.flip, Effect.forkScoped);
+
+            expect(yield* rdv.arrived).toBe("hello-held");
+            const spawnedPid = Number((yield* fs.readFileString(spawnLogPath)).trim());
+            expect(spawnedPid).toBeGreaterThan(1);
+            expect(isPidAlive(spawnedPid)).toBe(true);
+
+            if (scenario === "disable-exchange" || scenario === "disable-signin") {
+              yield* owner.disableProfile("preset-1");
+              expect(states.get("preset-1")).toBe("disabled");
+            } else if (scenario === "signout-exchange") {
+              const busyErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+              expect(busyErr.reason).toBe("busy");
+              expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+            } else {
+              const busyErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+              expect(busyErr.reason).toBe("busy");
+              expect(states.get("preset-1")).toBe("remove-pending-cleanup");
+            }
+
+            yield* rdv.release;
+            const inFlightErr = yield* Fiber.join(inFlight);
+            expect(inFlightErr).toMatchObject({ reason: "profile-fenced" });
+            // The child that came up MUST be drained/stopped and its PID record removed.
+            expect(isPidAlive(spawnedPid)).toBe(false);
+            expect(
+              yield* fs.exists(path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName)),
+            ).toBe(false);
+            const status = yield* owner.getAccountStatus;
+            expect(status.account.state).toBe("signed-out");
+            expect(status.childGeneration).toBeNull();
+
+            if (scenario === "signout-exchange") {
+              const signedOut = yield* owner.signOutProfile("preset-1");
+              expect(signedOut.state).toBe("signed-out");
+              expect(yield* fs.exists(authPath)).toBe(false);
+              expect(states.get("preset-1")).toBeUndefined();
+            } else if (scenario === "remove-exchange") {
+              yield* owner.removeProfile("preset-1");
+              expect(yield* fs.exists(profileDir)).toBe(false);
+              expect(states.get("preset-1")).toBeUndefined();
+            }
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 3. Barrier at auth.start (child already running, startSignIn parked before auth.authorize):
+        // disable, signOut, and remove MUST prevent the pre-fence sign-in from installing.
+        for (const op of ["disable", "sign-out", "remove"] as const) {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+          const rdv = yield* startRendezvous();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              SCRIPTED_MODE: "hold-auth-start",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+            profileStateStore: {
+              getState: (id) => Effect.sync(() => states.get(id) ?? null),
+              setState: (id, s) =>
+                Effect.sync(() => {
+                  if (s === null) states.delete(id);
+                  else states.set(id, s);
+                }),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const gateway = yield* ModelGateway.ModelGateway;
+            const profileDir = yield* owner.profileDirFor("preset-1");
+
+            // Start the child first so the barrier is specifically at auth.start.
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: `ex-warm-${op}`,
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+
+            const flowId = `flow-auth-start-${op}`;
+            const signInFiber = yield* owner
+              .startSignIn({
+                presetId: "preset-1",
+                ownerSessionId: "s-auth-start",
+                mode: op === "disable" ? "local-callback" : "manual-only",
+                flowId,
+              })
+              .pipe(Effect.flip, Effect.forkScoped);
+
+            expect(yield* rdv.arrived).toBe(`auth-start-held:${flowId}`);
+
+            if (op === "disable") {
+              yield* owner.disableProfile("preset-1");
+              expect(states.get("preset-1")).toBe("disabled");
+            } else if (op === "sign-out") {
+              const signedOut = yield* owner.signOutProfile("preset-1");
+              expect(signedOut.state).toBe("signed-out");
+              // Even though signOutProfile cleared the fence back to null, releasing auth.start
+              // MUST NOT install the pre-sign-out sign-in flow!
+              yield* rdv.release;
+            } else {
+              yield* owner.removeProfile("preset-1");
+              expect(yield* fs.exists(profileDir)).toBe(false);
+            }
+
+            const signInErr = yield* Fiber.join(signInFiber);
+            expect(signInErr.reason).toBe("profile-fenced");
+            expect(gateway.reservedCallbackPorts().size).toBe(0);
+            const staleErr = yield* owner
+              .submitManualCallback({
+                flowId,
+                ownerSessionId: "s-auth-start",
+                input: "late-code",
+              })
+              .pipe(Effect.flip);
+            expect(staleErr.reason).toBe("stale-flow");
+            if (op === "sign-out" || op === "remove") {
+              expect((yield* owner.getAccountStatus).account.state).toBe("signed-out");
+            } else {
+              expect((yield* owner.getAccountStatus).childGeneration).toBeNull();
+            }
+          }).pipe(Effect.provide(harness));
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
