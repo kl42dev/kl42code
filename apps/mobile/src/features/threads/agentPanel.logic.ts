@@ -1,7 +1,7 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
-  createEnvironmentThreadToolsAtoms,
+  createDirectThreadToolsAtoms,
   selectThreadToolkitPolicySummary,
   type ThreadToolsDirectReadRequest,
 } from "@t3tools/client-runtime/state/thread-tools";
@@ -9,9 +9,7 @@ import {
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
 } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
-import * as Option from "effect/Option";
-import { Atom } from "effect/reactivity";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { useQuietThreadShell } from "../../state/entities";
@@ -27,61 +25,13 @@ import {
 import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import type { ThreadToolsReadBinding } from "./agentTools.logic";
 
-function parseScopedKey(key: string): ScopedThreadRef {
-  const separator = key.indexOf("\u0000");
-  return {
-    environmentId: key.slice(0, separator) as EnvironmentId,
-    threadId: key.slice(separator + 1) as ThreadId,
-  };
-}
-
-const scopedKey = (ref: ScopedThreadRef): string => `${ref.environmentId}\u0000${ref.threadId}`;
-
-const mobileThreadStructureAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(
-    environmentThreadDetails.quietThreadAtom(ref),
-    (entry) => entry?.projection ?? null,
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:structure:${key}`));
-});
-
-const mobileWarmThreadStructureAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(
-    environmentThreadDetails.warmQuietThreadAtom(ref),
-    (entry) => entry?.projection ?? null,
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:warm-structure:${key}`));
-});
-
-const mobileArchivedThreadRowAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(
-    environmentShell.stateValueAtom(ref.environmentId),
-    (state) =>
-      Option.getOrNull(state.snapshot)?.archivedThreads.find(
-        (candidate) => candidate.id === ref.threadId,
-      ) ?? null,
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:archived-row:${key}`));
-});
-
-const mobileThreadShellSequenceAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(environmentShell.stateValueAtom(ref.environmentId), (state) =>
-    state.threadSequences?.get(ref.threadId),
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:shell-sequence:${key}`));
-});
-
-const mobileThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, {
+const mobileThreadTools = createDirectThreadToolsAtoms(connectionAtomRuntime, {
+  labelPrefix: "mobile-agent-tools",
   serverConfigAtom: serverEnvironment.configValueAtom,
   sessionStateAtom: environmentSession.sessionStateAtom,
-  threadStructureAtom: (ref) => mobileThreadStructureAtom(scopedKey(ref)),
-  warmThreadStructureAtom: (ref) => mobileWarmThreadStructureAtom(scopedKey(ref)),
-  warmThreadDeletedAtom: environmentThreadDetails.warmDeletedAtom,
+  shellStateValueAtom: environmentShell.stateValueAtom,
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
-  archivedThreadRowAtom: (ref) => mobileArchivedThreadRowAtom(scopedKey(ref)),
-  threadSequenceAtom: environmentThreadDetails.threadRowSequenceAtom,
-  warmThreadSequenceAtom: environmentThreadDetails.warmThreadRowSequenceAtom,
-  threadShellSequenceAtom: (ref) => mobileThreadShellSequenceAtom(scopedKey(ref)),
+  threadDetails: environmentThreadDetails,
 });
 
 export function useLinkedAgentPanel({

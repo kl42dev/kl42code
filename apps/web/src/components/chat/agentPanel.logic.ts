@@ -1,7 +1,7 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
-  createEnvironmentThreadToolsAtoms,
+  createDirectThreadToolsAtoms,
   selectLinkedThreadToolsState,
   selectThreadToolkitPolicySummary,
   type ThreadToolsReadState,
@@ -12,8 +12,7 @@ import {
   selectAgentPanelThreadCosts,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
-import * as Option from "effect/Option";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
@@ -28,61 +27,13 @@ const EMPTY_LINKED_PROJECTION_ATOM = Atom.make(null).pipe(
   Atom.withLabel("web-agent-tools:linked-collapsed"),
 );
 
-function parseScopedKey(key: string): ScopedThreadRef {
-  const separator = key.indexOf("\u0000");
-  return {
-    environmentId: key.slice(0, separator) as EnvironmentId,
-    threadId: key.slice(separator + 1) as ThreadId,
-  };
-}
-
-const scopedKey = (ref: ScopedThreadRef): string => `${ref.environmentId}\u0000${ref.threadId}`;
-
-const webThreadStructureAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(
-    environmentThreadDetails.quietThreadAtom(ref),
-    (entry) => entry?.projection ?? null,
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-agent-tools:structure:${key}`));
-});
-
-const webWarmThreadStructureAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(
-    environmentThreadDetails.warmQuietThreadAtom(ref),
-    (entry) => entry?.projection ?? null,
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-agent-tools:warm-structure:${key}`));
-});
-
-const webArchivedThreadRowAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(
-    environmentShell.stateValueAtom(ref.environmentId),
-    (state) =>
-      Option.getOrNull(state.snapshot)?.archivedThreads.find(
-        (candidate) => candidate.id === ref.threadId,
-      ) ?? null,
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-agent-tools:archived-row:${key}`));
-});
-
-const webThreadShellSequenceAtom = Atom.family((key: string) => {
-  const ref = parseScopedKey(key);
-  return Atom.map(environmentShell.stateValueAtom(ref.environmentId), (state) =>
-    state.threadSequences?.get(ref.threadId),
-  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-agent-tools:shell-sequence:${key}`));
-});
-
-const webThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, {
+const webThreadTools = createDirectThreadToolsAtoms(connectionAtomRuntime, {
+  labelPrefix: "web-agent-tools",
   serverConfigAtom: serverEnvironment.configValueAtom,
   sessionStateAtom: environmentSession.sessionStateAtom,
-  threadStructureAtom: (ref) => webThreadStructureAtom(scopedKey(ref)),
-  warmThreadStructureAtom: (ref) => webWarmThreadStructureAtom(scopedKey(ref)),
-  warmThreadDeletedAtom: environmentThreadDetails.warmDeletedAtom,
+  shellStateValueAtom: environmentShell.stateValueAtom,
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
-  archivedThreadRowAtom: (ref) => webArchivedThreadRowAtom(scopedKey(ref)),
-  threadSequenceAtom: environmentThreadDetails.threadRowSequenceAtom,
-  warmThreadSequenceAtom: environmentThreadDetails.warmThreadRowSequenceAtom,
-  threadShellSequenceAtom: (ref) => webThreadShellSequenceAtom(scopedKey(ref)),
+  threadDetails: environmentThreadDetails,
 });
 
 export function useLinkedAgentPanel({

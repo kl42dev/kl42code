@@ -35,6 +35,7 @@ import {
 import {
   INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
   advanceToolkitPolicySummaryTracker,
+  createDirectThreadToolsAtoms,
   createEnvironmentThreadToolsAtoms,
   createThreadToolsAtoms,
   deriveThreadToolsAttachmentSignature,
@@ -1679,6 +1680,7 @@ describe("threadTools state", () => {
           serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
           sessionStateAtom: () => Atom.make(allowedSession),
           threadStructureAtom: (ref) => rowsById.get(ref.threadId) ?? Atom.make(null),
+          warmThreadStructureAtom: (ref) => rowsById.get(ref.threadId) ?? Atom.make(null),
           threadShellAtom: () => Atom.make(null),
           read: ({ input }) => {
             requestedThreadIds.push(input.threadId);
@@ -3580,6 +3582,146 @@ describe("threadTools state", () => {
         expect(registry.get(shellSeqAtomFamily(v2ThreadId))).toBe(25);
         expect(registry.get(summaryAtom).summary).toEqual(rev3Summary);
         expect(reads).toBe(3);
+      }),
+  );
+
+  it.effect(
+    "does not retain an externally mounted owner detail atom via tracked-get fallback when passive warm inputs are omitted",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const ownerId = ThreadId.make("no-fallback-owner");
+        const childId = ThreadId.make("no-fallback-child");
+        const ownerStructureAtom = Atom.make<ThreadStructure | null>({
+          ...v2Projection,
+          thread: { ...v2Projection.thread, id: ownerId, title: "External owner" },
+        } as unknown as ThreadStructure).pipe(Atom.setIdleTTL(0));
+        const childStructureAtom = Atom.make<ThreadStructure | null>({
+          ...v2Projection,
+          thread: {
+            ...v2Projection.thread,
+            id: childId,
+            creationSource: "provider",
+            lineage: {
+              rootThreadId: ownerId,
+              parentThreadId: ownerId,
+              relationshipToParent: "subagent",
+            },
+          },
+        } as unknown as ThreadStructure).pipe(Atom.setIdleTTL(0));
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            run: () => Effect.die("unexpected run"),
+            followStream: () => Stream.empty,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+        );
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(null),
+          sessionStateAtom: () => Atom.make(AsyncResult.initial()),
+          threadStructureAtom: (ref) =>
+            ref.threadId === childId ? childStructureAtom : ownerStructureAtom,
+          threadShellAtom: () => Atom.make<EnvironmentThreadShell | null>(null),
+        });
+
+        const unmountOwner = registry.mount(ownerStructureAtom);
+        const childTargetAtom = tools.targetAtom({ environmentId: ENV_A, threadId: childId });
+        const unmountTarget = registry.mount(childTargetAtom);
+        expect(registry.get(childTargetAtom)).toEqual({ kind: "unattributable" });
+
+        const ownerNodeRemoved = yield* Deferred.make<void>();
+        const prevOnNodeRemoved = registry.onNodeRemoved;
+        registry.onNodeRemoved = (node) => {
+          prevOnNodeRemoved?.(node);
+          if (node.atom === ownerStructureAtom) Deferred.doneUnsafe(ownerNodeRemoved, Exit.void);
+        };
+        unmountOwner();
+        yield* Deferred.await(ownerNodeRemoved);
+        registry.onNodeRemoved = prevOnNodeRemoved;
+        expect(registry.getNodes().has(ownerStructureAtom)).toBe(false);
+        unmountTarget();
+
+        // Shared createDirectThreadToolsAtoms binding wires passive warm detail, archived
+        // shell rows, and per-thread shell sequences without mounting cold owner detail.
+        const archivedOwnerId = ThreadId.make("shared-binding-archived-owner");
+        const archivedChildId = ThreadId.make("shared-binding-archived-child");
+        const archivedPolicy: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const coldOwnerDetailAtom = Atom.make<{ readonly projection: ThreadStructure } | null>(
+          null,
+        ).pipe(Atom.setIdleTTL(0));
+        const shellStateAtom = Atom.make({
+          snapshot: Option.some({
+            ...v2ShellSnapshot,
+            snapshotSequence: 10,
+            threads: [
+              {
+                ...v2ThreadShell,
+                id: archivedChildId,
+                creationSource: "provider" as const,
+                lineage: {
+                  rootThreadId: archivedOwnerId,
+                  parentThreadId: archivedOwnerId,
+                  relationshipToParent: "subagent" as const,
+                },
+              },
+            ],
+            archivedThreads: [
+              {
+                ...v2ThreadShell,
+                id: archivedOwnerId,
+                title: "Archived shared owner",
+                toolkitPolicySummary: archivedPolicy,
+              } as typeof v2ThreadShell,
+            ],
+          }),
+          threadSequences: new Map<ThreadId, number>([[archivedOwnerId, 10]]),
+        });
+        const sharedDirect = createDirectThreadToolsAtoms(runtime, {
+          labelPrefix: "shared-direct-test",
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(null),
+          sessionStateAtom: () => Atom.make(AsyncResult.initial()),
+          shellStateValueAtom: () => shellStateAtom,
+          threadShellAtom: (ref) =>
+            Atom.map(shellStateAtom, (state) => {
+              const raw =
+                Option.getOrNull(state.snapshot)?.threads.find(
+                  (candidate) => candidate.id === ref.threadId,
+                ) ?? null;
+              return raw === null ? null : presentThreadShell(ref.environmentId, raw);
+            }).pipe(Atom.setIdleTTL(0)),
+          threadDetails: {
+            quietThreadAtom: (ref) =>
+              ref.threadId === archivedOwnerId ? coldOwnerDetailAtom : Atom.make(null),
+            warmQuietThreadAtom: () => Atom.make(null),
+            warmDeletedAtom: () => Atom.make(false),
+            threadRowSequenceAtom: () => Atom.make<number | undefined>(undefined),
+            warmThreadRowSequenceAtom: () => Atom.make<number | undefined>(undefined),
+          },
+        });
+        const sharedTargetAtom = sharedDirect.targetAtom({
+          environmentId: ENV_A,
+          threadId: archivedChildId,
+        });
+        const sharedSummaryAtom = sharedDirect.summaryAtom({
+          environmentId: ENV_A,
+          threadId: archivedChildId,
+        });
+        const unmountSharedTarget = registry.mount(sharedTargetAtom);
+        const unmountSharedSummary = registry.mount(sharedSummaryAtom);
+        expect(registry.get(sharedTargetAtom)).toEqual({
+          kind: "owning_thread",
+          targetThreadId: archivedOwnerId,
+          ownerTitle: "Archived shared owner",
+        });
+        expect(registry.get(sharedSummaryAtom).summary).toEqual(archivedPolicy);
+        expect(registry.getNodes().has(coldOwnerDetailAtom)).toBe(false);
+        unmountSharedSummary();
+        unmountSharedTarget();
       }),
   );
 

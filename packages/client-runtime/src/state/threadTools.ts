@@ -55,6 +55,7 @@ import {
   requestThreadToolsReadInSession,
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import { parseThreadKey, threadKey } from "./entities.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
 import {
   applyServerConfigProjection,
@@ -67,6 +68,7 @@ import {
   provideSessionRpcPermissionGuard,
 } from "./runtime.ts";
 import { sessionDeniesScope } from "./session.ts";
+import type { EnvironmentShellState } from "./shell.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import type {
   ThreadToolsOwnerAttribution,
@@ -1638,18 +1640,16 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
   );
 
   const readStructure = (
-    get: { <A>(atom: Atom.Atom<A>): A; readonly registry: AtomRegistry.AtomRegistry },
+    get: <A>(atom: Atom.Atom<A>) => A,
     ref: ScopedThreadRef,
     allowColdDetail: boolean,
   ): ThreadStructure | null => {
     if (allowColdDetail) {
       return get(options.threadStructureAtom(ref));
     }
-    if (options.warmThreadStructureAtom !== undefined) {
-      return get(options.warmThreadStructureAtom(ref));
-    }
-    const structureAtom = options.threadStructureAtom(ref);
-    return get.registry.getNodes().has(structureAtom) ? get(structureAtom) : null;
+    return options.warmThreadStructureAtom === undefined
+      ? null
+      : get(options.warmThreadStructureAtom(ref));
   };
 
   const summaryAtomFamily = Atom.family((key: string) => {
@@ -1908,6 +1908,84 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       );
     },
   };
+}
+
+/**
+ * Shared direct-client binding over each client's existing server, session, shell, and
+ * thread-detail stores. Requires the passive warm-detail inputs so production clients
+ * observe warm owners reactively without ever opening or retaining cold owner streams.
+ */
+export function createDirectThreadToolsAtoms<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+  options: {
+    readonly serverConfigAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
+    readonly sessionStateAtom: (
+      environmentId: EnvironmentId,
+    ) => Atom.Atom<AsyncResult.AsyncResult<AuthSessionState, unknown>>;
+    readonly shellStateValueAtom: (
+      environmentId: EnvironmentId,
+    ) => Atom.Atom<Pick<EnvironmentShellState, "snapshot" | "threadSequences">>;
+    readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
+    readonly threadDetails: {
+      readonly quietThreadAtom: (
+        ref: ScopedThreadRef,
+      ) => Atom.Atom<{ readonly projection: ThreadStructure } | null>;
+      readonly warmQuietThreadAtom: (
+        ref: ScopedThreadRef,
+      ) => Atom.Atom<{ readonly projection: ThreadStructure } | null>;
+      readonly warmDeletedAtom: (ref: ScopedThreadRef) => Atom.Atom<boolean>;
+      readonly threadRowSequenceAtom: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
+      readonly warmThreadRowSequenceAtom: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
+    };
+    readonly labelPrefix?: string;
+    readonly read?: ThreadToolsReadFn;
+  },
+) {
+  const prefix = options.labelPrefix ?? "direct-agent-tools";
+  const threadStructureAtom = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    return Atom.map(
+      options.threadDetails.quietThreadAtom(ref),
+      (entry) => entry?.projection ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${prefix}:structure:${key}`));
+  });
+  const warmThreadStructureAtom = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    return Atom.map(
+      options.threadDetails.warmQuietThreadAtom(ref),
+      (entry) => entry?.projection ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${prefix}:warm-structure:${key}`));
+  });
+  const archivedThreadRowAtom = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    return Atom.map(
+      options.shellStateValueAtom(ref.environmentId),
+      (state) =>
+        Option.getOrNull(state.snapshot)?.archivedThreads.find(
+          (candidate) => candidate.id === ref.threadId,
+        ) ?? null,
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${prefix}:archived-row:${key}`));
+  });
+  const threadShellSequenceAtom = Atom.family((key: string) => {
+    const ref = parseThreadKey(key);
+    return Atom.map(options.shellStateValueAtom(ref.environmentId), (state) =>
+      state.threadSequences?.get(ref.threadId),
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${prefix}:shell-sequence:${key}`));
+  });
+
+  return createEnvironmentThreadToolsAtoms(runtime, {
+    serverConfigAtom: options.serverConfigAtom,
+    sessionStateAtom: options.sessionStateAtom,
+    threadStructureAtom: (ref) => threadStructureAtom(threadKey(ref)),
+    warmThreadStructureAtom: (ref) => warmThreadStructureAtom(threadKey(ref)),
+    warmThreadDeletedAtom: options.threadDetails.warmDeletedAtom,
+    threadShellAtom: options.threadShellAtom,
+    archivedThreadRowAtom: (ref) => archivedThreadRowAtom(threadKey(ref)),
+    threadSequenceAtom: options.threadDetails.threadRowSequenceAtom,
+    warmThreadSequenceAtom: options.threadDetails.warmThreadRowSequenceAtom,
+    threadShellSequenceAtom: (ref) => threadShellSequenceAtom(threadKey(ref)),
+    ...(options.read === undefined ? {} : { read: options.read }),
+  });
 }
 
 export type TeamHostThreadToolsReadOutcome =
