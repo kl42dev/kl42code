@@ -127,6 +127,20 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       UNION
       SELECT id FROM user_ids
     ),
+    started_turns AS NOT MATERIALIZED (
+      SELECT attempt.run_id, attempt.root_node_id, turn.provider_turn_id
+      FROM orchestration_v2_projection_run_attempts AS attempt
+      JOIN orchestration_v2_projection_provider_turns AS turn
+        ON turn.run_attempt_id = attempt.attempt_id AND turn.node_id = attempt.root_node_id
+      WHERE attempt.thread_id = ${input.threadId}
+        AND attempt.provider_thread_id = ${input.providerThreadId}
+        AND json_extract(attempt.payload_json, '$.providerInstanceId') = ${input.instanceId}
+        AND attempt.status IN ('completed', 'interrupted', 'failed', 'superseded')
+        AND coalesce(json_extract(attempt.payload_json, '$.nativeThreadId'), ${input.nativeThreadId}) = ${input.nativeThreadId}
+        AND turn.thread_id = attempt.thread_id AND turn.provider_thread_id = attempt.provider_thread_id
+        AND turn.started_at IS NOT NULL
+        AND coalesce(json_extract(turn.payload_json, '$.nativeThreadRef.nativeId'), ${input.nativeThreadId}) = ${input.nativeThreadId}
+    ),
     eligible_meta AS MATERIALIZED (
       SELECT item.turn_item_id AS id, item.run_id, item.ordinal, item.type,
              length(CAST(json_extract(item.payload_json, '$.text') AS BLOB)) +
@@ -135,29 +149,12 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       FROM ids
       CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = ids.id
       CROSS JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
-      CROSS JOIN orchestration_v2_projection_run_attempts AS attempt
-        ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+      CROSS JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
       CROSS JOIN orchestration_v2_projection_messages AS message
         ON message.message_id = CASE WHEN item.type = 'user_message'
           THEN json_extract(item.payload_json, '$.messageId')
           ELSE json_extract(run.payload_json, '$.userMessageId')
         END
-      CROSS JOIN orchestration_v2_projection_provider_turns AS turn
-        ON turn.provider_turn_id = coalesce(
-            item.provider_turn_id,
-            CASE WHEN item.provider_turn_id IS NULL
-                   AND item.type = 'user_message'
-                   AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
-              THEN (
-                SELECT first.provider_turn_id
-                FROM orchestration_v2_projection_provider_turns AS first
-                  INDEXED BY orchestration_v2_projection_provider_turns_attempt_idx
-                WHERE first.run_attempt_id = attempt.attempt_id
-                ORDER BY first.rowid
-                LIMIT 1
-              )
-            END
-          )
       WHERE item.type IN ('user_message', 'assistant_message')
         AND item.status = 'completed' AND item.parent_item_id IS NULL
         AND item.provider_thread_id = ${input.providerThreadId}
@@ -175,44 +172,30 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
         AND json_extract(message.payload_json, '$.workflowScript') IS NULL
         AND lower(trim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT IN ('/compact', '/logout', '/goal')
         AND lower(ltrim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT LIKE '/goal %'
-        AND attempt.thread_id = item.thread_id AND attempt.run_id = run.run_id
-        AND attempt.provider_thread_id = item.provider_thread_id
-        AND json_extract(attempt.payload_json, '$.providerInstanceId') = ${input.instanceId}
-        AND attempt.status IN ('completed', 'interrupted', 'failed')
-        AND json_extract(attempt.payload_json, '$.nativeThreadId') = ${input.nativeThreadId}
-        AND turn.run_attempt_id = attempt.attempt_id
-        AND turn.thread_id = item.thread_id
-        AND turn.provider_thread_id = item.provider_thread_id
-        AND turn.node_id = attempt.root_node_id
-        AND turn.started_at IS NOT NULL
-        AND turn.status IN ('completed', 'interrupted', 'failed')
-        AND length(json_extract(turn.payload_json, '$.nativeTurnRef.nativeId')) > 0
-        AND (json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') IS NULL
-             OR json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId})
+        AND node.thread_id = item.thread_id AND node.run_id = run.run_id
+        AND EXISTS (
+          SELECT 1 FROM started_turns AS turn
+          WHERE turn.run_id = run.run_id AND turn.root_node_id = node.root_node_id
+            AND (item.provider_turn_id IS NULL OR turn.provider_turn_id = item.provider_turn_id)
+        )
+        AND (run.status <> 'failed' OR EXISTS (
+          SELECT 1
+          FROM orchestration_v2_projection_turn_items AS output
+          JOIN started_turns AS turn
+            ON turn.run_id = output.run_id AND turn.provider_turn_id = output.provider_turn_id
+          WHERE output.run_id = run.run_id AND output.thread_id = item.thread_id
+            AND output.provider_thread_id = item.provider_thread_id AND output.parent_item_id IS NULL
+            AND (output.type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'web_search', 'subagent')
+                 OR (output.type = 'assistant_message' AND length(json_extract(output.payload_json, '$.text')) > 0))
+        ))
         AND (
           (item.type = 'assistant_message'
            AND coalesce(json_extract(item.payload_json, '$.streaming'), 0) = 0
-           AND EXISTS (
-             SELECT 1
-             FROM orchestration_v2_projection_nodes AS node
-             WHERE node.node_id = item.node_id
-               AND node.thread_id = item.thread_id
-               AND node.run_id = run.run_id
-               AND node.root_node_id = attempt.root_node_id
-               AND node.parent_node_id = attempt.root_node_id
-               AND node.kind = 'assistant_message'
-           ))
+           AND node.kind = 'assistant_message' AND node.parent_node_id = node.root_node_id)
           OR
           (item.type = 'user_message'
-           AND item.node_id = attempt.root_node_id
-           AND message.node_id = item.node_id
-           AND (
-             (item.provider_turn_id IS NULL AND message.message_id = json_extract(run.payload_json, '$.userMessageId'))
-             OR json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
-           )
-           AND lower(trim(json_extract(item.payload_json, '$.text'))) NOT IN ('/compact', '/logout', '/goal')
-           AND lower(ltrim(json_extract(item.payload_json, '$.text'))) NOT LIKE '/goal %'
-          )
+           AND node.kind = 'root_turn' AND node.node_id = node.root_node_id
+           AND message.node_id = item.node_id)
         )
         AND length(json_extract(item.payload_json, '$.text')) > 0
     ),

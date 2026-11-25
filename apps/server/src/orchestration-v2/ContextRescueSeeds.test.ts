@@ -74,6 +74,8 @@ import { runOrchestratorV2Scenario } from "./testkit/OrchestratorScenario.ts";
 import { GROK_PROMPT_ERROR_PROMPT } from "./testkit/fixtures/grok_prompt_error/input.ts";
 import { messageRestartInput } from "./testkit/fixtures/message_steering/input.ts";
 import {
+  CLAUDE_RESULT_IS_ERROR_FOLLOW_UP,
+  CLAUDE_RESULT_IS_ERROR_PROMPT,
   MESSAGE_STEERING_INITIAL_PROMPT,
   MESSAGE_STEERING_STEER_PROMPT,
   MULTI_TURN_FIRST_PROMPT,
@@ -496,15 +498,9 @@ describe("real-adapter rescue history ingestion", () => {
     }),
   );
 
-  effectIt.effect.each([
-    {
-      reply: "acknowledged",
-      expected: [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT],
-    },
-    { reply: "wrong turn", expected: [MESSAGE_STEERING_INITIAL_PROMPT] },
-  ] as const)(
-    "uses only the matching Codex steer acknowledgement ($reply)",
-    ({ reply, expected }) =>
+  effectIt.effect.each(["acknowledged", "wrong turn"] as const)(
+    "keeps a completed Codex steer with no stored refusal (%s)",
+    (reply) =>
       Effect.gen(function* () {
         const { projection, history } = yield* runRealAdapterHistory({
           fixtureName: "message_steering",
@@ -534,9 +530,10 @@ describe("real-adapter rescue history ingestion", () => {
         expect(projection.messages.some(({ text }) => text === MESSAGE_STEERING_STEER_PROMPT)).toBe(
           true,
         );
-        expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(
-          expected,
-        );
+        expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual([
+          MESSAGE_STEERING_INITIAL_PROMPT,
+          MESSAGE_STEERING_STEER_PROMPT,
+        ]);
       }),
   );
 
@@ -556,8 +553,8 @@ describe("real-adapter rescue history ingestion", () => {
     }),
   );
 
-  effectIt.effect.each(["read", "queued", "refused"] as const)(
-    "uses native Pi evidence for a %s steer",
+  effectIt.effect.each(["read", "settled", "aborted", "unrecorded refusal"] as const)(
+    "uses the stored Pi steer state (%s)",
     (delivery) =>
       Effect.gen(function* () {
         const { projection, history } = yield* runRealAdapterHistory({
@@ -573,7 +570,11 @@ describe("real-adapter rescue history ingestion", () => {
                 (entry) => {
                   if (entry.type !== "emit_inbound") return [entry];
                   if (isPiUserMessageStart(entry.frame) && ++userStarts === 2) return [];
-                  if (delivery !== "refused" || !isPiQueuedPromptReply(entry.frame)) return [entry];
+                  if (delivery === "aborted" && entry.label === "agent_settled") {
+                    return [{ ...entry, frame: { type: "agent_settled", aborted: true } }];
+                  }
+                  if (delivery !== "unrecorded refusal" || !isPiQueuedPromptReply(entry.frame))
+                    return [entry];
                   return [
                     {
                       ...entry,
@@ -589,11 +590,17 @@ describe("real-adapter rescue history ingestion", () => {
             });
           },
         });
-        expect(projection.runs.map(({ status }) => status)).toEqual(["completed"]);
+        expect(projection.runs.map(({ status }) => status)).toEqual([
+          delivery === "aborted" ? "interrupted" : "completed",
+        ]);
+        const steer = projection.turnItems.find(
+          (item) => item.type === "user_message" && item.inputIntent === "steer",
+        );
+        expect(steer?.status).toBe(delivery === "aborted" ? "cancelled" : "completed");
         expect(history?.filter(({ role }) => role === "user").map(({ text }) => text)).toEqual(
-          delivery === "read"
-            ? [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT]
-            : [MESSAGE_STEERING_INITIAL_PROMPT],
+          delivery === "aborted"
+            ? [MESSAGE_STEERING_INITIAL_PROMPT]
+            : [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT],
         );
       }),
   );
@@ -648,6 +655,21 @@ describe("real-adapter rescue history ingestion", () => {
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
+    },
+    {
+      label: "Claude Code authentication error and recovery",
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "claude_result_is_error",
+          driver: "claudeAgent",
+          harness: ClaudeOrchestratorReplayHarness,
+        }),
+      expectedRoles: ["user", "assistant", "user", "assistant"],
+      expectedUserTexts: [CLAUDE_RESULT_IS_ERROR_PROMPT, CLAUDE_RESULT_IS_ERROR_FOLLOW_UP],
+      expectedAssistantSnippets: [
+        "Failed to authenticate.",
+        "claude result is_error fixture recovered",
+      ],
     },
     {
       label: "Codex multi-turn (strong ref)",
@@ -831,11 +853,11 @@ describe("real-adapter rescue history ingestion", () => {
     }),
   );
 
-  effectIt.effect(
-    "keeps the restarted user goal and assistant reply on a real Cursor steering_restart run",
-    () =>
-      Effect.gen(function* () {
-        const { projection, history } = yield* runRealAdapterHistory({
+  effectIt.effect.each([
+    {
+      driver: "cursor",
+      run: () =>
+        runRealAdapterHistory({
           fixtureName: "message_steering",
           driver: "cursor",
           harness: CursorOrchestratorReplayHarness,
@@ -844,13 +866,32 @@ describe("real-adapter rescue history ingestion", () => {
             "./testkit/fixtures/message_steering/cursor_restart_transcript.ndjson",
             import.meta.url,
           ),
-        });
-        expect(projection.attempts.at(-1)?.reason).toBe("steering_restart");
-        expect(history?.map((message) => [message.role, message.text])).toEqual([
-          ["user", MESSAGE_STEERING_STEER_PROMPT],
-          ["assistant", expect.stringContaining("steering fixture observed")],
-        ]);
-      }),
+        }),
+      users: [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT],
+      replies: [expect.stringContaining("steering fixture observed")],
+    },
+    {
+      driver: "acpRegistry",
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "message_steering",
+          driver: "acpRegistry",
+          harness: AcpRegistryOrchestratorReplayHarness,
+        }),
+      users: [MESSAGE_STEERING_INITIAL_PROMPT, MESSAGE_STEERING_STEER_PROMPT],
+      replies: ["ste", "steering fixture observed"],
+    },
+  ])("keeps the scope's dispatched messages across a $driver steering restart", (testCase) =>
+    Effect.gen(function* () {
+      const { projection, history } = yield* testCase.run();
+      expect(projection.attempts.at(-1)?.reason).toBe("steering_restart");
+      expect(history?.filter((message) => message.role === "user").map(({ text }) => text)).toEqual(
+        testCase.users,
+      );
+      expect(
+        history?.filter((message) => message.role === "assistant").map(({ text }) => text),
+      ).toEqual(testCase.replies);
+    }),
   );
 
   effectIt.effect(
