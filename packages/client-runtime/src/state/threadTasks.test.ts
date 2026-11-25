@@ -1695,6 +1695,221 @@ describe("Thread Tasks environment atoms", () => {
       }),
   );
 
+  it.effect.each(["direct", "targeted", "linked"] as const)(
+    "suspends actions immediately and retries boundedly when a %s durable feed ends cleanly after ready or before reset",
+    (mode) =>
+      Effect.gen(function* () {
+        const sourceFixture =
+          mode === "direct" ? local : mode === "targeted" ? fixtures.targeted : fixtures.linked;
+        const freshEpoch = "55555555-5555-4555-8555-555555555555";
+        const reEpoch = (epoch: string): ReadonlyArray<ThreadTasksFrameV1> =>
+          sourceFixture.frames.map((entry) => ({ ...entry, epoch }));
+
+        // Attempt 0 ends cleanly before any reset; attempt 1 reaches ready then ends cleanly via gate;
+        // attempt 2 recovers on a fresh epoch.
+        const readyEofGate = yield* Deferred.make<void>();
+        const readyEofFinalized = yield* Deferred.make<void>();
+        let starts = 0;
+        const streamForMode = (_input: unknown, attempt: number) => {
+          starts += 1;
+          if (attempt === 0) {
+            return Stream.empty;
+          }
+          if (attempt === 1) {
+            return Stream.fromIterable(sourceFixture.frames).pipe(
+              Stream.concat(Stream.fromEffect(Deferred.await(readyEofGate)).pipe(Stream.drain)),
+              Stream.ensuring(Deferred.succeed(readyEofFinalized, undefined)),
+            );
+          }
+          return Stream.fromIterable(reEpoch(freshEpoch)).pipe(Stream.concat(Stream.never));
+        };
+
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          mode === "linked" ? { linkedStream: streamForMode } : { directStream: streamForMode },
+        );
+
+        const atom =
+          mode === "direct"
+            ? atoms.directTasksAtom(local.owner)
+            : mode === "targeted"
+              ? atoms.targetedTasksAtom({
+                  ...fixtures.targeted.owner,
+                  targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+                })
+              : atoms.linkedTasksAtom({
+                  viaEnvironmentId: local.owner.environmentId,
+                  environmentId: fixtures.linked.owner.environmentId,
+                  threadId: fixtures.linked.owner.threadId,
+                });
+
+        yield* AtomRegistry.mount(registry, atom);
+
+        // Empty EOF before first reset must not stay loading; transitions to offline and retries.
+        const afterEmptyEof = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        expect(afterEmptyEof.cut).toBeNull();
+        expect(starts).toBe(1);
+
+        yield* TestClock.adjust("2 seconds");
+        const ready = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut !== null,
+        );
+        expect(starts).toBe(2);
+        if (mode !== "linked") {
+          expect(selectThreadTaskAction(ready, keys.held)).not.toBeNull();
+        }
+
+        // Clean EOF after ready immediately suspends controls, then recovers on a fresh cut.
+        yield* Deferred.succeed(readyEofGate, undefined);
+        yield* Deferred.await(readyEofFinalized);
+        const afterReadyEof = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        expect(selectThreadTasks(afterReadyEof).stale).toBe(true);
+        expect(selectThreadTaskAction(afterReadyEof, keys.held)).toBeNull();
+        expect(selectThreadTasks(afterReadyEof).stopAll).toBeNull();
+
+        yield* TestClock.adjust("2 seconds");
+        const recovered = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === freshEpoch,
+        );
+        expect(recovered.connectionId).not.toBe(ready.connectionId);
+        expect(starts).toBe(3);
+
+        // Exhausting repeated clean EOFs stays strictly bounded and leaves actions suspended.
+        let eofOnlyStarts = 0;
+        const eofOnlyStream = () => {
+          eofOnlyStarts += 1;
+          return Stream.fromIterable(sourceFixture.frames);
+        };
+        const boundedSession = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          mode === "linked" ? { linkedStream: eofOnlyStream } : { directStream: eofOnlyStream },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(boundedSession));
+        yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        for (let step = 0; step < 8; step += 1) {
+          yield* TestClock.adjust("5 seconds");
+        }
+        expect(eofOnlyStarts).toBe(4);
+        const exhausted = registry.get(atom);
+        expect(exhausted.sync).toEqual({ kind: "unavailable", reason: "offline" });
+        expect(selectThreadTaskAction(exhausted, keys.held)).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "retries transient PeerLinkThreadReadError(unreachable) boundedly while keeping denial, expiry, and incompatibility terminal",
+    () =>
+      Effect.gen(function* () {
+        const freshEpoch = "66666666-6666-4666-8666-666666666666";
+        const lossGate = yield* Deferred.make<void>();
+        let linkedStarts = 0;
+        const unreachableError = new PeerLinkThreadReadError({
+          reason: "unreachable",
+          label: "Studio",
+          message: "Peer unreachable",
+        });
+
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          {
+            linkedStream: (_input, attempt) => {
+              linkedStarts += 1;
+              if (attempt === 0) {
+                return Stream.fromIterable(fixtures.linked.frames).pipe(
+                  Stream.concat(
+                    Stream.fromEffect(Deferred.await(lossGate)).pipe(
+                      Stream.flatMap(() => Stream.fail(unreachableError)),
+                    ),
+                  ),
+                );
+              }
+              return Stream.fromIterable(
+                fixtures.linked.frames.map((entry) => ({ ...entry, epoch: freshEpoch })),
+              ).pipe(Stream.concat(Stream.never));
+            },
+          },
+        );
+
+        const linkedAtom = atoms.linkedTasksAtom({
+          viaEnvironmentId: local.owner.environmentId,
+          environmentId: fixtures.linked.owner.environmentId,
+          threadId: fixtures.linked.owner.threadId,
+        });
+        yield* AtomRegistry.mount(registry, linkedAtom);
+        yield* awaitAtom(registry, linkedAtom, (state) => state.sync.kind === "ready");
+        expect(linkedStarts).toBe(1);
+
+        yield* Deferred.succeed(lossGate, undefined);
+        const offline = yield* awaitAtom(
+          registry,
+          linkedAtom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        expect(selectThreadTasks(offline).stale).toBe(true);
+
+        yield* TestClock.adjust("2 seconds");
+        const recovered = yield* awaitAtom(
+          registry,
+          linkedAtom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === freshEpoch,
+        );
+        expect(recovered.cut?.epoch).toBe(freshEpoch);
+        expect(linkedStarts).toBe(2);
+
+        // Terminal peer errors (denial, expiry, incompatibility) discard the cut and never retry.
+        for (const terminal of [
+          { reason: "rejected" as const, expected: "permission_denied" as const },
+          { reason: "disabled" as const, expected: "permission_denied" as const },
+          { reason: "expired" as const, expected: "expired" as const },
+          { reason: "incompatible" as const, expected: "unsupported" as const },
+        ]) {
+          let terminalStarts = 0;
+          const terminalSession = makeSession(
+            { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+            {
+              linkedStream: () => {
+                terminalStarts += 1;
+                return Stream.fail(
+                  new PeerLinkThreadReadError({
+                    reason: terminal.reason,
+                    label: "Studio",
+                    message: `Terminal ${terminal.reason}`,
+                  }),
+                );
+              },
+            },
+          );
+          yield* SubscriptionRef.set(sessionRef, Option.some(terminalSession));
+          const state = yield* awaitAtom(
+            registry,
+            linkedAtom,
+            (next) => next.sync.kind === "unavailable" && next.sync.reason === terminal.expected,
+          );
+          expect(state.cut).toBeNull();
+          for (let step = 0; step < 4; step += 1) {
+            yield* TestClock.adjust("5 seconds");
+          }
+          expect(terminalStarts).toBe(1);
+        }
+      }),
+  );
+
   it.effect(
     "releases full-cut registration on final unmount, returns retained readers to narrow cuts, and keeps reuse active in both orders",
     () =>

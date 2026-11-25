@@ -1443,6 +1443,30 @@ function isTransportFailure(cause: Cause.Cause<unknown>): boolean {
   );
 }
 
+function isTransientPeerLoss(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every(
+      (reason) =>
+        reason._tag === "Fail" &&
+        isPeerLinkThreadReadError(reason.error) &&
+        reason.error.reason === "unreachable",
+    )
+  );
+}
+
+function isTransientTasksUnavailable(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every(
+      (reason) =>
+        reason._tag === "Fail" &&
+        isThreadTasksError(reason.error) &&
+        reason.error.reason === "unavailable",
+    )
+  );
+}
+
 function checkSessionReadAccess(
   supervisor: EnvironmentSupervisor["Service"],
 ): Effect.Effect<boolean> {
@@ -1538,13 +1562,13 @@ function reduceTasksStream(input: {
               return false;
             }),
             Stream.catchCause((cause) => {
-              if (isChunkDecodeDefect(cause)) {
+              if (isChunkDecodeDefect(cause) || isTransientTasksUnavailable(cause)) {
                 retryReason = "incomplete";
                 return Stream.succeed(
                   apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
                 );
               }
-              if (isTransportFailure(cause)) {
+              if (isTransportFailure(cause) || isTransientPeerLoss(cause)) {
                 retryReason = "offline";
                 return Stream.succeed(
                   apply({ kind: "unavailable", connectionId, reason: "offline" }),
@@ -1569,24 +1593,29 @@ function reduceTasksStream(input: {
 
           const afterAttempt = Stream.suspend(() => {
             if (sawTerminalError) return Stream.empty;
-            // A stream that ended mid-transfer without ready is an incomplete cut.
-            let emitMissingReady: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =
+            let emitEnded: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =
               Stream.empty;
-            if (
-              retryReason === null &&
-              currentState.connectionId === connectionId &&
-              currentState.sync.kind === "receiving"
-            ) {
-              retryReason = "incomplete";
-              emitMissingReady = Stream.succeed(
-                apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
-              );
+            if (retryReason === null && currentState.connectionId === connectionId) {
+              if (currentState.sync.kind === "receiving") {
+                retryReason = "incomplete";
+                emitEnded = Stream.succeed(
+                  apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
+                );
+              } else if (
+                currentState.sync.kind === "ready" ||
+                currentState.sync.kind === "loading"
+              ) {
+                retryReason = "offline";
+                emitEnded = Stream.succeed(
+                  apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                );
+              }
             }
             if (retryReason === null || attempt >= MAX_TASKS_STREAM_RETRIES) {
-              return emitMissingReady;
+              return emitEnded;
             }
             const delay = subscriptionRetryDelay(input.retryDelay, attempt);
-            return emitMissingReady.pipe(
+            return emitEnded.pipe(
               Stream.concat(
                 Stream.fromEffect(Effect.sleep(delay)).pipe(
                   Stream.drain,
