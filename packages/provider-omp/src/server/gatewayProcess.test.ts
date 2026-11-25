@@ -292,6 +292,86 @@ function handleFrame(frame) {
   }
 
   if (frame.type === "exchange.start") {
+    if (frame.body.scenario === "stderr-noise") {
+      const decoyMalformed = "{not-valid-json-on-stderr\n";
+      const decoyAccount =
+        JSON.stringify({
+          type: "account.updated",
+          childGeneration,
+          account: {
+            credentialGeneration: credentialGeneration + 10,
+            state: "invalidated",
+            accountLabel: "decoy-stderr@example.invalid",
+            lineageTag: "lineage-fixture-a",
+            authorizedAt: "2026-11-01T00:00:00.000Z",
+            estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+            invalidatedReason: "denied",
+            refresherActive: false,
+          },
+        }) + "\n";
+      const opaqueNoise = "stderr-diagnostic-noise-0123456789abcdef\n".repeat(7000);
+      const stderrPayload = decoyMalformed + decoyAccount + opaqueNoise;
+      const stderrBytesWritten = Buffer.byteLength(stderrPayload, "utf8");
+      process.stderr.write(stderrPayload, () => {
+        writeFrame({
+          type: "exchange.headers",
+          childGeneration,
+          exchangeId: frame.exchangeId,
+          status: 200,
+          contentType: "application/json",
+          attestedModel: "anthropic/claude-opus-5-5",
+          credentialGeneration: frame.credentialGeneration,
+        });
+        writeFrame({
+          type: "exchange.json",
+          childGeneration,
+          exchangeId: frame.exchangeId,
+          attestedModel: "anthropic/claude-opus-5-5",
+          body: {
+            id: "resp_stderr_ok",
+            model: "anthropic/claude-opus-5-5",
+            stderrBytesWritten,
+          },
+          terminal: {
+            status: "completed",
+            stopReason: "end-turn",
+            usage: { inputTokens: 8, outputTokens: 2 },
+          },
+        });
+      });
+      return;
+    }
+    if (frame.body.scenario === "echo-payload-size") {
+      const payload = typeof frame.body.payload === "string" ? frame.body.payload : "";
+      writeFrame({
+        type: "exchange.headers",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        status: 200,
+        contentType: "application/json",
+        attestedModel: "anthropic/claude-opus-5-5",
+        credentialGeneration: frame.credentialGeneration,
+      });
+      writeFrame({
+        type: "exchange.json",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        attestedModel: "anthropic/claude-opus-5-5",
+        body: {
+          id: "resp_echo",
+          model: "anthropic/claude-opus-5-5",
+          exchangeId: frame.exchangeId,
+          marker: frame.body.marker,
+          payloadBytes: Buffer.byteLength(payload, "utf8"),
+        },
+        terminal: {
+          status: "completed",
+          stopReason: "end-turn",
+          usage: { inputTokens: 10, outputTokens: 2 },
+        },
+      });
+      return;
+    }
     if (frame.body.scenario === "rate-limited") {
       writeFrame({
         type: "exchange.error",
@@ -630,6 +710,76 @@ it.live(
 
         expect(child.ready.runtimeVersion).toBe("19.1.0-ws.900012.1");
         expect((yield* child.getStatus()).state).toBe("signed-in");
+
+        // [R-FRAME-1] Continuous opaque stderr drain: >256 KiB of stderr noise plus decoy malformed JSON
+        // and decoy account.updated invalidation on stderr MUST NOT stall the child or affect protocol state.
+        const stderrCheck = yield* Effect.scoped(
+          child.openExchange({
+            exchangeId: "ex-stderr-opaque",
+            credentialGeneration: 2,
+            lineageTag: "lineage-fixture-a",
+            stream: false,
+            body: {
+              model: OMP_GATEWAY_PROTOCOL.targetModel,
+              store: false,
+              stream: false,
+              scenario: "stderr-noise",
+            },
+          }),
+        );
+        expect(stderrCheck).toMatchObject({
+          kind: "json",
+          body: { id: "resp_stderr_ok" },
+        });
+        if (stderrCheck.kind === "json") {
+          expect(Number(stderrCheck.body.stderrBytesWritten)).toBeGreaterThanOrEqual(256 * 1024);
+        }
+        expect((yield* child.currentAccount).state).toBe("signed-in");
+        expect((yield* child.getStatus()).state).toBe("signed-in");
+
+        // [R-FRAME-8] Serialized complete parent stdin writes: concurrent >PIPE_BUF (128 KiB) exchanges
+        // interleaved with concurrent status.get controls MUST arrive as intact LF-delimited JSON frames.
+        const largePayloadBytes = 128 * 1024;
+        const concurrentLargeExchanges = Array.from({ length: 4 }, (_, index) =>
+          Effect.scoped(
+            child.openExchange({
+              exchangeId: `ex-large-write-${index}`,
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: false,
+                scenario: "echo-payload-size",
+                marker: `marker-${index}`,
+                payload: String.fromCharCode(65 + index).repeat(largePayloadBytes),
+              },
+            }),
+          ),
+        );
+        const concurrentStatuses = Array.from({ length: 8 }, () => child.getStatus());
+        const [largeReplies, statusReplies] = yield* Effect.all(
+          [
+            Effect.all(concurrentLargeExchanges, { concurrency: "unbounded" }),
+            Effect.all(concurrentStatuses, { concurrency: "unbounded" }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        for (const [index, reply] of largeReplies.entries()) {
+          expect(reply).toMatchObject({
+            kind: "json",
+            body: {
+              id: "resp_echo",
+              exchangeId: `ex-large-write-${index}`,
+              marker: `marker-${index}`,
+              payloadBytes: largePayloadBytes,
+            },
+          });
+        }
+        for (const snap of statusReplies) {
+          expect(snap.state).toBe("signed-in");
+        }
 
         // Credit-governed SSE streaming with initialCredits=2 over 6 chunks requires exchange.pull replenishment.
         const sseItems = yield* Effect.scoped(

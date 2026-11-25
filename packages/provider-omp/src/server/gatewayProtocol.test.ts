@@ -24,7 +24,7 @@ import {
 const encoder = new TextEncoder();
 
 it("round-trips every shared parent, child, and safe owner runtime status fixture", () => {
-  // Enforces: [R-FRAME-8] [R-LAUNCH-1] [R-DEADLINE-11] [R-ACCT-1] [R-EXCH-2] [R-EXCH-5]
+  // Enforces: [R-LAUNCH-1] [R-DEADLINE-11]
   for (const frame of Object.values(fixture.parentFrames)) {
     const encoded = encodeGatewayParentFrame(frame as OmpGatewayParentFrame);
     expect(Result.isSuccess(encoded)).toBe(true);

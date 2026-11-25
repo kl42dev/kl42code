@@ -796,10 +796,6 @@
       ],
       "R-FRAME-8": [
         {
-          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
-          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
-        },
-        {
           "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
           "test": "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out"
         }
@@ -913,10 +909,6 @@
         }
       ],
       "R-ACCT-1": [
-        {
-          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
-          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
-        },
         {
           "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
           "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
@@ -1051,10 +1043,6 @@
       "R-EXCH-2": [
         {
           "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
-          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
-        },
-        {
-          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
           "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
         }
       ],
@@ -1091,10 +1079,6 @@
         }
       ],
       "R-EXCH-5": [
-        {
-          "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
-          "test": "round-trips every shared parent, child, and safe owner runtime status fixture"
-        },
         {
           "file": "packages/provider-omp/src/server/gatewayProtocol.test.ts",
           "test": "rejects oversized, non-UTF-8, BOM, raw CR, empty lines, duplicate keys, deep JSON, excess properties, and illegal combinations"
