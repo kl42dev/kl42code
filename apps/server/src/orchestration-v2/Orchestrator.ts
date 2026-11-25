@@ -1959,10 +1959,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadInstanceId: ProviderInstanceId,
     selectedInstanceId: ProviderInstanceId,
   ) => providerHostsStopping.has(threadInstanceId) || providerHostsStopping.has(selectedInstanceId);
-  const hasPiDurableBinding = ({
-    providerThreads,
-  }: Pick<OrchestrationV2ThreadProjection, "providerThreads">) =>
-    providerThreads.some((binding) => isPiDurableDriver(binding.driver));
+  const hasPiDurableBinding = (
+    threadId: ThreadId,
+    { providerThreads }: Pick<OrchestrationV2ThreadProjection, "providerThreads">,
+  ) =>
+    providerThreads.some(
+      (binding) => binding.appThreadId === threadId && isPiDurableDriver(binding.driver),
+    );
   const instanceHasManagedHost = Effect.fn("Orchestrator.instanceHasManagedHost")(function* (
     instanceId: ProviderInstanceId,
   ) {
@@ -3371,7 +3374,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const hasProtectedQueue =
         readyProjection === undefined
           ? yield* projectionStore.hasProviderThreadForDriver(threadId, PI_DURABLE_DRIVER)
-          : hasPiDurableBinding(readyProjection);
+          : hasPiDurableBinding(threadId, readyProjection);
       if (
         hasProtectedQueue &&
         (yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId)).length > 0
@@ -7582,7 +7585,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerThreads">,
   ) {
-    const slots = hasPiDurableBinding(projection)
+    const slots = hasPiDurableBinding(threadId, projection)
       ? yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId)
       : [];
     return (

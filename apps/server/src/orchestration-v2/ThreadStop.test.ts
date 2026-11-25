@@ -2044,6 +2044,11 @@ it.effect.each([
     startedBeforeRelease: false,
     fileBacked: true,
   },
+  {
+    followUp: "was promoted with a Pi Durable child binding",
+    startedBeforeRelease: false,
+    durableChild: true,
+  },
 ])(
   "Force stop keeps only the session of a queued follow-up that $followUp",
   ({
@@ -2053,6 +2058,7 @@ it.effect.each([
     durable = false,
     mixed = false,
     fileBacked = false,
+    durableChild = false,
   }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("thread-stop-force-stop-follow-up");
@@ -2085,6 +2091,8 @@ it.effect.each([
       const started: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
       const interrupted: Array<ProviderAdapter.ProviderAdapterV2InterruptInput> = [];
       let opened = 0;
+      let childBinding: OrchestrationV2ProviderThread | undefined;
+      let protectedSlotReads = 0;
       // Fresh context on a one-thread-per-session provider puts the follow-up on its own session.
       // The session itself reports shared threads so fresh-context cleanup leaves the stopped
       // run's session to Force stop, as pending background work would.
@@ -2321,8 +2329,26 @@ it.effect.each([
               {
                 databaseLayer: database,
                 runEffectWorker: false,
+                wrapProjectionStore: (store) => ({
+                  ...store,
+                  getThreadRecords: (threadId, fields, filter) =>
+                    store.getThreadRecords(threadId, fields, filter).pipe(
+                      Effect.map((records) => {
+                        if (childBinding === undefined || !("providerThreads" in records)) {
+                          return records;
+                        }
+                        const bindings =
+                          records.providerThreads as ReadonlyArray<OrchestrationV2ProviderThread>;
+                        return { ...records, providerThreads: [...bindings, childBinding] };
+                      }),
+                    ),
+                }),
                 wrapEventSink: (sink) => ({
                   ...sink,
+                  pendingPiDurableProtectedSteerSlots: (threadId) =>
+                    Effect.sync(() => {
+                      if (childBinding !== undefined) protectedSlotReads++;
+                    }).pipe(Effect.andThen(sink.pendingPiDurableProtectedSteerSlots(threadId))),
                   stream: (input) =>
                     sink
                       .stream(input)
@@ -2377,6 +2403,16 @@ it.effect.each([
         yield* send(threadId, "first", "start_immediately");
         yield* worker.drain();
         yield* Fiber.join(firstRunning);
+        if (durableChild) {
+          childBinding = {
+            ...started[0]!.providerThread,
+            id: ProviderThreadId.make("provider-thread:pi-child"),
+            driver: PI_DURABLE_DRIVER,
+            providerInstanceId: ProviderInstanceId.make("pi-child"),
+            providerSessionId: null,
+            appThreadId: ThreadId.make("thread:pi-child"),
+          };
+        }
         if (mixed) {
           const projections = yield* ProjectionStore.ProjectionStoreV2;
           const binding = started[0]!.providerThread;
@@ -2419,6 +2455,13 @@ it.effect.each([
 
         const result = yield* threads.forceStopThread({ threadId });
         yield* worker.drain();
+        if (durableChild) {
+          assert.equal(
+            protectedSlotReads,
+            0,
+            "A child's binding enabled protected reads for its parent",
+          );
+        }
 
         assert.deepEqual(
           started.map((turn) => turn.runOrdinal),
