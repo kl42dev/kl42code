@@ -1552,3 +1552,190 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
   expect(seenRequestIds).toHaveLength(4);
   expect(seenRequestIds[3]).not.toBe(seenRequestIds[2]);
 });
+
+it("preserves captured selection across generation and Stop all stamp changes and suspends Retry during partial transfer (P2-1)", async () => {
+  setup();
+  const localEnv = EnvironmentId.make("local-owner");
+  const localThread = ThreadId.make("thread");
+  const stateA = buildStateFromFixture(threadTasksFixtures.local);
+  const queuedRowA = stateA.cut
+    ? [...stateA.cut.rows.values()].find((r) => r.kind === "queue" && r.control.kind === "row")
+    : undefined;
+  if (!queuedRowA || queuedRowA.control.kind !== "row") {
+    throw new Error("expected queued row in local fixture");
+  }
+  const genA = queuedRowA.control.expectedGeneration;
+  const genB = "b".repeat(64);
+  const stampA = stateA.cut?.stopAll?.actionSetStamp;
+  const stampB = "c".repeat(64);
+  if (!stampA) throw new Error("expected stopAll stamp in local fixture");
+
+  const framesB: Array<ThreadTasksFrameV1> = threadTasksFixtures.local.frames.map((frame) => {
+    if (frame.kind === "rows") {
+      return {
+        ...frame,
+        entries: frame.entries.map((entry) =>
+          entry.kind === "row" &&
+          entry.row.key === queuedRowA.key &&
+          entry.row.control.kind === "row"
+            ? {
+                ...entry,
+                row: {
+                  ...entry.row,
+                  control: { ...entry.row.control, expectedGeneration: genB },
+                },
+              }
+            : entry,
+        ),
+      };
+    }
+    if (frame.kind === "stopAll" && frame.stopAll !== null) {
+      return {
+        ...frame,
+        stopAll: { ...frame.stopAll, actionSetStamp: stampB },
+      };
+    }
+    return frame;
+  });
+  const stateB = buildStateFromFixture({ ...threadTasksFixtures.local, frames: framesB });
+  const receivingStateB = reduceThreadTasks(stateB, {
+    kind: "frame",
+    connectionId: stateB.connectionId ?? "fixture",
+    frame: {
+      version: 1,
+      epoch: stateB.cut!.epoch,
+      revision: stateB.cut!.revision + 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: stateB.cut!.totalCount,
+    },
+  });
+
+  const calls: Array<{ readonly requestId: string; readonly selection: ThreadTaskSelectionV1 }> =
+    [];
+  let rowAttempts = 0;
+  let stopAllAttempts = 0;
+
+  const renderWithState = (tasksState: ThreadTasksState) => (
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider
+        value={{
+          getDirectState: () => tasksState,
+          isActionAllowed: () => true,
+          dispatchAction: async (input) => {
+            calls.push({ requestId: input.requestId, selection: input.selection });
+            if (input.selection.kind === "row") {
+              rowAttempts += 1;
+              if (rowAttempts === 1) {
+                return {
+                  _tag: "Failure",
+                  error: new ThreadTasksError({ reason: "unavailable" }),
+                };
+              }
+              return {
+                _tag: "Success",
+                value: {
+                  version: 1,
+                  receipt: {
+                    ...threadTaskStopReceiptFixtures.history.receipts[0],
+                    operationId: input.requestId,
+                    selectionKind: "row",
+                    totals: {
+                      accepted: 0,
+                      outstanding: 0,
+                      confirmed: 1,
+                      ended: 0,
+                      refused: 0,
+                      unsupported: 0,
+                      failed: 0,
+                    },
+                  },
+                },
+              };
+            }
+            stopAllAttempts += 1;
+            if (stopAllAttempts === 1) {
+              return {
+                _tag: "Failure",
+                error: new ThreadTasksError({ reason: "unavailable" }),
+              };
+            }
+            return {
+              _tag: "Success",
+              value: {
+                version: 1,
+                receipt: {
+                  ...threadTaskStopReceiptFixtures.history.receipts[0],
+                  operationId: input.requestId,
+                  selectionKind: "all",
+                  totals: {
+                    accepted: 0,
+                    outstanding: 0,
+                    confirmed: 1,
+                    ended: 0,
+                    refused: 0,
+                    unsupported: 0,
+                    failed: 0,
+                  },
+                },
+              },
+            };
+          },
+        }}
+      >
+        <AgentPanel
+          threadRef={scopeThreadRef(localEnv, localThread)}
+          config={null}
+          projectPath={null}
+          environmentLabel="Local"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>
+  );
+
+  await using screen = await render(renderWithState(stateA));
+
+  // 1. Trigger a definite retryable failure on row generation A AND on Stop all stamp A.
+  await screen.getByRole("button", { name: "Remove", exact: true }).click();
+  await screen.getByRole("button", { name: "Stop all", exact: true }).click();
+  expect(calls).toHaveLength(2);
+  const firstRowCall = calls[0]!;
+  const firstAllCall = calls[1]!;
+
+  // 2. Replace row with generation B and Stop all with stamp B.
+  await screen.rerender(renderWithState(stateB));
+
+  // Both Retry buttons MUST stay visible for A (not lost on B arrival).
+  const retryButtons = screen.getByRole("button", { name: "Retry", exact: true });
+  await vi.waitFor(() => expect(retryButtons.elements()).toHaveLength(2));
+
+  // 3. During partial transfer (warm gap), Retry MUST be suspended.
+  await screen.rerender(renderWithState(receivingStateB));
+  expect(screen.getByRole("button", { name: "Retry", exact: true }).query()).toBeNull();
+
+  // 4. Once cut B is ready again, pressing Retry sends captured generation A / stamp A with fresh UUIDs.
+  await screen.rerender(renderWithState(stateB));
+  await vi.waitFor(() =>
+    expect(screen.getByRole("button", { name: "Retry", exact: true }).elements()).toHaveLength(2),
+  );
+  const [stopAllRetryBtn, rowRetryBtn] = screen
+    .getByRole("button", { name: "Retry", exact: true })
+    .elements() as [HTMLElement, HTMLElement];
+  stopAllRetryBtn.click();
+  rowRetryBtn.click();
+
+  await vi.waitFor(() => expect(calls).toHaveLength(4));
+  const retryAllCall = calls.find((c, idx) => idx >= 2 && c.selection.kind === "all");
+  const retryRowCall = calls.find((c, idx) => idx >= 2 && c.selection.kind === "row");
+  expect(retryAllCall).toBeDefined();
+  expect(retryAllCall!.requestId).not.toBe(firstAllCall.requestId);
+  expect(retryAllCall!.selection).toEqual({ kind: "all", actionSetStamp: stampA });
+  expect(retryRowCall).toBeDefined();
+  expect(retryRowCall!.requestId).not.toBe(firstRowCall.requestId);
+  expect(retryRowCall!.selection.kind === "row" && retryRowCall!.selection.expectedGeneration).toBe(
+    genA,
+  );
+});

@@ -5,8 +5,10 @@ import {
   flattenThreadTaskRows,
   nativeChildInspectionTaskId,
   resolveThreadTaskFeedbackReceipt,
+  resolveThreadTaskRetryAction,
   selectThreadTasks,
   type FlatThreadTaskRowItem,
+  type ThreadTaskRetryAction,
   type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -388,6 +390,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly scopeKey: string;
+  readonly ready: boolean;
   readonly readable: boolean;
   readonly accessKey: string | null;
   readonly mode: "direct" | "linked" | "targeted";
@@ -404,22 +407,54 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const gt = useGT();
   const resolve = useMessages();
   const navigate = useNavigate();
-  const { environmentId, threadId, scopeKey, readable, accessKey, row, selection } = props;
+  const { environmentId, threadId, scopeKey, ready, readable, accessKey, row, selection } = props;
   const authorityKey = props.mode !== "linked" && readable ? accessKey : null;
+  const [lastSubmitted, setLastSubmitted] = useState<{
+    readonly scopeKey: string;
+    readonly selection: ThreadTaskRowSelectionV1;
+  } | null>(null);
+  const lastSubmittedSelection =
+    lastSubmitted?.scopeKey === scopeKey ? lastSubmitted.selection : null;
   const actionAllowed = useThreadTaskActionPermission(environmentId, selection);
-  const pending = useIsThreadTaskActionPending(environmentId, threadId, selection, authorityKey);
-  const storeFeedback = useThreadTaskActionFeedback(
+  const currentPending = useIsThreadTaskActionPending(
+    environmentId,
+    threadId,
+    selection,
+    authorityKey,
+  );
+  const lastPending = useIsThreadTaskActionPending(
+    environmentId,
+    threadId,
+    lastSubmittedSelection,
+    authorityKey,
+  );
+  const pending = currentPending || lastPending;
+  const currentFeedback = useThreadTaskActionFeedback(
     environmentId,
     threadId,
     props.mode !== "linked" && readable ? selection : null,
     authorityKey,
   );
+  const lastFeedback = useThreadTaskActionFeedback(
+    environmentId,
+    threadId,
+    props.mode !== "linked" && readable ? lastSubmittedSelection : null,
+    authorityKey,
+  );
+  const storeFeedback = currentFeedback ?? lastFeedback;
+  const capturedSelection =
+    currentFeedback !== null
+      ? selection
+      : lastFeedback !== null
+        ? lastSubmittedSelection
+        : selection;
   const dispatchAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const [resolvedTargetOutcome, setResolvedTargetOutcome] = useState<{
     readonly scopeKey: string;
     readonly operationId: ThreadTaskRequestId;
     readonly outcome: ReturnType<typeof presentThreadTaskOutcome>;
+    readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
   } | null>(null);
   const feedbackReceipt = storeFeedback?.kind === "receipt" ? storeFeedback.receipt : null;
   const feedbackError =
@@ -431,8 +466,17 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
     resolvedTargetOutcome.scopeKey === scopeKey &&
     feedbackReceipt !== null &&
     resolvedTargetOutcome.operationId === feedbackReceipt.operationId
-      ? resolvedTargetOutcome.outcome
+      ? resolvedTargetOutcome
       : null;
+  const retryAction = resolveThreadTaskRetryAction({
+    ready,
+    capturedSelection,
+    feedback: storeFeedback,
+    rowStop: row.stop ?? null,
+    rowSelection: selection,
+    receiptTargets: scopedTargetOutcome?.targets ?? null,
+  });
+  const retryAllowed = useThreadTaskActionPermission(environmentId, retryAction?.selection ?? null);
 
   const presentation = presentThreadTaskRow(row, resolve);
   const elapsed = taskRowElapsedAgent(row);
@@ -443,7 +487,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const requestNav = row.navigation?.kind === "request" ? row.navigation : null;
   const outcomeView = row.stop
     ? presentThreadTaskOutcome(row.stop.outcome, resolve, props.sourceLabel)
-    : scopedTargetOutcome;
+    : (scopedTargetOutcome?.outcome ?? null);
   const readOnlyNote =
     row.control.kind === "readOnly"
       ? presentThreadTaskReadOnlyReason(row.control.reason, row, resolve)
@@ -452,24 +496,36 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
         : null;
 
   const runRowAction = async (
-    capturedSelection: ThreadTaskRowSelectionV1,
-    freshRequestId = false,
+    actionSelection: ThreadTaskRowSelectionV1,
+    options?: { readonly requestId?: ThreadTaskRequestId; readonly freshRequestId?: boolean },
   ) => {
     const capturedScopeKey = scopeKey;
+    setLastSubmitted({ scopeKey: capturedScopeKey, selection: actionSelection });
     setResolvedTargetOutcome(null);
     const result = await dispatchAction({
       environmentId,
       threadId,
-      selection: capturedSelection,
-      ...(freshRequestId ? { freshRequestId: true } : {}),
+      selection: actionSelection,
+      ...(options?.requestId === undefined ? {} : { requestId: options.requestId }),
+      ...(options?.freshRequestId ? { freshRequestId: true } : {}),
     });
+    if (result.kind === "discarded") {
+      setLastSubmitted((current) =>
+        current?.scopeKey === capturedScopeKey &&
+        current.selection.expectedGeneration === actionSelection.expectedGeneration &&
+        current.selection.action === actionSelection.action
+          ? null
+          : current,
+      );
+      return;
+    }
     if (result.kind !== "receipt") return;
     const resolved = await resolveReceiptOutcome({
       environmentId,
       threadId,
       receipt: result.receipt,
       row,
-      selection: capturedSelection,
+      selection: actionSelection,
       expectedAccessKey: result.authorityKey,
       sourceLabel: props.sourceLabel,
       resolve,
@@ -479,11 +535,26 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
         scopeKey: capturedScopeKey,
         operationId: result.receipt.operationId,
         outcome: resolved.outcome,
+        ...(resolved.targets === undefined ? {} : { targets: resolved.targets }),
       });
     }
   };
 
-  const canAct = props.mode !== "linked" && selection !== null && actionAllowed;
+  const canAct = props.mode !== "linked" && ready && selection !== null && actionAllowed;
+  const canRetry =
+    props.mode !== "linked" &&
+    ready &&
+    retryAction !== null &&
+    retryAction.selection.kind === "row" &&
+    retryAllowed;
+
+  const handleRetry = (action: ThreadTaskRetryAction) => {
+    if (action.selection.kind !== "row") return;
+    void runRowAction(
+      action.selection,
+      action.mode === "replay" ? { requestId: action.requestId } : { freshRequestId: true },
+    );
+  };
 
   return (
     <div
@@ -526,13 +597,13 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
               <Badge variant={toneToBadgeVariant(outcomeView.tone)} size="sm">
                 {outcomeView.text}
               </Badge>
-              {outcomeView.retryable && canAct ? (
+              {canRetry && feedbackError === null ? (
                 <Button
                   type="button"
                   variant="outline"
                   size="xs"
                   disabled={pending}
-                  onClick={() => void runRowAction(selection, true)}
+                  onClick={() => handleRetry(retryAction)}
                 >
                   {gt("Retry")}
                 </Button>
@@ -540,14 +611,40 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
             </div>
           ) : null}
           {feedbackReceipt && outcomeView === null ? (
-            <p role="status" className="text-2xs text-muted-foreground">
-              {presentThreadTaskStopSummary(feedbackReceipt, resolve).counts}
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p role="status" className="text-2xs text-muted-foreground">
+                {presentThreadTaskStopSummary(feedbackReceipt, resolve).counts}
+              </p>
+              {canRetry && feedbackError === null ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={pending}
+                  onClick={() => handleRetry(retryAction)}
+                >
+                  {gt("Retry")}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
           {feedbackError ? (
-            <p role="alert" className="text-2xs text-destructive-foreground">
-              {feedbackError}
-            </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p role="alert" className="text-2xs text-destructive-foreground">
+                {feedbackError}
+              </p>
+              {canRetry ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={pending}
+                  onClick={() => handleRetry(retryAction)}
+                >
+                  {gt("Retry")}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
@@ -660,18 +757,30 @@ function AgentTasksSectionBody(props: {
     readonly selection: ThreadTaskSelectionV1;
   } | null>(null);
   const selected = selectThreadTasks(props.state);
+  const cutReady = selected.status === "ready";
   const stopAllSelection = selected.stopAllAction?.selection ?? null;
   const lastStopAllSelection = lastStopAll?.scopeKey === scopeKey ? lastStopAll.selection : null;
   const authorityKey =
     props.readAccess.readable && props.state.mode !== "linked" ? props.readAccess.accessKey : null;
-  const activeStopAllFeedbackSelection =
-    authorityKey !== null ? (stopAllSelection ?? lastStopAllSelection) : null;
-  const stopAllStoreFeedback = useThreadTaskActionFeedback(
+  const currentStopAllFeedback = useThreadTaskActionFeedback(
     props.environmentId,
     props.threadId,
-    activeStopAllFeedbackSelection,
+    authorityKey !== null ? stopAllSelection : null,
     authorityKey,
   );
+  const lastStopAllFeedback = useThreadTaskActionFeedback(
+    props.environmentId,
+    props.threadId,
+    authorityKey !== null ? lastStopAllSelection : null,
+    authorityKey,
+  );
+  const stopAllStoreFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
+  const stopAllCapturedSelection =
+    currentStopAllFeedback !== null
+      ? stopAllSelection
+      : lastStopAllFeedback !== null
+        ? lastStopAllSelection
+        : stopAllSelection;
   const stopAllReceipt = resolveThreadTaskFeedbackReceipt(props.state, stopAllStoreFeedback);
   const stopAllError =
     stopAllReceipt !== null
@@ -679,13 +788,31 @@ function AgentTasksSectionBody(props: {
       : stopAllStoreFeedback?.kind === "ambiguous" || stopAllStoreFeedback?.kind === "error"
         ? (stopAllStoreFeedback.errorMessage ?? gt("Could not stop active tasks."))
         : null;
+  const stopAllRetry = resolveThreadTaskRetryAction({
+    ready: cutReady,
+    capturedSelection: stopAllCapturedSelection,
+    feedback: stopAllStoreFeedback,
+    rowStop: null,
+    rowSelection: null,
+  });
   const canStopAll = useThreadTaskActionPermission(props.environmentId, stopAllSelection);
-  const stopAllPending = useIsThreadTaskActionPending(
+  const canRetryStopAll = useThreadTaskActionPermission(
+    props.environmentId,
+    stopAllRetry?.selection ?? null,
+  );
+  const currentStopAllPending = useIsThreadTaskActionPending(
     props.environmentId,
     props.threadId,
-    stopAllSelection ?? lastStopAllSelection,
+    stopAllSelection,
     authorityKey,
   );
+  const lastStopAllPending = useIsThreadTaskActionPending(
+    props.environmentId,
+    props.threadId,
+    lastStopAllSelection,
+    authorityKey,
+  );
+  const stopAllPending = currentStopAllPending || lastStopAllPending;
   const dispatchAction = useDispatchThreadTaskAction();
   const canEditSchedules = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(
@@ -768,13 +895,34 @@ function AgentTasksSectionBody(props: {
     selected.stopAll !== null ? presentThreadTasksStopAll(selected.stopAll, resolve) : null;
 
   const handleStopAll = async () => {
-    if (stopAllSelection === null) return;
-    setLastStopAll({ scopeKey, selection: stopAllSelection });
-    await dispatchAction({
+    if (stopAllSelection === null || !cutReady) return;
+    const capturedScopeKey = scopeKey;
+    setLastStopAll({ scopeKey: capturedScopeKey, selection: stopAllSelection });
+    const outcome = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllSelection,
     });
+    if (outcome.kind === "discarded") {
+      setLastStopAll((current) => (current?.scopeKey === capturedScopeKey ? null : current));
+    }
+  };
+
+  const handleRetryStopAll = async () => {
+    if (stopAllRetry === null || !cutReady || !canRetryStopAll || stopAllPending) return;
+    const capturedScopeKey = scopeKey;
+    setLastStopAll({ scopeKey: capturedScopeKey, selection: stopAllRetry.selection });
+    const outcome = await dispatchAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: stopAllRetry.selection,
+      ...(stopAllRetry.mode === "replay"
+        ? { requestId: stopAllRetry.requestId }
+        : { freshRequestId: true }),
+    });
+    if (outcome.kind === "discarded") {
+      setLastStopAll((current) => (current?.scopeKey === capturedScopeKey ? null : current));
+    }
   };
 
   const flatRows: ReadonlyArray<FlatThreadTaskRowItem> = flattenThreadTaskRows(
@@ -785,6 +933,7 @@ function AgentTasksSectionBody(props: {
     environmentId: props.environmentId,
     threadId: props.threadId,
     scopeKey,
+    ready: cutReady,
     readable: props.readAccess.readable,
     accessKey: props.readAccess.accessKey,
     mode: props.state.mode,
@@ -857,15 +1006,45 @@ function AgentTasksSectionBody(props: {
       ) : null}
 
       {stopAllReceipt ? (
-        <p role="status" className="text-2xs text-muted-foreground">
-          {presentThreadTaskStopSummary(stopAllReceipt, resolve).title}:{" "}
-          {presentThreadTaskStopSummary(stopAllReceipt, resolve).counts}
-        </p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p role="status" className="text-2xs text-muted-foreground">
+            {presentThreadTaskStopSummary(stopAllReceipt, resolve).title}:{" "}
+            {presentThreadTaskStopSummary(stopAllReceipt, resolve).counts}
+          </p>
+          {props.state.mode !== "linked" &&
+          cutReady &&
+          stopAllRetry !== null &&
+          canRetryStopAll &&
+          stopAllError === null ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={stopAllPending}
+              onClick={() => void handleRetryStopAll()}
+            >
+              {gt("Retry")}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
       {stopAllError ? (
-        <p role="alert" className="text-2xs text-destructive-foreground">
-          {stopAllError}
-        </p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p role="alert" className="text-2xs text-destructive-foreground">
+            {stopAllError}
+          </p>
+          {props.state.mode !== "linked" && cutReady && stopAllRetry !== null && canRetryStopAll ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={stopAllPending}
+              onClick={() => void handleRetryStopAll()}
+            >
+              {gt("Retry")}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
 
       {recentStopsOpen ? (
@@ -978,6 +1157,7 @@ function AgentTasksSectionBody(props: {
                 environmentId={props.environmentId}
                 threadId={props.threadId}
                 scopeKey={scopeKey}
+                ready={cutReady}
                 readable={props.readAccess.readable}
                 accessKey={props.readAccess.accessKey}
                 mode={props.state.mode}

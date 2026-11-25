@@ -229,17 +229,13 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly selection: ThreadTaskRowSelectionV1;
     readonly receipt: ThreadTaskStopSummaryV1 | null;
   } | null>(null);
-  const stopAllRetry = resolveThreadTaskRetryAction({
-    capturedSelection: lastStopAllMatchesAuthority
-      ? lastStopAll.selection
-      : (stopAllAction?.selection ?? null),
-    feedback: stopAllFeedback,
-    rowOutcome: null,
-  });
-  const canRetryStopAll = useThreadTaskActionPermission(
-    props.mode === "direct" ? props.environmentId : null,
-    stopAllRetry?.selection ?? null,
-  );
+  const cutReady = view.status === "ready";
+  const stopAllCapturedSelection =
+    currentStopAllFeedback !== null
+      ? (stopAllAction?.selection ?? null)
+      : lastStopAllMatchesAuthority && lastStopAllFeedback !== null
+        ? lastStopAll.selection
+        : (stopAllAction?.selection ?? null);
   const stopAllPending = useThreadTaskActionPending(
     stopAllPendingKey ?? (lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null),
   );
@@ -248,6 +244,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const handleStopAll = async () => {
     if (
       props.mode !== "direct" ||
+      !cutReady ||
       readAuthorityKey === null ||
       stopAllAction === null ||
       !canStopAll ||
@@ -275,38 +272,12 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     }
   };
 
-  const handleRetryStopAll = async () => {
-    if (
-      props.mode !== "direct" ||
-      readAuthorityKey === null ||
-      stopAllRetry === null ||
-      !canRetryStopAll ||
-      stopAllPending
-    )
-      return;
-    setLastStopAll({
-      authorityKey: readAuthorityKey,
-      pendingKey: threadTaskSelectionPendingKey(
-        props.environmentId,
-        props.threadId,
-        stopAllRetry.selection,
-      ),
-      selection: stopAllRetry.selection,
-    });
-    await applyTaskAction({
-      environmentId: props.environmentId,
-      threadId: props.threadId,
-      selection: stopAllRetry.selection,
-      ...(stopAllRetry.mode === "replay" ? { requestId: stopAllRetry.requestId } : {}),
-    });
-  };
-
   const incompleteSources = [...view.sources.values()].filter(
     (source) => source.availability !== "complete",
   );
   const receiptList = [...view.receipts.values()];
   const isCompleteEmpty =
-    view.status === "ready" &&
+    cutReady &&
     view.ownerAvailability === "complete" &&
     incompleteSources.length === 0 &&
     view.rows.length === 0;
@@ -320,7 +291,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     view.stopAll !== null &&
     stopAllAction !== null &&
     canStopAll &&
-    view.status === "ready";
+    cutReady;
   const taskListItems = flattenThreadTaskRows(state, view);
   const inspectSubagent =
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
@@ -376,6 +347,53 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     immediateTargetsPage.data.revision >= immediateReceiptForTargets.revision
       ? immediateTargetsPage.data.targets
       : undefined;
+  const stopAllRetry = resolveThreadTaskRetryAction({
+    ready: cutReady,
+    capturedSelection: stopAllCapturedSelection,
+    feedback: stopAllFeedback,
+    rowStop: null,
+    rowSelection: null,
+    receiptTargets:
+      stopAllFeedback?.kind === "receipt" &&
+      immediateReceiptForTargets?.operationId === stopAllFeedback.receipt.operationId
+        ? (immediateTargets ?? null)
+        : null,
+  });
+  const canRetryStopAll = useThreadTaskActionPermission(
+    props.mode === "direct" ? props.environmentId : null,
+    stopAllRetry?.selection ?? null,
+  );
+
+  const handleRetryStopAll = async () => {
+    if (
+      props.mode !== "direct" ||
+      !cutReady ||
+      readAuthorityKey === null ||
+      stopAllRetry === null ||
+      !canRetryStopAll ||
+      stopAllPending
+    )
+      return;
+    const submittedKey = threadTaskSelectionPendingKey(
+      props.environmentId,
+      props.threadId,
+      stopAllRetry.selection,
+    );
+    setLastStopAll({
+      authorityKey: readAuthorityKey,
+      pendingKey: submittedKey,
+      selection: stopAllRetry.selection,
+    });
+    const outcome = await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: stopAllRetry.selection,
+      ...(stopAllRetry.mode === "replay" ? { requestId: stopAllRetry.requestId } : {}),
+    });
+    if (outcome.kind === "discarded") {
+      setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
+    }
+  };
   const stopAllFeedbackText =
     stopAllFeedback === null
       ? null
@@ -553,6 +571,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
           <Text className="min-w-0 flex-1 text-xs text-foreground">{stopAllFeedbackText}</Text>
           {stopAllRetry !== null &&
           props.mode === "direct" &&
+          cutReady &&
           canRetryStopAll &&
           !stopAllPending ? (
             <Pressable
@@ -654,6 +673,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               <View className={item.nested ? "border-l border-border pl-3" : undefined}>
                 <TaskRow
                   mode={props.mode}
+                  ready={cutReady}
                   viaEnvironmentId={props.mode === "linked" ? props.viaEnvironmentId : undefined}
                   environmentId={props.environmentId}
                   threadId={props.threadId}
@@ -810,6 +830,7 @@ function TaskRowElapsed(props: { readonly startedAt: DateTime.Utc }) {
 
 function TaskRow(props: {
   readonly mode: "direct" | "linked";
+  readonly ready: boolean;
   readonly viaEnvironmentId?: EnvironmentId | undefined;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -916,10 +937,19 @@ function TaskRow(props: {
             (classifyThreadTaskStopSummary(localFeedback.receipt) === "failed" ||
               classifyThreadTaskStopSummary(localFeedback.receipt) === "refused" ||
               classifyThreadTaskStopSummary(localFeedback.receipt) === "unsupported")));
+  const capturedSelectionForRetry =
+    currentFeedback !== null
+      ? selection
+      : lastSubmittedMatchesAuthority && lastFeedback !== null
+        ? lastSubmitted.selection
+        : selection;
   const retryAction = resolveThreadTaskRetryAction({
-    capturedSelection: lastSubmittedMatchesAuthority ? lastSubmitted.selection : selection,
+    ready: props.ready,
+    capturedSelection: capturedSelectionForRetry,
     feedback: localFeedback,
-    rowOutcome: outcome,
+    rowStop: row.stop ?? null,
+    rowSelection: selection,
+    receiptTargets: null,
   });
   const canRetryPermission = useThreadTaskActionPermission(
     props.mode === "direct" ? props.environmentId : null,
@@ -927,6 +957,7 @@ function TaskRow(props: {
   );
   const canRetry =
     props.mode === "direct" &&
+    props.ready &&
     props.authorityKey !== null &&
     retryAction !== null &&
     canRetryPermission &&

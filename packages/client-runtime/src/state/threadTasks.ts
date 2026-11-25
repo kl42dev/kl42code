@@ -503,13 +503,21 @@ function formatThreadTaskActionErrorMessage(error: unknown): string | undefined 
 
 /** @public Resolves safe retry recovery for a captured generation without retargeting a newer generation. */
 export function resolveThreadTaskRetryAction(input: {
+  readonly ready: boolean;
   readonly capturedSelection: ThreadTaskSelectionV1 | null;
   readonly feedback: ThreadTaskActionFeedback | null;
-  readonly rowOutcome: ThreadTasksRowV1["stop"] extends { readonly outcome: infer O } | undefined
-    ? O | null
-    : never;
+  readonly rowStop?: ThreadTasksRowV1["stop"] | null;
+  readonly rowSelection?: ThreadTaskRowSelectionV1 | null;
+  readonly receiptTargets?: ReadonlyArray<ThreadTaskStopTargetV1> | null;
 }): ThreadTaskRetryAction | null {
-  const { capturedSelection, feedback, rowOutcome } = input;
+  if (!input.ready) return null;
+  const {
+    capturedSelection,
+    feedback,
+    rowStop = null,
+    rowSelection = null,
+    receiptTargets = null,
+  } = input;
   if (feedback?.kind === "ambiguous") {
     return {
       mode: "replay",
@@ -517,28 +525,56 @@ export function resolveThreadTaskRetryAction(input: {
       selection: feedback.request.selection,
     };
   }
-  if (rowOutcome !== null) {
-    if (rowOutcome.state === "failed" && rowOutcome.retryable && capturedSelection !== null) {
-      return { mode: "new-request", selection: capturedSelection };
-    }
-    return null;
-  }
   if (feedback?.kind === "error") {
     if (feedback.retryable !== true) return null;
     const selection = feedback.selection ?? capturedSelection;
     return selection === null ? null : { mode: "new-request", selection };
   }
   if (feedback?.kind === "receipt") {
-    const status = classifyThreadTaskStopSummary(feedback.receipt);
-    if (
-      status === "failed" &&
-      feedback.receipt.totals.refused === 0 &&
-      feedback.receipt.totals.unsupported === 0
-    ) {
-      const selection = feedback.selection ?? capturedSelection;
-      return selection === null ? null : { mode: "new-request", selection };
+    const selection = feedback.selection ?? capturedSelection;
+    if (selection === null) return null;
+    if (rowStop !== null && rowStop.operationId === feedback.receipt.operationId) {
+      return rowStop.outcome.state === "failed" && rowStop.outcome.retryable
+        ? { mode: "new-request", selection }
+        : null;
+    }
+    if (receiptTargets !== null && receiptTargets.length > 0) {
+      if (selection.kind === "row") {
+        const matchingTarget = receiptTargets.find(
+          (target) =>
+            target.expectedGeneration === selection.expectedGeneration &&
+            target.action === selection.action,
+        );
+        return matchingTarget !== undefined &&
+          matchingTarget.outcome.state === "failed" &&
+          matchingTarget.outcome.retryable
+          ? { mode: "new-request", selection }
+          : null;
+      }
+      if (
+        feedback.receipt.totals.refused === 0 &&
+        feedback.receipt.totals.unsupported === 0 &&
+        receiptTargets.some(
+          (target) => target.outcome.state === "failed" && target.outcome.retryable,
+        )
+      ) {
+        return { mode: "new-request", selection };
+      }
     }
     return null;
+  }
+  if (rowStop !== null && rowStop.outcome.state === "failed" && rowStop.outcome.retryable) {
+    const targetSelection =
+      rowSelection ?? (capturedSelection?.kind === "row" ? capturedSelection : null);
+    if (
+      targetSelection !== null &&
+      (capturedSelection === null ||
+        (capturedSelection.kind === "row" &&
+          capturedSelection.expectedGeneration === targetSelection.expectedGeneration &&
+          capturedSelection.action === targetSelection.action))
+    ) {
+      return { mode: "new-request", selection: targetSelection };
+    }
   }
   return null;
 }

@@ -2262,9 +2262,10 @@ describe("Thread Tasks environment atoms", () => {
         // Replaying while ambiguous reuses the exact same requestId and original selection.
         expect(
           resolveThreadTaskRetryAction({
+            ready: true,
             capturedSelection: selectionA,
             feedback: registry.get(pendingStore.feedbackAtom(keyA)),
-            rowOutcome: null,
+            rowStop: null,
           }),
         ).toEqual({
           mode: "replay",
@@ -2275,6 +2276,7 @@ describe("Thread Tasks environment atoms", () => {
         // Definite retryable failure uses a new requestId with the original captured selection.
         expect(
           resolveThreadTaskRetryAction({
+            ready: true,
             capturedSelection: selectionA,
             feedback: {
               kind: "error",
@@ -2282,7 +2284,7 @@ describe("Thread Tasks environment atoms", () => {
               retryable: true,
               selection: selectionA,
             },
-            rowOutcome: null,
+            rowStop: null,
           }),
         ).toEqual({
           mode: "new-request",
@@ -2292,20 +2294,30 @@ describe("Thread Tasks environment atoms", () => {
         // Definite stale refusal and unsupported outcomes are not retryable.
         expect(
           resolveThreadTaskRetryAction({
+            ready: true,
             capturedSelection: selectionA,
             feedback: {
               kind: "receipt",
               receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
               selection: selectionA,
             },
-            rowOutcome: { state: "refused", reason: "stale_generation" },
+            rowStop: {
+              operationId: threadTaskStopReceiptFixtures.history.receipts[0]!.operationId,
+              outcome: { state: "refused", reason: "stale_generation" },
+            },
+            rowSelection: selectionA,
           }),
         ).toBeNull();
         expect(
           resolveThreadTaskRetryAction({
+            ready: true,
             capturedSelection: selectionA,
             feedback: null,
-            rowOutcome: { state: "unsupported", reason: "provider_unsupported" },
+            rowStop: {
+              operationId: requestIdA,
+              outcome: { state: "unsupported", reason: "provider_unsupported" },
+            },
+            rowSelection: selectionA,
           }),
         ).toBeNull();
 
@@ -3283,4 +3295,135 @@ describe("Thread Tasks environment atoms", () => {
         unmount5();
       }),
   );
+
+  it("binds manual retry strictly to matching typed outcome and a ready cut (P2-1)", () => {
+    const localState = reduceThreadTasksFixture(fixtures.local);
+    const queuedRow = selectThreadTasks(localState).rows.find(
+      (row) => row.kind === "queue" && row.control.kind === "row",
+    );
+    if (!queuedRow || queuedRow.control.kind !== "row") {
+      throw new Error("expected actionable queued row");
+    }
+    const selectionA = queuedRow.control;
+    const selectionB = {
+      ...selectionA,
+      expectedGeneration: "b".repeat(64),
+    };
+    const opA = "11111111-1111-4111-8111-111111111111" as ThreadTaskRequestId;
+    const opB = "22222222-2222-4222-8222-222222222222" as ThreadTaskRequestId;
+    const failedReceipt = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      operationId: opA,
+      selectionKind: "row" as const,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 1,
+      },
+    };
+    // 1. A failed count alone without typed retryable target evidence MUST NOT offer retry.
+    expect(
+      resolveThreadTaskRetryAction({
+        ready: true,
+        capturedSelection: selectionA,
+        feedback: { kind: "receipt", receipt: failedReceipt, selection: selectionA },
+        rowStop: null,
+        rowSelection: selectionA,
+        receiptTargets: null,
+      }),
+    ).toBeNull();
+
+    // 2. A non-retryable failed target MUST NOT offer retry.
+    expect(
+      resolveThreadTaskRetryAction({
+        ready: true,
+        capturedSelection: selectionA,
+        feedback: { kind: "receipt", receipt: failedReceipt, selection: selectionA },
+        rowStop: null,
+        rowSelection: selectionA,
+        receiptTargets: [
+          {
+            ordinal: 0,
+            rowKey: queuedRow.key,
+            action: selectionA.action,
+            expectedGeneration: selectionA.expectedGeneration,
+            outcome: { state: "failed", reason: "internal_error", retryable: false },
+          },
+        ],
+      }),
+    ).toBeNull();
+
+    // 3. A matching retryable failed target DOES offer a fresh-UUID retry for selectionA.
+    expect(
+      resolveThreadTaskRetryAction({
+        ready: true,
+        capturedSelection: selectionA,
+        feedback: { kind: "receipt", receipt: failedReceipt, selection: selectionA },
+        rowStop: null,
+        rowSelection: selectionA,
+        receiptTargets: [
+          {
+            ordinal: 0,
+            rowKey: queuedRow.key,
+            action: selectionA.action,
+            expectedGeneration: selectionA.expectedGeneration,
+            outcome: { state: "failed", reason: "unavailable", retryable: true },
+          },
+        ],
+      }),
+    ).toEqual({ mode: "new-request", selection: selectionA });
+
+    // 4. Generation B's retryable row.stop (opB) MUST NOT be combined with captured submission A (opA).
+    expect(
+      resolveThreadTaskRetryAction({
+        ready: true,
+        capturedSelection: selectionA,
+        feedback: { kind: "receipt", receipt: failedReceipt, selection: selectionA },
+        rowStop: {
+          operationId: opB,
+          outcome: { state: "failed", reason: "unavailable", retryable: true },
+        },
+        rowSelection: selectionB,
+        receiptTargets: null,
+      }),
+    ).toBeNull();
+
+    // 5. Partial transfer / warm gap (ready: false) suspends manual retry for ambiguous, error, and row outcomes.
+    expect(
+      resolveThreadTaskRetryAction({
+        ready: false,
+        capturedSelection: selectionA,
+        feedback: {
+          kind: "ambiguous",
+          request: {
+            environmentId: fixtures.local.owner.environmentId,
+            threadId: fixtures.local.owner.threadId,
+            selection: selectionA,
+            requestId: opA,
+          },
+          reason: "unavailable",
+        },
+        rowStop: null,
+        rowSelection: selectionA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadTaskRetryAction({
+        ready: false,
+        capturedSelection: selectionA,
+        feedback: {
+          kind: "error",
+          reason: "unavailable",
+          retryable: true,
+          selection: selectionA,
+        },
+        rowStop: null,
+        rowSelection: selectionA,
+      }),
+    ).toBeNull();
+  });
 });

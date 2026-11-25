@@ -1479,6 +1479,166 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(heading).not.toBeNull();
     expect(document.activeElement).toBe(heading);
   });
+
+  it("does not cross-wire B's retryable row outcome onto submission A, ignores non-retryable failed counts, and suspends Retry during partial transfer (P2-1)", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const initialState = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const queuedRowA = selectThreadTasks(initialState).rows.find(
+      (row) => row.kind === "queue" && row.control.kind === "row",
+    );
+    if (!queuedRowA || queuedRowA.control.kind !== "row") throw new Error("missing queued row");
+    const selectionA = queuedRowA.control;
+    const keyA = threadTaskSelectionPendingKey(owner.environmentId, owner.threadId, selectionA);
+    const opA = "aaaa1111-1111-4111-8111-111111111111";
+    const opB = "bbbb2222-2222-4222-8222-222222222222";
+    const nonRetryableFailedReceipt = {
+      ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+      operationId: opA,
+      selectionKind: "row" as const,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 1,
+      },
+    };
+    const selectionB = {
+      ...selectionA,
+      expectedGeneration: "b".repeat(64),
+    };
+    const stateBWithRetryableOpB = reduceThreadTasksFixture(
+      {
+        ...threadTasksFixtures.local,
+        frames: threadTasksFixtures.local.frames.map((frame) => {
+          if (frame.kind !== "rows") return frame;
+          return {
+            ...frame,
+            entries: frame.entries.map((entry) =>
+              entry.kind === "row" && entry.row.key === queuedRowA.key
+                ? {
+                    ...entry,
+                    row: {
+                      ...entry.row,
+                      control: selectionB,
+                      stop: {
+                        operationId: opB as never,
+                        outcome: {
+                          state: "failed" as const,
+                          reason: "unavailable" as const,
+                          retryable: true,
+                        },
+                      },
+                    },
+                  }
+                : entry,
+            ),
+          };
+        }),
+      },
+      "fixture",
+    );
+
+    mocks.applyTaskAction.mockImplementationOnce(async () => {
+      registry.set(
+        feedbackByKeyAtom,
+        new Map([
+          [
+            keyA,
+            {
+              kind: "receipt",
+              receipt: nonRetryableFailedReceipt,
+              selection: selectionA,
+            } as ThreadTaskActionFeedback,
+          ],
+        ]),
+      );
+      return { kind: "receipt", receipt: nonRetryableFailedReceipt };
+    });
+
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    const queuedTitle = queuedRowA.title ?? "Scheduled message";
+    await act(async () => buttonByLabel(`Remove ${queuedTitle}`)!.click());
+
+    // 1. Non-retryable failed receipt (no retryable target evidence) MUST NOT offer Retry.
+    expect(buttonByLabel(`Try again for ${queuedTitle}`)).toBeUndefined();
+
+    // 2. Generation B arrives with B's own retryable failure (opB): MUST NOT offer Retry targeting A!
+    act(() => registry.set(directStateAtom, stateBWithRetryableOpB));
+    const retryAfterB = buttonByLabel(`Try again for ${queuedTitle}`);
+    if (retryAfterB !== undefined) {
+      mocks.applyTaskAction.mockClear();
+      await act(async () => retryAfterB.click());
+      expect(mocks.applyTaskAction).not.toHaveBeenCalledWith(
+        expect.objectContaining({ selection: selectionA }),
+      );
+    }
+
+    // 3. During partial transfer (receiving with retained cut), BOTH row and Stop all Retry MUST be suspended.
+    const stopAllAction = selectThreadTasks(initialState).stopAllAction!;
+    const stopAllKey = threadTaskSelectionPendingKey(
+      owner.environmentId,
+      owner.threadId,
+      stopAllAction.selection,
+    );
+    act(() => {
+      registry.set(
+        feedbackByKeyAtom,
+        new Map([
+          [
+            keyA,
+            {
+              kind: "error",
+              reason: "unavailable",
+              retryable: true,
+              selection: selectionA,
+            } as ThreadTaskActionFeedback,
+          ],
+          [
+            stopAllKey,
+            {
+              kind: "error",
+              reason: "unavailable",
+              retryable: true,
+              selection: stopAllAction.selection,
+            } as ThreadTaskActionFeedback,
+          ],
+        ]),
+      );
+      registry.set(directStateAtom, initialState);
+    });
+    expect(buttonByLabel(`Try again for ${queuedTitle}`)).toBeDefined();
+    expect(buttonByLabel("Try Stop all again")).toBeDefined();
+
+    const receivingPartial = reduceThreadTasks(initialState, {
+      kind: "frame",
+      connectionId: initialState.connectionId ?? "fixture",
+      frame: {
+        version: 1,
+        epoch: initialState.cut!.epoch,
+        revision: initialState.cut!.revision + 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: initialState.cut!.totalCount,
+      },
+    });
+    act(() => registry.set(directStateAtom, receivingPartial));
+    expect(buttonByLabel(`Try again for ${queuedTitle}`)).toBeUndefined();
+    expect(buttonByLabel("Try Stop all again")).toBeUndefined();
+  });
 });
 
 function makeAgentPanel(tokens: number, environment: string): AgentPanel {

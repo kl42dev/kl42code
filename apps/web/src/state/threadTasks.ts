@@ -28,6 +28,7 @@ import {
   type ThreadTaskSelectionV1,
   type ThreadTaskStopPageV1,
   type ThreadTaskStopSummaryV1,
+  type ThreadTaskStopTargetV1,
   type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import { Atom, type AtomRegistry } from "effect/reactivity";
@@ -451,6 +452,7 @@ export type ResolvedThreadTaskReceiptOutcome =
         readonly tone: "neutral" | "success" | "warning" | "error";
         readonly retryable: boolean;
       };
+      readonly targets?: ReadonlyArray<ThreadTaskStopTargetV1>;
     }
   | { readonly kind: "none" }
   | { readonly kind: "discarded" };
@@ -531,6 +533,7 @@ export function useResolveThreadTaskReceiptOutcome() {
       : {
           kind: "outcome",
           outcome: presentThreadTaskOutcome(targetOutcome, input.resolve, input.sourceLabel),
+          targets: page.value.targets,
         };
   };
 }
