@@ -261,7 +261,7 @@ function getThreadStateAtom(environmentId: EnvironmentId, threadId: ThreadId) {
         );
         return result;
       },
-      (ctx, next) => {
+      (ctx, next: AsyncResult.AsyncResult<EnvironmentThreadState>) => {
         ctx.set(backing, next);
       },
     ).pipe(Atom.setIdleTTL(0));
