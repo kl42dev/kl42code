@@ -2716,6 +2716,7 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
       sheetOpen,
       awaitingCollapseHide: input.awaitingCollapseHide,
       content,
+      retainedContent: input.awaitingCollapseHide ? content : undefined,
     });
     const activeColumnPane = column.content?.panes.find(
       (pane) => pane.key === column.content?.active,

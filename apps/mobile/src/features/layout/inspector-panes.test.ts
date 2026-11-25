@@ -32,6 +32,15 @@ const missingActiveContent: InspectorContent = {
   ],
 };
 
+const otherThreadContent: InspectorContent = {
+  active: "agent",
+  resetKeys: ["env:thread-2"],
+  panes: [
+    { key: "agent", render: () => null },
+    { key: "files", render: () => null, prewarm: true },
+  ],
+};
+
 describe("inspector-panes presentation rules", () => {
   it("opens the narrow sheet only when no column exists, the route matches, and the active pane is present", () => {
     expect(hasActiveInspectorPane(agentContent)).toBe(true);
@@ -149,7 +158,7 @@ describe("inspector-panes presentation rules", () => {
     ).toBe(false);
   });
 
-  it("retains mounted inspector state across an ordinary wide tab switch and retries native collapse hide across a fold", () => {
+  it("retains mounted inspector state across an ordinary wide tab switch and retries native collapse hide without emptying before native acknowledgement", () => {
     // 1. Wide layout with Agent open in the active tab.
     let state = createNativeInspectorCollapseState(true);
     state = syncNativeInspectorCollapseState(state, {
@@ -157,6 +166,7 @@ describe("inspector-panes presentation rules", () => {
       columnSupported: true,
       visible: true,
       sheetOpen: false,
+      content: agentContent,
     });
     expect(
       resolveNativeColumnInspector({
@@ -166,6 +176,7 @@ describe("inspector-panes presentation rules", () => {
         sheetOpen: false,
         awaitingCollapseHide: state.awaitingCollapseHide,
         content: agentContent,
+        retainedContent: state.retainedContent,
       }),
     ).toEqual({ visible: true, content: agentContent });
     expect(nativeInspectorWidthForSplitHost(380, { visible: true, hideRevision: 0 })).toBe(380);
@@ -176,6 +187,7 @@ describe("inspector-panes presentation rules", () => {
       columnSupported: true,
       visible: false,
       sheetOpen: false,
+      content: agentContent,
     });
     expect(tabSwitchState.awaitingCollapseHide).toBe(false);
     expect(
@@ -186,82 +198,118 @@ describe("inspector-panes presentation rules", () => {
         sheetOpen: false,
         awaitingCollapseHide: tabSwitchState.awaitingCollapseHide,
         content: agentContent,
+        retainedContent: tabSwitchState.retainedContent,
       }),
     ).toEqual({ visible: false, content: agentContent });
 
-    // 2. Fold: metrics arrive first (compact, columnSupported=false), then native onCollapse fires.
-    state = syncNativeInspectorCollapseState(state, {
-      usesSplitView: false,
-      columnSupported: false,
-      visible: false,
-      sheetOpen: false,
-    });
-    expect(state.collapsed).toBe(true);
-    expect(state.awaitingCollapseHide).toBe(true);
-    expect(
-      resolveNativeColumnInspector({
-        columnSupported: false,
-        visible: false,
-        collapsed: state.collapsed,
-        sheetOpen: false,
-        awaitingCollapseHide: state.awaitingCollapseHide,
+    // 2. Table of unacknowledged retries, late acknowledgement, thread switch during hide, and iPad split resize.
+    const hideScenarios: ReadonlyArray<{
+      readonly label: string;
+      readonly layout: {
+        readonly usesSplitView: boolean;
+        readonly columnSupported: boolean;
+        readonly visible: boolean;
+        readonly sheetOpen: boolean;
+      };
+      readonly nativeCollapse: boolean;
+    }> = [
+      {
+        label: "compact fold without acknowledgement",
+        layout: { usesSplitView: false, columnSupported: false, visible: false, sheetOpen: false },
+        nativeCollapse: true,
+      },
+      {
+        label: "iPad width change staying in split mode without acknowledgement",
+        layout: { usesSplitView: true, columnSupported: false, visible: false, sheetOpen: false },
+        nativeCollapse: false,
+      },
+    ];
+
+    for (const scenario of hideScenarios) {
+      let current = syncNativeInspectorCollapseState(state, {
+        ...scenario.layout,
         content: agentContent,
-      }),
-    ).toEqual({ visible: false, content: agentContent });
+      });
+      if (scenario.nativeCollapse) {
+        current = handleNativeSplitCollapse(current, agentContent);
+      }
+      expect(current.awaitingCollapseHide, scenario.label).toBe(true);
+      expect(current.retainedContent, scenario.label).toBe(agentContent);
 
-    // Native onCollapse bumps hideRevision, nudging Split.Host's unused collapsed inspector metrics to re-invoke hideColumn.
-    state = handleNativeSplitCollapse(state);
-    expect(state.hideRevision).toBe(1);
-    const firstRetryWidth = nativeInspectorWidthForSplitHost(260, {
-      visible: false,
-      hideRevision: state.hideRevision,
-    });
-    expect(firstRetryWidth).toBe(260.01);
-
-    // Post-transition retry alternates the nudge so RNSSplitHostComponentView sees a prop delta.
-    state = retryNativeInspectorCollapseHide(state, { final: false });
-    expect(state.hideRevision).toBe(2);
-    const secondRetryWidth = nativeInspectorWidthForSplitHost(260, {
-      visible: false,
-      hideRevision: state.hideRevision,
-    });
-    expect(secondRetryWidth).toBe(260.02);
-    expect(secondRetryWidth).not.toBe(firstRetryWidth);
-
-    // Once onInspectorHide confirms dismissal (or final settle fires), the native column unmounts cleanly.
-    const hiddenState = handleNativeInspectorHidden(state);
-    expect(hiddenState.awaitingCollapseHide).toBe(false);
-    expect(hiddenState.hideRevision).toBe(0);
-    expect(
-      resolveNativeColumnInspector({
-        columnSupported: false,
+      // Retries advance hideRevision to alternate columnMetrics without ever dropping the outgoing pane.
+      const afterFirstRetry = retryNativeInspectorCollapseHide(current);
+      const afterLastRetry = retryNativeInspectorCollapseHide(afterFirstRetry);
+      expect(afterLastRetry.awaitingCollapseHide, scenario.label).toBe(true);
+      expect(afterLastRetry.hideRevision, scenario.label).toBeGreaterThan(
+        afterFirstRetry.hideRevision,
+      );
+      const firstRetryWidth = nativeInspectorWidthForSplitHost(260, {
         visible: false,
-        collapsed: hiddenState.collapsed,
-        sheetOpen: false,
-        awaitingCollapseHide: hiddenState.awaitingCollapseHide,
-        content: agentContent,
-      }),
-    ).toEqual({ visible: false, content: undefined });
+        hideRevision: afterFirstRetry.hideRevision,
+      });
+      const lastRetryWidth = nativeInspectorWidthForSplitHost(260, {
+        visible: false,
+        hideRevision: afterLastRetry.hideRevision,
+      });
+      expect(lastRetryWidth, scenario.label).not.toBe(firstRetryWidth);
+      expect(lastRetryWidth, scenario.label).not.toBe(260);
+      expect(
+        resolveNativeColumnInspector({
+          columnSupported: scenario.layout.columnSupported,
+          visible: scenario.layout.visible,
+          collapsed: afterLastRetry.collapsed,
+          sheetOpen: false,
+          awaitingCollapseHide: afterLastRetry.awaitingCollapseHide,
+          content: agentContent,
+          retainedContent: afterLastRetry.retainedContent,
+        }),
+        scenario.label,
+      ).toEqual({ visible: false, content: agentContent });
 
-    const finalSettledState = retryNativeInspectorCollapseHide(state, { final: true });
-    expect(finalSettledState.awaitingCollapseHide).toBe(false);
-    expect(finalSettledState.hideRevision).toBe(0);
-    expect(
-      nativeInspectorWidthForSplitHost(260, {
-        visible: false,
-        hideRevision: finalSettledState.hideRevision,
-      }),
-    ).toBe(260);
-    expect(
-      resolveNativeColumnInspector({
-        columnSupported: false,
-        visible: false,
-        collapsed: finalSettledState.collapsed,
-        sheetOpen: false,
-        awaitingCollapseHide: finalSettledState.awaitingCollapseHide,
-        content: agentContent,
-      }),
-    ).toEqual({ visible: false, content: undefined });
+      // Thread switch during the hide keeps the outgoing thread's pane frozen rather than swapping in the new thread.
+      const duringThreadSwitch = syncNativeInspectorCollapseState(afterLastRetry, {
+        ...scenario.layout,
+        content: otherThreadContent,
+      });
+      expect(duringThreadSwitch.retainedContent, scenario.label).toBe(agentContent);
+      expect(
+        resolveNativeColumnInspector({
+          columnSupported: scenario.layout.columnSupported,
+          visible: scenario.layout.visible,
+          collapsed: duringThreadSwitch.collapsed,
+          sheetOpen: false,
+          awaitingCollapseHide: duringThreadSwitch.awaitingCollapseHide,
+          content: otherThreadContent,
+          retainedContent: duringThreadSwitch.retainedContent,
+        }),
+        scenario.label,
+      ).toEqual({ visible: false, content: agentContent });
+
+      // Late native acknowledgement (onInspectorHide) clears the retained pane and restores exact width.
+      const hiddenLate = handleNativeInspectorHidden(duringThreadSwitch);
+      expect(hiddenLate.awaitingCollapseHide, scenario.label).toBe(false);
+      expect(hiddenLate.retainedContent, scenario.label).toBeUndefined();
+      expect(hiddenLate.hideRevision, scenario.label).toBe(0);
+      expect(
+        nativeInspectorWidthForSplitHost(260, {
+          visible: false,
+          hideRevision: hiddenLate.hideRevision,
+        }),
+        scenario.label,
+      ).toBe(260);
+      expect(
+        resolveNativeColumnInspector({
+          columnSupported: scenario.layout.columnSupported,
+          visible: scenario.layout.visible,
+          collapsed: hiddenLate.collapsed,
+          sheetOpen: false,
+          awaitingCollapseHide: hiddenLate.awaitingCollapseHide,
+          content: otherThreadContent,
+          retainedContent: hiddenLate.retainedContent,
+        }),
+        scenario.label,
+      ).toEqual({ visible: false, content: undefined });
+    }
   });
 
   it("handles onCollapse arriving before metrics, immediate folded sheet open, and re-unfolding", () => {
@@ -271,20 +319,23 @@ describe("inspector-panes presentation rules", () => {
       columnSupported: true,
       visible: true,
       sheetOpen: false,
+      content: agentContent,
     });
 
     // Native onCollapse arrives before T3LayoutMetricsView reports compact width.
-    state = handleNativeSplitCollapse(state);
+    state = handleNativeSplitCollapse(state, agentContent);
     expect(state.collapsed).toBe(true);
     expect(state.awaitingCollapseHide).toBe(true);
+    expect(state.retainedContent).toBe(agentContent);
     expect(state.hideRevision).toBe(1);
 
-    // Next render before metrics arrive still hides the inspector immediately and preserves awaitingCollapseHide.
+    // Next render before metrics arrive still hides the inspector immediately and keeps the outgoing pane frozen across a thread switch.
     const syncedBeforeMetrics = syncNativeInspectorCollapseState(state, {
       usesSplitView: true,
       columnSupported: true,
       visible: true,
       sheetOpen: false,
+      content: otherThreadContent,
     });
     expect(syncedBeforeMetrics).toBe(state);
     expect(
@@ -294,9 +345,10 @@ describe("inspector-panes presentation rules", () => {
         collapsed: syncedBeforeMetrics.collapsed,
         sheetOpen: false,
         awaitingCollapseHide: syncedBeforeMetrics.awaitingCollapseHide,
-        content: agentContent,
-      }).visible,
-    ).toBe(false);
+        content: otherThreadContent,
+        retainedContent: syncedBeforeMetrics.retainedContent,
+      }),
+    ).toEqual({ visible: false, content: agentContent });
 
     // If the user opens the folded sheet while awaitingCollapseHide, the column drops content at once so only one surface mounts.
     const withSheetOpening = syncNativeInspectorCollapseState(state, {
@@ -304,8 +356,10 @@ describe("inspector-panes presentation rules", () => {
       columnSupported: false,
       visible: false,
       sheetOpen: true,
+      content: agentContent,
     });
     expect(withSheetOpening.awaitingCollapseHide).toBe(false);
+    expect(withSheetOpening.retainedContent).toBeUndefined();
     expect(
       resolveNativeColumnInspector({
         columnSupported: false,
@@ -314,6 +368,7 @@ describe("inspector-panes presentation rules", () => {
         sheetOpen: true,
         awaitingCollapseHide: withSheetOpening.awaitingCollapseHide,
         content: agentContent,
+        retainedContent: withSheetOpening.retainedContent,
       }),
     ).toEqual({ visible: false, content: undefined });
 
@@ -321,6 +376,7 @@ describe("inspector-panes presentation rules", () => {
     const expanded = handleNativeSplitExpand(state);
     expect(expanded.collapsed).toBe(false);
     expect(expanded.awaitingCollapseHide).toBe(false);
+    expect(expanded.retainedContent).toBeUndefined();
     expect(expanded.hideRevision).toBe(0);
     expect(nativeInspectorWidthForSplitHost(380, { visible: true, hideRevision: 0 })).toBe(380);
   });

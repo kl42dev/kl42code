@@ -57,6 +57,7 @@ export interface NativeInspectorCollapseState {
   readonly collapsed: boolean;
   readonly wasVisible: boolean;
   readonly awaitingCollapseHide: boolean;
+  readonly retainedContent: InspectorContent | undefined;
   readonly hideRevision: number;
 }
 
@@ -68,6 +69,7 @@ export function createNativeInspectorCollapseState(
     collapsed: !usesSplitView,
     wasVisible: false,
     awaitingCollapseHide: false,
+    retainedContent: undefined,
     hideRevision: 0,
   };
 }
@@ -81,6 +83,7 @@ function sameNativeInspectorCollapseState(
     left.collapsed === right.collapsed &&
     left.wasVisible === right.wasVisible &&
     left.awaitingCollapseHide === right.awaitingCollapseHide &&
+    left.retainedContent === right.retainedContent &&
     left.hideRevision === right.hideRevision
   );
 }
@@ -88,6 +91,8 @@ function sameNativeInspectorCollapseState(
 /**
  * Tracks when a visible native split inspector collapses out of column mode so UIKit's collapsed
  * inspector presentation is explicitly hidden after collapse settles rather than emptied in place.
+ * The outgoing pane stays frozen in `retainedContent` until native reports hidden, the split
+ * expands back into column mode, or the narrow sheet opens.
  */
 export function syncNativeInspectorCollapseState(
   state: NativeInspectorCollapseState,
@@ -96,11 +101,13 @@ export function syncNativeInspectorCollapseState(
     readonly columnSupported: boolean;
     readonly visible: boolean;
     readonly sheetOpen: boolean;
+    readonly content: InspectorContent | undefined;
   },
 ): NativeInspectorCollapseState {
   const collapsed =
     state.usesSplitView !== input.usesSplitView ? !input.usesSplitView : state.collapsed;
-  const activeVisible = input.columnSupported && input.visible && !collapsed;
+  const hasPane = hasActiveInspectorPane(input.content);
+  const activeVisible = input.columnSupported && input.visible && !collapsed && hasPane;
 
   let next: NativeInspectorCollapseState;
   if (activeVisible) {
@@ -109,6 +116,7 @@ export function syncNativeInspectorCollapseState(
       collapsed,
       wasVisible: true,
       awaitingCollapseHide: false,
+      retainedContent: undefined,
       hideRevision: 0,
     };
   } else if (input.sheetOpen) {
@@ -117,6 +125,7 @@ export function syncNativeInspectorCollapseState(
       collapsed,
       wasVisible: false,
       awaitingCollapseHide: false,
+      retainedContent: undefined,
       hideRevision: 0,
     };
   } else if (state.wasVisible && (!input.columnSupported || collapsed)) {
@@ -124,8 +133,9 @@ export function syncNativeInspectorCollapseState(
       usesSplitView: input.usesSplitView,
       collapsed,
       wasVisible: false,
-      awaitingCollapseHide: true,
-      hideRevision: state.hideRevision,
+      awaitingCollapseHide: hasPane,
+      retainedContent: hasPane ? input.content : undefined,
+      hideRevision: hasPane ? state.hideRevision : 0,
     };
   } else if (state.wasVisible || (input.usesSplitView && !collapsed && input.columnSupported)) {
     next = {
@@ -133,6 +143,7 @@ export function syncNativeInspectorCollapseState(
       collapsed,
       wasVisible: false,
       awaitingCollapseHide: false,
+      retainedContent: undefined,
       hideRevision: 0,
     };
   } else {
@@ -148,13 +159,20 @@ export function syncNativeInspectorCollapseState(
 
 export function handleNativeSplitCollapse(
   state: NativeInspectorCollapseState,
+  content?: InspectorContent | undefined,
 ): NativeInspectorCollapseState {
-  const needsHide = state.wasVisible || state.awaitingCollapseHide;
+  const retainedContent = state.awaitingCollapseHide
+    ? state.retainedContent
+    : state.wasVisible && hasActiveInspectorPane(content)
+      ? content
+      : undefined;
+  const needsHide = retainedContent !== undefined;
   const next: NativeInspectorCollapseState = {
     ...state,
     collapsed: true,
     wasVisible: false,
     awaitingCollapseHide: needsHide,
+    retainedContent,
     hideRevision: needsHide ? state.hideRevision + 1 : state.hideRevision,
   };
   return sameNativeInspectorCollapseState(state, next) ? state : next;
@@ -167,6 +185,7 @@ export function handleNativeSplitExpand(
     ...state,
     collapsed: false,
     awaitingCollapseHide: false,
+    retainedContent: undefined,
     hideRevision: 0,
   };
   return sameNativeInspectorCollapseState(state, next) ? state : next;
@@ -175,22 +194,26 @@ export function handleNativeSplitExpand(
 export function handleNativeInspectorHidden(
   state: NativeInspectorCollapseState,
 ): NativeInspectorCollapseState {
-  if (!state.awaitingCollapseHide && state.hideRevision === 0) return state;
+  if (
+    !state.awaitingCollapseHide &&
+    state.retainedContent === undefined &&
+    state.hideRevision === 0
+  )
+    return state;
   return {
     ...state,
     awaitingCollapseHide: false,
+    retainedContent: undefined,
     hideRevision: 0,
   };
 }
 
+/** Asks the native split host to hide again without ever dropping the retained outgoing pane. */
 export function retryNativeInspectorCollapseHide(
   state: NativeInspectorCollapseState,
-  options: { readonly final: boolean },
 ): NativeInspectorCollapseState {
   if (!state.awaitingCollapseHide) return state;
-  return options.final
-    ? { ...state, awaitingCollapseHide: false, hideRevision: 0 }
-    : { ...state, hideRevision: state.hideRevision + 1 };
+  return { ...state, hideRevision: state.hideRevision + 1 };
 }
 
 export function resolveNativeColumnInspector(input: {
@@ -200,10 +223,18 @@ export function resolveNativeColumnInspector(input: {
   readonly sheetOpen: boolean;
   readonly awaitingCollapseHide: boolean;
   readonly content: InspectorContent | undefined;
+  readonly retainedContent?: InspectorContent | undefined;
 }): {
   readonly visible: boolean;
   readonly content: InspectorContent | undefined;
 } {
+  if (input.awaitingCollapseHide && !input.sheetOpen) {
+    const outgoing = "retainedContent" in input ? input.retainedContent : input.content;
+    return {
+      visible: false,
+      content: hasActiveInspectorPane(outgoing) ? outgoing : undefined,
+    };
+  }
   const hasPane = hasActiveInspectorPane(input.content);
   const visible = input.columnSupported && input.visible && !input.collapsed && hasPane;
   if (input.columnSupported) {
@@ -211,7 +242,7 @@ export function resolveNativeColumnInspector(input: {
   }
   return {
     visible: false,
-    content: !input.sheetOpen && input.awaitingCollapseHide && hasPane ? input.content : undefined,
+    content: undefined,
   };
 }
 

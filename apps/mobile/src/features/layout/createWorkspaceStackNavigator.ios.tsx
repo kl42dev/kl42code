@@ -314,6 +314,7 @@ function WorkspaceColumns(
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
     sheetOpen: nativeInspector.sheetOpen,
+    content: nativeInspector.content,
   });
   if (nextInspectorCollapseState !== inspectorCollapseState) {
     setInspectorCollapseState(nextInspectorCollapseState);
@@ -325,6 +326,7 @@ function WorkspaceColumns(
     sheetOpen: nativeInspector.sheetOpen,
     awaitingCollapseHide: nextInspectorCollapseState.awaitingCollapseHide,
     content: nativeInspector.content,
+    retainedContent: nextInspectorCollapseState.retainedContent,
   });
   const appliedInspectorWidth = nativeInspectorWidthForSplitHost(inspectorWidth, {
     visible: inspector.visible,
@@ -333,6 +335,10 @@ function WorkspaceColumns(
   const handleNativeInspectorHide = () => {
     setInspectorCollapseState(handleNativeInspectorHidden);
     if (inspector.visible) closeInspector();
+  };
+  const handleInspectorClosePress = () => {
+    setInspectorCollapseState(retryNativeInspectorCollapseHide);
+    closeInspector();
   };
   const hostRef = useRef<SplitHostCommands>(null);
   const activeDetailKey = props.detail.at(-1)?.key;
@@ -401,30 +407,19 @@ function WorkspaceColumns(
   }, [compactColumn, layout.usesSplitView]);
 
   const awaitingCollapseHide = nextInspectorCollapseState.awaitingCollapseHide;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries hiding UIKit's collapsed inspector modal after the fold transition completes if the mid-transition hide was dropped
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries hiding UIKit's collapsed inspector modal after the fold transition completes without dropping the outgoing pane before native reports hidden
   useEffect(() => {
     if (!awaitingCollapseHide) return;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    let clearTimer: ReturnType<typeof setTimeout> | null = null;
     const frame = requestAnimationFrame(() => {
-      setInspectorCollapseState((current) =>
-        retryNativeInspectorCollapseHide(current, { final: false }),
-      );
+      setInspectorCollapseState(retryNativeInspectorCollapseHide);
       settleTimer = setTimeout(() => {
-        setInspectorCollapseState((current) =>
-          retryNativeInspectorCollapseHide(current, { final: false }),
-        );
-        clearTimer = setTimeout(() => {
-          setInspectorCollapseState((current) =>
-            retryNativeInspectorCollapseHide(current, { final: true }),
-          );
-        }, 100);
+        setInspectorCollapseState(retryNativeInspectorCollapseHide);
       }, 450);
     });
     return () => {
       cancelAnimationFrame(frame);
       if (settleTimer !== null) clearTimeout(settleTimer);
-      if (clearTimer !== null) clearTimeout(clearTimer);
     };
   }, [awaitingCollapseHide]);
 
@@ -448,7 +443,9 @@ function WorkspaceColumns(
         collapsed.current = true;
         collapsedColumn.current = { visible: compactColumn, leaving: null };
         setNativelyPoppingWorkspaceRoute(null);
-        setInspectorCollapseState(handleNativeSplitCollapse);
+        setInspectorCollapseState((current) =>
+          handleNativeSplitCollapse(current, nativeInspector.content),
+        );
       }}
       onExpand={() => {
         collapsed.current = false;
@@ -554,7 +551,7 @@ function WorkspaceColumns(
       </Split.Column>
       <InspectorColumnScreens
         content={inspector.content}
-        onClose={closeInspector}
+        onClose={handleInspectorClosePress}
         overlay={
           inspector.visible ? (
             <GestureHandlerRootView
