@@ -47,6 +47,9 @@ vi.mock("../../state/preferences", () => ({
 vi.mock("./SessionImportSection", () => ({ SessionImportSection: () => null }));
 vi.mock("./components/AutoSettleDaysField", () => ({ AutoSettleDaysField: () => null }));
 vi.mock("./components/IssueTrackerSection", () => ({ IssueTrackerSection: () => null }));
+vi.mock("./components/ProjectContextPolicySection", () => ({
+  ProjectContextPolicySection: () => null,
+}));
 vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
 }));
