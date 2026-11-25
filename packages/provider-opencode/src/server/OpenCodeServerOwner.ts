@@ -34,6 +34,7 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
   readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntime.OpenCodeRuntimeError>;
 }) {
   const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+  const scope = yield* Effect.scope;
   const ownerScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
     Scope.close(scope, Exit.void),
   );
@@ -84,6 +85,12 @@ export const make = Effect.fn("OpenCodeServerOwner.make")(function* (input: {
 
   const acquireServer = mutex.withPermit(
     Effect.gen(function* () {
+      if (scope.state._tag === "Closed") {
+        return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+          operation: "acquireServer",
+          detail: "The OpenCode server owner is closed.",
+        });
+      }
       yield* cancelIdleClose();
       if (state.server !== null) {
         if (yield* state.server.isRunning) {

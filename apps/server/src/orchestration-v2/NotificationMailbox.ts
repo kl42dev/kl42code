@@ -1,5 +1,11 @@
 import {
+  decodeGatewayPresetEntry,
+  defaultInstanceIdForDriver,
+  isModelGatewayInstanceId,
+  isUnconfiguredDefaultInstanceEnabled,
   latestProviderTurnForAttempt,
+  MODEL_GATEWAY_DRIVER,
+  resolveProjectProviderInstanceEnabled,
   type MessageId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
@@ -9,12 +15,56 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type ProjectId,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
   type ProviderThreadId,
   type RunId,
+  type ServerSettings,
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
+
+import { gatewayPresetDriver } from "../gateway/presetDriver.ts";
+import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
+
+export function matchesProviderContinuationDriver(
+  settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  registeredDriver: ProviderDriverKind | undefined,
+  projectId: ProjectId | null = null,
+): boolean {
+  if (registeredDriver !== undefined && registeredDriver !== driver) return false;
+  if (!resolveProjectProviderInstanceEnabled(settings, projectId, instanceId)) return false;
+  const entry = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  if (entry === undefined) {
+    if (registeredDriver !== undefined && !isUnconfiguredDefaultInstanceEnabled(instanceId))
+      return true;
+    return (
+      instanceId === defaultInstanceIdForDriver(driver) &&
+      BUILT_IN_DRIVERS.some(
+        ({ driverKind, metadata }) =>
+          driverKind === driver && metadata.hasDefaultInstance !== false,
+      )
+    );
+  }
+  if (entry.driver === MODEL_GATEWAY_DRIVER || isModelGatewayInstanceId(instanceId)) {
+    const preset = decodeGatewayPresetEntry(entry);
+    return (
+      isModelGatewayInstanceId(instanceId) &&
+      Option.isSome(preset) &&
+      preset.value.enabled &&
+      gatewayPresetDriver(preset.value) === driver
+    );
+  }
+  // Settings can already name the replacement driver while the old adapter remains published.
+  return entry.driver === driver;
+}
 
 export function isTerminalDelegatedTaskStatus(
   status: OrchestrationV2Subagent["status"],

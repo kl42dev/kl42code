@@ -39,6 +39,7 @@ import {
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadIssueKeysEqual } from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
+import { disallowedDriverReason } from "../policy/managedProviders.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
   normalizeThreadPullRequestKey,
@@ -194,6 +195,7 @@ import {
   isBufferedProviderNotification,
   isTerminalDelegatedTaskStatus,
   isUndeliveredMailboxSteer,
+  matchesProviderContinuationDriver,
   matchesProviderContinuationSession,
   matchesProviderContinuationThread,
   providerContinuationNotice,
@@ -1971,8 +1973,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const instanceHasManagedHost = Effect.fn("Orchestrator.instanceHasManagedHost")(function* (
     instanceId: ProviderInstanceId,
   ) {
-    const adapter = yield* providerAdapters.get(instanceId).pipe(Effect.option);
-    return Option.isSome(adapter) && isPiDurableDriver(adapter.value.driver);
+    const adapter = yield* Effect.result(providerAdapters.get(instanceId));
+    if (adapter._tag === "Success") return isPiDurableDriver(adapter.success.driver);
+    if (adapter.failure._tag !== "ProviderAdapterRegistryLookupError") return false;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.option);
+    if (Option.isNone(settings)) return false;
+    const { providerInstances } = settings.value;
+    const instance = Object.hasOwn(providerInstances, instanceId)
+      ? providerInstances[instanceId]
+      : undefined;
+    return (
+      instance !== undefined &&
+      isPiDurableDriver(instance.driver) &&
+      resolveProviderInstanceEnabled(instance) &&
+      disallowedDriverReason(serverSettings.managedPolicy, instance.driver) === undefined
+    );
   });
   const providerHostQueueHold = Effect.fn("Orchestrator.providerHostQueueHold")(function* (
     instanceId: ProviderInstanceId,
@@ -2036,11 +2051,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const goalDriverFor = Effect.fn("Orchestrator.goalDriverFor")(function* (
     command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
     providerInstanceId: ProviderInstanceId,
+    continuationSession?: OrchestrationV2ProviderSession,
   ) {
-    const adapter = yield* providerAdapters.get(providerInstanceId).pipe(mapDispatchError(command));
-    const { driver } = adapter;
+    const provider =
+      continuationSession ??
+      (yield* providerAdapters.get(providerInstanceId).pipe(mapDispatchError(command)));
+    const { driver } = provider;
     if (driver === "opencode" || driver === "antigravity") {
-      const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+      const capabilities =
+        "capabilities" in provider
+          ? provider.capabilities
+          : yield* provider.getCapabilities().pipe(mapDispatchError(command));
       return capabilities.turns.supportsNativeGoals === true ? driver : undefined;
     }
     return driver === "codex" || driver === "claudeAgent" || driver === "omlx" ? driver : undefined;
@@ -2052,10 +2073,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
       message: { readonly text: string; readonly attachments: ReadonlyArray<ChatAttachment> },
       providerInstanceId: ProviderInstanceId,
+      continuationSession?: OrchestrationV2ProviderSession,
     ) {
       const goalCommand = parseGoalCommand(message);
       if (goalCommand === null || goalCommand.type === "set") return;
-      const driver = yield* goalDriverFor(command, providerInstanceId);
+      const driver = yield* goalDriverFor(command, providerInstanceId, continuationSession);
       if (driver === "antigravity") {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -3344,20 +3366,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (session === undefined || source.generation === undefined) return undefined;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+      const adapter = yield* Effect.result(providerAdapters.get(providerThread.providerInstanceId));
       if (
-        !resolveProjectProviderInstanceEnabled(
+        (adapter._tag === "Failure" &&
+          adapter.failure._tag !== "ProviderAdapterRegistryLookupError") ||
+        !matchesProviderContinuationDriver(
           settings,
-          projection.thread.projectId,
           providerThread.providerInstanceId,
+          providerThread.driver,
+          adapter._tag === "Success" ? adapter.success.driver : undefined,
+          projection.thread.projectId,
         )
-      ) {
-        return undefined;
-      }
-      const adapter = yield* Effect.option(providerAdapters.get(providerThread.providerInstanceId));
-      if (Option.isNone(adapter) || adapter.value.driver !== providerThread.driver)
+      )
         return undefined;
       if (!(yield* providerSessions.isLive(session.id, source.generation))) return undefined;
-      return { ...session, generation: source.generation };
+      return { session: { ...session, generation: source.generation }, settings };
     },
   );
 
@@ -3443,6 +3466,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (run) =>
                 run.id === selectedRunId && run.status === "queued" && !isExplicitQueueHold(run),
             );
+      let continuationSession: OrchestrationV2ProviderSession | undefined;
       while (storedQueuedRun !== undefined) {
         const run = storedQueuedRun;
         const continuation = run.providerContinuation;
@@ -3452,12 +3476,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : projection.providerThreads.find((thread) =>
                 matchesProviderContinuationThread(thread, run),
               );
-        const unavailable =
-          continuation !== undefined &&
-          (boundThread === undefined ||
-            (yield* liveProviderContinuationSession(projection, boundThread, continuation)) ===
-              undefined);
-        if (!unavailable && !isStalePullRequestWatchWake(projection, run)) break;
+        const live =
+          continuation === undefined || boundThread === undefined
+            ? undefined
+            : yield* liveProviderContinuationSession(projection, boundThread, continuation);
+        const unavailable = continuation !== undefined && live === undefined;
+        if (!unavailable && !isStalePullRequestWatchWake(projection, run)) {
+          continuationSession = live?.session;
+          break;
+        }
 
         const now = yield* DateTime.now;
         const message = unavailable
@@ -3716,19 +3743,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         { commandId, type: "message.dispatch" },
         queuedMessage,
         queuedRun.providerInstanceId,
+        continuationSession,
       );
 
       const now = yield* DateTime.now;
-      const targetAdapter = yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId,
-              commandType: "message.dispatch",
-              cause,
-            }),
-        ),
-      );
+      const targetAdapter =
+        continuation !== undefined
+          ? undefined
+          : yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestratorDispatchError({
+                    commandId,
+                    commandType: "message.dispatch",
+                    cause,
+                  }),
+              ),
+            );
       const followsCurrent =
         linkedSteer === undefined &&
         continuation === undefined &&
@@ -3759,15 +3790,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               storedProviderThread.nativeThreadRef !== null)
           ? undefined
           : storedProviderThread;
+      const targetDriver = targetAdapter?.driver ?? storedProviderThread.driver;
       const queuedProviderThread: OrchestrationV2ProviderThread = targetProviderThread ?? {
         id: idAllocator.derive.providerThread({
-          driver: targetAdapter.driver,
+          driver: targetDriver,
           // The queue reserved `pending:<run>` for this run; another run may have taken it.
           nativeThreadId: freshContext
             ? `pending:${queuedRun.id}:fresh`
             : `pending:${queuedRun.id}`,
         }),
-        driver: targetAdapter.driver,
+        driver: targetDriver,
         providerInstanceId: queuedRun.providerInstanceId,
         providerSessionId: null,
         appThreadId: threadId,
@@ -3878,16 +3910,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             nativeMetadata: activeProviderThread.nativeMetadata,
           }
         : queuedProviderThread;
-      const targetCapabilities = yield* targetAdapter.getCapabilities().pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId,
-              commandType: "message.dispatch",
-              cause,
-            }),
-        ),
-      );
       const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
       const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
       const targetLastCompletedRun = lastDeliveredRunForProviderThread(
@@ -3937,7 +3959,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     }),
                 ),
               );
-      if (transferId !== null) {
+      if (transferId !== null && targetAdapter !== undefined) {
+        const targetCapabilities = yield* targetAdapter.getCapabilities().pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorDispatchError({
+                commandId,
+                commandType: "message.dispatch",
+                cause,
+              }),
+          ),
+        );
         yield* commandPolicy.ensureContextHandoff({
           commandId,
           threadId,
@@ -4042,6 +4074,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ),
           ));
       const providerSessionId =
+        continuation?.id ??
         (!canResumeAcrossInstances &&
         queuedProviderThread.providerSessionId !== null &&
         !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
@@ -8595,7 +8628,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           thread.status !== "error",
       );
       const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
-      const session =
+      const live =
         providerThread === undefined ||
         nativeThreadId == null ||
         command.nativeThreadId !== nativeThreadId
@@ -8605,6 +8638,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               providerThread,
               command.providerSession,
             );
+      const session = live?.session;
       const modelSelection =
         command.modelSelection ??
         projection.runs.findLast(
@@ -8620,7 +8654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         providerThread === undefined ||
         nativeThreadId == null ||
-        session === undefined ||
+        live === undefined ||
         modelSelection?.instanceId !== providerThread.providerInstanceId
       ) {
         yield* emit(
@@ -8642,7 +8676,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return {
         thread: providerThread,
         modelSelection,
-        binding: { id: session.id, generation: session.generation, nativeThreadId },
+        session: live.session,
+        lookup: {
+          generation: live.session.generation,
+          settings: live.settings,
+          projectId: projection.thread.projectId,
+        },
+        binding: { id: live.session.id, generation: live.session.generation, nativeThreadId },
       };
     },
   );
@@ -9117,7 +9157,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const parsedGoalCommand = parseGoalCommand(command);
     const goalCommand =
       parsedGoalCommand === null ||
-      (yield* goalDriverFor(command, modelSelection.instanceId)) === undefined
+      (yield* goalDriverFor(command, modelSelection.instanceId, continuation?.session)) ===
+        undefined
         ? null
         : parsedGoalCommand;
     // A goal command keeps the run it was sent at; the goal handling below queues it.
@@ -9493,7 +9534,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage))
       ) {
         const session = yield* providerSessions
-          .get(providerThread.providerSessionId, continuation?.binding.generation)
+          .get(providerThread.providerSessionId, continuation?.lookup)
           .pipe(Effect.orElseSucceed(() => Option.none()));
         if (
           Option.isSome(session) &&
@@ -9760,7 +9801,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ).pipe(mapDispatchError(command));
       if (resume !== undefined) recordHostQueueResume(resume);
     }
-    yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+    yield* ensureGoalCommandSupported(
+      command,
+      command,
+      modelSelection.instanceId,
+      continuation?.session,
+    );
     // Client messages resume held queues; server continuations and scheduled tasks do not.
     // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
@@ -9828,9 +9874,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : modelSelection.instanceId === queueProviderThread?.providerInstanceId
           ? queueProviderThread
           : rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0];
-      const queuedAdapter = yield* providerAdapters
-        .get(modelSelection.instanceId)
-        .pipe(mapDispatchError(command));
       const selectedProviderSession =
         targetProviderThread?.providerSessionId === null ||
         targetProviderThread?.providerSessionId === undefined
@@ -9838,37 +9881,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.providerSessions.find(
               (candidate) => candidate.id === targetProviderThread.providerSessionId,
             );
-      const queuedCapabilities =
-        selectedProviderSession?.capabilities ??
-        (yield* queuedAdapter.getCapabilities().pipe(mapDispatchError(command)));
+      const queuedProvider =
+        continuation !== undefined
+          ? { driver: continuation.thread.driver, capabilities: continuation.session.capabilities }
+          : yield* Effect.gen(function* () {
+              const adapter = yield* providerAdapters
+                .get(modelSelection.instanceId)
+                .pipe(mapDispatchError(command));
+              return {
+                driver: adapter.driver,
+                capabilities:
+                  selectedProviderSession?.capabilities ??
+                  (yield* adapter.getCapabilities().pipe(mapDispatchError(command))),
+              };
+            });
       yield* mapDispatchError(command)(
         commandPolicy.ensureQueuedMessages({
           commandId: command.commandId,
           threadId: command.threadId,
           providerInstanceId: modelSelection.instanceId,
-          capabilities: queuedCapabilities,
+          capabilities: queuedProvider.capabilities,
         }),
       );
-      const queuedProviderThread: OrchestrationV2ProviderThread = targetProviderThread ?? {
-        id: idAllocator.derive.providerThread({
-          driver: queuedAdapter.driver,
-          nativeThreadId: `pending:${runId}`,
-        }),
-        driver: queuedAdapter.driver,
-        providerInstanceId: modelSelection.instanceId,
-        providerSessionId: null,
-        appThreadId: command.threadId,
-        ownerNodeId: null,
-        nativeThreadRef: null,
-        nativeConversationHeadRef: null,
-        status: "not_loaded",
-        firstRunOrdinal: null,
-        lastRunOrdinal: null,
-        handoffIds: [],
-        forkedFrom: null,
-        createdAt: now,
-        updatedAt: now,
-      };
+      const queuedProviderThread: OrchestrationV2ProviderThread = continuation?.thread ??
+        targetProviderThread ?? {
+          id: idAllocator.derive.providerThread({
+            driver: queuedProvider.driver,
+            nativeThreadId: `pending:${runId}`,
+          }),
+          driver: queuedProvider.driver,
+          providerInstanceId: modelSelection.instanceId,
+          providerSessionId: null,
+          appThreadId: command.threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "not_loaded",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
       const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
       const rootNodeId = idAllocator.derive.rootNode({ runId });
       const checkpointScope =
@@ -10354,30 +10409,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       pendingMergeBackTransfer === undefined &&
       (!isProviderSwitch || freshContext)
     ) {
-      const reusableProviderThread = freshContext ? undefined : activeProviderThread;
-      const adapter = yield* providerAdapters.get(modelSelection.instanceId).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorProviderAdapterError({
-              commandId: command.commandId,
-              providerInstanceId: modelSelection.instanceId,
-              cause,
-            }),
-        ),
-      );
-      const providerSessionId =
-        reusableProviderThread?.providerSessionId ??
-        (yield* mapDispatchError(command)(
-          providerSessionIdFor({
-            adapter,
-            providerInstanceId: modelSelection.instanceId,
-            threadId: command.threadId,
-          }),
-        ));
+      const reusableProviderThread =
+        continuation?.thread ?? (freshContext ? undefined : activeProviderThread);
+      const { driver, providerSessionId } =
+        continuation !== undefined
+          ? { driver: continuation.thread.driver, providerSessionId: continuation.binding.id }
+          : yield* Effect.gen(function* () {
+              const adapter = yield* providerAdapters.get(modelSelection.instanceId).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorProviderAdapterError({
+                      commandId: command.commandId,
+                      providerInstanceId: modelSelection.instanceId,
+                      cause,
+                    }),
+                ),
+              );
+              return {
+                driver: adapter.driver,
+                providerSessionId:
+                  reusableProviderThread?.providerSessionId ??
+                  (yield* mapDispatchError(command)(
+                    providerSessionIdFor({
+                      adapter,
+                      providerInstanceId: modelSelection.instanceId,
+                      threadId: command.threadId,
+                    }),
+                  )),
+              };
+            });
       const providerThreadId =
         reusableProviderThread?.id ??
         idAllocator.derive.providerThread({
-          driver: adapter.driver,
+          driver,
           nativeThreadId: `pending:${runId}`,
         });
       const legacyImportHandoff = shouldPrepareLegacyImportHandoff({
@@ -10402,7 +10466,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         reusableProviderThread === undefined
           ? {
               id: providerThreadId,
-              driver: adapter.driver,
+              driver,
               providerInstanceId: modelSelection.instanceId,
               providerSessionId,
               appThreadId: command.threadId,
@@ -10582,7 +10646,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         dispatchMode.type === "defer_start"
           ? {
               id: idAllocator.derive.turnItemFromProviderItem({
-                driver: adapter.driver,
+                driver,
                 nativeItemId: `workspace-preparation:${runId}`,
               }),
               threadId: command.threadId,
@@ -10606,7 +10670,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* emitEvent({
         type: "provider-thread.updated",
         threadId: command.threadId,
-        driver: adapter.driver,
+        driver,
         providerInstanceId: modelSelection.instanceId,
         occurredAt: now,
         payload: providerThread,
@@ -12176,12 +12240,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getRunProviderRecords(parentThreadId, owner.id, owner.rootNodeId)
       .pipe(mapDispatchError(command));
     const now = message.createdAt;
-    const adapter = yield* providerAdapters.get(run.providerInstanceId);
+    const providerThread =
+      run.providerThreadId === null
+        ? undefined
+        : (pending
+            .flatMap((event) =>
+              event.type === "provider-thread.updated" && event.payload.id === run.providerThreadId
+                ? [event.payload]
+                : [],
+            )
+            .at(-1) ??
+          (yield* projectionStore.getThreadRecords(child.id, ["providerThreads"], {
+            providerThreadIds: [run.providerThreadId],
+          })).providerThreads[0]);
+    const driver =
+      providerThread?.driver ?? (yield* providerAdapters.get(run.providerInstanceId)).driver;
     const taskId = idAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
     const task: OrchestrationV2Subagent = {
       ...original,
       createdBy: command.createdBy,
-      driver: adapter.driver,
+      driver,
       id: taskId,
       runId: owner.id,
       parentNodeId: owner.rootNodeId,

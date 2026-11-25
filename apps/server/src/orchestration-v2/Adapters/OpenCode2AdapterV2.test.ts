@@ -2828,86 +2828,103 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }),
   );
 
-  it.effect("clears the caller's pending work when a called session's held wake runs", () =>
-    Effect.gen(function* () {
-      const OTHER = "ses_other00000000000000000000";
-      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
-      const gate = makeProviderReplayGate(["drained"]);
-      const { runtime, thread } = yield* resumed(
-        [
-          out("session.get", { sessionID: OTHER }),
-          replyData("session.get", sessionInfo({ id: OTHER })),
-          out("permission.list", { sessionID: OTHER }),
-          replyData("permission.list", []),
-          out("session.form.list", { sessionID: OTHER }),
-          replyData("session.form.list", []),
-          event("session.execution.started", { sessionID: OTHER }),
-          event("session.execution.succeeded", { sessionID: OTHER }),
-          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-          promptAccepted,
-          event("session.execution.started", { sessionID: SESSION }),
-          event("session.tool.input.started", {
-            ...toolOf(SESSION, "call-other"),
-            name: "subagent",
-          }),
-          event("session.tool.called", {
-            ...toolOf(SESSION, "call-other"),
-            name: "subagent",
-            input: { description: "Other", prompt: "again" },
-            executed: false,
-          }),
-          event("session.tool.progress", {
-            ...toolOf(SESSION, "call-other"),
-            metadata: { sessionID: OTHER, status: "running" },
-          }),
-          event("session.tool.success", {
-            ...toolOf(SESSION, "call-other"),
-            content: [{ type: "text", text: "OTHER_OK" }],
-            metadata: { sessionID: OTHER, status: "completed", truncated: false },
-            executed: false,
-          }),
-          event("session.execution.succeeded", { sessionID: SESSION }),
-          event(
-            "session.model.selected",
-            {
-              sessionID: OTHER,
-              model: { providerID: "opencode", id: "big-pickle", variant: "none" },
-            },
-            "drained",
-          ),
-        ],
-        { replayGate: gate },
-      ).pipe(
-        Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
-          offer: (request) =>
-            Effect.sync(() => {
-              offers.push(request);
+  it.effect.each(["started", "refused", "cancelled before start"] as const)(
+    "clears the caller's pending work when a called session's held wake is %s",
+    (outcome) =>
+      Effect.gen(function* () {
+        const OTHER = "ses_other00000000000000000000";
+        const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+        const gate = makeProviderReplayGate(["drained"]);
+        const { runtime, thread } = yield* resumed(
+          [
+            out("session.get", { sessionID: OTHER }),
+            replyData("session.get", sessionInfo({ id: OTHER })),
+            out("permission.list", { sessionID: OTHER }),
+            replyData("permission.list", []),
+            out("session.form.list", { sessionID: OTHER }),
+            replyData("session.form.list", []),
+            event("session.execution.started", { sessionID: OTHER }),
+            event("session.execution.succeeded", { sessionID: OTHER }),
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.execution.started", { sessionID: SESSION }),
+            event("session.tool.input.started", {
+              ...toolOf(SESSION, "call-other"),
+              name: "subagent",
             }),
-          take: Effect.never,
-        }),
-      );
-      const other = yield* runtime.resumeThread({
-        providerThread: {
-          ...thread,
-          id: ProviderThreadId.make("provider-thread:opencode2-adapter:other"),
-          nativeThreadRef: { driver: OPENCODE_PROVIDER, nativeId: OTHER, strength: "strong" },
-        },
-        threadId,
-        modelSelection: bigPickle,
-        runtimePolicy: policy(),
-      });
-      const watch = yield* watchNested(runtime);
-      yield* watch.until(() => offers.length === 1);
-      yield* runtime.startTurn(withLineage(thread));
-      assert.isTrue(yield* Effect.promise(() => gate.waitForReached("drained")));
-      // The called session's held wake is its caller's pending work too.
-      yield* watch.until(() => watch.pendingSnapshots.get(SESSION) === true);
-      yield* runtime.startTurn(continuationTurn(other, offers[0]!));
-      gate.release("drained");
-      yield* watch.until(() => watch.variants.get(OTHER) === "none");
-      assert.isFalse(watch.pendingSnapshots.get(OTHER));
-      assert.isFalse(watch.pendingSnapshots.get(SESSION));
-    }),
+            event("session.tool.called", {
+              ...toolOf(SESSION, "call-other"),
+              name: "subagent",
+              input: { description: "Other", prompt: "again" },
+              executed: false,
+            }),
+            event("session.tool.progress", {
+              ...toolOf(SESSION, "call-other"),
+              metadata: { sessionID: OTHER, status: "running" },
+            }),
+            event("session.tool.success", {
+              ...toolOf(SESSION, "call-other"),
+              content: [{ type: "text", text: "OTHER_OK" }],
+              metadata: { sessionID: OTHER, status: "completed", truncated: false },
+              executed: false,
+            }),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            event(
+              "session.model.selected",
+              {
+                sessionID: OTHER,
+                model: { providerID: "opencode", id: "big-pickle", variant: "none" },
+              },
+              "drained",
+            ),
+          ],
+          { replayGate: gate },
+        ).pipe(
+          Effect.provideService(ProviderContinuationRequests.ProviderContinuationRequests, {
+            offer: (request) =>
+              Effect.sync(() => {
+                offers.push(request);
+              }),
+            take: Effect.never,
+          }),
+        );
+        const other = yield* runtime.resumeThread({
+          providerThread: {
+            ...thread,
+            id: ProviderThreadId.make("provider-thread:opencode2-adapter:other"),
+            nativeThreadRef: { driver: OPENCODE_PROVIDER, nativeId: OTHER, strength: "strong" },
+          },
+          threadId,
+          modelSelection: bigPickle,
+          runtimePolicy: policy(),
+        });
+        const watch = yield* watchNested(runtime);
+        yield* watch.until(() => offers.length === 1);
+        yield* runtime.startTurn(withLineage(thread));
+        assert.isTrue(yield* Effect.promise(() => gate.waitForReached("drained")));
+        // The called session's held wake is its caller's pending work too.
+        yield* watch.until(() => watch.pendingSnapshots.get(SESSION) === true);
+        const wake = offers[0]!;
+        if (outcome === "started") {
+          yield* runtime.startTurn(continuationTurn(other, wake));
+        } else {
+          yield* (
+            (outcome === "refused"
+              ? wake.clearIfCurrent?.()
+              : wake.onRunEndedWithoutStarting?.()) ?? Effect.void
+          );
+          assert.isFalse(yield* runtime.hasPendingBackgroundWorkForThread!(thread));
+        }
+        gate.release("drained");
+        yield* watch.until(() => watch.variants.get(OTHER) === "none");
+        assert.isFalse(watch.pendingSnapshots.get(OTHER));
+        assert.isFalse(watch.pendingSnapshots.get(SESSION));
+        assert.isFalse(yield* runtime.hasPendingBackgroundWork!);
+        yield* runtime.unloadThread!({ providerThread: other });
+        const unloaded = yield* runtime.startTurn(continuationTurn(other, wake)).pipe(Effect.flip);
+        assert.equal(unloaded._tag, "ProviderAdapterProtocolError");
+        assert.include(unloaded.message, "not registered");
+      }),
   );
 
   it.effect("stops a foreground subagent's background subagent after the turn ended", () =>
