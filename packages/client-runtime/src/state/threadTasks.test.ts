@@ -3066,7 +3066,9 @@ describe("Thread Tasks environment atoms", () => {
           settled: true,
         };
 
-        const makeRouteRuntime = () =>
+        const makeRouteRuntime = (
+          initialStream?: NonNullable<Parameters<typeof makeSession>[1]>["directStream"],
+        ) =>
           Effect.gen(function* () {
             const makeSocket = (
               frames: ReadonlyArray<ThreadTasksFrameV1> = local.frames,
@@ -3089,7 +3091,7 @@ describe("Thread Tasks environment atoms", () => {
               );
               return socket;
             };
-            const initialSocket = makeSocket();
+            const initialSocket = makeSocket(local.frames, initialStream);
             const initialPrepared = makePreparedBearer(local.owner.environmentId, "conn-a");
             const sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
             const preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
@@ -3229,8 +3231,10 @@ describe("Thread Tasks environment atoms", () => {
             return removed;
           });
 
-        const bearer = (connectionId: string) =>
-          makePreparedBearer(local.owner.environmentId, connectionId);
+        const bearer = (connectionId: string, credential = "test-bearer-a") => ({
+          ...makePreparedBearer(local.owner.environmentId, connectionId),
+          httpAuthorization: { _tag: "Bearer" as const, token: credential },
+        });
         const team = () =>
           makePreparedTeamHost({
             environmentId: local.owner.environmentId,
@@ -3244,7 +3248,7 @@ describe("Thread Tasks environment atoms", () => {
           }),
         });
         for (const [label, initial, replacement] of [
-          ["same address", bearer("conn-a"), bearer("conn-a")],
+          ["same address", bearer("conn-a"), bearer("conn-a", "test-bearer-b")],
           ["different saved route", bearer("conn-a"), bearer("conn-b")],
           ["relay reconnect", relay(), relay()],
           ["Team Host lease", team(), team()],
@@ -3337,96 +3341,104 @@ describe("Thread Tasks environment atoms", () => {
           reopen();
         }
 
-        // Case 3c: Ambiguous delegate Stop admitted through real accessSnapshotAtom; peer source revoked in next cut -> fenced & never re-sent.
-        const hPeer = yield* makeRouteRuntime();
+        const peerSourceKey = ThreadTaskKey.make("e".repeat(64));
+        const peerRowKey = ThreadTaskKey.make("f".repeat(64));
+        const locator = { kind: "subagent" as const, taskId: NodeId.make("remote-sub-p3") };
+        const peerRow = {
+          key: peerRowKey,
+          kind: "delegate",
+          subagent: locator,
+          status: "running",
+          sourceKey: peerSourceKey,
+          control: {
+            kind: "row",
+            action: "interruptRemoteDelegatedTurn",
+            locator,
+            expectedGeneration: "d".repeat(64),
+          },
+        } satisfies ThreadTasksRowV1;
+        const peerSource = {
+          key: peerSourceKey,
+          kind: "peer",
+          label: "Peer",
+          availability: "complete",
+        } as const;
+        const initialPeerHeader = {
+          version: 1 as const,
+          epoch: "77bb8d32-2168-4ce6-9d8a-0cb4c502d50e",
+          revision: 1,
+        };
+        const peerFrames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        yield* Queue.offerAll(peerFrames, [
+          { ...initialPeerHeader, kind: "reset", ownerAvailability: "complete", totalCount: 1 },
+          {
+            ...initialPeerHeader,
+            kind: "rows",
+            index: 0,
+            entries: [
+              { kind: "source", source: peerSource },
+              { kind: "row", row: peerRow },
+            ],
+          },
+          { ...initialPeerHeader, kind: "ready", totalCount: 1, finalChunkIndex: 0 },
+        ]);
+        const hPeer = yield* makeRouteRuntime(() => Stream.fromQueue(peerFrames));
         const directPeer = hPeer.atoms.directTasksAtom(local.owner);
         const unmountPeer = hPeer.registry.mount(directPeer);
-        const peerState1 = yield* awaitAtom(
+        const peerState = yield* awaitAtom(
           hPeer.registry,
           directPeer,
           (s) => s.sync.kind === "ready",
         );
-        const peerAccess1 = hPeer.registry.get(
-          hPeer.atoms.readAccessAtom(local.owner.environmentId),
-        );
-        const peerSourceKey = ThreadTaskKey.make("e".repeat(64));
-        const peerSelection = {
-          kind: "row" as const,
-          action: "interruptRemoteDelegatedTurn" as const,
-          locator: { kind: "subagent" as const, taskId: NodeId.make("remote-sub-p3") },
-          expectedGeneration: "d".repeat(64),
-        };
+        expect(peerState.cut?.sources.get(peerSourceKey)?.availability).toBe("complete");
+        const peerAction = selectThreadTaskAction(peerState, peerRowKey)!;
         const peerKey = threadTaskSelectionPendingKey(
           local.owner.environmentId,
           local.owner.threadId,
-          peerSelection,
+          peerAction.selection,
         );
-        const peerAmb = yield* Effect.promise(() =>
+        const peerOutcome = yield* Effect.promise(() =>
           executeThreadTaskAction({
             registry: hPeer.registry,
             pendingStore,
-            ...local.owner,
-            selection: peerSelection,
+            ...peerAction,
             sourceKey: peerSourceKey,
-            expectedAccessKey: peerAccess1.accessKey,
             accessSnapshotAtom: hPeer.atoms.accessSnapshotAtom(local.owner.environmentId),
             createRequestId: () => actionId,
             run: async () => ({ _tag: "Interrupted" }),
           }),
         );
-        expect(peerAmb.kind).toBe("ambiguous");
-        const revokedPeerHeader = {
-          version: 1 as const,
-          epoch: "77bb8d32-2168-4ce6-9d8a-0cb4c502d50e",
-          revision: 2,
-        };
-        const revokedPeerFrames: ReadonlyArray<ThreadTasksFrameV1> = [
-          { ...revokedPeerHeader, kind: "reset", ownerAvailability: "complete", totalCount: 0 },
+        expect(peerOutcome.kind).toBe("ambiguous");
+        const revokedHeader = { ...initialPeerHeader, revision: 2 };
+        yield* Queue.offerAll(peerFrames, [
           {
-            ...revokedPeerHeader,
-            kind: "rows",
+            ...revokedHeader,
+            kind: "patch",
+            baseRevision: 1,
             index: 0,
-            entries: [
-              {
-                kind: "source",
-                source: {
-                  key: peerSourceKey,
-                  kind: "peer",
-                  label: "Revoked peer",
-                  availability: "permission_denied",
-                },
-              },
+            upserts: [
+              { kind: "source", source: { ...peerSource, availability: "permission_denied" } },
             ],
+            removes: [],
           },
-          { ...revokedPeerHeader, kind: "ready", totalCount: 0, finalChunkIndex: 0 },
-        ];
-        const peerSocket2 = hPeer.makeSocket(revokedPeerFrames);
-        yield* SubscriptionRef.set(hPeer.sessionRef, Option.some(peerSocket2));
-        hPeer.registry.set(
-          hPeer.socketSessions(local.owner.environmentId),
-          AsyncResult.success({
-            socket: peerSocket2,
-            session: makeAuthSession({
-              permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
-            }),
-          }),
-        );
-        yield* awaitAtom(
+          { ...revokedHeader, kind: "ready", totalCount: 1, finalChunkIndex: 0 },
+        ]);
+        const revoked = yield* awaitAtom(
           hPeer.registry,
           directPeer,
-          (s) => s.sync.kind === "ready" && s.connectionId !== peerState1.connectionId,
+          (s) => s.sync.kind === "ready" && s.cut?.revision === 2,
         );
-        const peerAccess2 = hPeer.registry.get(
-          hPeer.atoms.readAccessAtom(local.owner.environmentId),
-        );
-        const peerMilestone = yield* Effect.promise(() =>
+        expect(revoked.connectionId).toBe(peerState.connectionId);
+        expect(revoked.cut?.accessKey).toBe(peerAction.expectedAccessKey);
+        expect(selectThreadTaskAction(revoked, peerRowKey)).toBeNull();
+        const peerPage = yield* Effect.promise(() =>
           hPeer.atoms.fetchReceiptPage(hPeer.registry, {
             environmentId: local.owner.environmentId,
-            expectedAccessKey: peerAccess2.accessKey,
+            expectedAccessKey: peerAction.expectedAccessKey,
             input: { threadId: local.owner.threadId, page: { kind: "history" } },
           }),
         );
-        expect(peerMilestone._tag).toBe("Success");
+        expect(peerPage._tag).toBe("Success");
         expect(replayedCalls).toEqual([]);
         expect(hPeer.registry.get(pendingStore.feedbackAtom(peerKey))).toBeNull();
         unmountPeer();
@@ -3973,8 +3985,73 @@ describe("Thread Tasks environment atoms", () => {
       }),
   );
 
+  it.effect("keeps an authorized guarded command pinned when its socket is replaced", () =>
+    Effect.gen(function* () {
+      const requestId = ThreadTaskRequestId.make("99999999-1111-4111-8111-111111111111");
+      const receipt = {
+        ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+        operationId: requestId,
+        selectionKind: "row" as const,
+      };
+      const applied = () => Effect.succeed({ version: 1 as const, receipt });
+      const writeA = vi.fn(applied);
+      const writeB = vi.fn(applied);
+      const team = () =>
+        makePreparedTeamHost({
+          environmentId: local.owner.environmentId,
+          profile: "trusted-operator",
+        });
+      const h = yield* makeScopedAccessRuntime({
+        initialPrepared: team(),
+        onDirectSubscribe: () =>
+          Stream.fromIterable(local.frames).pipe(Stream.concat(Stream.never)),
+        applyThreadTaskAction: writeA,
+      });
+      const direct = h.atoms.directTasksAtom(local.owner);
+      const close = h.registry.mount(direct);
+      const cutA = yield* awaitAtom(h.registry, direct, (s) => s.sync.kind === "ready");
+      const selection = selectThreadTaskAction(cutA, keys.held)!.selection;
+      const run = () =>
+        runAtomCommand(
+          h.registry,
+          h.atoms.applyAction,
+          {
+            environmentId: local.owner.environmentId,
+            input: {
+              threadId: local.owner.threadId,
+              requestId,
+              selection,
+              session: h.initialSocket,
+            },
+          },
+          { reportFailure: false },
+        );
+
+      const authorized = yield* Effect.promise(run);
+      expect(authorized._tag).toBe("Success");
+      expect(writeA).toHaveBeenCalledTimes(1);
+
+      const replacement = makeSession(
+        { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+        { directFrames: local.frames, applyThreadTaskAction: writeB },
+      );
+      yield* SubscriptionRef.set(h.preparedRef, Option.some(team()));
+      yield* SubscriptionRef.set(h.sessionRef, Option.some(replacement));
+      yield* awaitAtom(
+        h.registry,
+        direct,
+        (s) => s.sync.kind === "ready" && s.cut?.accessKey !== cutA.cut?.accessKey,
+      );
+      const stale = yield* Effect.promise(run);
+      expect(writeA).toHaveBeenCalledTimes(1);
+      expect(writeB).not.toHaveBeenCalled();
+      expect(stale._tag).toBe("Failure");
+      close();
+    }),
+  );
+
   it.effect(
-    "admits writes only on ready matching access, pins the socket, rejects denied receipt pages, and never auto-replays across replaced sessions or revoked peer sources (R2-1)",
+    "admits writes only on ready matching access and fences read denial and peer revocation",
     () =>
       Effect.gen(function* () {
         const pendingStore = createThreadTaskPendingStore();
@@ -4156,18 +4233,10 @@ describe("Thread Tasks environment atoms", () => {
         const rawResult = yield* Effect.promise(() => rawPagePromise);
         expect(rawResult._tag).toBe("Failure");
 
-        // 4. Replacing socket + credential at the same saved connectionId/URL produces a distinct accessKey,
-        // and applyAction pins the admitting socket so a swapped session never executes a stale write.
-        let replacementApplyCalls = 0;
+        // Restore read access on the replacement session for the peer fence case.
         const replacementSocket = makeSession(
           { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
-          {
-            directFrames: local.frames,
-            applyThreadTaskAction: () => {
-              replacementApplyCalls += 1;
-              return Effect.succeed({ version: 1 as const, receipt: confirmedReceipt });
-            },
-          },
+          { directFrames: local.frames },
         );
         yield* SubscriptionRef.set(
           preparedRef,
@@ -4195,25 +4264,6 @@ describe("Thread Tasks environment atoms", () => {
         );
         expect(access2.readable).toBe(true);
         expect(access2.accessKey).not.toBe(access1.accessKey);
-        const staleSocketWrite = yield* Effect.promise(() =>
-          runAtomCommand(
-            registry,
-            atoms.applyAction,
-            {
-              environmentId: local.owner.environmentId,
-              input: {
-                threadId: local.owner.threadId,
-                requestId: actionId,
-                selection: rowSelection,
-                session: pagingSocket,
-              },
-            },
-            { reportFailure: false },
-          ),
-        );
-        expect(staleSocketWrite._tag).toBe("Failure");
-        expect(replacementApplyCalls).toBe(0);
-
         // 5. Revoking a peer source in a later cut fences pending tickets and feedback belonging to that source.
         const peerSourceKey = ThreadTaskKey.make("d".repeat(64));
         const peerSelection = {

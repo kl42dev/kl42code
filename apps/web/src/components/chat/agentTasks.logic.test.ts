@@ -85,6 +85,7 @@ describe("agentTasks.logic", () => {
       startedAt: DateTime.makeUnsafe("2026-01-01T10:00:00Z"),
       control: { kind: "readOnly", reason: "provider_unsupported" },
     };
+    expect(taskRowElapsedAgent(timedRow, false)).toBeNull();
     expect(taskRowElapsedAgent(timedRow)).toEqual({
       status: "running",
       startedAt: "2026-01-01T10:00:00.000Z",

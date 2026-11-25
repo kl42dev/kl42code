@@ -810,6 +810,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                 <TaskRow
                   mode={props.mode}
                   ready={cutReady}
+                  showElapsed={!exhausted || !view.stale}
                   viaEnvironmentId={props.mode === "linked" ? props.viaEnvironmentId : undefined}
                   environmentId={props.environmentId}
                   threadId={props.threadId}
@@ -947,6 +948,7 @@ function TaskRowElapsed(props: { readonly startedAt: DateTime.Utc }) {
 function TaskRow(props: {
   readonly mode: "direct" | "linked";
   readonly ready: boolean;
+  readonly showElapsed: boolean;
   readonly viaEnvironmentId?: EnvironmentId | undefined;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -1446,7 +1448,9 @@ function TaskRow(props: {
         </Text>
         <View className="flex-row items-center gap-1.5">
           {status !== null ? <Text className="text-xs text-foreground-muted">{status}</Text> : null}
-          {row.startedAt !== undefined ? <TaskRowElapsed startedAt={row.startedAt} /> : null}
+          {props.showElapsed && row.startedAt !== undefined ? (
+            <TaskRowElapsed startedAt={row.startedAt} />
+          ) : null}
         </View>
       </View>
 

@@ -2210,7 +2210,27 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
   });
 
   it("shows neutral exhausted copy with read-only Refresh tasks and no spinner or reconnecting copy (R2-2)", () => {
-    const base = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const base = reduceThreadTasksFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) =>
+        frame.kind === "rows"
+          ? {
+              ...frame,
+              entries: frame.entries.map((entry) =>
+                entry.kind === "row" && entry.row.kind === "run"
+                  ? {
+                      ...entry,
+                      row: {
+                        ...entry.row,
+                        startedAt: DateTime.makeUnsafe("2026-01-01T10:04:50.000Z"),
+                      },
+                    }
+                  : entry,
+              ),
+            }
+          : frame,
+      ),
+    });
     const offlineStale = reduceThreadTasks(base, {
       kind: "unavailable",
       connectionId: base.connectionId!,
@@ -2230,6 +2250,10 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
       ),
     );
 
+    const staleText = container.textContent;
+    act(() => registry.set(clockNowAtom, Date.UTC(2026, 0, 1, 10, 5, 1)));
+    expect(container.textContent).toBe(staleText);
+    expect(mocks.clockSubCount).toBe(0);
     expect(container.textContent).toContain("Live Tasks updates are not available right now.");
     expect(container.textContent).not.toMatch(/Reconnecting|Retrying/i);
     expect(container.querySelector("[data-testid='activity-indicator']")).toBeNull();

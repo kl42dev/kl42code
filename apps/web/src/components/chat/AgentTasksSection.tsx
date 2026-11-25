@@ -598,6 +598,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly threadId: ThreadId;
   readonly scopeKey: string;
   readonly ready: boolean;
+  readonly showElapsed: boolean;
   readonly readable: boolean;
   readonly accessKey: string | null;
   readonly mode: "direct" | "linked" | "targeted";
@@ -722,7 +723,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const retryAllowed = useThreadTaskActionPermission(environmentId, retryAction?.selection ?? null);
 
   const presentation = presentThreadTaskRow(row, resolve);
-  const elapsed = taskRowElapsedAgent(row);
+  const elapsed = taskRowElapsedAgent(row, props.showElapsed);
   const inspectTaskId = nativeChildInspectionTaskId(row);
   const scheduleNav = row.navigation?.kind === "schedule" ? row.navigation : null;
   const threadNav = row.navigation?.kind === "thread" ? row.navigation : null;
@@ -1509,6 +1510,7 @@ function AgentTasksSectionBody(props: {
   const linkedSourceEnvironmentId =
     props.state.mode === "linked" ? (props.viaEnvironmentId ?? null) : props.environmentId;
   const linkedPeers = useLinkedEnvironments(hasForeignThreadNav ? linkedSourceEnvironmentId : null);
+  const showElapsed = !props.exhausted || !selected.stale;
   const rowInputs = {
     environmentId: props.environmentId,
     viaEnvironmentId: props.viaEnvironmentId,
@@ -1520,6 +1522,7 @@ function AgentTasksSectionBody(props: {
     threadId: props.threadId,
     scopeKey,
     ready: cutReady,
+    showElapsed,
     readable: authorityKey !== null,
     accessKey: selected.accessKey,
     mode: props.state.mode,
@@ -1762,6 +1765,7 @@ function AgentTasksSectionBody(props: {
                 threadId={props.threadId}
                 scopeKey={scopeKey}
                 ready={cutReady}
+                showElapsed={showElapsed}
                 readable={authorityKey !== null}
                 accessKey={selected.accessKey}
                 mode={props.state.mode}

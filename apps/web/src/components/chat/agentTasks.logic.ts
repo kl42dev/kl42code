@@ -106,14 +106,17 @@ export function resolveTasksFocusFallback(input: {
 
 /**
  * Adapts a Tasks row's real `startedAt` timestamp for `AgentElapsed`.
- * Returns null when the row has no real timestamp (e.g., provider roster entries).
+ * Elapsed labels require a timestamp and a live observation.
  */
-export function taskRowElapsedAgent(row: ThreadTasksRowV1): {
+export function taskRowElapsedAgent(
+  row: ThreadTasksRowV1,
+  live = true,
+): {
   readonly status: "running";
   readonly startedAt: string;
   readonly completedAt: null;
 } | null {
-  if (row.startedAt === undefined) return null;
+  if (!live || row.startedAt === undefined) return null;
   return {
     status: "running",
     startedAt: DateTime.formatIso(row.startedAt),
