@@ -32,11 +32,15 @@ import { sameThreadStructure } from "../state/threadDetail.ts";
 import {
   advanceToolkitPolicySummaryTracker,
   createTeamHostThreadToolsAtoms,
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
   extractTeamHostLease,
   INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+  resolveThreadToolsTarget,
   sameTeamHostLease,
+  sameThreadToolsTarget,
   type TeamHostLeaseIdentity,
   type TeamHostThreadToolsReader,
+  type ThreadToolsTargetResolution,
   type ToolkitPolicySummaryObservation,
   type ToolkitPolicySummaryStreamInput,
 } from "../state/threadTools.ts";
@@ -61,6 +65,7 @@ export {
   type TeamHostThreadToolsReadInput,
   type TeamHostThreadToolsReader,
   type TeamHostWorkspaceView,
+  type ThreadToolsTargetResolution,
   type ToolkitPolicySummaryObservation,
 } from "./teamHostWorkspace.ts";
 export { teamHostPhaseText } from "./teamHostLabels.ts";
@@ -288,7 +293,28 @@ export function createTeamHostSettings<R, E>(
           return entry.projection;
         }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-projection:${key}:${id}`)),
       );
-      const toolsSummaryFamily = Atom.family((id: ThreadId) => {
+      const toolsTargetFamily = Atom.family((id: ThreadId) => {
+        let previous: ThreadToolsTargetResolution | null = null;
+        return Atom.make((get): ThreadToolsTargetResolution => {
+          const shellResult = get(shellStateAtom);
+          const shellSnapshot = shellResult._tag === "Success" ? shellResult.value.snapshot : null;
+          const lookupRow = (candidateId: ThreadId) => {
+            const detailProjection = get(detailProjectionFamily(candidateId));
+            const shellRow =
+              shellSnapshot?.threads.find((candidate) => candidate.id === candidateId) ??
+              shellSnapshot?.archivedThreads.find((candidate) => candidate.id === candidateId) ??
+              null;
+            return detailProjection?.thread ?? shellRow ?? null;
+          };
+          const next = resolveThreadToolsTarget(id, lookupRow);
+          if (previous !== null && sameThreadToolsTarget(previous, next)) {
+            return previous;
+          }
+          previous = next;
+          return next;
+        }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools-target:${key}:${id}`));
+      });
+      const threadToolsSummaryFamily = Atom.family((id: ThreadId) => {
         let tracker = INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER;
         return Atom.make((get): ToolkitPolicySummaryObservation => {
           const shellResult = get(shellStateAtom);
@@ -308,6 +334,18 @@ export function createTeamHostSettings<R, E>(
           return tracker.observation;
         }).pipe(Atom.withLabel(`team-host-tools-summary:${key}:${id}`));
       });
+      const toolsSummaryFamily = Atom.family((id: ThreadId) =>
+        Atom.make((get): ToolkitPolicySummaryObservation => {
+          const target = get(toolsTargetFamily(id));
+          if (target.kind === "unattributable") {
+            return EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION;
+          }
+          return get(threadToolsSummaryFamily(target.targetThreadId));
+        }).pipe(
+          Atom.setIdleTTL(0),
+          Atom.withLabel(`team-host-selected-tools-summary:${key}:${id}`),
+        ),
+      );
       return {
         key,
         profile,
@@ -337,7 +375,9 @@ export function createTeamHostSettings<R, E>(
             ),
           ),
         ),
+        toolsTarget: toolsTargetFamily,
         toolsSummary: toolsSummaryFamily,
+        threadToolsSummary: threadToolsSummaryFamily,
       };
     };
     const createLeaseTools = (
@@ -351,7 +391,8 @@ export function createTeamHostSettings<R, E>(
         handle,
         shellAtom: workspace.shell,
         detailProjectionAtom: workspace.detailProjection,
-        summaryAtom: workspace.toolsSummary,
+        targetAtom: workspace.toolsTarget,
+        summaryAtom: workspace.threadToolsSummary,
         ...(options?.readThreadTools === undefined
           ? {}
           : { readThreadTools: options.readThreadTools }),
@@ -632,6 +673,7 @@ export function createTeamHostSettings<R, E>(
         teamLabel: row.multiTeam ? formatWsConnectTeamLabel(row.teamLabel) : null,
         shell: workspace.shell,
         thread: workspace.thread,
+        toolsTarget: workspace.toolsTarget,
         toolsSummary: workspace.toolsSummary,
         tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
           if (!expanded) return COLLAPSED_TEAM_HOST_TOOLS_ATOM;

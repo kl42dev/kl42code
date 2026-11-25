@@ -275,9 +275,11 @@ export function AgentInspector({
   const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null);
   const toolsExpanded = expandedTargetKey === toolsTargetKey;
   const mayReadTools = active && !attributionUnavailable && toolsExpanded;
+  // Pass the selected thread ID so the shared controller resolves native-child lineage
+  // without opening a cold owning-thread detail subscription.
   const toolsRequest: ThreadToolsDirectReadRequest = {
     environmentId: threadRef.environmentId,
-    threadId: targetThreadId,
+    threadId: threadRef.threadId,
     expanded: mayReadTools,
   };
   const defaultTools = useDirectThreadTools(

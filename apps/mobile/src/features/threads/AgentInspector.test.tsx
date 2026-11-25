@@ -21,9 +21,12 @@ import {
   type ThreadToolsReadFixture,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import {
+  AuthStandardClientScopes,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  THREAD_TOOLS_READ_METHOD,
   ThreadId,
   type AuthSessionState,
   type OrchestrationV2ShellSnapshot,
@@ -31,6 +34,8 @@ import {
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
   type ServerConfig,
+  type ThreadToolsReadInput,
+  type ThreadToolsSnapshot,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -38,11 +43,19 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, createContext, use, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
-import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  EnvironmentRegistry,
+  EnvironmentSupervisor,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "@t3tools/client-runtime/connection";
 
 import { makeRawThreadShell } from "../../test-fixtures";
 import { isAgentInspectorReadActive, resolveDirectFixtureState } from "./agentTools.logic";
@@ -83,10 +96,38 @@ const { mocks } = vi.hoisted(() => {
       linkedViewAtoms,
       detailStructures: new Map<string, EnvironmentThreadStructure>(),
       directEnvironmentCalls: [] as Array<EnvironmentId>,
+      makeDirectSupervisor: null as
+        | (() => Effect.Effect<EnvironmentSupervisor.EnvironmentSupervisor["Service"]>)
+        | null,
+      serverConfigAtoms: new Map<EnvironmentId, Atom.Writable<ServerConfig | null>>(),
+      sessionStateAtoms: new Map<
+        EnvironmentId,
+        Atom.Writable<AsyncResult.AsyncResult<AuthSessionState>>
+      >(),
       lastPaneSheetProps: null as MockPaneSheetProps | null,
     },
   };
 });
+
+function getServerConfigAtom(environmentId: EnvironmentId) {
+  let atom = mocks.serverConfigAtoms.get(environmentId);
+  if (atom === undefined) {
+    atom = Atom.make<ServerConfig | null>(null);
+    mocks.serverConfigAtoms.set(environmentId, atom);
+  }
+  return atom;
+}
+
+function getSessionStateAtom(environmentId: EnvironmentId) {
+  let atom = mocks.sessionStateAtoms.get(environmentId);
+  if (atom === undefined) {
+    atom = Atom.make<AsyncResult.AsyncResult<AuthSessionState>>(
+      AsyncResult.initial<AuthSessionState>(),
+    );
+    mocks.sessionStateAtoms.set(environmentId, atom);
+  }
+  return atom;
+}
 
 function threadRefKey(ref: ScopedThreadRef): string {
   return `${ref.environmentId}:${ref.threadId}`;
@@ -260,20 +301,54 @@ vi.mock("../../state/atom-registry", () => ({
     getNodes: () => mocks.registry!.getNodes(),
   },
 }));
-vi.mock("../../connection/runtime", () => ({
-  connectionAtomRuntime: Atom.runtime(
-    Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
-      run: () => Effect.die("unexpected direct runtime run"),
-      followStream: () => Stream.empty,
-    } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
-  ),
-}));
+vi.mock("../../connection/runtime", () => {
+  const registryService: Partial<EnvironmentRegistry.EnvironmentRegistry["Service"]> = {
+    run: (_id, effect) =>
+      mocks.makeDirectSupervisor === null
+        ? Effect.die("unexpected direct runtime run")
+        : mocks
+            .makeDirectSupervisor()
+            .pipe(
+              Effect.flatMap((supervisor) =>
+                Effect.provideService(
+                  effect,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+              ),
+            ),
+    followStream: (_id, stream) =>
+      mocks.makeDirectSupervisor === null
+        ? Stream.empty
+        : Stream.unwrap(
+            mocks
+              .makeDirectSupervisor()
+              .pipe(
+                Effect.map((supervisor) =>
+                  Stream.provideService(
+                    stream,
+                    EnvironmentSupervisor.EnvironmentSupervisor,
+                    supervisor,
+                  ),
+                ),
+              ),
+          ),
+  };
+  return {
+    connectionAtomRuntime: Atom.runtime(
+      Layer.succeed(
+        EnvironmentRegistry.EnvironmentRegistry,
+        registryService as EnvironmentRegistry.EnvironmentRegistry["Service"],
+      ),
+    ),
+  };
+});
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
     configValueAtom: (environmentId: EnvironmentId) =>
-      Atom.make(() => {
+      Atom.make((get) => {
         mocks.directEnvironmentCalls.push(environmentId);
-        return null as ServerConfig | null;
+        return get(getServerConfigAtom(environmentId));
       }),
   },
 }));
@@ -330,13 +405,15 @@ vi.mock("../../state/peerLinks", () => ({
 vi.mock("../../state/session", () => ({
   environmentSession: {
     sessionStateAtom: (environmentId: EnvironmentId) =>
-      Atom.make(() => {
+      Atom.make((get) => {
         mocks.directEnvironmentCalls.push(environmentId);
-        return AsyncResult.initial<AuthSessionState>();
+        return get(getSessionStateAtom(environmentId));
       }),
   },
 }));
 
+import { environmentSessionGenerationAtom } from "@t3tools/client-runtime/state/runtime";
+import { connectionAtomRuntime } from "../../connection/runtime";
 import {
   InspectorSheetContext,
   InspectorSheetOpenContext,
@@ -459,6 +536,9 @@ function setupMocks() {
   mocks.linkedViewAtoms.clear();
   mocks.detailStructures.clear();
   mocks.directEnvironmentCalls = [];
+  mocks.makeDirectSupervisor = null;
+  mocks.serverConfigAtoms.clear();
+  mocks.sessionStateAtoms.clear();
   mocks.lastPaneSheetProps = null;
 
   const container = document.createElement("div");
@@ -1007,16 +1087,37 @@ it("resolves provider-native child attribution through the real resolver and blo
     archivedThreads: [archivedOwnerThread],
   });
 
-  // Port returns unattached/default for non-owner IDs, and live connection + Browser Off for verified owners.
+  // Port receives the selected thread ID (real mobileThreadTools resolves native children internally).
   const calls: Array<ThreadToolsDirectReadRequest> = [];
   const port = (request: ThreadToolsDirectReadRequest) => {
     calls.push(request);
     if (!request.expanded) return { state: { status: "collapsed" as const } };
-    if (request.threadId === ownerThreadId || request.threadId === archivedOwnerThreadId) {
+    if (request.threadId === childThreadId) {
       return {
         state: {
           status: "ready" as const,
-          snapshot: { ...threadToolsRevisionFixture.current.snapshot, threadId: request.threadId },
+          snapshot: { ...threadToolsRevisionFixture.current.snapshot, threadId: ownerThreadId },
+          attribution: {
+            kind: "owning_thread" as const,
+            ownerThreadId,
+            ownerTitle: ownerThread.title,
+          },
+        },
+      };
+    }
+    if (request.threadId === nestedGrandChildId) {
+      return {
+        state: {
+          status: "ready" as const,
+          snapshot: {
+            ...threadToolsRevisionFixture.current.snapshot,
+            threadId: archivedOwnerThreadId,
+          },
+          attribution: {
+            kind: "owning_thread" as const,
+            ownerThreadId: archivedOwnerThreadId,
+            ownerTitle: archivedOwnerThread.title,
+          },
         },
       };
     }
@@ -1069,11 +1170,11 @@ it("resolves provider-native child attribution through the real resolver and blo
     'button[aria-expanded="false"]',
   ) as HTMLButtonElement | null;
   expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
-  expect(calls.at(-1)).toEqual({ environmentId, threadId: ownerThreadId, expanded: false });
+  expect(calls.at(-1)).toEqual({ environmentId, threadId: childThreadId, expanded: false });
 
-  // Expanding queries the owning thread (live attachment + Browser Off), never the unattached child.
+  // Expanding passes the selected child thread ID so the shared controller resolves the owner without cold detail.
   act(() => disclosure!.click());
-  expect(calls.at(-1)).toEqual({ environmentId, threadId: ownerThreadId, expanded: true });
+  expect(calls.at(-1)).toEqual({ environmentId, threadId: childThreadId, expanded: true });
   expect(screen.container.textContent).toContain("Active T3 tool connection");
   expect(screen.container.textContent).toContain("Restricted work active");
   expect(screen.container.textContent).toContain(
@@ -1111,13 +1212,15 @@ it("resolves provider-native child attribution through the real resolver and blo
   const releaseWarmOwner = screen.registry.mount(warmOwnerAtom);
   try {
     act(() => {
+      const warmOwnerProjection = makeThreadProjection(ownerThread);
       screen.registry.set(
         warmOwnerAtom,
         AsyncResult.success({
           ...EMPTY_ENVIRONMENT_THREAD_STATE,
-          data: Option.some(makeThreadProjection(ownerThread)),
+          data: Option.some(warmOwnerProjection),
         }),
       );
+      screen.setThreadDetail({ environmentId, threadId: ownerThreadId }, ownerThread, 2);
       screen.setEnvironmentThreads(environmentId, {
         threads: [
           childThread,
@@ -1137,7 +1240,7 @@ it("resolves provider-native child attribution through the real resolver and blo
     ) as HTMLButtonElement | null;
     expect(warmDisclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
     act(() => warmDisclosure!.click());
-    expect(calls.at(-1)).toEqual({ environmentId, threadId: ownerThreadId, expanded: true });
+    expect(calls.at(-1)).toEqual({ environmentId, threadId: childThreadId, expanded: true });
   } finally {
     releaseWarmOwner();
   }
@@ -1177,7 +1280,7 @@ it("resolves provider-native child attribution through the real resolver and blo
   act(() => nestedDisclosure!.click());
   expect(calls.at(-1)).toEqual({
     environmentId,
-    threadId: archivedOwnerThreadId,
+    threadId: nestedGrandChildId,
     expanded: true,
   });
   expect(screen.container.textContent).toContain("Active T3 tool connection");
@@ -1270,4 +1373,168 @@ it("keeps a removed collapsed Tools policy badge cleared across unrelated shell 
     });
   });
   expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
+});
+
+it("resolves mobile native-child Tools through the shared controller without opening a cold owner detail stream", async () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("tools-mobile-real-child");
+  const ownerId = ThreadId.make("mobile-real-owner");
+  const childId = ThreadId.make("mobile-real-child");
+  const ownerRef = { environmentId, threadId: ownerId };
+  const childRef = { environmentId, threadId: childId };
+  const restrictedSummary: ToolkitPolicySummary = {
+    version: 1,
+    revision: 2,
+    off: ["browser"],
+    unknownOffCount: 0,
+    restrictedWork: "active",
+  };
+  const ownerShell = makeThreadShell({
+    id: ownerId,
+    title: "Real owner",
+    toolkitPolicySummary: restrictedSummary,
+  });
+  const childShell = makeThreadShell({
+    id: childId,
+    title: "Real native child",
+    creationSource: "provider",
+    lineage: { rootThreadId: ownerId, parentThreadId: ownerId, relationshipToParent: "subagent" },
+  });
+
+  const rpcReads: Array<ThreadToolsReadInput> = [];
+  const target = new PrimaryConnectionTarget({
+    environmentId,
+    label: "Mac Studio",
+    httpBaseUrl: "https://mac.example.test",
+    wsBaseUrl: "wss://mac.example.test",
+  });
+  const prepared: PreparedConnection = {
+    environmentId,
+    label: target.label,
+    httpBaseUrl: target.httpBaseUrl,
+    socketUrl: target.wsBaseUrl,
+    httpAuthorization: null,
+    target,
+  };
+  const supportedConfig = {
+    environment: {
+      environmentId,
+      label: "Mac Studio",
+      platform: { os: "darwin", arch: "arm64" },
+      serverVersion: "1.0.0",
+      capabilities: { threadToolsReadVersion: 1 },
+    },
+    settings: DEFAULT_SERVER_SETTINGS,
+  } as unknown as ServerConfig;
+  const rpcSession = {
+    client: {
+      [THREAD_TOOLS_READ_METHOD]: (input: ThreadToolsReadInput) => {
+        rpcReads.push(input);
+        return Effect.succeed<ThreadToolsSnapshot>({
+          ...threadToolsReadFixtures.scopedDirect.state.snapshot,
+          threadId: input.threadId,
+          policy: {
+            revision: restrictedSummary.revision,
+            off: restrictedSummary.off,
+            unknownOffCount: restrictedSummary.unknownOffCount,
+            restrictedWork: restrictedSummary.restrictedWork,
+            edit: "read_only",
+          },
+        });
+      },
+    },
+    initialConfig: Effect.succeed(supportedConfig),
+    subscribeServerConfig: () => Stream.never,
+    ready: Effect.void,
+    probe: Effect.void,
+    inboundFrames: Effect.succeed(0),
+    closed: Effect.never,
+  };
+  type SupervisorSession =
+    EnvironmentSupervisor.EnvironmentSupervisor["Service"]["session"] extends SubscriptionRef.SubscriptionRef<
+      Option.Option<infer Session>
+    >
+      ? Session
+      : never;
+  mocks.makeDirectSupervisor = () =>
+    Effect.gen(function* () {
+      return EnvironmentSupervisor.EnvironmentSupervisor.of({
+        target,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          phase: "connected",
+          generation: 1,
+        }),
+        session: yield* SubscriptionRef.make(
+          Option.some(rpcSession as unknown as SupervisorSession),
+        ),
+        prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+    });
+  // Settle the connected environment session generation before expanding, matching a connected app.
+  const sessionGenAtom = environmentSessionGenerationAtom(connectionAtomRuntime, environmentId);
+  const unmountSessionGen = screen.registry.mount(sessionGenAtom);
+  try {
+    await new Promise<void>((resolve) => {
+      const unsubscribe = screen.registry.subscribe(
+        sessionGenAtom,
+        (generation) => {
+          if (generation >= 1) {
+            unsubscribe();
+            resolve();
+          }
+        },
+        { immediate: true },
+      );
+    });
+    screen.registry.set(getServerConfigAtom(environmentId), supportedConfig);
+    screen.registry.set(
+      getSessionStateAtom(environmentId),
+      AsyncResult.success({
+        authenticated: true,
+        sessionMethod: "bearer",
+        permissions: AuthStandardClientScopes,
+      } as unknown as AuthSessionState),
+    );
+    screen.setEnvironmentThreads(environmentId, {
+      threads: [ownerShell, childShell],
+      sequence: 10,
+    });
+    screen.setThreadDetail(childRef, childShell, 10);
+
+    // Render real AgentInspector with NO directToolsPort (real mobileThreadTools controller).
+    screen.render(
+      <AgentInspector
+        threadRef={childRef}
+        projectPath="/repo"
+        compactDisabled
+        onSendCommand={async () => null}
+      />,
+    );
+    const disclosure = screen.container.querySelector(
+      'button[aria-expanded="false"]',
+    ) as HTMLButtonElement | null;
+    expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 1 off");
+    expect(rpcReads).toEqual([]);
+    const ownerDetailAtom = getDetailStructureAtom(ownerRef);
+    expect(screen.registry.getNodes().has(ownerDetailAtom)).toBe(false);
+
+    // Expanding Tools on the native child must NOT mount the cold owner detail atom,
+    // and must issue one RPC targeting the owning thread.
+    await act(async () => {
+      disclosure!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.registry.getNodes().has(ownerDetailAtom)).toBe(false);
+    expect(rpcReads).toEqual([{ threadId: ownerId }]);
+    expect(screen.container.textContent).toContain(
+      "Follows the owning thread's read-only tool gate.",
+    );
+  } finally {
+    unmountSessionGen();
+  }
 });

@@ -97,6 +97,20 @@ export type ThreadToolsTargetResolution =
     }
   | { readonly kind: "unattributable" };
 
+export function sameThreadToolsTarget(
+  left: ThreadToolsTargetResolution | null,
+  right: ThreadToolsTargetResolution | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || left.kind !== right.kind) return false;
+  if (left.kind === "unattributable") return true;
+  if (left.kind === "self") {
+    return left.targetThreadId === (right as typeof left).targetThreadId;
+  }
+  const other = right as typeof left;
+  return left.targetThreadId === other.targetThreadId && left.ownerTitle === other.ownerTitle;
+}
+
 export type ThreadToolsLineageLookupRow = {
   readonly id?: ThreadId | undefined;
   readonly title?: string | null | undefined;
@@ -1518,17 +1532,12 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary:${key}`));
   });
 
-  const contextAtom = Atom.family((key: string) => {
+  const targetAtomFamily = Atom.family((key: string) => {
     const separator = key.indexOf("\u0000");
     const environmentId = key.slice(0, separator) as EnvironmentId;
     const threadId = key.slice(separator + 1) as ThreadId;
-    const configAtom = options.serverConfigAtom(environmentId);
-    const grantAtom = grantStateAtom(environmentId);
-    const transportAtom = transportConnectedAtom(environmentId);
-    return Atom.make((get): ThreadToolsDirectContext => {
-      const serverConfig = get(configAtom);
-      const { grant, grantGeneration } = get(grantAtom);
-      const transport = AsyncResult.getOrElse(get(transportAtom), () => "unknown" as const);
+    let previous: ThreadToolsTargetResolution | null = null;
+    return Atom.make((get): ThreadToolsTargetResolution => {
       const lookupRow = (id: ThreadId) => {
         const ref: ScopedThreadRef = { environmentId, threadId: id };
         const structure = readStructure(get, ref, id === threadId);
@@ -1539,7 +1548,48 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
             : null;
         return structure?.thread ?? shell?.source ?? archived ?? null;
       };
-      const target = resolveThreadToolsTarget(threadId, lookupRow);
+      const next = resolveThreadToolsTarget(threadId, lookupRow);
+      if (previous !== null && sameThreadToolsTarget(previous, next)) {
+        return previous;
+      }
+      previous = next;
+      return next;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:target:${key}`));
+  });
+
+  const selectedSummaryAtomFamily = Atom.family((key: string) => {
+    const separator = key.indexOf("\u0000");
+    const environmentId = key.slice(0, separator) as EnvironmentId;
+    const threadId = key.slice(separator + 1) as ThreadId;
+    return Atom.make((get): ToolkitPolicySummaryObservation => {
+      const target = get(targetAtomFamily(key));
+      if (target.kind === "unattributable") {
+        return EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION;
+      }
+      const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
+      const targetIsSelf = targetThreadId === threadId;
+      return get(
+        summaryAtomFamily(
+          `${environmentId}\u0000${targetThreadId}\u0000${targetIsSelf ? "self" : "warm"}`,
+        ),
+      );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:selected-summary:${key}`));
+  });
+
+  const contextAtom = Atom.family((key: string) => {
+    const separator = key.indexOf("\u0000");
+    const environmentId = key.slice(0, separator) as EnvironmentId;
+    const threadId = key.slice(separator + 1) as ThreadId;
+    const configAtom = options.serverConfigAtom(environmentId);
+    const grantAtom = grantStateAtom(environmentId);
+    const transportAtom = transportConnectedAtom(environmentId);
+    const targetAtom = targetAtomFamily(key);
+    const summaryAtom = selectedSummaryAtomFamily(key);
+    return Atom.make((get): ThreadToolsDirectContext => {
+      const serverConfig = get(configAtom);
+      const { grant, grantGeneration } = get(grantAtom);
+      const transport = AsyncResult.getOrElse(get(transportAtom), () => "unknown" as const);
+      const target = get(targetAtom);
       const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
       const targetRef: ScopedThreadRef = { environmentId, threadId: targetThreadId };
       const targetIsSelf = targetThreadId === threadId;
@@ -1556,14 +1606,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       const policyReceiptGeneration = get(
         receiptGenerationAtom(`${environmentId}\u0000${targetThreadId}`),
       );
-      const summaryObservation =
-        target.kind === "unattributable"
-          ? EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION
-          : get(
-              summaryAtomFamily(
-                `${environmentId}\u0000${targetThreadId}\u0000${targetIsSelf ? "self" : "warm"}`,
-              ),
-            );
+      const summaryObservation = get(summaryAtom);
       const capability: ThreadToolsDirectContext["capability"] =
         serverConfig === null
           ? "unknown"
@@ -1644,8 +1687,10 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
 
   return {
     directAtom: atoms.directAtom,
+    targetAtom: (ref: ScopedThreadRef): Atom.Atom<ThreadToolsTargetResolution> =>
+      targetAtomFamily(`${ref.environmentId}\u0000${ref.threadId}`),
     summaryAtom: (ref: ScopedThreadRef): Atom.Atom<ToolkitPolicySummaryObservation> =>
-      summaryAtomFamily(`${ref.environmentId}\u0000${ref.threadId}\u0000self`),
+      selectedSummaryAtomFamily(`${ref.environmentId}\u0000${ref.threadId}`),
     /** Hook for Package E.1: invalidate an expanded Tools read after a Set/Reset receipt commits. */
     invalidateThread: (registry: AtomRegistry.AtomRegistry, ref: ScopedThreadRef) => {
       registry.update(
@@ -1767,6 +1812,7 @@ export function createTeamHostThreadToolsAtoms<R, E>(
     readonly detailProjectionAtom: (
       threadId: ThreadId,
     ) => Atom.Atom<OrchestrationV2ThreadProjection | null>;
+    readonly targetAtom: (threadId: ThreadId) => Atom.Atom<ThreadToolsTargetResolution>;
     readonly summaryAtom: (threadId: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
     readonly readThreadTools?: TeamHostThreadToolsReader;
   },
@@ -1953,17 +1999,7 @@ export function createTeamHostThreadToolsAtoms<R, E>(
         };
       }
 
-      const shellResult = get(options.shellAtom);
-      const shellSnapshot = shellResult._tag === "Success" ? shellResult.value : null;
-      const lookupRow = (id: ThreadId) => {
-        const detailProjection = get(options.detailProjectionAtom(id));
-        const shellRow =
-          shellSnapshot?.threads.find((candidate) => candidate.id === id) ??
-          shellSnapshot?.archivedThreads.find((candidate) => candidate.id === id) ??
-          null;
-        return detailProjection?.thread ?? shellRow ?? null;
-      };
-      const target = resolveThreadToolsTarget(threadId, lookupRow);
+      const target = get(options.targetAtom(threadId));
       if (target.kind === "unattributable") {
         return {
           capability: "supported",
@@ -1976,6 +2012,8 @@ export function createTeamHostThreadToolsAtoms<R, E>(
         };
       }
 
+      const shellResult = get(options.shellAtom);
+      const shellSnapshot = shellResult._tag === "Success" ? shellResult.value : null;
       const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
       const projection = get(options.detailProjectionAtom(targetThreadId));
       const shellThread =

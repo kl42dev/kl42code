@@ -2,8 +2,10 @@ import { RegistryContext } from "@effect/atom-react";
 import {
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
   type TeamHostWorkspaceView,
+  type ThreadToolsTargetResolution,
   type ToolkitPolicySummaryObservation,
 } from "@t3tools/client-runtime/relay/team-host-settings";
+import { resolveThreadToolsTarget } from "@t3tools/client-runtime/state/thread-tools";
 import {
   threadToolsReadFixtures,
   type ThreadToolsReadState,
@@ -263,6 +265,8 @@ function makeWorkspace(input: {
     shell: shellAtom,
     thread: () => threadAtom,
     tools,
+    toolsTarget: (id: ThreadId) =>
+      Atom.make<ThreadToolsTargetResolution>({ kind: "self", targetThreadId: id }),
     toolsSummary: () => emptySummaryAtom,
     send: input.role === "trusted-operator" ? async () => "sent" : null,
   };
@@ -400,6 +404,8 @@ it("clears the collapsed Team Host badge when the shell publishes policy-summary
     shell: shellAtom,
     thread: () => threadAtom,
     tools: () => collapsedAtom,
+    toolsTarget: (id: ThreadId) =>
+      Atom.make<ThreadToolsTargetResolution>({ kind: "self", targetThreadId: id }),
     toolsSummary: () => summaryAtom,
     send: null,
   };
@@ -573,6 +579,19 @@ it("blocks Team Host Tools reads when a provider-native grandchild has a missing
       }
       return atom;
     },
+    toolsTarget: (id) =>
+      Atom.make((get) => {
+        const currentShell = get(shellAtom);
+        const snapshot = currentShell._tag === "Success" ? currentShell.value : null;
+        return resolveThreadToolsTarget(
+          id,
+          (candidateId) =>
+            threadProjections.get(candidateId)?.thread ??
+            snapshot?.threads.find((candidate) => candidate.id === candidateId) ??
+            snapshot?.archivedThreads.find((candidate) => candidate.id === candidateId) ??
+            null,
+        );
+      }),
     toolsSummary: () => emptySummaryAtom,
     send: null,
   };
@@ -594,7 +613,8 @@ it("blocks Team Host Tools reads when a provider-native grandchild has a missing
   expect(screen.container.textContent).toContain("attribution is unavailable");
   expect(screen.container.textContent).not.toContain("Default");
 
-  // Go back and open grandchild with complete lineage to an archived non-native owner: queries owner ID only.
+  // Go back and open grandchild with complete lineage to an archived non-native owner:
+  // passes selected thread ID so the shared Team Host controller resolves the archived owner.
   const backButton = [...screen.container.querySelectorAll("button")].find((button) =>
     button.textContent?.includes("Back to threads"),
   );
@@ -611,10 +631,130 @@ it("blocks Team Host Tools reads when a provider-native grandchild has a missing
   ) as HTMLButtonElement | null;
   expect(resolvedDisclosure).not.toBeNull();
   act(() => resolvedDisclosure!.click());
-  expect(expandedCalls).toEqual([archivedOwnerId]);
+  expect(expandedCalls).toEqual([resolvedGrandChildId]);
   expect(screen.container.textContent).toContain("Browser preview");
   expect(screen.container.textContent).toContain(
     "Follows the owning thread's read-only tool gate.",
   );
   expect(screen.container.textContent).not.toContain("Provider");
+});
+
+it("uses shared Team Host toolsTarget and passes the selected threadId when the owner is omitted from shell", () => {
+  const registry = AtomRegistry.make();
+  const baseShellThread = shellSnapshot.threads[0]!;
+  const warmOnlyOwnerId = ThreadId.make("team-host-warm-only-owner");
+  const nativeChildId = ThreadId.make("team-host-warm-only-child");
+  const restrictedSummary = {
+    version: 1 as const,
+    revision: 2,
+    off: ["browser" as const],
+    unknownOffCount: 0,
+    restrictedWork: "active" as const,
+  };
+  const nativeChildShell = {
+    ...baseShellThread,
+    id: nativeChildId,
+    title: "Warm-owner native child",
+    creationSource: "provider" as const,
+    lineage: {
+      rootThreadId: warmOnlyOwnerId,
+      parentThreadId: warmOnlyOwnerId,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+  // Shell intentionally OMITS warmOnlyOwnerId — only shared toolsTarget knows it from warm detail.
+  const shellAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ShellSnapshot | null>({
+      ...shellSnapshot,
+      threads: [nativeChildShell],
+      archivedThreads: [],
+    }),
+  );
+  const childProjection: OrchestrationV2ThreadProjection = {
+    ...threadProjection,
+    thread: {
+      ...threadProjection.thread,
+      id: nativeChildId,
+      title: nativeChildShell.title,
+      creationSource: "provider",
+      lineage: nativeChildShell.lineage,
+    },
+  };
+  const threadAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ThreadProjection | null>(childProjection),
+  );
+  const collapsedAtom = Atom.make<ThreadToolsReadState>({ status: "collapsed" });
+  const toolsCalls: Array<{ readonly id: ThreadId; readonly expanded: boolean }> = [];
+  const summaryCalls: Array<ThreadId> = [];
+  const summaryAtom = Atom.make<ToolkitPolicySummaryObservation>({
+    summary: restrictedSummary,
+    present: true,
+    source: "detail",
+    hasObservedSummary: true,
+    removalCount: 0,
+    versionKey: "present:1:2:active:0:browser",
+  });
+  const expandedAtom = Atom.make<ThreadToolsReadState>({
+    status: "ready",
+    snapshot: {
+      ...threadToolsReadFixtures.teamViewer.state.snapshot,
+      threadId: warmOnlyOwnerId,
+    },
+    attribution: {
+      kind: "owning_thread",
+      ownerThreadId: warmOnlyOwnerId,
+      ownerTitle: "Warm-only owner",
+    },
+  });
+  const workspace: TeamHostWorkspaceView = {
+    key: 9,
+    label: "Team Lab",
+    teamLabel: "Alpha",
+    phase: "connected",
+    canSend: false,
+    shell: shellAtom,
+    thread: () => threadAtom,
+    tools: (id: ThreadId, expanded: boolean) => {
+      toolsCalls.push({ id, expanded });
+      return expanded ? expandedAtom : collapsedAtom;
+    },
+    toolsSummary: (id: ThreadId) => {
+      summaryCalls.push(id);
+      return summaryAtom;
+    },
+    toolsTarget: (id: ThreadId) =>
+      Atom.make<ThreadToolsTargetResolution>(
+        id === nativeChildId
+          ? {
+              kind: "owning_thread",
+              targetThreadId: warmOnlyOwnerId,
+              ownerTitle: "Warm-only owner",
+            }
+          : { kind: "self", targetThreadId: id },
+      ),
+    send: null,
+  };
+
+  using screen = renderWorkspace(registry, workspace);
+  const childButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Warm-owner native child"),
+  );
+  expect(childButton).toBeDefined();
+  act(() => childButton!.click());
+
+  const disclosure = screen.container.querySelector(
+    'button[aria-expanded="false"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 1 off");
+  expect(summaryCalls).toContain(nativeChildId);
+  expect(summaryCalls).not.toContain(warmOnlyOwnerId);
+
+  act(() => disclosure!.click());
+  expect(toolsCalls.some((call) => call.id === nativeChildId && call.expanded)).toBe(true);
+  expect(toolsCalls.some((call) => call.id === warmOnlyOwnerId)).toBe(false);
+  expect(screen.container.textContent).toContain("Browser preview");
+  expect(screen.container.textContent).toContain(
+    "Follows the owning thread's read-only tool gate.",
+  );
+  expect(screen.container.textContent).not.toContain("attribution is unavailable");
 });

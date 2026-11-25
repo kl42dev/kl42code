@@ -60,6 +60,7 @@ function makeWorkspace(options: { readonly profile: "viewer" | "trusted-operator
     thread: () =>
       Atom.make(AsyncResult.success<OrchestrationV2ThreadProjection | null>(threadProjection)),
     tools: (_id: ThreadId, expanded: boolean) => (expanded ? expandedAtom : collapsedAtom),
+    toolsTarget: (id: ThreadId) => Atom.make({ kind: "self" as const, targetThreadId: id }),
     toolsSummary: () => Atom.make(EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION),
     send: options.profile === "trusted-operator" ? vi.fn(async () => "sent" as const) : null,
   };

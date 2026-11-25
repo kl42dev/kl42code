@@ -33,13 +33,17 @@ import {
   mergeShellSnapshotProjects,
   shellThreadSequencesFromSnapshot,
 } from "../state/shellReducer.ts";
-import type { ToolkitPolicySummaryObservation } from "../state/threadTools.ts";
+import type {
+  ThreadToolsTargetResolution,
+  ToolkitPolicySummaryObservation,
+} from "../state/threadTools.ts";
 import type { ThreadToolsReadState } from "../state/threadToolsFixtures.ts";
 
 export {
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
   type TeamHostThreadToolsReadInput,
   type TeamHostThreadToolsReader,
+  type ThreadToolsTargetResolution,
   type ToolkitPolicySummaryObservation,
 } from "../state/threadTools.ts";
 
@@ -67,6 +71,7 @@ export interface TeamHostWorkspaceView {
     id: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
   readonly tools: (id: ThreadId, expanded: boolean) => Atom.Atom<ThreadToolsReadState>;
+  readonly toolsTarget: (id: ThreadId) => Atom.Atom<ThreadToolsTargetResolution>;
   readonly toolsSummary: (id: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
   readonly send:
     | ((

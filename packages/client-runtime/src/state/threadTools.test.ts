@@ -2387,6 +2387,20 @@ describe("threadTools state", () => {
         expect(mountedDetailThreadIds).toEqual([grandchildId]);
         expect(requestedToolsThreadIds).toEqual([]);
 
+        // Shared targetAtom and summaryAtom resolve the owning thread without mounting owner detail.
+        const grandchildRef = { environmentId: ENV_A, threadId: grandchildId };
+        const targetAtom = tools.targetAtom(grandchildRef);
+        const childSummaryAtom = tools.summaryAtom(grandchildRef);
+        const unmountTarget = registry.mount(targetAtom);
+        const unmountChildSummary = registry.mount(childSummaryAtom);
+        expect(registry.get(targetAtom)).toEqual({
+          kind: "owning_thread",
+          targetThreadId: ownerId,
+          ownerTitle: "Cold owning thread",
+        });
+        expect(registry.get(childSummaryAtom).present).toBe(false);
+        expect(mountedDetailThreadIds).toEqual([grandchildId]);
+
         // Expanding Tools resolves lineage from warm shell and issues 1 read for owner, 0 cold detail mounts.
         const expandedAtom = tools.directAtom({
           environmentId: ENV_A,
@@ -2412,7 +2426,7 @@ describe("threadTools state", () => {
         expect(requestedToolsThreadIds).toEqual([ownerId]);
         expect(mountedDetailThreadIds).toEqual([grandchildId]);
 
-        // Owner shell policy update invalidates the open child view without mounting owner detail.
+        // Owner shell policy update invalidates the open child view and updates shared child summary without mounting owner detail.
         ownerPolicyRevision = 1;
         registry.set(
           ownerShellAtom,
@@ -2431,13 +2445,19 @@ describe("threadTools state", () => {
             },
           }),
         );
+        expect(registry.get(childSummaryAtom).summary?.revision).toBe(1);
         expect(requestedToolsThreadIds).toEqual([ownerId, ownerId]);
         expect(mountedDetailThreadIds).toEqual([grandchildId]);
         unmountExpanded();
+        unmountChildSummary();
+        unmountTarget();
         unmountSelectedDetail();
 
         // Missing ancestor stays unattributable with 0 detail mounts for the missing ID and 0 reads.
+        const strandedRef = { environmentId: ENV_A, threadId: strandedChildId };
         const unmountStrandedDetail = registry.mount(detailAtomFamily(strandedChildId));
+        expect(registry.get(tools.targetAtom(strandedRef))).toEqual({ kind: "unattributable" });
+        expect(registry.get(tools.summaryAtom(strandedRef)).present).toBe(false);
         const strandedToolsAtom = tools.directAtom({
           environmentId: ENV_A,
           threadId: strandedChildId,

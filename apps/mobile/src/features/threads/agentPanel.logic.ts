@@ -2,29 +2,18 @@ import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import {
   createEnvironmentThreadToolsAtoms,
-  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
-  resolveThreadToolsTarget,
   selectThreadToolkitPolicySummary,
   type ThreadToolsDirectReadRequest,
-  type ThreadToolsLineageLookupRow,
-  type ThreadToolsTargetResolution,
-  type ToolkitPolicySummaryObservation,
 } from "@t3tools/client-runtime/state/thread-tools";
 import {
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
 } from "@t3tools/client-runtime/state/threads";
-import {
-  isProviderNativeSubagentThread,
-  type EnvironmentId,
-  type ScopedThreadRef,
-  type ThreadId,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
-import { appAtomRegistry } from "../../state/atom-registry";
 import { useQuietThreadShell } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
@@ -93,51 +82,6 @@ const mobileThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntim
   threadShellSequenceAtom: (ref) => mobileThreadShellSequenceAtom(scopedKey(ref)),
 });
 
-interface ScopedLineageSnapshot {
-  readonly threadIndex: ReadonlyMap<ThreadId, ThreadToolsLineageLookupRow>;
-  readonly archivedThreads: ReadonlyArray<ThreadToolsLineageLookupRow>;
-}
-
-const EMPTY_SCOPED_LINEAGE: ScopedLineageSnapshot = {
-  threadIndex: new Map(),
-  archivedThreads: [],
-};
-
-const EMPTY_SCOPED_LINEAGE_ATOM = Atom.make<ScopedLineageSnapshot>(EMPTY_SCOPED_LINEAGE).pipe(
-  Atom.withLabel("mobile-agent-tools-lineage:empty"),
-);
-
-const EMPTY_SUMMARY_OBSERVATION_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
-  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
-).pipe(Atom.withLabel("mobile-agent-tools-summary:empty"));
-
-const scopedLineageSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make((get): ScopedLineageSnapshot => {
-    const threadIndex = get(environmentThreadShells.environmentThreadIndexAtom(environmentId));
-    const archivedThreads =
-      Option.getOrNull(get(environmentShell.stateValueAtom(environmentId)).snapshot)
-        ?.archivedThreads ?? EMPTY_SCOPED_LINEAGE.archivedThreads;
-    return { threadIndex, archivedThreads };
-  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools-lineage:${environmentId}`)),
-);
-
-function lookupScopedLineageThread(
-  environmentId: EnvironmentId,
-  id: ThreadId,
-  lineage: ScopedLineageSnapshot,
-): ThreadToolsLineageLookupRow | undefined {
-  const fromShell =
-    lineage.threadIndex.get(id) ?? lineage.archivedThreads.find((candidate) => candidate.id === id);
-  if (fromShell !== undefined) return fromShell;
-  // Read an already-mounted parent detail without opening a new detail subscription.
-  const detailAtom = environmentThreads.stateAtom(environmentId, id);
-  if (!appAtomRegistry.getNodes().has(detailAtom)) return undefined;
-  const detailState = AsyncResult.getOrElse(appAtomRegistry.get(detailAtom), () => null);
-  const detailThread =
-    detailState === null ? null : (Option.getOrNull(detailState.data)?.thread ?? null);
-  return detailThread !== null && detailThread.deletedAt === null ? detailThread : undefined;
-}
-
 export function useLinkedAgentPanel({
   viaEnvironmentId,
   environmentId,
@@ -170,54 +114,10 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     projectPath,
     environmentLabel,
   });
-  const thread = projection?.thread ?? shell?.source ?? null;
-  const isNativeChild = thread !== null && isProviderNativeSubagentThread(thread);
-  // Subscribe to scoped lineage only for provider-native children, projecting a primitive ID so
-  // unrelated streaming shell ticks do not re-render the inspector.
-  const resolvedNativeOwnerId = useAtomValue(
-    isNativeChild ? scopedLineageSnapshotAtom(threadRef.environmentId) : EMPTY_SCOPED_LINEAGE_ATOM,
-    (lineage): ThreadId | null => {
-      if (!isNativeChild) return null;
-      const resolved = resolveThreadToolsTarget(threadRef.threadId, (id) =>
-        id === threadRef.threadId
-          ? thread
-          : lookupScopedLineageThread(threadRef.environmentId, id, lineage),
-      );
-      return resolved.kind === "owning_thread" ? resolved.targetThreadId : null;
-    },
-  );
-  const toolsTarget: ThreadToolsTargetResolution = isNativeChild
-    ? resolvedNativeOwnerId === null
-      ? { kind: "unattributable" }
-      : { kind: "owning_thread", targetThreadId: resolvedNativeOwnerId }
-    : { kind: "self", targetThreadId: threadRef.threadId };
-
-  // Non-native threads share the exact policy-summary observer with the expanded read;
-  // native children read only the warm owner shell without opening a cold owner detail stream.
-  const selfSummaryObservation = useAtomValue(
-    toolsTarget.kind === "self"
-      ? mobileThreadTools.summaryAtom(threadRef)
-      : EMPTY_SUMMARY_OBSERVATION_ATOM,
-  );
-  const ownerShell = useQuietThreadShell(
-    toolsTarget.kind === "owning_thread"
-      ? { environmentId: threadRef.environmentId, threadId: toolsTarget.targetThreadId }
-      : null,
-  );
-  const ownerFallbackSource =
-    toolsTarget.kind === "owning_thread" && ownerShell === null
-      ? lookupScopedLineageThread(
-          threadRef.environmentId,
-          toolsTarget.targetThreadId,
-          appAtomRegistry.get(scopedLineageSnapshotAtom(threadRef.environmentId)),
-        )
-      : undefined;
-  const collapsedToolsSummary =
-    toolsTarget.kind === "unattributable"
-      ? undefined
-      : toolsTarget.kind === "owning_thread"
-        ? selectThreadToolkitPolicySummary(ownerShell?.source ?? ownerFallbackSource)
-        : selfSummaryObservation.summary;
+  // Share the controller's owner target and policy-summary observer with expanded reads
+  // without opening cold owner detail streams.
+  const toolsTarget = useAtomValue(mobileThreadTools.targetAtom(threadRef));
+  const collapsedToolsSummary = useAtomValue(mobileThreadTools.summaryAtom(threadRef)).summary;
   return {
     panel,
     compactTarget: shell?.modelSelection ?? null,

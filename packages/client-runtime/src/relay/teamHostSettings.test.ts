@@ -2095,6 +2095,19 @@ describe("team host settings", () => {
         expect(subscribeShellCount).toBe(1);
         expect(subscribeThreadIds).toEqual([grandchildId]);
 
+        // Shared toolsTarget and toolsSummary resolve the native grandchild to its owning thread with 0 extra subscriptions.
+        const grandchildTargetAtom = workspace.toolsTarget(grandchildId);
+        const grandchildSummaryAtom = workspace.toolsSummary(grandchildId);
+        yield* AtomRegistry.mount(registry, grandchildTargetAtom);
+        yield* AtomRegistry.mount(registry, grandchildSummaryAtom);
+        expect(registry.get(grandchildTargetAtom)).toEqual({
+          kind: "owning_thread",
+          targetThreadId: ownerId,
+          ownerTitle: v2ThreadShell.title,
+        });
+        expect(registry.get(grandchildSummaryAtom).present).toBe(false);
+        expect(subscribeThreadIds).toEqual([grandchildId]);
+
         // Expanding Tools on the native grandchild must issue 1 read for ownerId and 0 new durable subscriptions.
         const toolsAtom = workspace.tools(grandchildId, true);
         yield* AtomRegistry.mount(registry, toolsAtom);
