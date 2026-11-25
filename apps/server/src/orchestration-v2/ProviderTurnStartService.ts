@@ -916,15 +916,11 @@ export const layer: Layer.Layer<
           matchesProviderContinuationThread(providerThread, run) &&
           projection.providerSessions.some((session) =>
             matchesProviderContinuationSession(session, continuation, providerThread),
-          ) &&
-          resolveProjectProviderInstanceEnabled(
-            settings,
-            projection.thread.projectId,
-            run.providerInstanceId,
           )
             ? yield* providerSessions.get(continuation.id, {
                 generation: continuation.generation,
                 settings,
+                projectId: projection.thread.projectId,
               })
             : Option.none();
         if (

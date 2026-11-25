@@ -3350,15 +3350,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (session === undefined || source.generation === undefined) return undefined;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-      if (
-        !resolveProjectProviderInstanceEnabled(
-          settings,
-          projection.thread.projectId,
-          providerThread.providerInstanceId,
-        )
-      ) {
-        return undefined;
-      }
       const adapter = yield* Effect.result(providerAdapters.get(providerThread.providerInstanceId));
       if (
         (adapter._tag === "Failure" &&
@@ -3368,6 +3359,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerThread.providerInstanceId,
           providerThread.driver,
           adapter._tag === "Success" ? adapter.success.driver : undefined,
+          projection.thread.projectId,
         )
       )
         return undefined;
@@ -8646,7 +8638,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         thread: providerThread,
         modelSelection,
         session: live.session,
-        lookup: { generation: live.session.generation, settings: live.settings },
+        lookup: {
+          generation: live.session.generation,
+          settings: live.settings,
+          projectId: projection.thread.projectId,
+        },
         binding: { id: live.session.id, generation: live.session.generation, nativeThreadId },
       };
     },

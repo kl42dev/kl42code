@@ -16,6 +16,7 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
+  type ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
   type RunId,
@@ -326,7 +327,11 @@ export interface ProviderSessionManagerV2Shape {
     providerSessionId: ProviderSessionId,
     continuation?: {
       readonly generation: string;
-      readonly settings: Pick<EffectiveServerSettings, "providerInstances">;
+      readonly settings: Pick<
+        EffectiveServerSettings,
+        "providerInstances" | "projectSettingsOverrides"
+      >;
+      readonly projectId: ProjectId;
     },
   ) => Effect.Effect<
     Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>,
@@ -4182,6 +4187,7 @@ export const layerWithOptions = (
                   instanceId,
                   driver,
                   adapter._tag === "Success" ? adapter.success.driver : undefined,
+                  continuation.projectId,
                 )
               ) {
                 return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
