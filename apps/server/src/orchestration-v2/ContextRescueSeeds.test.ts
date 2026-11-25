@@ -4,26 +4,17 @@ import { it as effectIt } from "@effect/vitest";
 import {
   CommandId,
   ContextRescueMethod,
-  EventId,
   MessageId,
-  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
-  ProviderSessionId,
   ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2DomainEvent,
   type OrchestrationV2HistoricalMessage,
-  type OrchestrationV2ProviderThread,
   type ProviderReplayTranscript,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { renderRescueFrames } from "@t3tools/provider-core/server/rescueFrames";
@@ -49,9 +40,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as Usage from "../usage/UsageService.ts";
 import { parseRateTable, quoteCachedRescueRate } from "../usage/usagePricing.ts";
-import * as EventSink from "./EventSink.ts";
-import * as EventStore from "./EventStore.ts";
-import * as ProjectionStore from "./ProjectionStore.ts";
+import { rescuePayloadBytes } from "./ContextRescueRecord.ts";
 import { ContextRescueMethods } from "./ContextRescueService.ts";
 import * as ContextRescueSeeds from "./ContextRescueSeeds.ts";
 import { AcpRegistryOrchestratorReplayHarness } from "./Adapters/AcpRegistryAdapterV2.testkit.ts";
@@ -104,6 +93,7 @@ import {
   type OrchestratorV2ProviderReplayHarness,
 } from "./testkit/ProviderReplayHarness.ts";
 import { materializeReplayTranscriptRuntimeInstructions } from "./testkit/ReplayRuntimeInstructions.ts";
+import { ingestRealOmpTurns } from "./testkit/RealOmpRescueTurns.ts";
 
 const instanceId = ProviderInstanceId.make("fixture");
 const threadId = ThreadId.make("thread");
@@ -274,6 +264,42 @@ it("Snapcompact binds ordered PNGs and the exact sidecar to a fitting vision rou
   );
   expect(anchorLine!.endsWith("...")).toBe(true);
   expect(longGoalPayload.readable[0]?.text).toContain("TAIL_CANARY");
+
+  // G3r1 per-format bounds: Snapcompact frames seeds fit up to 6 MiB JSON (> 1 MiB).
+  let prng = 0x5eed_cafe;
+  const nextChar = () => {
+    prng = (Math.imul(prng, 1_664_525) + 1_013_904_223) >>> 0;
+    return String.fromCharCode(33 + (prng % 94));
+  };
+  const denseLines = Array.from({ length: 374 }, (_, row) => {
+    const prefix = `r${row}:`;
+    let body = prefix;
+    while (body.length < 133) body += nextChar();
+    return body;
+  }).join("\n");
+  const denseArchive = [
+    record("dense-goal", "user", "Preserve every dense token."),
+    record("dense-reply", "assistant", denseLines),
+  ];
+  const largeVisionRoute = {
+    ...destination,
+    maxWireBytes: 6 * 1_048_576,
+    vision: {
+      ...vision,
+      imageTokens: () => 500,
+    },
+  };
+  const largeFrames = await buildSnapcompact(denseArchive, largeVisionRoute);
+  expect(largeFrames?.seed.method).toBe("snapcompact");
+  expect(largeFrames?.seed.format).toBe("frames");
+  expect(rescuePayloadBytes(largeFrames?.seed.payload)).toBeGreaterThan(1_048_576);
+  expect(rescuePayloadBytes(largeFrames?.seed.payload)).toBeLessThanOrEqual(6 * 1_048_576);
+  expect(
+    await buildSnapcompact(denseArchive, {
+      ...largeVisionRoute,
+      maxWireBytes: (largeFrames?.framePlan?.wireBytes ?? 1) - 1,
+    }),
+  ).toBeUndefined();
 });
 
 it("Promotion chooses the smallest same-instance option that fits a complete 800,000-byte replay", () => {
@@ -311,6 +337,33 @@ it("Promotion chooses the smallest same-instance option that fits a complete 800
   ).toBeUndefined();
   expect(
     buildPromotion(archive, destination, [{ ...larger, windowTokens: 830_000 }]),
+  ).toBeUndefined();
+
+  // G3r1 per-format bounds: 850 KiB of quote/newline-heavy history encodes to ~1.7 MiB JSON (> 1 MiB, <= 2 MiB).
+  const escapedArchive = [
+    record("goal", "user", "Keep the export in UTC."),
+    record("reply", "assistant", '"\n'.repeat(425_000)),
+  ];
+  const twoMiBRoute = { ...larger, maxWireBytes: 2_097_152 };
+  const escapedBuilt = buildPromotion(escapedArchive, destination, [twoMiBRoute]);
+  expect(escapedBuilt?.target).toEqual(twoMiBRoute);
+  expect(rescuePayloadBytes(escapedBuilt?.seed.payload)).toBeGreaterThan(1_048_576);
+  expect(rescuePayloadBytes(escapedBuilt?.seed.payload)).toBeLessThanOrEqual(2 * 1_048_576);
+  expect(
+    buildPromotion(escapedArchive, destination, [{ ...twoMiBRoute, maxWireBytes: 1_500_000 }]),
+  ).toBeUndefined();
+  expect(
+    buildPromotion(escapedArchive, destination, [{ ...twoMiBRoute, windowTokens: 890_000 }]),
+  ).toBeUndefined();
+  // Exceeding the 2 MiB JSON history seed bound fails closed even on a larger wire route.
+  const overTwoMiB = [
+    record("goal", "user", "Keep the export in UTC."),
+    record("reply", "assistant", '"\n'.repeat(530_000)),
+  ];
+  expect(
+    buildPromotion(overTwoMiB, destination, [
+      { ...twoMiBRoute, windowTokens: 2_000_000, maxWireBytes: 4_000_000 },
+    ]),
   ).toBeUndefined();
 });
 
@@ -930,7 +983,10 @@ it("Soft retains whole sourced records and validates the verbatim goal and the s
 describe("bounded rescue planning on long and oversized conversations", () => {
   const planLongHistory = (
     name: string,
-    turns: ReadonlyArray<{ readonly user: string; readonly assistant: string }>,
+    turns: ReadonlyArray<{
+      readonly user: string;
+      readonly assistant: string | ReadonlyArray<string>;
+    }>,
     knownCredentials: ReadonlyArray<string> = [],
     options?: {
       readonly extraSoftRouteFields?: Readonly<Record<string, unknown>>;
@@ -944,6 +1000,10 @@ describe("bounded rescue planning on long and oversized conversations", () => {
         readonly speed: "standard" | "fast" | "ultrafast";
         readonly contextTokens?: number;
       }>;
+      readonly promotionOptions?: ReadonlyArray<{ readonly id: string; readonly value: string }>;
+      readonly overrideProviderThread?: (
+        providerThread: Effect.Success<ReturnType<typeof ingestRealOmpTurns>>["providerThread"],
+      ) => Effect.Success<ReturnType<typeof ingestRealOmpTurns>>["providerThread"];
       readonly usageTable?: ReturnType<typeof parseRateTable>;
       readonly frameLimits?: Readonly<{
         readonly maxFrames?: number;
@@ -952,288 +1012,32 @@ describe("bounded rescue planning on long and oversized conversations", () => {
     },
   ) =>
     Effect.gen(function* () {
-      const now = yield* DateTime.now;
-      const sink = yield* EventSink.EventSinkV2;
-      const methods = yield* ContextRescueMethods;
-      const longThreadId = ThreadId.make(`long-${name}`);
-      const longInstanceId = ProviderInstanceId.make("codex");
-      const longDriver = ProviderDriverKind.make("codex");
-      const longSelection = { instanceId: longInstanceId, model: "fixture-model" };
-      const longProviderThread: OrchestrationV2ProviderThread = {
-        id: ProviderThreadId.make(`pt-${name}`),
-        driver: longDriver,
-        providerInstanceId: longInstanceId,
-        providerSessionId: ProviderSessionId.make(`ps-${name}`),
-        appThreadId: longThreadId,
-        ownerNodeId: null,
-        nativeThreadRef: { driver: longDriver, nativeId: `native-${name}`, strength: "strong" },
-        nativeConversationHeadRef: null,
-        status: "idle",
-        firstRunOrdinal: 1,
-        lastRunOrdinal: turns.length,
-        handoffIds: [],
-        forkedFrom: null,
-        createdAt: now,
-        updatedAt: now,
-      };
-      const longThread: OrchestrationV2AppThread = {
-        id: longThreadId,
-        projectId: ProjectId.make("project-long"),
-        title: name,
-        createdBy: "user",
-        creationSource: "web",
-        providerInstanceId: longInstanceId,
-        modelSelection: longSelection,
-        runtimeMode: "approval-required",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: "/fixture",
-        activeProviderThreadId: longProviderThread.id,
-        lineage: { rootThreadId: longThreadId, parentThreadId: null, relationshipToParent: null },
-        forkedFrom: null,
-        createdAt: now,
-        updatedAt: now,
-        archivedAt: null,
-        deletedAt: null,
-        settledOverride: null,
-        settledAt: null,
-        lastVisitedAt: null,
-      };
-      const events: Array<OrchestrationV2DomainEvent> = [
-        {
-          id: EventId.make(`create-${name}`),
-          type: "thread.created",
-          threadId: longThreadId,
-          occurredAt: now,
-          payload: longThread,
-        },
-        {
-          id: EventId.make(`pt-${name}`),
-          type: "provider-thread.updated",
-          threadId: longThreadId,
-          occurredAt: now,
-          payload: longProviderThread,
-        },
-      ];
-      for (const [index, turn] of turns.entries()) {
-        const ordinal = index + 1;
-        const runId = RunId.make(`run-${name}-${ordinal}`);
-        const rootNodeId = NodeId.make(`root-${name}-${ordinal}`);
-        const assistantNodeId = NodeId.make(`asst-node-${name}-${ordinal}`);
-        const attemptId = RunAttemptId.make(`attempt-${name}-${ordinal}`);
-        const providerTurnId = ProviderTurnId.make(`turn-${name}-${ordinal}`);
-        const messageId = MessageId.make(`msg-${name}-${ordinal}`);
-        const assistantMessageId = MessageId.make(`asst-msg-${name}-${ordinal}`);
-        events.push(
-          {
-            id: EventId.make(`ev-run-${name}-${ordinal}`),
-            type: "run.created",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              id: runId,
-              threadId: longThreadId,
-              ordinal,
-              providerInstanceId: longInstanceId,
-              providerThreadId: longProviderThread.id,
-              modelSelection: longSelection,
-              userMessageId: messageId,
-              rootNodeId,
-              activeAttemptId: attemptId,
-              status: "completed",
-              requestedAt: now,
-              startedAt: now,
-              completedAt: now,
-              checkpointId: null,
-              contextHandoffId: null,
-            },
-          },
-          {
-            id: EventId.make(`ev-attempt-${name}-${ordinal}`),
-            type: "run-attempt.created",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              id: attemptId,
-              nativeThreadId: `native-${name}`,
-              runId,
-              attemptOrdinal: 1,
-              rootNodeId,
-              providerInstanceId: longInstanceId,
-              providerThreadId: longProviderThread.id,
-              providerTurnId: null,
-              reason: "initial",
-              status: "completed",
-              startedAt: now,
-              completedAt: now,
-            },
-          },
-          {
-            id: EventId.make(`ev-root-${name}-${ordinal}`),
-            type: "node.updated",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              id: rootNodeId,
-              threadId: longThreadId,
-              runId,
-              parentNodeId: null,
-              rootNodeId,
-              kind: "root_turn",
-              status: "completed",
-              countsForRun: true,
-              providerThreadId: longProviderThread.id,
-              providerTurnId: null,
-              nativeItemRef: null,
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt: now,
-              completedAt: now,
-            },
-          },
-          {
-            id: EventId.make(`ev-asst-node-${name}-${ordinal}`),
-            type: "node.updated",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              id: assistantNodeId,
-              threadId: longThreadId,
-              runId,
-              parentNodeId: rootNodeId,
-              rootNodeId,
-              kind: "assistant_message",
-              status: "completed",
-              countsForRun: false,
-              providerThreadId: longProviderThread.id,
-              providerTurnId,
-              nativeItemRef: null,
-              runtimeRequestId: null,
-              checkpointScopeId: null,
-              startedAt: now,
-              completedAt: now,
-            },
-          },
-          {
-            id: EventId.make(`ev-turn-${name}-${ordinal}`),
-            type: "provider-turn.updated",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              id: providerTurnId,
-              providerThreadId: longProviderThread.id,
-              nodeId: rootNodeId,
-              runAttemptId: attemptId,
-              nativeTurnRef: {
-                driver: longDriver,
-                nativeId: `native-turn-${ordinal}`,
-                strength: "weak",
-              },
-              ordinal,
-              status: "completed",
-              startedAt: now,
-              completedAt: now,
-            },
-          },
-          {
-            id: EventId.make(`ev-msg-${name}-${ordinal}`),
-            type: "message.updated",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              createdBy: "user",
-              creationSource: "web",
-              id: messageId,
-              threadId: longThreadId,
-              runId,
-              nodeId: rootNodeId,
-              role: "user",
-              text: turn.user,
-              attachments: [],
-              streaming: false,
-              createdAt: now,
-              updatedAt: now,
-            },
-          },
-          {
-            id: EventId.make(`ev-uitem-${name}-${ordinal}`),
-            type: "turn-item.updated",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              createdBy: "user",
-              creationSource: "web",
-              id: TurnItemId.make(`item-u-${name}-${ordinal}`),
-              threadId: longThreadId,
-              runId,
-              nodeId: rootNodeId,
-              providerThreadId: longProviderThread.id,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: ordinal * 2 - 1,
-              status: "completed",
-              title: null,
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              type: "user_message",
-              messageId,
-              inputIntent: "turn_start",
-              text: turn.user,
-              attachments: [],
-            },
-          },
-          {
-            id: EventId.make(`ev-aitem-${name}-${ordinal}`),
-            type: "turn-item.updated",
-            threadId: longThreadId,
-            occurredAt: now,
-            payload: {
-              id: TurnItemId.make(`item-a-${name}-${ordinal}`),
-              threadId: longThreadId,
-              runId,
-              nodeId: assistantNodeId,
-              providerThreadId: longProviderThread.id,
-              providerTurnId,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: ordinal * 2,
-              status: "completed",
-              title: null,
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              type: "assistant_message",
-              messageId: assistantMessageId,
-              text: turn.assistant,
-              streaming: false,
-            },
-          },
-        );
-      }
-      yield* sink.write({ events });
-      return yield* methods.plan({
-        source: {
-          thread: longThread,
-          providerThread: longProviderThread,
-          providerSession: undefined,
-        },
-        proof: {
-          idle: true,
-          routeKey: "fixture",
-          historyHead: `native-${name}`,
-          diagnosis: "length-refusal",
-        },
-        order: ContextRescueMethod.literals,
-      });
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          EventSink.layer.pipe(Layer.provide(Layer.merge(EventStore.layer, ProjectionStore.layer))),
+      const sql = yield* SqlClient.SqlClient;
+      const ingested = yield* ingestRealOmpTurns({ name, turns });
+      const ompInstanceId = ingested.instanceId;
+      const methods = yield* ContextRescueMethods.pipe(
+        Effect.provide(
           ContextRescueSeeds.layer.pipe(
             Layer.provide(
               Layer.mergeAll(
+                Layer.succeed(SqlClient.SqlClient, sql),
+                ServerSettings.layerTest(
+                  knownCredentials.length === 0
+                    ? undefined
+                    : {
+                        providerInstances: {
+                          [ompInstanceId]: {
+                            driver: ProviderDriverKind.make("omp"),
+                            environment: knownCredentials.map((value, index) => ({
+                              name: `SECRET_${index}`,
+                              value,
+                              sensitive: true,
+                              valueRedacted: true,
+                            })),
+                          },
+                        },
+                      },
+                ),
                 Layer.succeed(TextGeneration.RescueSummary, {
                   resolve: () =>
                     Effect.succeed({
@@ -1262,10 +1066,7 @@ describe("bounded rescue planning on long and oversized conversations", () => {
                   assess: () =>
                     Effect.succeed({
                       current: {
-                        selection: {
-                          instanceId: ProviderInstanceId.make("codex"),
-                          model: "fixture-model",
-                        },
+                        selection: ingested.selection,
                         windowTokens: 200_000,
                         maxWireBytes: 250_000,
                         reservedWireBytes: 512,
@@ -1283,11 +1084,14 @@ describe("bounded rescue planning on long and oversized conversations", () => {
                       promotions: [
                         {
                           selection: {
-                            instanceId: ProviderInstanceId.make("codex"),
+                            instanceId: ompInstanceId,
                             model: "large-model",
+                            ...(options?.promotionOptions === undefined
+                              ? {}
+                              : { options: options.promotionOptions }),
                           },
                           windowTokens: 1_000_000,
-                          maxWireBytes: 1_048_576,
+                          maxWireBytes: 2_097_152,
                           reservedWireBytes: 512,
                           reservedContextTokens: 16_000,
                           formats: ["history"],
@@ -1311,39 +1115,42 @@ describe("bounded rescue planning on long and oversized conversations", () => {
               ),
             ),
           ),
-        ).pipe(
-          Layer.provide(
-            ServerSettings.layerTest(
-              knownCredentials.length === 0
-                ? undefined
-                : {
-                    providerInstances: {
-                      [ProviderInstanceId.make("codex")]: {
-                        driver: ProviderDriverKind.make("codex"),
-                        environment: knownCredentials.map((value, index) => ({
-                          name: `SECRET_${index}`,
-                          value,
-                          sensitive: true,
-                          valueRedacted: true,
-                        })),
-                      },
-                    },
-                  },
-            ),
-          ),
-          Layer.provide(Sqlite.layerMemory),
         ),
-      ),
-    );
+      );
+      const providerThread =
+        options?.overrideProviderThread === undefined
+          ? ingested.providerThread
+          : options.overrideProviderThread(ingested.providerThread);
+      return yield* methods.plan({
+        source: {
+          thread: ingested.thread,
+          providerThread,
+          providerSession: undefined,
+        },
+        proof: {
+          idle: true,
+          routeKey: "fixture",
+          historyHead: ingested.nativeThreadId,
+          diagnosis: "length-refusal",
+        },
+        order: ContextRescueMethod.literals,
+      });
+    }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped);
 
   effectIt.effect(
     "keeps Shake, Handoff, and Soft available with omission counts when history exceeds 512 records",
     () =>
       Effect.gen(function* () {
-        const turns = Array.from({ length: 260 }, (_, index) => ({
-          user: index === 259 ? "Final goal: keep UTC dates." : `Step ${index + 1}`,
-          assistant: index === 259 ? "File: src/export.ts" : "ok",
-        }));
+        const turns = [
+          {
+            user: "Earlier work before long assistant bursts.",
+            assistant: Array.from({ length: 517 }, () => "ok"),
+          },
+          {
+            user: "Final goal: keep UTC dates.",
+            assistant: "File: src/export.ts",
+          },
+        ];
         const plans = yield* planLongHistory("over-512", turns);
         const byMethod = new Map(plans.map((plan) => [plan.candidate.method, plan]));
         expect(byMethod.get("shake")?.candidate.disposition).toBe("available");
@@ -1514,6 +1321,45 @@ describe("bounded rescue planning on long and oversized conversations", () => {
         expect(promotion?.privateInput).toMatchObject({
           estimatedReplayPrice: { source: "unknown" },
         });
+      }),
+  );
+
+  effectIt.effect(
+    "enforces 64 KiB candidate metadata bound and rejects unproved pending or retired source threads",
+    () =>
+      Effect.gen(function* () {
+        const turns = [{ user: "Keep UTC dates.", assistant: "Checked fixture.ts." }];
+        const oversizedPlans = yield* planLongHistory("oversized-metadata", turns, [], {
+          promotionOptions: [{ id: "huge", value: "x".repeat(70_000) }],
+        });
+        const promotion = oversizedPlans.find((plan) => plan.candidate.method === "promotion");
+        expect(promotion?.candidate).toEqual({
+          method: "promotion",
+          disposition: "unavailable",
+          reason: "seed-unavailable",
+          transfer: "not-sent",
+        });
+        expect(rescuePayloadBytes(promotion?.candidate)).toBeLessThanOrEqual(65_536);
+
+        const pendingPlans = yield* planLongHistory("pending-source", turns, [], {
+          overrideProviderThread: (pt) => ({ ...pt, nativeThreadRef: null }),
+        });
+        expect(pendingPlans.every((plan) => plan.candidate.disposition === "unavailable")).toBe(
+          true,
+        );
+        expect(pendingPlans.every((plan) => plan.candidate.reason === "source-unavailable")).toBe(
+          true,
+        );
+
+        const retiredPlans = yield* planLongHistory("retired-source", turns, [], {
+          overrideProviderThread: (pt) => ({ ...pt, contextRescueRetired: true }),
+        });
+        expect(retiredPlans.every((plan) => plan.candidate.disposition === "unavailable")).toBe(
+          true,
+        );
+        expect(retiredPlans.every((plan) => plan.candidate.reason === "source-unavailable")).toBe(
+          true,
+        );
       }),
   );
 });

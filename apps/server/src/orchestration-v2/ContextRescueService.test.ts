@@ -13,7 +13,6 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
-  TurnItemId,
   OrchestrationV2ThreadStreamItem,
   RunAttemptId,
   NodeId,
@@ -69,6 +68,7 @@ import * as ContextRescue from "./ContextRescueService.ts";
 import {
   contextRescueCancellationId,
   contextRescueJsonDigest,
+  rescuePayloadBytes,
   rescuePromptMatches,
 } from "./ContextRescueRecord.ts";
 import * as Store from "./ContextRescueStore.ts";
@@ -82,6 +82,12 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import {
+  ingestRealOmpTurns,
+  REAL_OMP_DRIVER,
+  REAL_OMP_INSTANCE_ID,
+  REAL_OMP_SELECTION,
+} from "./testkit/RealOmpRescueTurns.ts";
 
 import { isHumanRescueComposerPrompt } from "./ContextRescueComposer.ts";
 
@@ -191,8 +197,12 @@ const layerFixture = (
     readonly authority?: ContextRescue.ContextRescueAuthority["Service"];
     readonly settings?: Parameters<typeof ServerSettings.ServerSettingsService.layerTest>[0];
     readonly checkReplayBudget?: ProviderAdapter.ProviderContextRescueFreshBinding["checkReplayBudget"];
+    readonly instanceId?: ProviderInstanceId;
+    readonly driver?: ProviderDriverKind;
   } = {},
 ) => {
+  const fixtureInstanceId = options.instanceId ?? instanceId;
+  const fixtureDriver = options.driver ?? driver;
   const port = {
     inspect: (source) =>
       Effect.succeed({
@@ -213,8 +223,8 @@ const layerFixture = (
     },
   } satisfies NonNullable<ProviderAdapter.ProviderAdapterV2["Service"]["contextRescue"]>;
   const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
-    instanceId,
-    driver,
+    instanceId: fixtureInstanceId,
+    driver: fixtureDriver,
     contextRescue: port,
     getCapabilities: () => Effect.die("Fixture called unrelated capability port."),
     planSelectionTransition: () => Effect.die("Fixture called provider switch."),
@@ -260,6 +270,20 @@ const layerFixture = (
     EffectOutbox.layer,
     EventSink.layer.pipe(Layer.provide(Layer.merge(EventStore.layer, ProjectionStore.layer))),
   );
+  const fixtureSettings =
+    fixtureInstanceId === REAL_OMP_INSTANCE_ID
+      ? {
+          ...options.settings,
+          providerInstances: {
+            ...options.settings?.providerInstances,
+            [REAL_OMP_INSTANCE_ID]: {
+              driver: REAL_OMP_DRIVER,
+              enabled: true,
+              ...options.settings?.providerInstances?.[REAL_OMP_INSTANCE_ID],
+            },
+          },
+        }
+      : options.settings;
   const rescue = ContextRescue.layer.pipe(
     Layer.provideMerge(stores),
     Layer.provide(
@@ -272,12 +296,12 @@ const layerFixture = (
         ThreadCommandExecutor.layer,
       ),
     ),
-    Layer.provideMerge(ServerSettings.layerTest(options.settings)),
+    Layer.provideMerge(ServerSettings.layerTest(fixtureSettings)),
   );
   return EffectWorker.layer.pipe(
     Layer.provide(Layer.mock(EffectWorker.OrchestrationEffectExecutorV2)({})),
     Layer.provideMerge(rescue),
-    Layer.provide(Sqlite.layerMemory),
+    Layer.provideMerge(Sqlite.layerMemory),
   );
 };
 
@@ -1232,206 +1256,37 @@ for (const [variant, shouldRearm] of [
   );
 }
 
-const committedRescueHistory = (
-  threadId: ThreadId,
-  providerThread: OrchestrationV2ProviderThread,
-  now: DateTime.Utc,
+const ompPromotedSelection = { instanceId: REAL_OMP_INSTANCE_ID, model: "large-fixture" };
+
+const ingestRealOmpRescueThread = (
+  name: string,
   options?: {
+    readonly first?: "soft" | "promotion" | "default";
+    readonly customOrder?: ReadonlyArray<ContextRescueMethod>;
     readonly userSuffix?: string;
     readonly assistantSuffix?: string;
+    readonly assistantText?: string;
   },
-): ReadonlyArray<OrchestrationV2DomainEvent> => {
-  const runId = RunId.make("accepted-run");
-  const nodeId = NodeId.make("accepted-root");
-  const assistantNodeId = NodeId.make("accepted-assistant-node");
-  const attemptId = RunAttemptId.make("accepted-attempt");
-  const providerTurnId = ProviderTurnId.make("accepted-turn");
-  const messageId = MessageId.make("accepted-message");
-  const assistantMessageId = MessageId.make("accepted-assistant-message");
-  const userText = `Fix the date export without changing UTC.${options?.userSuffix ?? ""}`;
-  const assistantText = `File: src/export.ts\nNext step: add tests.${options?.assistantSuffix ?? ""}`;
-  const provenance = { createdBy: "user", creationSource: "web" } as const;
-  return [
-    {
-      id: EventId.make("accepted-run"),
-      type: "run.created",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: runId,
-        threadId,
-        ordinal: 1,
-        providerInstanceId: instanceId,
-        providerThreadId: providerThread.id,
-        modelSelection: selection,
-        userMessageId: messageId,
-        rootNodeId: nodeId,
-        activeAttemptId: attemptId,
-        status: "completed",
-        requestedAt: now,
-        startedAt: now,
-        completedAt: now,
-        checkpointId: null,
-        contextHandoffId: null,
+) => {
+  const first = options?.first ?? "soft";
+  const contextRescueOrder =
+    options?.customOrder !== undefined
+      ? options.customOrder
+      : first === "default"
+        ? undefined
+        : order(first);
+  return ingestRealOmpTurns({
+    name,
+    ...(contextRescueOrder === undefined ? {} : { contextRescueOrder }),
+    turns: [
+      {
+        user: `Fix the date export without changing UTC.${options?.userSuffix ?? ""}`,
+        assistant:
+          options?.assistantText ??
+          `File: src/export.ts\nNext step: add tests.${options?.assistantSuffix ?? ""}`,
       },
-    },
-    {
-      id: EventId.make("accepted-attempt"),
-      type: "run-attempt.created",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: attemptId,
-        nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? "missing",
-        runId,
-        attemptOrdinal: 1,
-        rootNodeId: nodeId,
-        providerInstanceId: instanceId,
-        providerThreadId: providerThread.id,
-        providerTurnId: null,
-        reason: "initial",
-        status: "completed",
-        startedAt: now,
-        completedAt: now,
-      },
-    },
-    {
-      id: EventId.make("accepted-root-node"),
-      type: "node.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: nodeId,
-        threadId,
-        runId,
-        parentNodeId: null,
-        rootNodeId: nodeId,
-        kind: "root_turn",
-        status: "completed",
-        countsForRun: true,
-        providerThreadId: providerThread.id,
-        providerTurnId: null,
-        nativeItemRef: null,
-        runtimeRequestId: null,
-        checkpointScopeId: null,
-        startedAt: now,
-        completedAt: now,
-      },
-    },
-    {
-      id: EventId.make("accepted-assistant-node"),
-      type: "node.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: assistantNodeId,
-        threadId,
-        runId,
-        parentNodeId: nodeId,
-        rootNodeId: nodeId,
-        kind: "assistant_message",
-        status: "completed",
-        countsForRun: false,
-        providerThreadId: providerThread.id,
-        providerTurnId,
-        nativeItemRef: null,
-        runtimeRequestId: null,
-        checkpointScopeId: null,
-        startedAt: now,
-        completedAt: now,
-      },
-    },
-    {
-      id: EventId.make("accepted-turn"),
-      type: "provider-turn.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: providerTurnId,
-        providerThreadId: providerThread.id,
-        nodeId,
-        runAttemptId: attemptId,
-        nativeTurnRef: { driver, nativeId: "native:accepted", strength: "weak" },
-        ordinal: 1,
-        status: "completed",
-        startedAt: now,
-        completedAt: now,
-      },
-    },
-    {
-      id: EventId.make("accepted-message"),
-      type: "message.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        ...provenance,
-        id: messageId,
-        threadId,
-        runId,
-        nodeId,
-        role: "user",
-        text: userText,
-        attachments: [],
-        streaming: false,
-        createdAt: now,
-        updatedAt: now,
-      },
-    },
-    {
-      id: EventId.make("accepted-item"),
-      type: "turn-item.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        ...provenance,
-        id: TurnItemId.make("accepted-item"),
-        threadId,
-        runId,
-        nodeId,
-        providerThreadId: providerThread.id,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 1,
-        status: "completed",
-        title: null,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "user_message",
-        messageId,
-        inputIntent: "turn_start",
-        text: userText,
-        attachments: [],
-      },
-    },
-    {
-      id: EventId.make("accepted-assistant-item"),
-      type: "turn-item.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: TurnItemId.make("accepted-assistant-item"),
-        threadId,
-        runId,
-        nodeId: assistantNodeId,
-        providerThreadId: providerThread.id,
-        providerTurnId,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: 2,
-        status: "completed",
-        title: null,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "assistant_message",
-        messageId: assistantMessageId,
-        text: assistantText,
-        streaming: false,
-      },
-    },
-  ];
+    ],
+  });
 };
 
 effectIt.effect.each([
@@ -1489,6 +1344,7 @@ effectIt.effect.each([
   let generations = 0;
   let bindings = 0;
   let generatorRouteKey = "summary-fixture";
+  let goalSourceId = "";
   const seedCanary = "fixture-private-generated-summary";
   const configuredCredential = "synthetic-sensitive-provider-variable";
   const sourceCredential = "synthetic-source-provider-variable";
@@ -1539,13 +1395,13 @@ effectIt.effect.each([
                           type: "accepted",
                           text: JSON.stringify({
                             goal: {
-                              sourceId: "accepted-item",
+                              sourceId: goalSourceId,
                               text: 'Fix the date export without changing UTC. [redacted] {"api_key": [redacted]}',
                             },
                             facts: [
                               {
                                 kind: "fact",
-                                sourceIds: ["accepted-item"],
+                                sourceIds: [goalSourceId],
                                 text: `${seedCanary} ${configuredCredential}`,
                               },
                             ],
@@ -1565,7 +1421,7 @@ effectIt.effect.each([
           assess: () =>
             Effect.succeed({
               current: {
-                selection,
+                selection: REAL_OMP_SELECTION,
                 windowTokens: 200_000,
                 maxWireBytes: 32_768,
                 reservedWireBytes: 512,
@@ -1592,17 +1448,13 @@ effectIt.effect.each([
   return Effect.gen(function* () {
     const service = yield* ContextRescue.ContextRescueService;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-    const sink = yield* EventSink.EventSinkV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const { threadId, providerThread, events, now } = yield* makeThread("real-seed-plans");
-    yield* sink.write({
-      events: [
-        ...events,
-        ...committedRescueHistory(threadId, providerThread, now, {
-          userSuffix: ` ${sourceCredential} {"api_key": "json-only-secret"}`,
-        }),
-      ],
+    const ingested = yield* ingestRealOmpRescueThread(`real-seed-plans-${fixture.outcome}`, {
+      first: "soft",
+      userSuffix: ` ${sourceCredential} {"api_key": "json-only-secret"}`,
     });
+    const threadId = ingested.threadId;
+    goalSourceId = ingested.userItemIds[0]!;
     const preflight = yield* service.preflight({ threadId, route: "fresh" }, human);
     const cut = requiredCut(preflight);
     expect(generations).toBe(0);
@@ -1641,6 +1493,7 @@ effectIt.effect.each([
         "forbidden",
       );
       const snapshot = yield* projections.getThreadSnapshot(threadId);
+      expect(snapshot.projection.thread.activeProviderThreadId).not.toContain(reserved.id);
       const encode = Schema.encodeEffect(
         Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
       );
@@ -1668,13 +1521,17 @@ effectIt.effect.each([
       expect(spanNames.filter((name) => name.startsWith("ContextRescueSeeds."))).toEqual([]);
     }
   }).pipe(
+    Effect.scoped,
     Effect.provide(
       layerFixture({
+        instanceId: REAL_OMP_INSTANCE_ID,
+        driver: REAL_OMP_DRIVER,
         methods,
         settings: {
           providerInstances: {
-            [instanceId]: {
-              driver,
+            [REAL_OMP_INSTANCE_ID]: {
+              driver: REAL_OMP_DRIVER,
+              enabled: true,
               environment: [
                 {
                   name: "CUSTOM_PROVIDER_VALUE",
@@ -1715,6 +1572,7 @@ effectIt.effect.each([
 
 const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (input: {
   readonly threadId: ThreadId;
+  readonly receiptId: string;
   readonly expectedMethod: ContextRescueMethod;
   readonly expectedFormat: "text" | "history" | "frames";
   readonly expectedSelection: typeof selection;
@@ -1732,6 +1590,7 @@ const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (inp
   if (providerThread?.nativeThreadRef?.nativeId == null) {
     throw new Error("Expected committed fresh replacement binding.");
   }
+  expect(providerThread.id).not.toContain(input.receiptId);
   const nativeThreadId = providerThread.nativeThreadRef.nativeId;
   const runId = RunId.make(`run-deliver-${input.suffix}`);
   const attemptId = RunAttemptId.make(`attempt-deliver-${input.suffix}`);
@@ -1755,7 +1614,7 @@ const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (inp
     id: runId,
     threadId: input.threadId,
     ordinal: 2,
-    providerInstanceId: instanceId,
+    providerInstanceId: input.expectedSelection.instanceId,
     modelSelection: input.expectedSelection,
     providerThreadId: providerThread.id,
     userMessageId: messageId,
@@ -1844,7 +1703,7 @@ const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (inp
       },
     },
     {
-      instanceId,
+      instanceId: input.expectedSelection.instanceId,
       deliverRescueSeed: ({ seed }) =>
         Effect.sync(() => {
           deliveredSeed = seed;
@@ -1862,7 +1721,6 @@ const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (inp
   return deliveredSeed!;
 });
 
-const promotedSelection = { instanceId, model: "large-fixture" };
 const realVisionRoute = {
   imageTokens: () => 40,
   textTokens: (text: string) => Math.ceil(Buffer.byteLength(text) / 3),
@@ -1876,7 +1734,7 @@ effectIt.effect.each([
     expectedMethod: "shake" as const,
     expectedFormat: "history" as const,
     expectedVisited: ["shake"] as const,
-    expectedSelection: selection,
+    expectedSelection: REAL_OMP_SELECTION,
     formats: ["text", "history", "frames"] as const,
     maxWireBytes: 250_000,
     withVision: true,
@@ -1890,7 +1748,7 @@ effectIt.effect.each([
     expectedMethod: "handoff" as const,
     expectedFormat: "text" as const,
     expectedVisited: ["shake", "handoff"] as const,
-    expectedSelection: selection,
+    expectedSelection: REAL_OMP_SELECTION,
     formats: ["text"] as const,
     maxWireBytes: 32_768,
     withVision: false,
@@ -1904,7 +1762,7 @@ effectIt.effect.each([
     expectedMethod: "snapcompact" as const,
     expectedFormat: "frames" as const,
     expectedVisited: ["shake", "handoff", "snapcompact"] as const,
-    expectedSelection: selection,
+    expectedSelection: REAL_OMP_SELECTION,
     formats: ["frames"] as const,
     maxWireBytes: 250_000,
     withVision: true,
@@ -1918,13 +1776,13 @@ effectIt.effect.each([
     expectedMethod: "soft" as const,
     expectedFormat: "text" as const,
     expectedVisited: ["shake", "handoff", "snapcompact", "soft"] as const,
-    expectedSelection: selection,
+    expectedSelection: REAL_OMP_SELECTION,
     formats: ["text"] as const,
     maxWireBytes: 4_608,
     withVision: false,
     withPromotion: false,
     softAvailable: true,
-    assistantSuffix: `\n${Array.from({ length: 12 }, (_, index) => `Open issue: item-${index}-${"X".repeat(360)}`).join("\n")}`,
+    assistantSuffix: `\n${Array.from({ length: 12 }, (_, index) => `Open issue: item-${index}-${"X".repeat(330)}`).join("\n")}`,
   },
   {
     name: "authorized agent runs full default order reaching Soft (position 4)",
@@ -1932,13 +1790,13 @@ effectIt.effect.each([
     expectedMethod: "soft" as const,
     expectedFormat: "text" as const,
     expectedVisited: ["shake", "handoff", "snapcompact", "soft"] as const,
-    expectedSelection: selection,
+    expectedSelection: REAL_OMP_SELECTION,
     formats: ["text"] as const,
     maxWireBytes: 4_608,
     withVision: false,
     withPromotion: false,
     softAvailable: true,
-    assistantSuffix: `\n${Array.from({ length: 12 }, (_, index) => `Open issue: item-${index}-${"X".repeat(360)}`).join("\n")}`,
+    assistantSuffix: `\n${Array.from({ length: 12 }, (_, index) => `Open issue: item-${index}-${"X".repeat(330)}`).join("\n")}`,
   },
   {
     name: "default order advances through all earlier methods to Promotion for human (position 5)",
@@ -1946,7 +1804,7 @@ effectIt.effect.each([
     expectedMethod: "promotion" as const,
     expectedFormat: "history" as const,
     expectedVisited: ["shake", "handoff", "snapcompact", "soft", "promotion"] as const,
-    expectedSelection: promotedSelection,
+    expectedSelection: ompPromotedSelection,
     formats: [] as const,
     maxWireBytes: 2_000,
     withVision: false,
@@ -1960,7 +1818,7 @@ effectIt.effect.each([
     expectedMethod: "promotion" as const,
     expectedFormat: "history" as const,
     expectedVisited: ["shake", "handoff", "snapcompact", "soft", "promotion"] as const,
-    expectedSelection: promotedSelection,
+    expectedSelection: ompPromotedSelection,
     formats: [] as const,
     maxWireBytes: 2_000,
     withVision: false,
@@ -1970,6 +1828,8 @@ effectIt.effect.each([
   },
 ])("real Seeds.layer end-to-end: $name", (fixture) => {
   const access = fixture.actor === "agent" ? agent : human;
+  let userSourceId = "";
+  let assistantSourceId = "";
   const summary = TextGeneration.RescueSummary.of({
     resolve: () =>
       Effect.succeed(
@@ -1994,13 +1854,13 @@ effectIt.effect.each([
                     type: "accepted",
                     text: JSON.stringify({
                       goal: {
-                        sourceId: "accepted-item",
+                        sourceId: userSourceId,
                         text: "Fix the date export without changing UTC.",
                       },
                       facts: [
                         {
                           kind: "remaining",
-                          sourceIds: ["accepted-assistant-item"],
+                          sourceIds: [assistantSourceId],
                           text: "Finish tests in src/export.ts.",
                         },
                       ],
@@ -2018,7 +1878,7 @@ effectIt.effect.each([
           assess: () =>
             Effect.succeed({
               current: {
-                selection,
+                selection: REAL_OMP_SELECTION,
                 windowTokens: 200_000,
                 maxWireBytes: fixture.maxWireBytes,
                 reservedWireBytes: 512,
@@ -2029,7 +1889,7 @@ effectIt.effect.each([
               promotions: fixture.withPromotion
                 ? [
                     {
-                      selection: promotedSelection,
+                      selection: ompPromotedSelection,
                       windowTokens: 1_000_000,
                       maxWireBytes: 950_000,
                       reservedWireBytes: 512,
@@ -2046,21 +1906,23 @@ effectIt.effect.each([
   return Effect.gen(function* () {
     const service = yield* ContextRescue.ContextRescueService;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-    const sink = yield* EventSink.EventSinkV2;
     const slug = `${fixture.expectedMethod}-${fixture.actor}`;
-    const { threadId, providerThread, events, now } = yield* makeThread(`e2e-${slug}`, "default");
-    yield* sink.write({
-      events: [
-        ...events,
-        ...committedRescueHistory(threadId, providerThread, now, {
-          assistantSuffix: fixture.assistantSuffix,
-        }),
-      ],
+    const ingested = yield* ingestRealOmpRescueThread(`e2e-${slug}`, {
+      first: "default",
+      assistantSuffix: fixture.assistantSuffix,
     });
+    const threadId = ingested.threadId;
+    userSourceId = ingested.userItemIds[0]!;
+    assistantSourceId = ingested.assistantItemIds[0]!;
     const preflight = yield* service.preflight({ threadId, route: "fresh" }, access);
     expect(preflight.orderSource).toBe("default");
     expect(preflight.order).toEqual(ContextRescueMethod.literals);
     const cut = requiredCut(preflight);
+    if (fixture.actor === "human" && fixture.softAvailable) {
+      expect(yield* service.details({ threadId, cut, method: "soft" }, human)).toMatchObject({
+        inputText: expect.stringContaining("Fix the date export without changing UTC."),
+      });
+    }
     const reserved = yield* service.start(
       { threadId, cut, requestId: CommandId.make(`start-${slug}`) },
       access,
@@ -2077,6 +1939,29 @@ effectIt.effect.each([
     });
     expect(prepared?.candidates.map(({ method }) => method)).toEqual(fixture.expectedVisited);
 
+    if (fixture.expectedMethod === "handoff") {
+      expect(
+        yield* service.details({ threadId, receiptId: reserved.id, method: "handoff" }, human),
+      ).toMatchObject({
+        receiptId: reserved.id,
+        seedText: expect.stringContaining("Verified progress\nUnknown."),
+      });
+      expect(
+        yield* service.details({ threadId, receiptId: reserved.id, method: "soft" }, human),
+      ).not.toHaveProperty("seedText");
+    } else if (fixture.expectedMethod === "soft") {
+      expect(
+        yield* service.details({ threadId, receiptId: reserved.id, method: "soft" }, human),
+      ).toMatchObject({
+        receiptId: reserved.id,
+        inputText: expect.stringContaining("Fix the date export without changing UTC."),
+        seedText: expect.stringContaining("Finish tests in src/export.ts."),
+      });
+      expect(
+        yield* service.details({ threadId, receiptId: reserved.id, method: "handoff" }, human),
+      ).not.toHaveProperty("seedText");
+    }
+
     // Server restart while Prepared must preserve valid real seeds across all five methods.
     yield* service.recover();
     expect(yield* service.status({ threadId }, human)).toMatchObject({
@@ -2090,6 +1975,7 @@ effectIt.effect.each([
 
     const delivered = yield* deliverPreparedSeed({
       threadId,
+      receiptId: reserved.id,
       expectedMethod: fixture.expectedMethod,
       expectedFormat: fixture.expectedFormat,
       expectedSelection: fixture.expectedSelection,
@@ -2113,7 +1999,16 @@ effectIt.effect.each([
       expect(delivered.payload).toContain("Verified progress\nUnknown.");
       expect(delivered.payload).toContain("src/export.ts");
     }
-  }).pipe(Effect.provide(layerFixture({ methods })));
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      layerFixture({
+        instanceId: REAL_OMP_INSTANCE_ID,
+        driver: REAL_OMP_DRIVER,
+        methods,
+      }),
+    ),
+  );
 });
 
 effectIt.effect(
@@ -2152,7 +2047,7 @@ effectIt.effect(
             assess: () =>
               Effect.succeed({
                 current: {
-                  selection,
+                  selection: REAL_OMP_SELECTION,
                   windowTokens: 200_000,
                   maxWireBytes: 32_768,
                   reservedWireBytes: 512,
@@ -2161,7 +2056,7 @@ effectIt.effect(
                 },
                 promotions: [
                   {
-                    selection: promotedSelection,
+                    selection: ompPromotedSelection,
                     windowTokens: 1_000_000,
                     maxWireBytes: 950_000,
                     reservedWireBytes: 512,
@@ -2177,18 +2072,12 @@ effectIt.effect(
     return Effect.gen(function* () {
       const service = yield* ContextRescue.ContextRescueService;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const sink = yield* EventSink.EventSinkV2;
-      const { threadId, providerThread, events, now } = yield* makeThread(
-        "e2e-soft-refused-promo",
-        "default",
-        ProviderSessionId.make("fixture-runtime"),
-        ["soft", "promotion", "shake", "handoff", "snapcompact"],
-      );
-      yield* sink.write({
-        events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+      const ingested = yield* ingestRealOmpRescueThread("e2e-soft-refused-promo", {
+        customOrder: ["soft", "promotion", "shake", "handoff", "snapcompact"],
       });
+      const threadId = ingested.threadId;
       const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
-      yield* service.start(
+      const reserved = yield* service.start(
         { threadId, cut, requestId: CommandId.make("start-soft-refused-promo") },
         human,
       );
@@ -2201,12 +2090,22 @@ effectIt.effect(
       ]);
       yield* deliverPreparedSeed({
         threadId,
+        receiptId: reserved.id,
         expectedMethod: "promotion",
         expectedFormat: "history",
-        expectedSelection: promotedSelection,
+        expectedSelection: ompPromotedSelection,
         suffix: "soft-refused-promo",
       });
-    }).pipe(Effect.provide(layerFixture({ methods })));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerFixture({
+          instanceId: REAL_OMP_INSTANCE_ID,
+          driver: REAL_OMP_DRIVER,
+          methods,
+        }),
+      ),
+    );
   },
 );
 
@@ -2247,11 +2146,20 @@ const layerOrchestratorFixture = (
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
     readonly native?: ProviderAdapter.ProviderContextRescueNative;
     readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
+    readonly methods?: Layer.Layer<
+      ContextRescue.ContextRescueMethods,
+      never,
+      SqlClient.SqlClient | ServerSettings.ServerSettingsService
+    >;
+    readonly instanceId?: ProviderInstanceId;
+    readonly driver?: ProviderDriverKind;
     readonly databaseLayer?: NonNullable<
       Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
     >["databaseLayer"];
   } = {},
 ) => {
+  const fixtureInstanceId = options.instanceId ?? instanceId;
+  const fixtureDriver = options.driver ?? driver;
   const port = {
     inspect: (source) =>
       Effect.succeed({
@@ -2273,43 +2181,45 @@ const layerOrchestratorFixture = (
     },
   } satisfies NonNullable<ProviderAdapter.ProviderAdapterV2["Service"]["contextRescue"]>;
   const adapter = {
-    instanceId,
-    driver,
+    instanceId: fixtureInstanceId,
+    driver: fixtureDriver,
     contextRescue: port,
     getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("Orchestrator fixture runs never open a real provider."),
   } as ProviderAdapter.ProviderAdapterV2["Service"];
-  const methods = Layer.succeed(ContextRescue.ContextRescueMethods, {
-    plan:
-      options.plan ??
-      (({ order }) =>
-        Effect.succeed(
-          order.map((method) => ({
-            candidate: {
-              method,
-              disposition:
-                method === "soft" || method === "promotion" ? "available" : "unavailable",
-              ...(method === "promotion"
-                ? { targetSelection: { ...selection, model: "large-fixture" } }
-                : {}),
-            },
-            ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
-          })),
-        )),
-    prepare: ({ plan, issue }) => {
-      const seed = Effect.succeed({
-        type: "accepted",
-        value: {
-          method: plan.candidate.method,
-          format: "text",
-          payload: "Fixture seed.",
-          digest: contextRescueJsonDigest("Fixture seed."),
-        },
-      } as const);
-      return plan.candidate.method === "soft" ? issue(seed) : seed;
-    },
-  });
+  const methods =
+    options.methods ??
+    Layer.succeed(ContextRescue.ContextRescueMethods, {
+      plan:
+        options.plan ??
+        (({ order }) =>
+          Effect.succeed(
+            order.map((method) => ({
+              candidate: {
+                method,
+                disposition:
+                  method === "soft" || method === "promotion" ? "available" : "unavailable",
+                ...(method === "promotion"
+                  ? { targetSelection: { ...selection, model: "large-fixture" } }
+                  : {}),
+              },
+              ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
+            })),
+          )),
+      prepare: ({ plan, issue }) => {
+        const seed = Effect.succeed({
+          type: "accepted",
+          value: {
+            method: plan.candidate.method,
+            format: "text",
+            payload: "Fixture seed.",
+            digest: contextRescueJsonDigest("Fixture seed."),
+          },
+        } as const);
+        return plan.candidate.method === "soft" ? issue(seed) : seed;
+      },
+    });
   const database = options.databaseLayer ?? Sqlite.layerMemory;
   const registry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
   const harness = ProviderReplayHarness.layerWithRegistry(
@@ -2325,8 +2235,17 @@ const layerOrchestratorFixture = (
     CommandReceiptStore.layer.pipe(Layer.provide(database)),
     harness,
   );
+  const rescueSettings =
+    fixtureInstanceId === REAL_OMP_INSTANCE_ID
+      ? ServerSettings.layerTest({
+          providerInstances: {
+            [REAL_OMP_INSTANCE_ID]: { driver: REAL_OMP_DRIVER, enabled: true },
+          },
+        })
+      : Layer.empty;
+  const rescueDeps = Layer.mergeAll(baseStores, rescueSettings);
   const rescue = ContextRescue.layer.pipe(
-    Layer.provide(Layer.mergeAll(baseStores, methods, registry)),
+    Layer.provide(Layer.mergeAll(rescueDeps, methods.pipe(Layer.provide(rescueDeps)), registry)),
   );
   return ThreadManagementService.layer.pipe(Layer.provideMerge(Layer.mergeAll(baseStores, rescue)));
 };
@@ -3047,7 +2966,7 @@ effectIt.effect(
               assess: () =>
                 Effect.succeed({
                   current: {
-                    selection,
+                    selection: REAL_OMP_SELECTION,
                     windowTokens: 200_000,
                     maxWireBytes: 32_768,
                     reservedWireBytes: 512,
@@ -3063,14 +2982,9 @@ effectIt.effect(
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const sink = yield* EventSink.EventSinkV2;
         const projections = yield* ProjectionStore.ProjectionStoreV2;
-        const { threadId, providerThread, events, now } = yield* makeThread(
-          "stop-real-soft",
-          "soft",
-        );
-        yield* sink.write({
-          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        const { threadId, providerThread } = yield* ingestRealOmpRescueThread("stop-real-soft", {
+          first: "soft",
         });
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const started = yield* service.start(
@@ -3092,7 +3006,16 @@ effectIt.effect(
         expect((yield* projections.getThread(threadId)).activeProviderThreadId).toBe(
           providerThread.id,
         );
-      }).pipe(Effect.provide(layerFixture({ methods: softMethods })));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
+            methods: softMethods,
+          }),
+        ),
+      );
 
       // 2. Stop during Snapcompact preparation interrupts cleanly; Stop while Prepared discards seed.
       const snapEntered = yield* Deferred.make<void>();
@@ -3110,7 +3033,7 @@ effectIt.effect(
                   snapAssessCalls += 1;
                   const fit = {
                     current: {
-                      selection,
+                      selection: REAL_OMP_SELECTION,
                       windowTokens: 200_000,
                       maxWireBytes: 250_000,
                       reservedWireBytes: 512,
@@ -3137,19 +3060,10 @@ effectIt.effect(
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const sink = yield* EventSink.EventSinkV2;
         const projections = yield* ProjectionStore.ProjectionStoreV2;
-        const { threadId, providerThread, events, now } = yield* makeThread(
-          "stop-real-snap",
-          "default",
-        );
-        yield* sink.write({
-          events: [
-            ...events,
-            ...committedRescueHistory(threadId, providerThread, now, {
-              assistantSuffix: `\n${"Source fixture.ts\n".repeat(110)}Use 年 as canary.`,
-            }),
-          ],
+        const { threadId, providerThread } = yield* ingestRealOmpRescueThread("stop-real-snap", {
+          first: "default",
+          assistantSuffix: `\n${"Source fixture.ts\n".repeat(110)}Use 年 as canary.`,
         });
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const started = yield* service.start(
@@ -3191,10 +3105,19 @@ effectIt.effect(
           queueHeld: true,
           replacementCommitted: true,
         });
-        expect((yield* projections.getThread(threadId)).activeProviderThreadId).not.toBe(
-          providerThread.id,
-        );
-      }).pipe(Effect.provide(layerFixture({ methods: snapMethods })));
+        const replacementPtId = (yield* projections.getThread(threadId)).activeProviderThreadId;
+        expect(replacementPtId).not.toBe(providerThread.id);
+        expect(replacementPtId).not.toContain(started2.id);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
+            methods: snapMethods,
+          }),
+        ),
+      );
     }),
 );
 
@@ -3594,7 +3517,7 @@ effectIt.effect(
                 assess: () =>
                   Effect.succeed({
                     current: {
-                      selection,
+                      selection: REAL_OMP_SELECTION,
                       windowTokens: 200_000,
                       maxWireBytes: 32_768,
                       reservedWireBytes: 512,
@@ -3613,13 +3536,8 @@ effectIt.effect(
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const sink = yield* EventSink.EventSinkV2;
-        const { threadId, providerThread, events, now } = yield* makeThread(
-          "recover-real-reserved",
-          "soft",
-        );
-        yield* sink.write({
-          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        const { threadId } = yield* ingestRealOmpRescueThread("recover-real-reserved", {
+          first: "soft",
         });
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const started = yield* service.start(
@@ -3636,8 +3554,11 @@ effectIt.effect(
           queueHeld: true,
         });
       }).pipe(
+        Effect.scoped,
         Effect.provide(
           layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
             methods: makeSoftLayer(() =>
               Effect.sync(() => {
                 reservedGenerations += 1;
@@ -3653,13 +3574,8 @@ effectIt.effect(
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const sink = yield* EventSink.EventSinkV2;
-        const { threadId, providerThread, events, now } = yield* makeThread(
-          "recover-real-issuing",
-          "soft",
-        );
-        yield* sink.write({
-          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        const { threadId } = yield* ingestRealOmpRescueThread("recover-real-issuing", {
+          first: "soft",
         });
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const started = yield* service.start(
@@ -3678,8 +3594,11 @@ effectIt.effect(
           candidates: [expect.objectContaining({ method: "soft", transfer: "unconfirmed" })],
         });
       }).pipe(
+        Effect.scoped,
         Effect.provide(
           layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
             methods: makeSoftLayer(() =>
               Deferred.succeed(issuingEntered, undefined).pipe(Effect.andThen(Effect.never)),
             ),
@@ -3689,17 +3608,15 @@ effectIt.effect(
 
       // 3. Restart after Soft accepted, mid-fresh.prepare -> outcome-unknown preserving confirmed Soft transfer.
       const freshEntered = yield* Deferred.make<void>();
+      let recoverGoalSourceId = "";
       yield* Effect.gen(function* () {
         const service = yield* ContextRescue.ContextRescueService;
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        const sink = yield* EventSink.EventSinkV2;
-        const { threadId, providerThread, events, now } = yield* makeThread(
-          "recover-real-confirmed",
-          "soft",
-        );
-        yield* sink.write({
-          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        const ingested = yield* ingestRealOmpRescueThread("recover-real-confirmed", {
+          first: "soft",
         });
+        const threadId = ingested.threadId;
+        recoverGoalSourceId = ingested.userItemIds[0]!;
         const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
         const started = yield* service.start(
           { threadId, cut, requestId: CommandId.make("recover-confirmed-req") },
@@ -3718,14 +3635,17 @@ effectIt.effect(
           candidates: [expect.objectContaining({ method: "soft", transfer: "confirmed" })],
         });
       }).pipe(
+        Effect.scoped,
         Effect.provide(
           layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
             methods: makeSoftLayer(() =>
               Effect.succeed({
                 type: "accepted" as const,
                 text: JSON.stringify({
                   goal: {
-                    sourceId: "accepted-item",
+                    sourceId: recoverGoalSourceId,
                     text: "Fix the date export without changing UTC.",
                   },
                   facts: [],
@@ -5192,4 +5112,488 @@ effectIt.effect.each([
       expect(reholdMarker).toBeDefined();
       expect(reholdMarker!.sequence - holdEvent!.sequence).toBe(1);
     }).pipe(Effect.provide(layerOrchestratorFixture())),
+);
+
+effectIt.effect(
+  "real Seeds.layer enforces pending binding proof, 6 MiB frames / 2 MiB history bounds, opaque replacement IDs, and Stop/non-Stop queue holds",
+  () =>
+    Effect.gen(function* () {
+      // 1. Pending fresh-session binding with real Seeds.layer + Orchestrator:
+      //    no unproved native ID before proof, opaque replacement ID, non-Stop re-hold projects queueHeld,
+      //    and proof delivery atomically confirms nativeThreadRef + attempt.nativeThreadId.
+      const pendingMethods = Seeds.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TextGeneration.RescueSummary, {
+              resolve: () => Effect.succeed({ type: "unavailable", reason: "unqualified" }),
+            }),
+            Layer.succeed(Seeds.ContextRescuePlanning, {
+              assess: () =>
+                Effect.succeed({
+                  current: {
+                    selection: REAL_OMP_SELECTION,
+                    windowTokens: 200_000,
+                    maxWireBytes: 250_000,
+                    reservedWireBytes: 512,
+                    reservedContextTokens: 16_000,
+                    formats: ["text", "history"],
+                  },
+                  promotions: [],
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const service = yield* ContextRescue.ContextRescueService;
+        const store = yield* Store.ContextRescueStore;
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+        const { threadId } = yield* ingestRealOmpRescueThread("real-seeds-pending", {
+          first: "default",
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const reserved = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("start-real-seeds-pending") },
+          human,
+        );
+        expect(yield* service.runOne()).toBe(true);
+        const preparedStatus = yield* service.status({ threadId }, human);
+        expect(preparedStatus).toMatchObject({
+          id: reserved.id,
+          phase: "prepared",
+          method: "shake",
+          replacementCommitted: true,
+          queueHeld: true,
+          seedTransfer: "not-sent",
+        });
+
+        const afterSwap = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+        const replacementPt = afterSwap.providerThreads.find(
+          (pt) => pt.id === afterSwap.thread.activeProviderThreadId,
+        )!;
+        expect(replacementPt.id).not.toContain(reserved.id);
+        expect(replacementPt.nativeThreadRef).toBeNull();
+        expect(replacementPt.providerSessionId).toBeNull();
+        expect(store.isPendingBinding(replacementPt.id)).toBe(true);
+
+        // Untagged writes attempting to publish an unproved native ID before proof are fenced.
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("rogue-unproved-native"),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...replacementPt,
+                nativeThreadRef: {
+                  driver: REAL_OMP_DRIVER,
+                  nativeId: "rogue-unproved-native-id",
+                  strength: "strong",
+                },
+              },
+            },
+          ],
+        });
+        const stillUnproved = (yield* projections.getThreadRecords(threadId, [
+          "providerThreads",
+        ])).providerThreads.find((pt) => pt.id === replacementPt.id);
+        expect(stillUnproved?.nativeThreadRef).toBeNull();
+
+        // Resume queue, admit first send claiming the real Shake seed, and queue a follow-up meanwhile.
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume-real-seeds-pending-1"),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          ...prompt,
+          commandId: CommandId.make("first-real-seeds-pending"),
+          messageId: MessageId.make("msg-first-real-seeds-pending"),
+          threadId,
+          modelSelection: REAL_OMP_SELECTION,
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* orchestrator.dispatch({
+          ...prompt,
+          commandId: CommandId.make("queued-real-seeds-pending"),
+          messageId: MessageId.make("msg-queued-real-seeds-pending"),
+          threadId,
+          modelSelection: REAL_OMP_SELECTION,
+          dispatchMode: { type: "queue_after_active" },
+        });
+
+        const beforeDeliver = yield* projections.getThreadRecords(threadId, [
+          "runs",
+          "attempts",
+          "providerThreads",
+        ]);
+        const run1 = beforeDeliver.runs.find((run) => run.status === "starting")!;
+        const run2 = beforeDeliver.runs.find((run) => run.status === "queued")!;
+        const attempt1 = beforeDeliver.attempts.find((attempt) => attempt.runId === run1.id)!;
+        const pt1 = beforeDeliver.providerThreads.find((row) => row.id === replacementPt.id)!;
+        expect(run2.queueHeld === true).toBe(false);
+        expect(pt1.nativeThreadRef).toBeNull();
+        const now = yield* DateTime.now;
+        yield* sink.writeIfRunCurrent({
+          threadId,
+          runId: run1.id,
+          activeAttemptId: attempt1.id,
+          expectedStatus: "starting",
+          events: [
+            {
+              id: EventId.make("run1-running-real-seeds-pending"),
+              type: "run.updated",
+              threadId,
+              runId: run1.id,
+              occurredAt: now,
+              payload: { ...run1, status: "running", startedAt: now },
+            },
+          ],
+        });
+
+        const makeTurn = (
+          appThread: OrchestrationV2AppThread,
+          run: OrchestrationV2Run,
+          attemptId: RunAttemptId,
+          pt: OrchestrationV2ProviderThread,
+        ): ProviderAdapter.ProviderAdapterV2TurnInput => ({
+          appThread,
+          threadId,
+          runId: run.id,
+          runOrdinal: run.ordinal,
+          providerTurnOrdinal: 1,
+          attemptId,
+          rootNodeId: run.rootNodeId!,
+          providerThread: pt,
+          message: {
+            messageId: run.userMessageId,
+            text: prompt.text,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: REAL_OMP_SELECTION,
+          runtimePolicy: {
+            cwd: "/fixture",
+            runtimeMode: appThread.runtimeMode,
+            interactionMode: appThread.interactionMode,
+          },
+        });
+
+        // Non-Stop delivery refusal (not-sent) re-holds receipt AND projects queueHeld onto run2.
+        const refused = yield* service
+          .deliver(makeTurn(beforeDeliver.thread, run1, attempt1.id, pt1), {
+            instanceId: REAL_OMP_INSTANCE_ID,
+            deliverRescueSeed: () =>
+              Effect.succeed({
+                type: "refused",
+                reason: "pre-issue-refused",
+                transfer: "not-sent",
+              } as const),
+          })
+          .pipe(Effect.flip);
+        expect(refused.reason).toBe("pre-issue-refused");
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          phase: "prepared",
+          queueHeld: true,
+        });
+        const queuedAfterRehold = (yield* projections.getThreadRecords(threadId, ["runs"], {
+          runStatuses: ["queued"],
+        })).runs;
+        expect(queuedAfterRehold.map((r) => ({ id: r.id, held: r.queueHeld === true }))).toEqual([
+          { id: run2.id, held: true },
+        ]);
+
+        // Settle run1, cancel run2, resume, and deliver the still-prepared real Shake seed with matching proof.
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("interrupt-run1-real-seeds-pending"),
+          threadId,
+          runId: run1.id,
+        });
+        yield* orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make("cancel-run2-real-seeds-pending"),
+          threadId,
+          runId: run2.id,
+        });
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume-real-seeds-pending-2"),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          ...prompt,
+          commandId: CommandId.make("retry-first-real-seeds-pending"),
+          messageId: MessageId.make("msg-retry-first-real-seeds-pending"),
+          threadId,
+          modelSelection: REAL_OMP_SELECTION,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const beforeProof = yield* projections.getThreadRecords(threadId, [
+          "runs",
+          "attempts",
+          "providerThreads",
+        ]);
+        const run3 = beforeProof.runs.find((run) => run.status === "starting")!;
+        const attempt3 = beforeProof.attempts.find((attempt) => attempt.runId === run3.id)!;
+        const pt3 = beforeProof.providerThreads.find((row) => row.id === replacementPt.id)!;
+        yield* sink.writeIfRunCurrent({
+          threadId,
+          runId: run3.id,
+          activeAttemptId: attempt3.id,
+          expectedStatus: "starting",
+          events: [
+            {
+              id: EventId.make("run3-running-real-seeds-pending"),
+              type: "run.updated",
+              threadId,
+              runId: run3.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...run3, status: "running", startedAt: yield* DateTime.now },
+            },
+          ],
+        });
+        let deliveredMethod: ContextRescueMethod | undefined;
+        yield* service.deliver(makeTurn(beforeProof.thread, run3, attempt3.id, pt3), {
+          instanceId: REAL_OMP_INSTANCE_ID,
+          deliverRescueSeed: ({ seed, binding }) =>
+            Effect.sync(() => {
+              deliveredMethod = seed.method;
+              expect(binding).toEqual({
+                kind: "pending",
+                reservationKey: `pending-res-${reserved.id}`,
+              });
+              return {
+                type: "accepted",
+                value: {
+                  nativeThreadId: "confirmed-pending-native",
+                  reservationKey: `pending-res-${reserved.id}`,
+                },
+              } as const;
+            }),
+        });
+        expect(deliveredMethod).toBe("shake");
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          phase: "delivered",
+          seedTransfer: "confirmed",
+        });
+        expect(store.isPendingBinding(replacementPt.id)).toBe(false);
+        const afterProof = yield* projections.getThreadRecords(threadId, [
+          "providerThreads",
+          "attempts",
+        ]);
+        expect(
+          afterProof.providerThreads.find((row) => row.id === replacementPt.id)?.nativeThreadRef
+            ?.nativeId,
+        ).toBe("confirmed-pending-native");
+        expect(afterProof.attempts.find((row) => row.id === attempt3.id)?.nativeThreadId).toBe(
+          "confirmed-pending-native",
+        );
+
+        // Stop on a second thread with an active real Seeds.layer rescue also projects queueHeld onto queued runs.
+        const stopThread = yield* ingestRealOmpRescueThread("real-seeds-stop-hold", {
+          first: "default",
+        });
+        const stopCut = requiredCut(
+          yield* service.preflight({ threadId: stopThread.threadId, route: "fresh" }, human),
+        );
+        yield* service.start(
+          {
+            threadId: stopThread.threadId,
+            cut: stopCut,
+            requestId: CommandId.make("start-real-seeds-stop-hold"),
+          },
+          human,
+        );
+        expect(yield* service.runOne()).toBe(true);
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume-real-seeds-stop-hold"),
+          threadId: stopThread.threadId,
+        });
+        yield* orchestrator.dispatch({
+          ...prompt,
+          commandId: CommandId.make("claim-real-seeds-stop-hold"),
+          messageId: MessageId.make("msg-claim-real-seeds-stop-hold"),
+          threadId: stopThread.threadId,
+          modelSelection: REAL_OMP_SELECTION,
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* orchestrator.dispatch({
+          ...prompt,
+          commandId: CommandId.make("queued-real-seeds-stop-hold"),
+          messageId: MessageId.make("msg-queued-real-seeds-stop-hold"),
+          threadId: stopThread.threadId,
+          modelSelection: REAL_OMP_SELECTION,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-real-seeds-stop-hold"),
+          threadId: stopThread.threadId,
+        });
+        const stopQueued = (yield* projections.getThreadRecords(stopThread.threadId, ["runs"], {
+          runStatuses: ["queued"],
+        })).runs;
+        expect(stopQueued.map((r) => r.queueHeld === true)).toEqual([true]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerOrchestratorFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
+            methods: pendingMethods,
+            prepare: ({ reservationId }) =>
+              Effect.succeed({
+                type: "accepted",
+                value: { kind: "pending", reservationKey: `pending-res-${reservationId}` },
+              }),
+          }),
+        ),
+      );
+
+      // 2. Per-format size bounds end-to-end with real Seeds.layer + ContextRescueService:
+      //    > 1 MiB (<= 6 MiB) Snapcompact frames seed AND > 1 MiB (<= 2 MiB) Promotion history seed.
+      let prng = 0x5eed_cafe;
+      const nextChar = () => {
+        prng = (Math.imul(prng, 1_664_525) + 1_013_904_223) >>> 0;
+        return String.fromCharCode(33 + (prng % 94));
+      };
+      const denseLines = Array.from({ length: 374 }, (_, row) => {
+        const prefix = `r${row}:`;
+        let body = prefix;
+        while (body.length < 133) body += nextChar();
+        return body;
+      }).join("\n");
+      const largeFramesMethods = Seeds.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TextGeneration.RescueSummary, {
+              resolve: () => Effect.succeed({ type: "unavailable", reason: "unqualified" }),
+            }),
+            Layer.succeed(Seeds.ContextRescuePlanning, {
+              assess: () =>
+                Effect.succeed({
+                  current: {
+                    selection: REAL_OMP_SELECTION,
+                    windowTokens: 200_000,
+                    maxWireBytes: 6 * 1_048_576,
+                    reservedWireBytes: 512,
+                    reservedContextTokens: 16_000,
+                    formats: ["frames"],
+                    vision: { ...realVisionRoute, imageTokens: () => 500 },
+                  },
+                  promotions: [],
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const { threadId } = yield* ingestRealOmpRescueThread("e2e-large-frames", {
+          first: "default",
+          assistantText: denseLines,
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const reserved = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("start-e2e-large-frames") },
+          human,
+        );
+        yield* worker.drain();
+        yield* service.recover();
+        const delivered = yield* deliverPreparedSeed({
+          threadId,
+          receiptId: reserved.id,
+          expectedMethod: "snapcompact",
+          expectedFormat: "frames",
+          expectedSelection: REAL_OMP_SELECTION,
+          suffix: "e2e-large-frames",
+        });
+        expect(rescuePayloadBytes(delivered.payload)).toBeGreaterThan(1_048_576);
+        expect(rescuePayloadBytes(delivered.payload)).toBeLessThanOrEqual(6 * 1_048_576);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
+            methods: largeFramesMethods,
+          }),
+        ),
+      );
+
+      const largePromoMethods = Seeds.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TextGeneration.RescueSummary, {
+              resolve: () => Effect.succeed({ type: "unavailable", reason: "unqualified" }),
+            }),
+            Layer.succeed(Seeds.ContextRescuePlanning, {
+              assess: () =>
+                Effect.succeed({
+                  current: {
+                    selection: REAL_OMP_SELECTION,
+                    windowTokens: 200_000,
+                    maxWireBytes: 2_000,
+                    reservedWireBytes: 512,
+                    reservedContextTokens: 16_000,
+                    formats: [],
+                  },
+                  promotions: [
+                    {
+                      selection: ompPromotedSelection,
+                      windowTokens: 1_000_000,
+                      maxWireBytes: 2 * 1_048_576,
+                      reservedWireBytes: 512,
+                      reservedContextTokens: 16_000,
+                      formats: ["history"],
+                    },
+                  ],
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const { threadId } = yield* ingestRealOmpRescueThread("e2e-large-promo", {
+          first: "default",
+          assistantText: '"\n'.repeat(425_000),
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const reserved = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("start-e2e-large-promo") },
+          human,
+        );
+        yield* worker.drain();
+        yield* service.recover();
+        const delivered = yield* deliverPreparedSeed({
+          threadId,
+          receiptId: reserved.id,
+          expectedMethod: "promotion",
+          expectedFormat: "history",
+          expectedSelection: ompPromotedSelection,
+          suffix: "e2e-large-promo",
+        });
+        expect(rescuePayloadBytes(delivered.payload)).toBeGreaterThan(1_048_576);
+        expect(rescuePayloadBytes(delivered.payload)).toBeLessThanOrEqual(2 * 1_048_576);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerFixture({
+            instanceId: REAL_OMP_INSTANCE_ID,
+            driver: REAL_OMP_DRIVER,
+            methods: largePromoMethods,
+          }),
+        ),
+      );
+    }),
 );

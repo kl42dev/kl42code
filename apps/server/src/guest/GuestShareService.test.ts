@@ -48,6 +48,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
 import { contextRescueJsonDigest } from "../orchestration-v2/ContextRescueRecord.ts";
+import * as ContextRescueSeeds from "../orchestration-v2/ContextRescueSeeds.ts";
 import * as ContextRescueService from "../orchestration-v2/ContextRescueService.ts";
 import * as ContextRescueStore from "../orchestration-v2/ContextRescueStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
@@ -63,10 +64,17 @@ import {
   encodeThreadHistoryCursor,
 } from "../orchestration-v2/threadHistoryPaging.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import {
+  ingestRealOmpTurns,
+  REAL_OMP_DRIVER,
+  REAL_OMP_INSTANCE_ID,
+  REAL_OMP_SELECTION,
+} from "../orchestration-v2/testkit/RealOmpRescueTurns.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GuestShareService from "./GuestShareService.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -682,6 +690,308 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
       ).pipe(Layer.provideMerge(layerTest)),
     ),
   ),
+);
+
+it.effect(
+  "omits real ContextRescueSeeds rescue data and credentials from guest snapshot, stream, history, and item reads",
+  () => {
+    const seedCanary = "GUEST_REAL_SEEDS_PRIVATE_SUMMARY_CANARY";
+    const configuredCredential = "guest-real-seeds-sensitive-provider-credential";
+    let goalSourceId = "";
+    const ompRescueAdapter = {
+      instanceId: REAL_OMP_INSTANCE_ID,
+      driver: REAL_OMP_DRIVER,
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("No provider process needed for guest rescue test"),
+      contextRescue: {
+        inspect: (source) =>
+          Effect.succeed({
+            idle: true,
+            routeKey: "guest-real-seeds",
+            historyHead: source.providerThread.nativeThreadRef?.nativeId ?? "missing",
+            diagnosis: "unknown" as const,
+          }),
+        fresh: {
+          prepare: ({ reservationId }) =>
+            Effect.succeed({
+              type: "accepted" as const,
+              value: { kind: "pending" as const, reservationKey: `guest-pending-${reservationId}` },
+            }),
+          checkReplayBudget: () => Effect.succeed(true),
+        },
+      },
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const guestRescueSettings = ServerSettings.layerTest({
+      guestSharingEnabled: true,
+      providerInstances: {
+        [REAL_OMP_INSTANCE_ID]: {
+          driver: REAL_OMP_DRIVER,
+          enabled: true,
+          environment: [
+            {
+              name: "GUEST_TEST_SECRET",
+              value: configuredCredential,
+              sensitive: true,
+              valueRedacted: true,
+            },
+          ],
+        },
+      },
+    });
+    const realSeedsLayer = ContextRescueSeeds.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          guestRescueSettings,
+          Layer.succeed(TextGeneration.RescueSummary, {
+            resolve: () =>
+              Effect.succeed({
+                type: "available",
+                generator: {
+                  route: {
+                    key: "guest-real-soft-route",
+                    kind: "standalone",
+                    selection: {
+                      instanceId: ProviderInstanceId.make("fixture-generator"),
+                      model: "fixture",
+                    },
+                    destination: "https://summary.test",
+                    maxInputBytes: 6_144,
+                    maxOutputTokens: 1_024,
+                  },
+                  generateRescueSummary: () =>
+                    Effect.succeed({
+                      type: "accepted",
+                      text: JSON.stringify({
+                        goal: {
+                          sourceId: goalSourceId,
+                          text: "Fix the date export for guest privacy check.",
+                        },
+                        facts: [
+                          {
+                            kind: "fact",
+                            sourceIds: [goalSourceId],
+                            text: `${seedCanary} ${configuredCredential}`,
+                          },
+                        ],
+                      }),
+                    }),
+                },
+              }),
+          }),
+          Layer.succeed(ContextRescueSeeds.ContextRescuePlanning, {
+            assess: () =>
+              Effect.succeed({
+                current: {
+                  selection: REAL_OMP_SELECTION,
+                  windowTokens: 200_000,
+                  maxWireBytes: 32_768,
+                  reservedWireBytes: 512,
+                  reservedContextTokens: 16_000,
+                  formats: ["text", "history"],
+                },
+                promotions: [],
+              }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* Ref.set(hostname, "env.t3.test");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const guestShares = yield* GuestShareService.GuestShareService;
+      const rescue = yield* ContextRescueService.ContextRescueService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+
+      const realThreadId = ThreadId.make("thread:guest-real-seeds");
+      const ingested = yield* ingestRealOmpTurns({
+        name: "guest-real-seeds",
+        threadId: realThreadId,
+        projectId: ProjectId.make("project:guest-share-service"),
+        contextRescueOrder: ["soft", "shake", "handoff", "snapcompact", "promotion"],
+        turns: [
+          {
+            user: "Fix the date export for guest privacy check.",
+            assistant: "Checked src/export.ts and prepared UTC tests.",
+          },
+        ],
+      });
+      goalSourceId = ingested.userItemIds[0]!;
+
+      const { url } = yield* guestShares.create({ threadId: realThreadId });
+      const credential = url.slice(url.indexOf("#") + 1);
+      const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+
+      const opened = yield* Deferred.make<void>();
+      const live = yield* (yield* guestShares.stream(session)).pipe(
+        Stream.tap((event) =>
+          event.type === "thread" && event.item.kind === "snapshot"
+            ? Deferred.succeed(opened, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(opened);
+
+      const access: ContextRescueService.ContextRescueAccess = {
+        principal: { kind: "human", key: "owner-guest-real-seeds" },
+        authorize: () => Effect.succeed(true),
+      };
+      const preflight = yield* rescue.preflight({ threadId: realThreadId, route: "fresh" }, access);
+      assert.isDefined(preflight.cut);
+      const receipt = yield* rescue.start(
+        {
+          threadId: realThreadId,
+          cut: preflight.cut!,
+          requestId: CommandId.make("guest-real-seeds-start"),
+        },
+        access,
+      );
+      assert.isTrue(yield* rescue.runOne());
+      const status = yield* rescue.status({ threadId: realThreadId }, access);
+      assert.equal(status?.phase, "prepared");
+      assert.equal(status?.method, "soft");
+
+      const rescueItemId = TurnItemId.make(`context-rescue:${receipt.id}`);
+      assert.equal(
+        (yield* guestShares.item(session, rescueItemId).pipe(Effect.flip)).reason,
+        "unavailable",
+      );
+
+      // Verify owner sees the private Soft prompt/seed while guest never sees any of it.
+      const ownerDetails = yield* rescue.details(
+        { threadId: realThreadId, receiptId: receipt.id, method: "soft" },
+        access,
+      );
+      assert.include(ownerDetails?.inputText ?? "", "Summarize historical conversation data");
+      const ownerSeedText =
+        ownerDetails != null && "seedText" in ownerDetails ? (ownerDetails.seedText ?? "") : "";
+      assert.include(ownerSeedText, seedCanary);
+      assert.notInclude(ownerSeedText, configuredCredential);
+
+      const now = yield* DateTime.now;
+      const nextOrdinal = yield* projections.getNextTurnItemOrdinal(realThreadId);
+      yield* sink.write({
+        events: Array.from({ length: 84 }, (_, index): OrchestrationV2DomainEvent => ({
+          id: EventId.make(`guest-real-seeds-hist-${index}`),
+          type: "turn-item.updated",
+          threadId: realThreadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`guest-real-seeds-item-${index}`),
+            threadId: realThreadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: nextOrdinal + index,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            ...(index < 74
+              ? { type: "system_notice" as const, message: "Visible post-rescue notice" }
+              : {
+                  type: "user_message" as const,
+                  messageId: MessageId.make(`guest-real-seeds-m-${index}`),
+                  text: `Visible post-rescue ask ${index}`,
+                  createdBy: "user" as const,
+                  creationSource: "web" as const,
+                  inputIntent: "turn_start" as const,
+                  attachments: [],
+                }),
+          },
+        })),
+      });
+
+      const [, opening] = Array.from(
+        yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
+      );
+      if (opening?.type !== "thread" || opening.item.kind !== "snapshot") {
+        return assert.fail("Expected opening snapshot.");
+      }
+      const forbiddenTokens = [
+        receipt.id,
+        rescueItemId,
+        seedCanary,
+        configuredCredential,
+        "Summarize historical conversation data",
+        "contextRescueOrder",
+        "contextRescueOrderRevision",
+        "contextRescueBoundaryOrdinal",
+        "contextRescueRetired",
+      ];
+      const openingSerialized = JSON.stringify(opening.item.projection);
+      for (const token of forbiddenTokens) {
+        assert.notInclude(openingSerialized, token);
+      }
+
+      let cursor = opening.item.historyCursor ?? null;
+      assert.isNotNull(cursor);
+      while (cursor !== null) {
+        const page: OrchestrationV2ThreadHistoryPage = yield* guestShares.history(session, cursor);
+        const pageSerialized = JSON.stringify(page);
+        for (const token of forbiddenTokens) {
+          assert.notInclude(pageSerialized, token);
+        }
+        cursor = page.hasMoreHistory ? page.nextCursor : null;
+        if (cursor !== null) {
+          assert.notInclude(Buffer.from(cursor, "base64url").toString("utf8"), rescueItemId);
+        }
+      }
+
+      yield* orchestrator.dispatch({
+        type: "thread.guest-share.close",
+        commandId: CommandId.make("close-guest-real-seeds"),
+        threadId: realThreadId,
+      });
+      const received = Array.from(yield* Fiber.join(live));
+      assert.equal(received.at(-1)?.type, "ended");
+      for (const entry of received) {
+        if (entry.type !== "thread") continue;
+        const serialized = JSON.stringify(entry.item);
+        for (const token of forbiddenTokens) {
+          assert.notInclude(serialized, token);
+        }
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.fresh(
+          Layer.mergeAll(
+            GuestShareService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  guestRescueSettings,
+                  layerProviders,
+                  layerConnect,
+                  ServerSecretStore.layer,
+                  DocumentText.layer,
+                ),
+              ),
+            ),
+            ContextRescueService.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ContextRescueStore.layer,
+                  ProviderAdapterRegistry.layerFromAdapters([ompRescueAdapter]),
+                  ThreadCommandExecutor.layer,
+                  guestRescueSettings,
+                  realSeedsLayer,
+                ),
+              ),
+            ),
+          ),
+        ).pipe(Layer.provideMerge(layerTest)),
+      ),
+    );
+  },
 );
 
 it.effect("redeems only a short invite whose signature and share id are both current", () =>
