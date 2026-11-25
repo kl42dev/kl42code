@@ -10,11 +10,13 @@ import {
   type ContextPolicyCapability,
   type ContextPolicyEffectiveKey,
   type ContextPolicyTarget,
+  type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
   type ModelSelection,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ThreadProjection,
+  type ProjectId,
   type ProjectSettingsOverrides,
   type ProviderInstanceId,
   type ProviderOptionSelectionValue,
@@ -1304,4 +1306,105 @@ export function agentPanelMatchesSelection(
     target.instanceId === session.instanceId &&
     target.model === session.model
   );
+}
+
+interface ProjectCheckoutLabelInput {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly environmentLabel: string;
+  readonly workspaceRoot?: string | null | undefined;
+  readonly displayUrl?: string | null | undefined;
+}
+
+function projectCheckoutConnectionAddress(entry: {
+  readonly environmentId: EnvironmentId;
+  readonly displayUrl?: string | null | undefined;
+}): string {
+  const url = entry.displayUrl?.trim();
+  if (!url) return entry.environmentId;
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * Formats checkout labels for a project scope, keyed strictly by `(environmentId, projectId)`.
+ * Adds the checkout path when another unique member shares the display name, and adds the
+ * environment's existing connection address (host, full displayUrl, or environmentId) when both
+ * display name and path collide.
+ */
+export function formatProjectCheckoutLabels(
+  members: readonly ProjectCheckoutLabelInput[],
+): ReadonlyMap<string, string> {
+  const uniqueMembers: Array<{
+    readonly key: string;
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+    readonly displayName: string;
+    readonly path: string;
+    readonly displayUrl: string | null;
+  }> = [];
+  const seen = new Set<string>();
+  for (const member of members) {
+    const key = `${member.environmentId}:${member.projectId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueMembers.push({
+      key,
+      environmentId: member.environmentId,
+      projectId: member.projectId,
+      displayName: member.environmentLabel.trim() || member.environmentId,
+      path: member.workspaceRoot?.trim() ?? "",
+      displayUrl: member.displayUrl?.trim() || null,
+    });
+  }
+
+  const labels = new Map<string, string>();
+  for (const entry of uniqueMembers) {
+    const sameName = uniqueMembers.filter(
+      (other) => other.key !== entry.key && other.displayName === entry.displayName,
+    );
+    if (sameName.length === 0) {
+      labels.set(entry.key, entry.displayName);
+      continue;
+    }
+    const sameNameAndPath = sameName.filter((other) => other.path === entry.path);
+    if (entry.path.length > 0 && sameNameAndPath.length === 0) {
+      labels.set(entry.key, `${entry.displayName} · ${entry.path}`);
+      continue;
+    }
+    const connectionPeers = (entry.path.length === 0 ? sameName : sameNameAndPath).filter(
+      (other) => other.environmentId !== entry.environmentId,
+    );
+    let connectionIdentifier = "";
+    if (connectionPeers.length > 0) {
+      const address = projectCheckoutConnectionAddress(entry);
+      const addressCollides = connectionPeers.some(
+        (other) => projectCheckoutConnectionAddress(other) === address,
+      );
+      if (!addressCollides) {
+        connectionIdentifier = address;
+      } else {
+        const fullUrl = entry.displayUrl || entry.environmentId;
+        const fullUrlCollides = connectionPeers.some(
+          (other) => (other.displayUrl || other.environmentId) === fullUrl,
+        );
+        connectionIdentifier = fullUrlCollides ? entry.environmentId : fullUrl;
+      }
+    }
+    const sameEnvCollides = sameNameAndPath.some(
+      (other) => other.environmentId === entry.environmentId,
+    );
+    const pathPart = entry.path || (sameEnvCollides ? entry.projectId : "");
+    const sameEnvDisambiguator = sameEnvCollides && entry.path.length > 0 ? entry.projectId : "";
+    labels.set(
+      entry.key,
+      [entry.displayName, connectionIdentifier, pathPart, sameEnvDisambiguator]
+        .filter(Boolean)
+        .join(" · "),
+    );
+  }
+  return labels;
 }

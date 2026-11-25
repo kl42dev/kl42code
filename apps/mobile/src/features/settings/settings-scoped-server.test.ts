@@ -422,4 +422,148 @@ describe("mobile project context policy defaults", () => {
       readMobileProjectContextPolicyState(sameHostTargets, sameHostScope).unstampedCheckoutLabels,
     ).toEqual(["QA host · /work/repo-a"]);
   });
+
+  it.each([
+    {
+      name: "two machines with the same display name and different paths",
+      members: [
+        {
+          environmentId: "env-a" as EnvironmentId,
+          id: "proj-a" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/a/project",
+          displayUrl: "https://alpha.ts.net:3773",
+        },
+        {
+          environmentId: "env-b" as EnvironmentId,
+          id: "proj-b" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/b/project",
+          displayUrl: "https://beta.ts.net:3773",
+        },
+      ],
+      expected: ["QA Desktop · /work/a/project", "QA Desktop · /work/b/project"],
+    },
+    {
+      name: "two machines with the same display name and the same path (distinct host URLs)",
+      members: [
+        {
+          environmentId: "env-a" as EnvironmentId,
+          id: "proj-a" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: "https://alpha.ts.net:3773",
+        },
+        {
+          environmentId: "env-b" as EnvironmentId,
+          id: "proj-b" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: "https://beta.ts.net:3773",
+        },
+      ],
+      expected: [
+        "QA Desktop · alpha.ts.net:3773 · /work/project",
+        "QA Desktop · beta.ts.net:3773 · /work/project",
+      ],
+    },
+    {
+      name: "two machines with the same display name and the same path (no displayUrl)",
+      members: [
+        {
+          environmentId: "env-a" as EnvironmentId,
+          id: "proj-a" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: null,
+        },
+        {
+          environmentId: "env-b" as EnvironmentId,
+          id: "proj-b" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/project",
+          displayUrl: null,
+        },
+      ],
+      expected: ["QA Desktop · env-a · /work/project", "QA Desktop · env-b · /work/project"],
+    },
+    {
+      name: "one machine with two checkouts",
+      members: [
+        {
+          environmentId: "env-a" as EnvironmentId,
+          id: "proj-a" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/a/project",
+          displayUrl: "https://alpha.ts.net:3773",
+        },
+        {
+          environmentId: "env-a" as EnvironmentId,
+          id: "proj-b" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/b/project",
+          displayUrl: "https://alpha.ts.net:3773",
+        },
+      ],
+      expected: ["QA Desktop · /work/a/project", "QA Desktop · /work/b/project"],
+    },
+    {
+      name: "three members of which two collide",
+      members: [
+        {
+          environmentId: "env-a" as EnvironmentId,
+          id: "proj-a" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/a/project",
+          displayUrl: "https://alpha.ts.net:3773",
+        },
+        {
+          environmentId: "env-b" as EnvironmentId,
+          id: "proj-b" as ProjectId,
+          label: "QA Desktop",
+          workspaceRoot: "/work/b/project",
+          displayUrl: "https://beta.ts.net:3773",
+        },
+        {
+          environmentId: "env-c" as EnvironmentId,
+          id: "proj-c" as ProjectId,
+          label: "Build Box",
+          workspaceRoot: "/work/c/project",
+          displayUrl: "https://build.ts.net:3773",
+        },
+      ],
+      expected: ["QA Desktop · /work/a/project", "QA Desktop · /work/b/project", "Build Box"],
+    },
+  ])("disambiguates unstamped aggregate checkout labels: $name", ({ members, expected }) => {
+    const raw = { mode: "off" as const };
+    const envById = new Map<EnvironmentId, SettingsTarget>();
+    for (const entry of members) {
+      const existing = envById.get(entry.environmentId);
+      const overrides = {
+        ...existing?.serverConfig.settings.projectSettingsOverrides,
+        [entry.id]: { contextPolicy: raw },
+      };
+      envById.set(entry.environmentId, {
+        ...environmentWithPolicyCap(
+          entry.environmentId,
+          { ...DEFAULT_SERVER_SETTINGS, projectSettingsOverrides: overrides },
+          true,
+          entry.label,
+        ),
+        displayUrl: entry.displayUrl,
+      } as SettingsTarget);
+    }
+    const scope = {
+      projectKey: "qa-disambiguate",
+      members: members.map((entry) => ({
+        environmentId: entry.environmentId,
+        id: entry.id,
+        workspaceRoot: entry.workspaceRoot,
+      })),
+    };
+    const targets = resolveMobileSettingsTargets(Array.from(envById.values()), scope.members);
+    expect(readMobileProjectContextPolicyState(targets, scope).unstampedCheckoutLabels).toEqual(
+      expected,
+    );
+  });
 });

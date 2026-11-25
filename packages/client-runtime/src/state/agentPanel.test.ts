@@ -1,7 +1,9 @@
 import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
   NodeId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -27,6 +29,7 @@ import {
   contextPolicyBoundsForScale,
   convertContextPointUnit,
   formatContextPointForInput,
+  formatProjectCheckoutLabels,
   parseContextPointInput,
   projectContextPolicyFitPreviews,
   readStoredProjectContextPolicy,
@@ -1796,6 +1799,139 @@ describe("selectAgentPanel", () => {
         classifyContextPolicyCommandError({ _tag: "OrchestrationV2CommandError", message: "bad" }),
       ).toBe("rejected");
       expect(classifyContextPolicyCommandError(new Error("Validation failed"))).toBe("rejected");
+    });
+
+    it.each([
+      {
+        name: "two machines with the same name and different paths",
+        members: [
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-a"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/a/project",
+            displayUrl: "https://alpha.ts.net:3773",
+          },
+          {
+            environmentId: EnvironmentId.make("env-b"),
+            projectId: ProjectId.make("proj-b"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/b/project",
+            displayUrl: "https://beta.ts.net:3773",
+          },
+        ],
+        expected: [
+          ["env-a:proj-a", "QA Desktop · /work/a/project"],
+          ["env-b:proj-b", "QA Desktop · /work/b/project"],
+        ],
+      },
+      {
+        name: "two machines with the same name and the same path (distinct hosts)",
+        members: [
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-a"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://alpha.ts.net:3773",
+          },
+          {
+            environmentId: EnvironmentId.make("env-b"),
+            projectId: ProjectId.make("proj-b"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://beta.ts.net:3773",
+          },
+        ],
+        expected: [
+          ["env-a:proj-a", "QA Desktop · alpha.ts.net:3773 · /work/project"],
+          ["env-b:proj-b", "QA Desktop · beta.ts.net:3773 · /work/project"],
+        ],
+      },
+      {
+        name: "two machines with the same name, path, and host fall back to full displayUrl then environmentId",
+        members: [
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-a"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://proxy.example.com/a",
+          },
+          {
+            environmentId: EnvironmentId.make("env-b"),
+            projectId: ProjectId.make("proj-b"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://proxy.example.com/b",
+          },
+        ],
+        expected: [
+          ["env-a:proj-a", "QA Desktop · https://proxy.example.com/a · /work/project"],
+          ["env-b:proj-b", "QA Desktop · https://proxy.example.com/b · /work/project"],
+        ],
+      },
+      {
+        name: "one machine with two checkouts",
+        members: [
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-a"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/a/project",
+          },
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-b"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/b/project",
+          },
+        ],
+        expected: [
+          ["env-a:proj-a", "QA Desktop · /work/a/project"],
+          ["env-a:proj-b", "QA Desktop · /work/b/project"],
+        ],
+      },
+      {
+        name: "three members of which two collide, with duplicate identity collapsed",
+        members: [
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-a"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://alpha.ts.net:3773",
+          },
+          {
+            environmentId: EnvironmentId.make("env-a"),
+            projectId: ProjectId.make("proj-a"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://alpha.ts.net:3773",
+          },
+          {
+            environmentId: EnvironmentId.make("env-b"),
+            projectId: ProjectId.make("proj-b"),
+            environmentLabel: "QA Desktop",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://beta.ts.net:3773",
+          },
+          {
+            environmentId: EnvironmentId.make("env-c"),
+            projectId: ProjectId.make("proj-c"),
+            environmentLabel: "Build Box",
+            workspaceRoot: "/work/project",
+            displayUrl: "https://build.ts.net:3773",
+          },
+        ],
+        expected: [
+          ["env-a:proj-a", "QA Desktop · alpha.ts.net:3773 · /work/project"],
+          ["env-b:proj-b", "QA Desktop · beta.ts.net:3773 · /work/project"],
+          ["env-c:proj-c", "Build Box"],
+        ],
+      },
+    ])("formats project checkout labels by identity: $name", ({ members, expected }) => {
+      expect(Array.from(formatProjectCheckoutLabels(members).entries())).toEqual(expected);
     });
   });
 });

@@ -2,6 +2,7 @@ import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { SettingsRow } from "./components/SettingsRow";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import { useEnvironments } from "../../state/environments";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -283,15 +284,24 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       setPendingWrites((count) => count - 1);
     });
   };
+  const { environments: knownEnvironments } = useEnvironments();
+  const knownEnvironmentById = new Map(
+    knownEnvironments.map((environment) => [environment.environmentId, environment]),
+  );
   const projectContextPolicyScope: MobileProjectContextPolicyScope | null =
     selectedProjectKey !== null
       ? {
           projectKey: selectedProjectKey,
-          members: selectedProjectMembers.map((member) => ({
-            environmentId: member.environmentId,
-            id: member.id,
-            workspaceRoot: member.workspaceRoot,
-          })),
+          members: selectedProjectMembers.map((member) => {
+            const environment = knownEnvironmentById.get(member.environmentId);
+            return {
+              environmentId: member.environmentId,
+              id: member.id,
+              workspaceRoot: member.workspaceRoot,
+              environmentLabel: environment?.label ?? null,
+              displayUrl: environment?.displayUrl ?? null,
+            };
+          }),
         }
       : null;
   const projectContextPolicyScopeMembersKey =

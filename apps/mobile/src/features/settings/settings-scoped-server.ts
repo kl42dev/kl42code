@@ -1,4 +1,7 @@
-import { readStoredProjectContextPolicy } from "@t3tools/client-runtime/state/threads";
+import {
+  formatProjectCheckoutLabels,
+  readStoredProjectContextPolicy,
+} from "@t3tools/client-runtime/state/threads";
 import {
   isManagedSettingPath,
   isNullableProjectSettingsOverride,
@@ -146,6 +149,8 @@ export interface MobileProjectContextPolicyMember {
   readonly environmentId: EnvironmentId;
   readonly id: ProjectId;
   readonly workspaceRoot?: string | null;
+  readonly environmentLabel?: string | null;
+  readonly displayUrl?: string | null;
 }
 
 export interface MobileProjectContextPolicyScope {
@@ -169,43 +174,51 @@ export interface MobileProjectContextPolicyState {
   readonly unstampedCheckoutLabels: readonly string[];
 }
 
-function formatMobileCheckoutLabel(
-  environmentLabel: string,
-  member: MobileProjectContextPolicyMember,
-  scopeMembers: readonly MobileProjectContextPolicyMember[],
-): string {
-  const sharesEnvironment = scopeMembers.some(
-    (candidate) => candidate.environmentId === member.environmentId && candidate.id !== member.id,
-  );
-  const disambiguator = member.workspaceRoot?.trim() || member.id;
-  return sharesEnvironment && disambiguator
-    ? `${environmentLabel} · ${disambiguator}`
-    : environmentLabel;
+function deduplicateScopeMembers(
+  members: readonly MobileProjectContextPolicyMember[],
+): readonly MobileProjectContextPolicyMember[] {
+  const unique: MobileProjectContextPolicyMember[] = [];
+  const seen = new Set<string>();
+  for (const member of members) {
+    const key = `${member.environmentId}:${member.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(member);
+  }
+  return unique;
 }
 
 function resolveProjectContextPolicyEntries(
   targets: readonly ScopedMobileSettingsTarget[],
   scope: MobileProjectContextPolicyScope,
 ) {
+  const uniqueMembers = deduplicateScopeMembers(scope.members);
   const memberByKey = new Map(
-    scope.members.map((member) => [`${member.environmentId}:${member.id}`, member]),
+    uniqueMembers.map((member) => [`${member.environmentId}:${member.id}`, member]),
   );
   const projectTargets: Array<{
+    readonly key: string;
     readonly target: ScopedMobileSettingsTarget & { readonly projectId: ProjectId };
     readonly member: MobileProjectContextPolicyMember;
   }> = [];
+  const seenTargets = new Set<string>();
   for (const target of targets) {
     if (target.projectId === null) continue;
-    const member = memberByKey.get(`${target.environment.environmentId}:${target.projectId}`);
+    const key = `${target.environment.environmentId}:${target.projectId}`;
+    if (seenTargets.has(key)) continue;
+    const member = memberByKey.get(key);
     if (member === undefined) continue;
+    seenTargets.add(key);
     projectTargets.push({
+      key,
       target: target as ScopedMobileSettingsTarget & { readonly projectId: ProjectId },
       member,
     });
   }
   return {
+    uniqueMembers,
     projectTargets,
-    isAggregate: scope.members.length > 1,
+    isAggregate: uniqueMembers.length > 1,
   };
 }
 
@@ -230,18 +243,33 @@ export function readMobileProjectContextPolicyState(
       unstampedCheckoutLabels: [],
     };
   }
-  const { projectTargets, isAggregate } = resolveProjectContextPolicyEntries(targets, scope);
+  const { uniqueMembers, projectTargets, isAggregate } = resolveProjectContextPolicyEntries(
+    targets,
+    scope,
+  );
+  const targetEnvironmentById = new Map(
+    projectTargets.map(({ target }) => [target.environment.environmentId, target.environment]),
+  );
+  const checkoutLabels = formatProjectCheckoutLabels(
+    uniqueMembers.map((member) => {
+      const environment = targetEnvironmentById.get(member.environmentId);
+      return {
+        environmentId: member.environmentId,
+        projectId: member.id,
+        environmentLabel: environment?.label ?? member.environmentLabel ?? member.environmentId,
+        workspaceRoot: member.workspaceRoot,
+        displayUrl: environment?.displayUrl ?? member.displayUrl ?? null,
+      };
+    }),
+  );
   const supportedEntries = projectTargets
     .filter(
       ({ target }) =>
         target.environment.serverConfig.environment.capabilities.projectContextPolicy === true,
     )
-    .map(({ target, member }) => ({
-      label: formatMobileCheckoutLabel(
-        target.environment.label ?? target.environment.environmentId,
-        member,
-        scope.members,
-      ),
+    .map(({ key, target }) => ({
+      label:
+        checkoutLabels.get(key) ?? target.environment.label ?? target.environment.environmentId,
       stored: readStoredProjectContextPolicy(
         target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId],
       ),
@@ -258,7 +286,7 @@ export function readMobileProjectContextPolicyState(
     ({ stored }) => stored.unstampedRaw !== undefined,
   );
   const unstamped = unstampedEntries[0]?.stored;
-  const unstampedCheckoutLabels = Array.from(new Set(unstampedEntries.map(({ label }) => label)));
+  const unstampedCheckoutLabels = unstampedEntries.map(({ label }) => label);
   return {
     supportedCount: supportedEntries.length,
     totalCount: projectTargets.length,

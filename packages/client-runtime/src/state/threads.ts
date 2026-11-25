@@ -1437,6 +1437,7 @@ export {
   contextPolicyBoundsForScale,
   convertContextPointUnit,
   formatContextPointForInput,
+  formatProjectCheckoutLabels,
   parseContextPointInput,
   projectContextPolicyFitPreviews,
   quietLinkedAgentPanelProjectionAtom,

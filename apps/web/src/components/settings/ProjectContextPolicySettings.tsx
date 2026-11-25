@@ -374,12 +374,12 @@ export function ProjectContextPolicySettings() {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  const { scope, connectedEnvironments } = useSettingsScope();
+  const { scope, environments, connectedEnvironments } = useSettingsScope();
   const writeAllowed = useScopedSettingsWriteAllowed();
   const updateProjectContextPolicy = useUpdateScopedProjectContextPolicy();
 
   if (scope.kind !== "project" && scope.kind !== "checkout") return null;
-  const state = readScopedProjectContextPolicy(scope, connectedEnvironments);
+  const state = readScopedProjectContextPolicy(scope, environments ?? connectedEnvironments);
   if (!state.anySupported) return null;
 
   const summary = state.mixed

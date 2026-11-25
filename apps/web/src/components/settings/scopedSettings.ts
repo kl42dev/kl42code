@@ -1,5 +1,8 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { readStoredProjectContextPolicy } from "@t3tools/client-runtime/state/threads";
+import {
+  formatProjectCheckoutLabels,
+  readStoredProjectContextPolicy,
+} from "@t3tools/client-runtime/state/threads";
 import {
   type ClientSettingsPatch,
   type ContextPolicy,
@@ -40,6 +43,7 @@ export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
 interface ScopedSettingsEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  readonly displayUrl?: string | null;
   readonly connection: { readonly phase: EnvironmentConnectionPhase };
   readonly serverConfig: {
     readonly settings: ServerSettings;
@@ -547,31 +551,45 @@ export function readScopedProjectContextPolicy(
   const byId = new Map(
     connectedEnvironments.map((environment) => [environment.environmentId, environment]),
   );
+  const uniqueMembers: typeof scope.members extends readonly (infer M)[] ? M[] : never = [];
+  const seenMemberKeys = new Set<string>();
+  for (const member of scope.members) {
+    const key = `${member.environmentId}:${member.id}`;
+    if (seenMemberKeys.has(key)) continue;
+    seenMemberKeys.add(key);
+    uniqueMembers.push(member);
+  }
+  const checkoutLabels = formatProjectCheckoutLabels(
+    uniqueMembers.map((member) => {
+      const environment = byId.get(member.environmentId);
+      return {
+        environmentId: member.environmentId,
+        projectId: member.id,
+        environmentLabel: environment?.label ?? member.environmentLabel ?? member.environmentId,
+        workspaceRoot: member.workspaceRoot,
+        displayUrl: environment?.displayUrl ?? null,
+      };
+    }),
+  );
   let totalConnectedCount = 0;
   const supportedEntries: Array<{
     readonly label: string;
     readonly stored: ReturnType<typeof readStoredProjectContextPolicy>;
   }> = [];
-  for (const member of scope.members) {
+  for (const member of uniqueMembers) {
     const environment = byId.get(member.environmentId);
     if (!environment?.serverConfig || environment.connection.phase !== "connected") continue;
     totalConnectedCount += 1;
     if (environment.serverConfig.environment?.capabilities?.projectContextPolicy !== true) continue;
-    const sharesEnvironment = scope.members.some(
-      (candidate) => candidate.environmentId === member.environmentId && candidate.id !== member.id,
-    );
-    const disambiguator = member.workspaceRoot?.trim() || member.id;
+    const key = `${member.environmentId}:${member.id}`;
     supportedEntries.push({
-      label:
-        sharesEnvironment && disambiguator
-          ? `${environment.label} · ${disambiguator}`
-          : environment.label,
+      label: checkoutLabels.get(key) ?? environment.label,
       stored: readStoredProjectContextPolicy(
         environment.serverConfig.settings.projectSettingsOverrides[member.id],
       ),
     });
   }
-  const isAggregate = scope.members.length > 1;
+  const isAggregate = uniqueMembers.length > 1;
   const first = supportedEntries[0]?.stored;
   const mixed =
     first !== undefined &&
@@ -584,7 +602,7 @@ export function readScopedProjectContextPolicy(
     ({ stored }) => stored.unstampedRaw !== undefined,
   );
   const unstamped = unstampedEntries[0]?.stored;
-  const unstampedCheckoutLabels = Array.from(new Set(unstampedEntries.map(({ label }) => label)));
+  const unstampedCheckoutLabels = unstampedEntries.map(({ label }) => label);
   return {
     supportedCount: supportedEntries.length,
     totalConnectedCount,
