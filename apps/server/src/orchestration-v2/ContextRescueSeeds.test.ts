@@ -33,6 +33,8 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import * as NodeSqlite from "node:sqlite";
 import { describe, expect, it } from "vite-plus/test";
 
 import * as ServerSettings from "../serverSettings.ts";
@@ -1206,6 +1208,74 @@ effectIt.effect("Soft round-trips a long source ID from the real OMP adapter", (
       ),
     ).toBeUndefined();
     expect(planSoft(history?.messages ?? [], 6_144)?.prompt).toBe(plan.prompt);
+  }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
+);
+
+effectIt.effect("bounds rescue history reads against the real OMP archive", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const constraint = "Constraint: keep UTC.";
+    const ingested = yield* ingestRealOmpTurns({
+      name: "bounded-rescue-read",
+      turns: [
+        { user: constraint, assistant: Array.from({ length: 1_550 }, () => "ok") },
+        { user: "Repair the export.", assistant: "File: src/export.ts" },
+      ],
+    });
+    expect(ingested.assistantItemIds).toHaveLength(1_551);
+    const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+    const history = yield* readRescueHistory({
+      threadId: ingested.threadId,
+      providerThreadId: ingested.providerThread.id,
+      instanceId: ingested.instanceId,
+      nativeThreadId: ingested.nativeThreadId,
+      boundaryOrdinal: 1,
+      knownCredentials: [],
+    }).pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        statements.push(statement.compile());
+        return Effect.succeed(statement);
+      }),
+    );
+    expect(history?.complete).toBe(false);
+    expect(history?.omittedMayBeHigher).toBe(true);
+    expect(history?.messages).toHaveLength(512);
+    expect(history?.messages[0]?.text).toBe(constraint);
+    expect(history?.messages.findLast(({ role }) => role === "user")?.text).toBe(
+      "Repair the export.",
+    );
+    const copyPath = "file:/bounded-rescue-history-proof?vfs=memdb";
+    using copy = new NodeSqlite.DatabaseSync(copyPath);
+    yield* sql`VACUUM INTO ${copyPath}`;
+    expect(statements).toHaveLength(1);
+    const [query, values] = statements[0]!;
+    const args = values as ReadonlyArray<NodeSqlite.SQLInputValue>;
+    const plan = copy
+      .prepare(`EXPLAIN QUERY PLAN ${query}`)
+      .all(...args)
+      .map(({ detail }) => String(detail));
+    const countSteps = () => {
+      const statement = copy.prepare(query);
+      statement.all(...args);
+      return statement.stat("vmStep");
+    };
+    const long = countSteps();
+    copy
+      .prepare(`
+      DELETE FROM orchestration_v2_projection_turn_items
+      WHERE turn_item_id IN (
+        SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ? AND type = 'assistant_message'
+        ORDER BY ordinal ASC LIMIT 500
+      )
+    `)
+      .run(ingested.threadId);
+    const short = countSteps();
+    yield* Effect.logInfo("Rescue archive SQLite VM steps", { long, short });
+    yield* Effect.logInfo(plan.join("\n"));
+    expect(long).toBeLessThanOrEqual(short * 1.05);
+    expect(plan.some((line) => line.includes("turn_items_conversation_idx"))).toBe(true);
+    expect(plan.some((line) => line.includes("turn_items_user_message_idx"))).toBe(true);
   }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
 );
 

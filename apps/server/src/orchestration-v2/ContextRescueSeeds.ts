@@ -50,6 +50,7 @@ import {
   makeRescueRedactor,
   readRescueHistory,
   RESCUE_CONSTRAINT_LINE,
+  type RescueHistoryWindow,
 } from "./ContextHandoffService.ts";
 import {
   contextRescueDigest,
@@ -60,6 +61,12 @@ import {
 import { ContextRescueMethods } from "./ContextRescueService.ts";
 
 type History = ReadonlyArray<OrchestrationV2HistoricalMessage>;
+type HistoryOmissions = Pick<RescueHistoryWindow, "omittedBeforeWindow" | "omittedMayBeHigher">;
+const noOmissions: HistoryOmissions = { omittedBeforeWindow: 0, omittedMayBeHigher: false };
+
+function recordOmissions(omitted: number, mayBeHigher: boolean) {
+  return `Omitted ${mayBeHigher ? "at least " : ""}${omitted} eligible records.`;
+}
 
 interface RescueDestination {
   readonly selection: ModelSelection;
@@ -470,7 +477,7 @@ function build(
 export function buildShake(
   history: History,
   destination: RescueDestination,
-  omittedBeforeWindow = 0,
+  omissions: HistoryOmissions = noOmissions,
 ): BuiltSeed | undefined {
   const protectedRecords = protectedHistory(history);
   if (protectedRecords === undefined) return undefined;
@@ -478,9 +485,11 @@ export function buildShake(
   const limit = Math.min(LOCAL_TEXT_BUDGET, budget(destination, "history"));
   const { messages, context, omittedItems } = selectHistory({
     messages: history,
-    coverage: HISTORY_CONTEXT,
+    coverage: omissions.omittedMayBeHigher
+      ? `${HISTORY_CONTEXT}\nMore eligible records may exist outside the inspected history.`
+      : HISTORY_CONTEXT,
     protectedItemIds: protectedRecords.ids,
-    omittedItems: omittedBeforeWindow,
+    omittedItems: omissions.omittedBeforeWindow,
     budget: limit,
   });
   const included = new Set(messages.map((message) => message.itemId));
@@ -509,7 +518,7 @@ const HANDOFF_SECTIONS = [
 export function buildHandoff(
   history: History,
   destination: RescueDestination,
-  omittedBeforeWindow = 0,
+  omissions: HistoryOmissions = noOmissions,
 ): BuiltSeed | undefined {
   const goal = history.findLast((message) => message.role === "user");
   if (goal === undefined) return undefined;
@@ -535,12 +544,12 @@ export function buildHandoff(
     });
     return `${heading}\n${lines.length > 0 ? lines.join("\n") : "Unknown."}`;
   });
-  const omitted = omittedBeforeWindow + (history.length - cited.size);
+  const omitted = omissions.omittedBeforeWindow + (history.length - cited.size);
   const text = [
     HISTORY_CONTEXT,
     `Last user goal\n[${goal.itemId}] ${goal.text}`,
     ...sections,
-    `Coverage\nCited ${cited.size} eligible records. Omitted ${omitted} eligible records.`,
+    `Coverage\nCited ${cited.size} eligible records. ${recordOmissions(omitted, omissions.omittedMayBeHigher)}`,
   ].join("\n\n");
   if (rescuePayloadBytes(text) > Math.min(LOCAL_TEXT_BUDGET, budget(destination, "text"))) {
     return undefined;
@@ -575,7 +584,11 @@ const SOFT_INSTRUCTIONS = [
   "Cover each protected constraint. Cite the supplied source IDs for every fact. Preserve uncertainty and skip unsupported claims.",
 ].join("\n");
 
-export function planSoft(history: History, inputLimit: number, omittedBeforeWindow = 0) {
+export function planSoft(
+  history: History,
+  inputLimit: number,
+  omissions: HistoryOmissions = noOmissions,
+) {
   const core = protectedHistory(history);
   if (
     core === undefined ||
@@ -625,7 +638,8 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
     selected.set(source.sourceId, row);
     bytes += cost;
   }
-  const omitted = omittedBeforeWindow + (history.length - selected.size);
+  const omitted = omissions.omittedBeforeWindow + (history.length - selected.size);
+  const coverage = `Selected ${selected.size} eligible records. ${recordOmissions(omitted, omissions.omittedMayBeHigher)}`;
   const minConstraintLines: string[] = [];
   for (let index = 0; index < protectedConstraints.length; index += 8) {
     const idsChunk = protectedConstraints.slice(index, index + 8);
@@ -635,7 +649,7 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
     HISTORY_CONTEXT,
     `Last user goal [${goalSourceId}]\n${goal.text}`,
     minConstraintLines.join("\n"),
-    `Selected ${selected.size} eligible records. Omitted ${omitted} eligible records.`,
+    coverage,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -653,6 +667,7 @@ export function planSoft(history: History, inputLimit: number, omittedBeforeWind
     protectedConstraintIds: new Set(protectedConstraints),
     sourceItems: new Map(included.map(({ sourceId, message }) => [sourceId, message.itemId])),
     omitted,
+    coverage,
   };
 }
 
@@ -686,7 +701,7 @@ export function validateSoftSummary(
     HISTORY_CONTEXT,
     `Last user goal [${plan.goalSourceId}]\n${plan.goal.text}`,
     lines.join("\n"),
-    `Selected ${plan.sourceItems.size} eligible records. Omitted ${plan.omitted} eligible records.`,
+    plan.coverage,
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -844,7 +859,7 @@ const make = Effect.gen(function* () {
       fit,
       history: history.messages,
       complete: history.complete,
-      omittedBeforeWindow: history.omittedBeforeWindow,
+      omissions: history,
       credentials,
       captured,
       thread,
@@ -861,7 +876,8 @@ const make = Effect.gen(function* () {
         snapshot.reason,
         "detail" in snapshot ? snapshot.detail : undefined,
       );
-    const { fit, history, complete, omittedBeforeWindow, captured, thread } = snapshot;
+    const { fit, history, complete, omissions, captured, thread } = snapshot;
+    const omissionMetadata = omissions.omittedMayBeHigher ? { omittedIsLowerBound: true } : {};
     const base = {
       method,
       disposition: "available",
@@ -902,7 +918,7 @@ const make = Effect.gen(function* () {
       ) {
         return unavailable(method, "unsupported", "unqualified-summary-route");
       }
-      const input = planSoft(history, route.maxInputBytes, omittedBeforeWindow);
+      const input = planSoft(history, route.maxInputBytes, omissions);
       if (input === undefined)
         return unavailable(method, "prompt-incompatible", PROTECTED_HISTORY_REASON);
       const inputTokens = Buffer.byteLength(input.prompt) + 1_024;
@@ -934,6 +950,7 @@ const make = Effect.gen(function* () {
             route: { ...routeIdentity, destination },
             digest: contextRescueDigest(input.prompt),
             sourcesDigest: contextRescueJsonDigest([...input.sourceItems]),
+            ...omissionMetadata,
             estimatedPrice,
           },
         },
@@ -958,9 +975,9 @@ const make = Effect.gen(function* () {
     } else {
       built =
         method === "shake"
-          ? buildShake(history, fit.current, omittedBeforeWindow)
+          ? buildShake(history, fit.current, omissions)
           : method === "handoff"
-            ? buildHandoff(history, fit.current, omittedBeforeWindow)
+            ? buildHandoff(history, fit.current, omissions)
             : !complete
               ? undefined
               : buildPromotion(history, fit.current, fit.promotions);
@@ -983,6 +1000,7 @@ const make = Effect.gen(function* () {
         privateInput: {
           ...captured,
           digest: built.seed.digest,
+          ...omissionMetadata,
           ...(built.framePlan === undefined ? {} : { framePlan: built.framePlan }),
           ...(estimatedReplayPrice === undefined ? {} : { estimatedReplayPrice }),
         },
