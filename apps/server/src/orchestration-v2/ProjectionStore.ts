@@ -7013,6 +7013,94 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         ),
       );
 
+    const activeWorkRunKeys = (threadFilter: Statement.Fragment) => sql`
+      SELECT thread_id, run_id FROM orchestration_v2_projection_runs
+        INDEXED BY orchestration_v2_projection_runs_thread_active_idx
+      WHERE thread_id ${threadFilter}
+        AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+      UNION
+      SELECT thread_id, run_id FROM orchestration_v2_projection_runs
+        INDEXED BY orchestration_v2_projection_runs_open_completion_idx
+      WHERE thread_id ${threadFilter}
+        AND status != 'rolled_back'
+        AND json_valid(payload_json)
+        AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
+      UNION
+      SELECT item.thread_id, item.run_id FROM orchestration_v2_projection_turn_items AS item
+      WHERE item.thread_id ${threadFilter}
+        AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
+        AND item.status IN ('pending', 'running', 'waiting')
+        AND item.run_id IS NOT NULL
+      UNION
+      SELECT subagent.thread_id, subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
+        INDEXED BY orchestration_v2_projection_subagents_active_idx
+      WHERE subagent.thread_id ${threadFilter}
+        AND subagent.status IN ('pending', 'running', 'waiting')
+        AND subagent.run_id IS NOT NULL
+      UNION
+      SELECT subagent.thread_id, subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
+        INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
+      WHERE subagent.thread_id ${threadFilter}
+        AND subagent.completion_delivery_state IN ('pending', 'claimed')
+        AND subagent.run_id IS NOT NULL
+      UNION
+      SELECT subagent.thread_id, subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
+        INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
+      WHERE subagent.thread_id ${threadFilter}
+        AND subagent.origin = 'app_owned'
+        AND (
+          subagent.child_thread_id IS NOT NULL
+          OR (json_valid(subagent.payload_json)
+            AND json_extract(subagent.payload_json, '$.remoteChild.threadId') IS NOT NULL)
+        )
+        AND subagent.run_id IS NOT NULL
+        AND json_valid(subagent.payload_json)
+        AND json_type(subagent.payload_json, '$.remoteChild.stoppedThere') = 'false'
+    `;
+
+    type ProviderReferenceRow = {
+      readonly thread_id: string;
+      readonly provider_thread_id: string | null;
+    };
+    const explicitProviderKeys = (
+      runs: ReadonlyArray<ProviderReferenceRow>,
+      items: ReadonlyArray<ProviderReferenceRow>,
+      subagents: ReadonlyArray<ProviderReferenceRow & { readonly origin: string }>,
+      liveness: ReadonlyArray<ProviderReferenceRow>,
+    ) =>
+      [runs, items, subagents.filter((row) => row.origin === "provider_native"), liveness].flatMap(
+        (rows) =>
+          rows.flatMap(({ thread_id, provider_thread_id }) =>
+            provider_thread_id ? [[thread_id, provider_thread_id] as const] : [],
+          ),
+      );
+
+    const activeWorkProviderKeys = (
+      threadFilter: Statement.Fragment,
+      explicitKeys: ReadonlyArray<readonly [string, string]>,
+    ) => sql`
+      SELECT thread_id, provider_thread_id
+      FROM orchestration_v2_projection_provider_threads
+        INDEXED BY orchestration_v2_projection_provider_threads_thread_active_idx
+      WHERE thread_id ${threadFilter}
+        AND thread_id IS NOT NULL
+        AND (
+          status = 'active'
+          OR (json_valid(payload_json) AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
+        )
+      UNION
+      SELECT thread_id, provider_thread_id
+      FROM orchestration_v2_projection_owner_node_provider_threads
+      WHERE thread_id ${threadFilter}
+      ${
+        explicitKeys.length === 0
+          ? sql``
+          : sql`UNION
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+      FROM json_each(${JSON.stringify(explicitKeys)})`
+      }
+    `;
+
     // Evaluates a batch of child threads' live work categories in a constant number of indexed queries.
     const inspectChildThreadsActivity = Effect.fnUntraced(function* (
       children: ReadonlyArray<{
@@ -7025,14 +7113,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       if (children.length === 0) return results;
       const childIdsJson = encodeIdList(children.map((child) => child.threadId));
 
-      const [
-        runRows,
-        openItemRows,
-        directProviderThreadRows,
-        livenessRows,
-        requestRows,
-        subagentRows,
-      ] = yield* Effect.all([
+      const threadFilter = sql`IN (SELECT value FROM json_each(${childIdsJson}))`;
+      const [runRows, openItemRows, livenessRows, requestRows, subagentRows] = yield* Effect.all([
         sql<{
           readonly thread_id: string;
           readonly status: string;
@@ -7041,32 +7123,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly delegated_task_id: string | null;
         }>`
             SELECT
-              thread_id,
-              status,
-              0 AS is_open_completion,
-              provider_thread_id,
-              CASE WHEN json_valid(payload_json)
-                THEN json_extract(payload_json, '$.delegatedTaskId')
+              key.thread_id,
+              run.status,
+              CASE WHEN json_valid(run.payload_json) AND
+                json_extract(run.payload_json, '$.delegatedCompletion.disposition') = 'open'
+                THEN 1 ELSE 0 END AS is_open_completion,
+              run.provider_thread_id,
+              CASE WHEN json_valid(run.payload_json)
+                THEN json_extract(run.payload_json, '$.delegatedTaskId')
                 ELSE NULL END AS delegated_task_id
-            FROM orchestration_v2_projection_runs
-              INDEXED BY orchestration_v2_projection_runs_thread_active_idx
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-            UNION ALL
-            SELECT
-              thread_id,
-              status,
-              1 AS is_open_completion,
-              provider_thread_id,
-              CASE WHEN json_valid(payload_json)
-                THEN json_extract(payload_json, '$.delegatedTaskId')
-                ELSE NULL END AS delegated_task_id
-            FROM orchestration_v2_projection_runs
-              INDEXED BY orchestration_v2_projection_runs_open_completion_idx
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND status != 'rolled_back'
-              AND json_valid(payload_json)
-              AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
+            FROM (${activeWorkRunKeys(threadFilter)}) AS key
+            CROSS JOIN orchestration_v2_projection_runs AS run ON run.run_id = key.run_id
+            WHERE run.status != 'rolled_back'
+            ORDER BY
+              CASE WHEN run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                THEN run.ordinal END ASC NULLS LAST,
+              run.run_id ASC
           `,
         sql<{
           readonly thread_id: string;
@@ -7076,9 +7148,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT DISTINCT
               item.thread_id,
               item.type,
-              CASE WHEN json_valid(item.payload_json)
-                THEN json_extract(item.payload_json, '$.providerThreadId')
-                ELSE NULL END AS provider_thread_id
+              item.provider_thread_id
             FROM orchestration_v2_projection_turn_items AS item
             WHERE item.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
               AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
@@ -7090,30 +7160,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   WHERE r.run_id = item.run_id AND r.status = 'rolled_back'
                 )
               )
-          `,
-        sql<{
-          readonly thread_id: string;
-          readonly provider_thread_id: string;
-          readonly has_roster: number;
-        }>`
-            SELECT
-              thread_id,
-              provider_thread_id,
-              CASE WHEN json_valid(payload_json)
-                AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
-                THEN 1 ELSE 0 END AS has_roster
-            FROM orchestration_v2_projection_provider_threads
-              INDEXED BY orchestration_v2_projection_provider_threads_thread_active_idx
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND thread_id IS NOT NULL
-              AND (
-                status = 'active'
-                OR (json_valid(payload_json) AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
-              )
-            UNION
-            SELECT thread_id, provider_thread_id, has_roster
-            FROM orchestration_v2_projection_owner_node_provider_threads
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
           `,
         sql<{
           readonly thread_id: string;
@@ -7141,13 +7187,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly thread_id: string;
           readonly is_active: number;
           readonly is_delivery_open: number;
+          readonly origin: string;
           readonly provider_thread_id: string | null;
         }>`
             SELECT DISTINCT
               s.thread_id,
               1 AS is_active,
               0 AS is_delivery_open,
-              CASE WHEN s.origin = 'provider_native' THEN s.provider_thread_id ELSE NULL END AS provider_thread_id
+              s.origin,
+              s.provider_thread_id
             FROM orchestration_v2_projection_subagents AS s
               INDEXED BY orchestration_v2_projection_subagents_active_idx
             WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
@@ -7160,7 +7208,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 )
               )
             UNION ALL
-            SELECT DISTINCT s.thread_id, 0 AS is_active, 1 AS is_delivery_open, NULL AS provider_thread_id
+            SELECT DISTINCT s.thread_id, 0 AS is_active, 1 AS is_delivery_open, s.origin, s.provider_thread_id
             FROM orchestration_v2_projection_subagents AS s
               INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
             WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
@@ -7173,7 +7221,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 )
               )
             UNION ALL
-            SELECT DISTINCT s.thread_id, 1 AS is_active, 0 AS is_delivery_open, NULL AS provider_thread_id
+            SELECT DISTINCT s.thread_id, 1 AS is_active, 0 AS is_delivery_open, s.origin, NULL AS provider_thread_id
             FROM orchestration_v2_projection_subagents AS s
               INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
             WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
@@ -7194,19 +7242,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           `,
       ]);
 
-      // Shared referenced-provider-owner predicate (same 7 sources as getThreadActiveWork):
-      // direct active/roster provider threads, owner-node provider threads, active runs,
-      // open-completion runs, open active-work items, active provider_native subagents, and liveness.
-      const referencedPtsByThread = new Map<string, Set<ProviderThreadId>>();
-      const addReferencedPt = (tid: string, ptId: string | null) => {
-        if (ptId === null || ptId.length === 0) return;
-        let set = referencedPtsByThread.get(tid);
-        if (set === undefined) {
-          set = new Set();
-          referencedPtsByThread.set(tid, set);
-        }
-        set.add(ProviderThreadIdSchema.make(ptId));
-      };
+      const providerRows = yield* sql<{
+        readonly thread_id: string;
+        readonly provider_thread_id: string;
+        readonly has_roster: number;
+      }>`
+        SELECT
+          key.thread_id,
+          key.provider_thread_id,
+          CASE WHEN json_valid(provider.payload_json)
+            AND json_array_length(provider.payload_json, '$.pendingBackgroundTasks') > 0
+            THEN 1 ELSE 0 END AS has_roster
+        FROM (${activeWorkProviderKeys(
+          threadFilter,
+          explicitProviderKeys(runRows, openItemRows, subagentRows, livenessRows),
+        )}) AS key
+        LEFT JOIN orchestration_v2_projection_provider_threads AS provider
+          ON provider.provider_thread_id = key.provider_thread_id
+      `;
+      const referencesByThread = new Map<string, Array<ProviderThreadId>>();
+      const rosterThreads = new Set<string>();
+      for (const row of providerRows) {
+        const id = ProviderThreadIdSchema.make(row.provider_thread_id);
+        const references = referencesByThread.get(row.thread_id);
+        if (references === undefined) referencesByThread.set(row.thread_id, [id]);
+        else references.push(id);
+        if (row.has_roster === 1) rosterThreads.add(row.thread_id);
+      }
 
       const runsByThread = new Map<
         string,
@@ -7219,7 +7281,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         }
       >();
       for (const row of runRows) {
-        addReferencedPt(row.thread_id, row.provider_thread_id);
+        const active =
+          row.status === "queued" ||
+          row.status === "preparing" ||
+          row.status === "starting" ||
+          row.status === "running" ||
+          row.status === "waiting";
+        if (!active && row.is_open_completion !== 1) continue;
         let flags = runsByThread.get(row.thread_id);
         if (flags === undefined) {
           flags = {
@@ -7234,9 +7302,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         if (row.delegated_task_id !== null && !flags.byTask.has(row.delegated_task_id)) {
           flags.byTask.set(row.delegated_task_id, row.status as OrchestrationV2Run["status"]);
         }
-        if (row.is_open_completion === 1) {
-          flags.openCompletion = true;
-        } else if (row.status === "queued") {
+        if (row.is_open_completion === 1) flags.openCompletion = true;
+        if (row.status === "queued") {
           flags.queue = true;
         } else if (
           row.status === "preparing" ||
@@ -7252,7 +7319,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const bgItemThreads = new Set<string>();
       const reqItemThreads = new Set<string>();
       for (const row of openItemRows) {
-        addReferencedPt(row.thread_id, row.provider_thread_id);
         if (row.type === "link_request" || row.type === "secret_request") {
           reqItemThreads.add(row.thread_id);
         } else {
@@ -7260,63 +7326,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         }
       }
 
-      const directRosterKnown = new Map<string, boolean>();
-      const rosterThreads = new Set<string>();
-      for (const row of directProviderThreadRows) {
-        addReferencedPt(row.thread_id, row.provider_thread_id);
-        const hasRoster = row.has_roster === 1;
-        if (hasRoster) {
-          rosterThreads.add(row.thread_id);
-          directRosterKnown.set(row.provider_thread_id, true);
-        } else if (!directRosterKnown.has(row.provider_thread_id)) {
-          directRosterKnown.set(row.provider_thread_id, false);
-        }
-      }
-
-      const livenessThreads = new Set<string>();
-      for (const row of livenessRows) {
-        livenessThreads.add(row.thread_id);
-        addReferencedPt(row.thread_id, row.provider_thread_id);
-      }
-
+      const livenessThreads = new Set(livenessRows.map((row) => row.thread_id));
       const requestThreads = new Set(requestRows.map((row) => row.thread_id));
       const activeSubagentThreads = new Set<string>();
       const deliveryOpenSubagentThreads = new Set<string>();
       for (const row of subagentRows) {
-        addReferencedPt(row.thread_id, row.provider_thread_id);
         if (row.is_active === 1) activeSubagentThreads.add(row.thread_id);
         if (row.is_delivery_open === 1) deliveryOpenSubagentThreads.add(row.thread_id);
-      }
-
-      // Single PK lookup for any referenced provider threads not already checked via direct/owner-node rows.
-      const extraPtIdsToCheck = new Set<string>();
-      for (const ptIds of referencedPtsByThread.values()) {
-        for (const ptId of ptIds) {
-          if (!directRosterKnown.has(ptId)) {
-            extraPtIdsToCheck.add(ptId);
-          }
-        }
-      }
-      if (extraPtIdsToCheck.size > 0) {
-        const extraRosterRows = yield* sql<{ readonly provider_thread_id: string }>`
-          SELECT provider_thread_id
-          FROM orchestration_v2_projection_provider_threads
-          WHERE provider_thread_id IN (SELECT value FROM json_each(${encodeIdList([...extraPtIdsToCheck])}))
-            AND json_valid(payload_json)
-            AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
-        `;
-        for (const row of extraRosterRows) {
-          directRosterKnown.set(row.provider_thread_id, true);
-        }
-      }
-      for (const [tid, ptIds] of referencedPtsByThread) {
-        if (rosterThreads.has(tid)) continue;
-        for (const ptId of ptIds) {
-          if (directRosterKnown.get(ptId) === true) {
-            rosterThreads.add(tid);
-            break;
-          }
-        }
       }
 
       for (const child of children) {
@@ -7352,7 +7368,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           active: activity.length > 0,
           activity,
           runStatusByDelegatedTaskId: runFlags?.byTask ?? new Map(),
-          referencedProviderThreadIds: [...(referencedPtsByThread.get(childId) ?? [])],
+          referencedProviderThreadIds: referencesByThread.get(childId) ?? [],
         });
       }
       return results;
@@ -7442,6 +7458,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               !includeRuns
                 ? Effect.succeed(
                     [] as ReadonlyArray<{
+                      readonly thread_id: string;
                       readonly run_id: string;
                       readonly ordinal: number;
                       readonly status: string;
@@ -7457,6 +7474,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     }>,
                   )
                 : sql<{
+                    readonly thread_id: string;
                     readonly run_id: string;
                     readonly ordinal: number;
                     readonly status: string;
@@ -7471,6 +7489,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     readonly delegated_completion_json: string | null;
                   }>`
                     SELECT
+                      ${threadId} AS thread_id,
                       run.run_id,
                       run.ordinal,
                       run.status,
@@ -7500,48 +7519,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     FROM orchestration_v2_projection_runs AS run
                     WHERE run.status != 'rolled_back'
                       AND run.run_id IN (
-                        SELECT run_id FROM orchestration_v2_projection_runs
-                          INDEXED BY orchestration_v2_projection_runs_thread_active_idx
-                        WHERE thread_id = ${threadId}
-                          AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                        UNION
-                        SELECT run_id FROM orchestration_v2_projection_runs
-                          INDEXED BY orchestration_v2_projection_runs_open_completion_idx
-                        WHERE thread_id = ${threadId}
-                          AND status != 'rolled_back'
-                          AND json_valid(payload_json)
-                          AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
-                        UNION
-                        SELECT item.run_id FROM orchestration_v2_projection_turn_items AS item
-                        WHERE item.thread_id = ${threadId}
-                          AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
-                          AND item.status IN ('pending', 'running', 'waiting')
-                          AND item.run_id IS NOT NULL
-                        UNION
-                        SELECT subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
-                          INDEXED BY orchestration_v2_projection_subagents_active_idx
-                        WHERE subagent.thread_id = ${threadId}
-                          AND subagent.status IN ('pending', 'running', 'waiting')
-                          AND subagent.run_id IS NOT NULL
-                        UNION
-                        SELECT subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
-                          INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
-                        WHERE subagent.thread_id = ${threadId}
-                          AND subagent.completion_delivery_state IN ('pending', 'claimed')
-                          AND subagent.run_id IS NOT NULL
-                        UNION
-                        SELECT subagent.run_id FROM orchestration_v2_projection_subagents AS subagent
-                          INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
-                        WHERE subagent.thread_id = ${threadId}
-                          AND subagent.origin = 'app_owned'
-                          AND (
-                            subagent.child_thread_id IS NOT NULL
-                            OR (json_valid(subagent.payload_json)
-                              AND json_extract(subagent.payload_json, '$.remoteChild.threadId') IS NOT NULL)
-                          )
-                          AND subagent.run_id IS NOT NULL
-                          AND json_valid(subagent.payload_json)
-                          AND json_type(subagent.payload_json, '$.remoteChild.stoppedThere') = 'false'
+                        SELECT run_id FROM (${activeWorkRunKeys(sql`= ${threadId}`)})
                       )
                     ORDER BY run.ordinal ASC
                   `,
@@ -7551,6 +7529,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               !includeTurnItems
                 ? Effect.succeed(
                     [] as ReadonlyArray<{
+                      readonly thread_id: string;
                       readonly turn_item_id: string;
                       readonly type: string;
                       readonly status: string;
@@ -7569,6 +7548,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     }>,
                   )
                 : sql<{
+                    readonly thread_id: string;
                     readonly turn_item_id: string;
                     readonly type: string;
                     readonly status: string;
@@ -7586,6 +7566,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     readonly is_persistent_dynamic_tool: number;
                   }>`
                     SELECT
+                      ${threadId} AS thread_id,
                       item.turn_item_id,
                       item.type,
                       item.status,
@@ -7663,6 +7644,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               !includeSubagents
                 ? Effect.succeed(
                     [] as ReadonlyArray<{
+                      readonly thread_id: string;
                       readonly subagent_id: string;
                       readonly origin: string;
                       readonly status: string;
@@ -7682,6 +7664,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     }>,
                   )
                 : sql<{
+                    readonly thread_id: string;
                     readonly subagent_id: string;
                     readonly origin: string;
                     readonly status: string;
@@ -7700,6 +7683,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     readonly remote_child_json: string | null;
                   }>`
                     SELECT
+                      ${threadId} AS thread_id,
                       s.subagent_id,
                       s.origin,
                       s.status,
@@ -7928,24 +7912,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
               .map((run) => run.id);
 
-            const referencedProviderThreadIds = [
-              ...new Set([
-                ...runs.flatMap((run) =>
-                  run.providerThreadId === null ? [] : [run.providerThreadId],
-                ),
-                ...turnItems.flatMap((item) =>
-                  item.providerThreadId == null ? [] : [item.providerThreadId],
-                ),
-                ...subagents.flatMap((subagent) =>
-                  subagent.origin === "provider_native" && subagent.providerThreadId !== null
-                    ? [subagent.providerThreadId]
-                    : [],
-                ),
-                ...providerLiveness.flatMap((row) =>
-                  row.providerThreadId === null ? [] : [row.providerThreadId],
-                ),
-              ]),
-            ];
+            const explicitKeys = explicitProviderKeys(
+              runRows,
+              turnItemRows,
+              subagentRows,
+              livenessRows,
+            );
 
             const [unresponsiveRows, providerThreadRows] = yield* Effect.all([
               (!includeTurnItems && !includeRuns) || activeNonQueuedRunIds.length === 0
@@ -7964,6 +7936,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ? Effect.succeed(
                     [] as ReadonlyArray<{
                       readonly provider_thread_id: string;
+                      readonly present: number;
                       readonly thread_id: string | null;
                       readonly provider_session_id: string | null;
                       readonly driver: string;
@@ -7974,6 +7947,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   )
                 : sql<{
                     readonly provider_thread_id: string;
+                    readonly present: number;
                     readonly thread_id: string | null;
                     readonly provider_session_id: string | null;
                     readonly driver: string;
@@ -7982,7 +7956,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     readonly pending_background_tasks_json: string | null;
                   }>`
                     SELECT
-                      provider_thread.provider_thread_id,
+                      key.provider_thread_id,
+                      provider_thread.provider_thread_id IS NOT NULL AS present,
                       provider_thread.thread_id,
                       provider_thread.provider_session_id,
                       COALESCE(
@@ -8003,38 +7978,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       CASE WHEN json_valid(provider_thread.payload_json)
                         THEN json_extract(provider_thread.payload_json, '$.pendingBackgroundTasks')
                         ELSE NULL END AS pending_background_tasks_json
-                    FROM orchestration_v2_projection_provider_threads AS provider_thread
-                    WHERE provider_thread.provider_thread_id IN (
-                      SELECT provider_thread_id
-                      FROM orchestration_v2_projection_provider_threads
-                        INDEXED BY orchestration_v2_projection_provider_threads_thread_active_idx
-                      WHERE thread_id = ${threadId}
-                        AND thread_id IS NOT NULL
-                        AND (
-                          status = 'active'
-                          OR (json_valid(payload_json)
-                            AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
-                        )
-                      UNION
-                      SELECT provider_thread_id
-                      FROM orchestration_v2_projection_owner_node_provider_threads
-                      WHERE thread_id = ${threadId}
-                      ${
-                        referencedProviderThreadIds.length === 0
-                          ? sql``
-                          : sql`UNION
-                      SELECT value FROM json_each(${encodeIdList(referencedProviderThreadIds)})`
-                      }
-                    )
-                    ORDER BY COALESCE(provider_thread.first_run_ordinal, 0), provider_thread.provider_thread_id ASC
+                    FROM (${activeWorkProviderKeys(sql`= ${threadId}`, explicitKeys)}) AS key
+                    LEFT JOIN orchestration_v2_projection_provider_threads AS provider_thread
+                      ON provider_thread.provider_thread_id = key.provider_thread_id
+                    ORDER BY COALESCE(provider_thread.first_run_ordinal, 0), key.provider_thread_id ASC
                   `,
             ]);
 
             const unresponsiveRunIds = new Set(
               unresponsiveRows.map((row) => RunId.make(row.run_id)),
             );
-            const providerThreads: Array<ProjectionActiveWorkProviderThread> =
-              providerThreadRows.map((row) => ({
+            const providerThreads: Array<ProjectionActiveWorkProviderThread> = providerThreadRows
+              .filter((row) => row.present === 1)
+              .map((row) => ({
                 id: ProviderThreadIdSchema.make(row.provider_thread_id),
                 appThreadId: row.thread_id === null ? null : ThreadId.make(row.thread_id),
                 driver: row.driver as OrchestrationV2ProviderThread["driver"],
@@ -8298,9 +8254,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               })),
               pendingStartEffects,
               providerThreads,
-              referencedProviderThreadIds: [
-                ...new Set([...providerThreads.map((pt) => pt.id), ...referencedProviderThreadIds]),
-              ],
+              referencedProviderThreadIds: includeProviderDetails
+                ? providerThreadRows.map((row) =>
+                    ProviderThreadIdSchema.make(row.provider_thread_id),
+                  )
+                : [...new Set(explicitKeys.map(([, id]) => ProviderThreadIdSchema.make(id)))],
               providerSessionIds,
               boundProviderSessionIds,
               providerTurns: providerTurnRows.map((row) => ({

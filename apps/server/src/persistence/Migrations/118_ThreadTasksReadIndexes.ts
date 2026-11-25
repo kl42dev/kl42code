@@ -90,7 +90,6 @@ export default Effect.gen(function* () {
     CREATE TABLE IF NOT EXISTS orchestration_v2_projection_owner_node_provider_threads (
       thread_id TEXT NOT NULL,
       provider_thread_id TEXT NOT NULL,
-      has_roster INTEGER NOT NULL,
       PRIMARY KEY (thread_id, provider_thread_id)
     ) WITHOUT ROWID
   `;
@@ -101,18 +100,11 @@ export default Effect.gen(function* () {
   yield* sql`
     INSERT OR REPLACE INTO orchestration_v2_projection_owner_node_provider_threads (
       thread_id,
-      provider_thread_id,
-      has_roster
+      provider_thread_id
     )
     SELECT
       owner.thread_id,
-      owned.provider_thread_id,
-      CASE
-        WHEN json_valid(owned.payload_json)
-          AND json_array_length(owned.payload_json, '$.pendingBackgroundTasks') > 0
-        THEN 1
-        ELSE 0
-      END
+      owned.provider_thread_id
     FROM orchestration_v2_projection_provider_threads AS owned
     JOIN orchestration_v2_projection_nodes AS owner
       ON owner.node_id = owned.owner_node_id
@@ -133,18 +125,11 @@ export default Effect.gen(function* () {
     BEGIN
       INSERT OR REPLACE INTO orchestration_v2_projection_owner_node_provider_threads (
         thread_id,
-        provider_thread_id,
-        has_roster
+        provider_thread_id
       )
       SELECT
         owner.thread_id,
-        new.provider_thread_id,
-        CASE
-          WHEN json_valid(new.payload_json)
-            AND json_array_length(new.payload_json, '$.pendingBackgroundTasks') > 0
-          THEN 1
-          ELSE 0
-        END
+        new.provider_thread_id
       FROM orchestration_v2_projection_nodes AS owner
       WHERE owner.node_id = new.owner_node_id;
     END
@@ -152,24 +137,31 @@ export default Effect.gen(function* () {
   yield* sql`
     CREATE TRIGGER IF NOT EXISTS orchestration_v2_owner_node_pt_update
     AFTER UPDATE OF owner_node_id, status, payload_json ON orchestration_v2_projection_provider_threads
-    WHEN old.owner_node_id IS NOT NULL OR new.owner_node_id IS NOT NULL
+    WHEN (old.owner_node_id IS NOT NULL OR new.owner_node_id IS NOT NULL)
+      AND (
+        old.owner_node_id IS NOT new.owner_node_id
+        OR CASE
+          WHEN old.status = 'active' THEN 1
+          WHEN json_valid(old.payload_json)
+            AND json_array_length(old.payload_json, '$.pendingBackgroundTasks') > 0 THEN 1
+          ELSE 0
+        END != CASE
+          WHEN new.status = 'active' THEN 1
+          WHEN json_valid(new.payload_json)
+            AND json_array_length(new.payload_json, '$.pendingBackgroundTasks') > 0 THEN 1
+          ELSE 0
+        END
+      )
     BEGIN
       DELETE FROM orchestration_v2_projection_owner_node_provider_threads
       WHERE provider_thread_id = old.provider_thread_id;
       INSERT OR REPLACE INTO orchestration_v2_projection_owner_node_provider_threads (
         thread_id,
-        provider_thread_id,
-        has_roster
+        provider_thread_id
       )
       SELECT
         owner.thread_id,
-        new.provider_thread_id,
-        CASE
-          WHEN json_valid(new.payload_json)
-            AND json_array_length(new.payload_json, '$.pendingBackgroundTasks') > 0
-          THEN 1
-          ELSE 0
-        END
+        new.provider_thread_id
       FROM orchestration_v2_projection_nodes AS owner
       WHERE new.owner_node_id IS NOT NULL
         AND owner.node_id = new.owner_node_id
@@ -194,18 +186,11 @@ export default Effect.gen(function* () {
     BEGIN
       INSERT OR REPLACE INTO orchestration_v2_projection_owner_node_provider_threads (
         thread_id,
-        provider_thread_id,
-        has_roster
+        provider_thread_id
       )
       SELECT
         new.thread_id,
-        owned.provider_thread_id,
-        CASE
-          WHEN json_valid(owned.payload_json)
-            AND json_array_length(owned.payload_json, '$.pendingBackgroundTasks') > 0
-          THEN 1
-          ELSE 0
-        END
+        owned.provider_thread_id
       FROM orchestration_v2_projection_provider_threads AS owned
       WHERE owned.owner_node_id = new.node_id
         AND (
@@ -232,18 +217,11 @@ export default Effect.gen(function* () {
         );
       INSERT OR REPLACE INTO orchestration_v2_projection_owner_node_provider_threads (
         thread_id,
-        provider_thread_id,
-        has_roster
+        provider_thread_id
       )
       SELECT
         new.thread_id,
-        owned.provider_thread_id,
-        CASE
-          WHEN json_valid(owned.payload_json)
-            AND json_array_length(owned.payload_json, '$.pendingBackgroundTasks') > 0
-          THEN 1
-          ELSE 0
-        END
+        owned.provider_thread_id
       FROM orchestration_v2_projection_provider_threads AS owned
       WHERE owned.owner_node_id = new.node_id
         AND (

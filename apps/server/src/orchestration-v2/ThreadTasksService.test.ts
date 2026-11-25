@@ -3345,6 +3345,36 @@ describe("ThreadTasksService", () => {
             },
           });
 
+          const childRun = {
+            id: EventId.make("e:rp:child-run"),
+            type: "run.created" as const,
+            threadId: childId,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId: childId,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection,
+              providerThreadId: ptId,
+              userMessageId: MessageId.make("msg:rp:1"),
+              rootNodeId: NodeId.make("node:rp:1"),
+              activeAttemptId: null,
+              status: "completed" as const,
+              delegatedCompletion: {
+                disposition: "open" as const,
+                nextGeneration: 1,
+                delivery: null,
+              },
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          };
+
           yield* eventSink.write({
             events: [
               {
@@ -3383,31 +3413,7 @@ describe("ThreadTasksService", () => {
                   description: "initial roster title",
                 },
               ]),
-              {
-                id: EventId.make("e:rp:child-run"),
-                type: "run.created",
-                threadId: childId,
-                runId,
-                occurredAt: now,
-                payload: {
-                  id: runId,
-                  threadId: childId,
-                  ordinal: 1,
-                  providerInstanceId: instanceId,
-                  modelSelection,
-                  providerThreadId: ptId,
-                  userMessageId: MessageId.make("msg:rp:1"),
-                  rootNodeId: NodeId.make("node:rp:1"),
-                  activeAttemptId: null,
-                  status: "completed",
-                  delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
-                  requestedAt: now,
-                  startedAt: now,
-                  completedAt: now,
-                  checkpointId: null,
-                  contextHandoffId: null,
-                },
-              },
+              childRun,
               {
                 id: EventId.make("e:rp:subagent"),
                 type: "subagent.updated",
@@ -3511,6 +3517,120 @@ describe("ThreadTasksService", () => {
             assert.strictEqual(updatedBg.row.title, "changed roster title");
           }
           yield* Fiber.interrupt(childFiber);
+
+          const request = {
+            id: EventId.make("e:rp:open-link"),
+            type: "turn-item.updated" as const,
+            threadId: childId,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("item:rp:open-link"),
+              type: "link_request" as const,
+              status: "pending" as const,
+              threadId: childId,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              title: "Link request",
+              reason: "Fixture",
+              linkStatus: "pending" as const,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+            },
+          };
+          yield* eventSink.write({
+            events: [
+              {
+                ...childRun,
+                type: "run.updated",
+                id: EventId.make("e:rp:close-cohort"),
+                payload: {
+                  ...childRun.payload,
+                  delegatedCompletion: {
+                    disposition: "disposed",
+                    nextGeneration: 1,
+                    delivery: null,
+                  },
+                },
+              },
+              request,
+            ],
+          });
+          const readReferences = Effect.gen(function* () {
+            const peer = yield* projections.getDelegatedChildActiveStatus({
+              parentEnvironmentId: envId,
+              parentThreadId: parentId,
+              callerSessionId,
+              childThreadIds: [childId],
+            });
+            const direct = yield* projections.getThreadActiveWork(childId);
+            const parent = yield* projections.getThreadActiveWork(parentId);
+            return {
+              peer: peer.statuses[0],
+              peerReferences: peer.referencedProviderThreadIds,
+              directReferences: direct.referencedProviderThreadIds,
+              roster: direct.providerThreads.find((owner) => owner.id === ptId)
+                ?.pendingBackgroundTasks?.[0]?.taskId,
+              parentActivity: parent.localChildren.get(childId)?.activity,
+            };
+          });
+          const retainedRunReferences = yield* readReferences;
+          yield* eventSink.write({
+            events: [
+              {
+                ...request,
+                id: EventId.make("e:rp:closed-link"),
+                payload: { ...request.payload, status: "completed", completedAt: now },
+              },
+              {
+                id: EventId.make("e:rp:native-delivery"),
+                type: "subagent.updated",
+                threadId: childId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make("sub:rp:native-delivery"),
+                  threadId: childId,
+                  runId: null,
+                  parentNodeId: NodeId.make("node:rp:1"),
+                  origin: "provider_native",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: ptId,
+                  childThreadId: null,
+                  nativeTaskRef: null,
+                  prompt: "Fixture",
+                  title: "Native delivery",
+                  model: null,
+                  status: "completed",
+                  result: null,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  completionDelivery: { state: "pending", observedByRunId: null },
+                },
+              },
+            ],
+          });
+          const nativeDeliveryReferences = yield* readReferences;
+          for (const [actual, activity] of [
+            [retainedRunReferences, ["background", "pendingRequest"]],
+            [nativeDeliveryReferences, ["background", "completionWake"]],
+          ] as const) {
+            assert.deepEqual(actual, {
+              peer: { threadId: childId, status: "active", activity },
+              peerReferences: [ptId],
+              directReferences: [ptId],
+              roster: "roster:reference",
+              parentActivity: activity,
+            });
+          }
 
           // 4. Open Tasks stream on PARENT must wake when a local child's referenced provider owner
           //    (owned by reportingThreadId via child's owner node) clears its roster without any write
