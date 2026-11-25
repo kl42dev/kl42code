@@ -2,10 +2,11 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type {
-  ManagedPolicyDocument,
-  ProviderDriverKind,
-  ProviderReplayTranscript,
+import {
+  defaultInstanceIdForDriver,
+  type ManagedPolicyDocument,
+  type ProviderDriverKind,
+  type ProviderReplayTranscript,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -280,7 +281,15 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
     scenario.transcript,
     options.replayGate === undefined ? {} : { replayGate: options.replayGate },
   );
-  return layerWithRegistry(scenario, layerRegistry, options);
+  const { driver } = harness;
+  // Replay bypasses instance setup, which supplies settings for opt-in providers.
+  return layerWithRegistry(scenario, layerRegistry, {
+    ...options,
+    serverSettings:
+      options.runContinuationWorker === true
+        ? { providerInstances: { [defaultInstanceIdForDriver(driver)]: { driver, enabled: true } } }
+        : undefined,
+  });
 }
 
 export function layerWithRegistry<Error>(
