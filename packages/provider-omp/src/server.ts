@@ -13,6 +13,7 @@ export {
   type WsOmpRuntimeStatus,
 } from "./server/gatewayProtocol.ts";
 export {
+  OmpGatewayExchangeError,
   OmpGatewayProcessError,
   spawnManagedOmpGatewayProcess,
   type OmpGatewayAuthAuthorizeInfo,
@@ -21,7 +22,6 @@ export {
   type OmpGatewayDeadlineFactory,
   type OmpGatewayDeadlineKind,
   type OmpGatewayDrainResult,
-  type OmpGatewayExchangeError,
   type OmpGatewayExchangeHeaders,
   type OmpGatewayExchangeReply,
   type OmpGatewayExchangeRequest,

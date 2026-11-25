@@ -13,6 +13,7 @@ import {
   wsOmpRuntimePaths,
   type WsOmpActivationReceipt,
 } from "@t3tools/provider-omp/server";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -1366,23 +1367,6 @@ it.live(
             expect(staleGenErr.reason).toBe("child-generation-mismatch");
           }
 
-          // Account invalidation pushes immediate grant revocation.
-          yield* Effect.scoped(
-            owner.openExchange("preset-1", {
-              exchangeId: "ex-invalidate",
-              credentialGeneration: 2,
-              lineageTag: "lineage-fixture-a",
-              stream: false,
-              body: {
-                model: OMP_GATEWAY_PROTOCOL.targetModel,
-                store: false,
-                stream: false,
-                scenario: "push-invalidated",
-              },
-            }),
-          ).pipe(Effect.flip);
-          expect((yield* Queue.take(revocations)).reason).toBe("account-invalidated");
-
           // Unexpected child crash emits child-exited grant revocation and allows clean restart.
           yield* Effect.scoped(
             owner.openExchange("preset-1", {
@@ -1400,7 +1384,7 @@ it.live(
           ).pipe(Effect.flip);
           expect((yield* Queue.take(revocations)).reason).toBe("child-exited");
 
-          // Restart cleanly at generation 3, then disable (preserving profile dir) and re-enable.
+          // Restart cleanly at generation 3, then push invalidation and verify local refusal follows.
           const ex3 = yield* Effect.scoped(
             owner.openExchange("preset-1", {
               exchangeId: "ex-restart",
@@ -1411,6 +1395,39 @@ it.live(
             }),
           );
           expect(ex3.childGeneration).toBe(3);
+
+          // Account invalidation pushes immediate grant revocation.
+          yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-invalidate",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                store: false,
+                stream: false,
+                scenario: "push-invalidated",
+              },
+            }),
+          ).pipe(Effect.flip);
+          expect((yield* Queue.take(revocations)).reason).toBe("account-invalidated");
+
+          // Subsequent exchanges on the invalidated child are refused locally before touching the pipe.
+          const postInvErr = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-after-invalidate",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            }),
+          ).pipe(Effect.flip);
+          expect(postInvErr).toMatchObject({
+            _tag: "OmpGatewayExchangeError",
+            phase: "pre-headers",
+            code: "sign-in-invalidated",
+          });
 
           const profileDir = yield* owner.profileDirFor("preset-1");
           yield* owner.disableProfile("preset-1");
@@ -3269,25 +3286,29 @@ it.live(
 
         yield* Effect.gen(function* () {
           const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
-          const revocations: Array<string> = [];
+          const revocations = yield* Queue.unbounded<string>();
           yield* owner.grantRevocations.pipe(
-            Stream.runForEach((ev) =>
-              Effect.sync(() => {
-                revocations.push(ev.reason);
-              }),
-            ),
+            Stream.runForEach((ev) => Queue.offer(revocations, ev.reason)),
             Effect.forkScoped({ startImmediately: true }),
           );
 
           const exFiber = yield* Effect.scoped(
-            owner.openExchange("preset-1", {
-              exchangeId: "ex-p1-2-lock-barrier",
-              credentialGeneration: 2,
-              lineageTag: "lineage-fixture-a",
-              stream: false,
-              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            Effect.gen(function* () {
+              const reply = yield* owner
+                .openExchange("preset-1", {
+                  exchangeId: "ex-p1-2-lock-barrier",
+                  credentialGeneration: 2,
+                  lineageTag: "lineage-fixture-a",
+                  stream: false,
+                  body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+                })
+                .pipe(Effect.exit);
+              // Read owner account status immediately when openExchange returns (before any other
+              // wait) to enforce the "before returning from startup" half of R-ACCT-2.
+              const immediateStatus = yield* owner.getAccountStatus;
+              return { reply, immediateStatus };
             }),
-          ).pipe(Effect.exit, Effect.forkScoped);
+          ).pipe(Effect.forkScoped);
 
           yield* Deferred.await(childHeld);
           const removeFiber = yield* owner
@@ -3303,17 +3324,66 @@ it.live(
           // Now release stateLock so attachChildWatchers runs AFTER account.updated was already published.
           yield* Deferred.succeed(lockGo, undefined);
 
+          const { reply, immediateStatus } = yield* Fiber.join(exFiber);
+          expect(Exit.isFailure(reply)).toBe(true);
+          if (Exit.isFailure(reply)) {
+            expect(Cause.squash(reply.cause)).toMatchObject({
+              _tag: "OmpGatewayExchangeError",
+              exchangeId: "ex-p1-2-lock-barrier",
+              phase: "pre-headers",
+              code: "sign-in-invalidated",
+            });
+          }
+          expect(immediateStatus.account.state).toBe("invalidated");
+          expect(immediateStatus.account.credentialGeneration).toBe(3);
+          expect(immediateStatus.account.invalidatedReason).toBe("denied");
+
           const removed = yield* Fiber.join(removeFiber);
           expect(Exit.isSuccess(removed)).toBe(true);
-          const reply = yield* Fiber.join(exFiber);
-          expect(Exit.isSuccess(reply)).toBe(true);
-
-          const status = yield* owner.getAccountStatus;
-          expect(status.account.state).toBe("invalidated");
-          expect(status.account.credentialGeneration).toBe(3);
-          expect(status.account.invalidatedReason).toBe("denied");
-          expect(revocations).toContain("account-invalidated");
+          expect(yield* Queue.take(revocations)).toBe("account-invalidated");
         }).pipe(Effect.provide(ownerLayer));
+
+        // Defense-in-depth local refusal on a signed-in child: stale credentialGeneration or
+        // mismatched lineageTag MUST be refused locally by openExchange before touching the pipe.
+        {
+          const { baseDir: localDir, scriptPath: localScript } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir: localDir, version: "19.1.0-ws.900012.1" });
+          const localHarness = makeHarness({ baseDir: localDir, scriptPath: localScript });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const badGen = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-local-bad-gen",
+                credentialGeneration: 99,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(badGen).toMatchObject({
+              _tag: "OmpGatewayExchangeError",
+              exchangeId: "ex-local-bad-gen",
+              phase: "pre-headers",
+              code: "credential-generation-mismatch",
+            });
+
+            const badLineage = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-local-bad-lineage",
+                credentialGeneration: 2,
+                lineageTag: "lineage-wrong",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(badLineage).toMatchObject({
+              _tag: "OmpGatewayExchangeError",
+              exchangeId: "ex-local-bad-lineage",
+              phase: "pre-headers",
+              code: "lineage-mismatch",
+            });
+          }).pipe(Effect.provide(localHarness));
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

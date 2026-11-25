@@ -23,7 +23,7 @@ import {
   type OmpGatewayAuthAuthorizeInfo,
   type OmpGatewayAuthFailureCode,
   type OmpGatewayDeadlineFactory,
-  type OmpGatewayExchangeError,
+  OmpGatewayExchangeError,
   type OmpGatewayExchangeReply,
   type OmpGatewayExchangeRequest,
   type OmpGatewayProcess,
@@ -848,7 +848,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       ),
       Effect.ensuring(Deferred.succeed(firstReconciled, undefined)),
       Effect.ignore,
-      Effect.forkIn(ownerScope, { startImmediately: true }),
+      Effect.forkIn(ownerScope),
     );
     record.accountWatcher = accountWatcher;
     yield* Deferred.await(firstReconciled);
@@ -1276,6 +1276,44 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       child.childGeneration !== request.expectedChildGeneration
     ) {
       return yield* new OmpGatewaySignInError({ reason: "child-generation-mismatch" });
+    }
+    // Defense-in-depth local refusal against the reconciled child account snapshot so known-stale
+    // or non-signed-in credentials are rejected immediately without touching the child pipe.
+    const currentAccount = child.lastAccount;
+    if (currentAccount.state === "signed-out") {
+      return yield* new OmpGatewayExchangeError({
+        exchangeId: request.exchangeId,
+        phase: "pre-headers",
+        code: "signed-out",
+      });
+    }
+    if (currentAccount.state === "expired") {
+      return yield* new OmpGatewayExchangeError({
+        exchangeId: request.exchangeId,
+        phase: "pre-headers",
+        code: "sign-in-expired",
+      });
+    }
+    if (currentAccount.state === "invalidated") {
+      return yield* new OmpGatewayExchangeError({
+        exchangeId: request.exchangeId,
+        phase: "pre-headers",
+        code: "sign-in-invalidated",
+      });
+    }
+    if (currentAccount.credentialGeneration !== request.credentialGeneration) {
+      return yield* new OmpGatewayExchangeError({
+        exchangeId: request.exchangeId,
+        phase: "pre-headers",
+        code: "credential-generation-mismatch",
+      });
+    }
+    if (currentAccount.lineageTag !== request.lineageTag) {
+      return yield* new OmpGatewayExchangeError({
+        exchangeId: request.exchangeId,
+        phase: "pre-headers",
+        code: "lineage-mismatch",
+      });
     }
     const { expectedChildGeneration: _expected, ...exchangeRequest } = request;
     const reply = yield* child.process.openExchange(exchangeRequest);
