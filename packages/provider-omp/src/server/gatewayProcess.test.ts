@@ -1865,6 +1865,42 @@ process.stdin.on("data", (chunk) => {
           flowId: frame.flowId,
           account: acct({ credentialGeneration: 2, accountLabel: "non-advancing" }),
         });
+      } else if (mode === "emit-account-updated-before-dependent") {
+        const nextAcct = acct({
+          credentialGeneration: 3,
+          state: "signed-in",
+          accountLabel: "pre-emitted@example.invalid",
+          lineageTag: "lineage-b",
+        });
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: nextAcct,
+        });
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: nextAcct,
+        });
+      } else if (mode === "non-advancing-pre-emitted-auth-complete") {
+        const sameGenAcct = acct({
+          credentialGeneration: 2,
+          state: "signed-in",
+          accountLabel: "initial@example.invalid",
+          lineageTag: "lineage-a",
+        });
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: sameGenAcct,
+        });
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: sameGenAcct,
+        });
       } else if (mode === "duplicate-auth-complete") {
         writeFrame({
           type: "auth.completed",
@@ -1900,7 +1936,52 @@ process.stdin.on("data", (chunk) => {
       }
       continue;
     }
+    if (frame.type === "auth.sign_out") {
+      if (mode === "emit-account-updated-before-dependent") {
+        const signedOut = acct({
+          credentialGeneration: 4,
+          state: "signed-out",
+        });
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: signedOut,
+        });
+        writeFrame({
+          type: "auth.sign_out_result",
+          childGeneration,
+          requestId: frame.requestId,
+          account: signedOut,
+        });
+      }
+      continue;
+    }
     if (frame.type === "exchange.start") {
+      if (mode === "emit-account-updated-before-dependent") {
+        const invalidated = acct({
+          credentialGeneration: 5,
+          state: "invalidated",
+          accountLabel: "pre-emitted@example.invalid",
+          lineageTag: "lineage-b",
+          invalidatedReason: "token-exchange-failed",
+          refresherActive: false,
+        });
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: invalidated,
+        });
+        writeFrame({
+          type: "exchange.error",
+          childGeneration,
+          exchangeId: frame.exchangeId,
+          phase: "pre-headers",
+          code: "sign-in-invalidated",
+          status: 401,
+          account: invalidated,
+        });
+        continue;
+      }
       if (mode === "hold-exchange-until-cancel" && rendezvousPort) {
         const sock = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
           sock.write("exchange-started:" + frame.exchangeId + "\n");
@@ -1936,7 +2017,7 @@ it.live(
   () =>
     Effect.scoped(
       Effect.gen(function* () {
-        // Enforces: [R-LAUNCH-4] [R-LAUNCH-5] [R-LAUNCH-6] [R-ACCT-2] [R-ACCT-3] [R-ACCT-4]
+        // Enforces: [R-LAUNCH-4] [R-LAUNCH-5] [R-LAUNCH-6] [R-ACCT-2] [R-ACCT-3] [R-ACCT-4] [R-ACCT-5]
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-acct-" });
@@ -2132,6 +2213,81 @@ it.live(
             ).pipe(Effect.flip);
             expect(err).toMatchObject({ reason: "protocol-violation" });
             expect((yield* child.currentAccount).accountLabel).toBe("initial@example.invalid");
+          }),
+        );
+
+        // [R-ACCT-5] Compliant child emits account.updated on every account state change BEFORE
+        // dependent frames (auth.completed, auth.sign_out_result, exchange.error).
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "acct-pre-emitted",
+              profileDir: path.join(profileDir, "pre-emitted"),
+              childGeneration: 10,
+              hostEnv: process.env,
+              extraEnv: { ACCOUNT_MODE: "emit-account-updated-before-dependent" },
+            });
+            const events = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-pre-emitted",
+                  mode: "manual-only",
+                });
+                expect(started.ok).toBe(true);
+                if (!started.ok) return [] as ReadonlyArray<OmpGatewayAuthFlowEvent>;
+                return yield* Stream.runCollect(started.events);
+              }),
+            );
+            expect(events.some((e) => e.type === "completed")).toBe(true);
+            expect((yield* child.currentAccount).credentialGeneration).toBe(3);
+            expect((yield* child.currentAccount).accountLabel).toBe("pre-emitted@example.invalid");
+
+            const signedOut = yield* child.signOut();
+            expect(signedOut.state).toBe("signed-out");
+            expect(signedOut.credentialGeneration).toBe(4);
+
+            const exErr = yield* Effect.scoped(
+              child.openExchange({
+                exchangeId: "ex-pre-emitted-inv",
+                credentialGeneration: 3,
+                lineageTag: "lineage-b",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(exErr).toBeInstanceOf(OmpGatewayExchangeError);
+            expect(exErr).toMatchObject({ phase: "pre-headers", code: "sign-in-invalidated" });
+            expect((yield* child.currentAccount).state).toBe("invalidated");
+            expect((yield* child.currentAccount).credentialGeneration).toBe(5);
+          }),
+        );
+
+        // Pre-emitted account.updated at the SAME generation as auth.start MUST NOT bypass
+        // auth.completed's strict credentialGeneration advancement requirement.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "acct-pre-emitted-non-adv",
+              profileDir: path.join(profileDir, "pre-emitted-non-adv"),
+              childGeneration: 11,
+              hostEnv: process.env,
+              extraEnv: { ACCOUNT_MODE: "non-advancing-pre-emitted-auth-complete" },
+            });
+            const err = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-pre-emitted-non-adv",
+                  mode: "manual-only",
+                });
+                if (!started.ok) return;
+                yield* Stream.runCollect(started.events);
+              }),
+            ).pipe(Effect.flip);
+            expect(err).toMatchObject({ reason: "protocol-violation" });
           }),
         );
 

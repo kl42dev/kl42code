@@ -651,6 +651,7 @@
       "R-ACCT-2",
       "R-ACCT-3",
       "R-ACCT-4",
+      "R-ACCT-5",
       "R-AUTH-1",
       "R-AUTH-2",
       "R-AUTH-3",
@@ -955,6 +956,12 @@
           "test": "runs manual-only OAuth with zero port reservation, enforces P3-1 input validation, keeps flow open on invalid input, and ignores late completions after cancel"
         }
       ],
+      "R-ACCT-5": [
+        {
+          "file": "packages/provider-omp/src/server/gatewayProcess.test.ts",
+          "test": "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence"
+        }
+      ],
       "R-AUTH-1": [
         {
           "file": "apps/server/src/gateway/OmpGatewaySignIn.test.ts",
@@ -1201,6 +1208,7 @@
       "R-LAUNCH-5": "Child writes zero bytes to stdout and exits non-zero (recommended code 64) when --protocol-version is rejected at CLI parse time or hello.childGeneration cannot be parsed as a positive integer; emits startup_error when childGeneration is known.",
       "R-LIFE-1": "Child exits autonomously within parentLossExitDeadlineMs (5_000 ms) upon observing parent stdin EOF or broken/stalled stdout.",
       "R-ACCT-3": "Child durably persists credentialGeneration and lineageTag in <profileDir>/auth.sqlite across restarts, keeping them unchanged across transparent same-account access-token refresh and strictly incrementing on sign-in, sign-out, expiry, or invalidation.",
+      "R-ACCT-5": "Child emits account.updated promptly in commit order on every committed change to its account snapshot (sign-in completion, invalidation, expiry, refresh that changes credentialGeneration or refresherActive, signed-in <-> transient-error transitions, and sign-out), strictly before any frame that depends on the new state (such as auth.completed, auth.sign_out_result, exchange.error, or status.result).",
       "R-AUTH-1": "Child enforces at most one active sign-in flow at a time and rejects concurrent auth.start with auth.failed { code: \"already-in-progress\", listenerClosed: true }.",
       "R-AUTH-2": "Child binds port 54545 strictly on loopback interfaces (127.0.0.1 / [::1]) without wildcard or random-port fallback in local-callback mode, replies auth.failed { code: \"port-in-use\", listenerClosed: true } on bind conflict, and binds zero sockets in manual-only mode.",
       "R-AUTH-3": "Child generates high-entropy PKCE S256 code_verifier and state and never emits code_verifier or secrets in authorizationUrl or stderr.",

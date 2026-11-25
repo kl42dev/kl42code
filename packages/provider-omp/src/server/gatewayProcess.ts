@@ -479,11 +479,28 @@ interface ActiveExchangeState {
 interface ActiveAuthFlowState {
   readonly flowId: string;
   readonly mode: "local-callback" | "manual-only";
+  readonly startCredentialGeneration: number;
   readonly events: Queue.Queue<OmpGatewayAuthFlowEvent, OmpGatewayProcessError | Cause.Done>;
   authorized: boolean;
   verifyingReceived: boolean;
   cancelled: boolean;
   settled: boolean;
+}
+
+function accountSnapshotsEqual(
+  a: OmpGatewayAccountSnapshot,
+  b: OmpGatewayAccountSnapshot,
+): boolean {
+  return (
+    a.credentialGeneration === b.credentialGeneration &&
+    a.state === b.state &&
+    a.accountLabel === b.accountLabel &&
+    a.lineageTag === b.lineageTag &&
+    a.authorizedAt === b.authorizedAt &&
+    a.estimatedExpiresAt === b.estimatedExpiresAt &&
+    a.invalidatedReason === b.invalidatedReason &&
+    a.refresherActive === b.refresherActive
+  );
 }
 
 const withDeadline = <A, E, R, E2, R2>(
@@ -976,8 +993,19 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         ) {
           return yield* failProtocol();
         }
-        const applied = yield* applyAccountUpdate(frame.account, "auth.completed");
-        if (!applied) return;
+        const alreadyPublishedByAccountUpdated =
+          lastPublishedAccount !== null &&
+          accountSnapshotsEqual(lastPublishedAccount, frame.account) &&
+          frame.account.state === "signed-in" &&
+          frame.account.lineageTag !== null &&
+          frame.account.credentialGeneration > flow.startCredentialGeneration;
+        if (!alreadyPublishedByAccountUpdated) {
+          if (frame.account.credentialGeneration <= flow.startCredentialGeneration) {
+            return yield* failProtocol();
+          }
+          const applied = yield* applyAccountUpdate(frame.account, "auth.completed");
+          if (!applied) return;
+        }
         flow.settled = true;
         activeAuthFlows.delete(frame.flowId);
         completedAuthFlowIds.add(frame.flowId);
@@ -1429,6 +1457,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       const flowState: ActiveAuthFlowState = {
         flowId: input.flowId,
         mode: input.mode,
+        startCredentialGeneration: lastPublishedAccount?.credentialGeneration ?? 0,
         events: eventsQueue,
         authorized: false,
         verifyingReceived: false,
