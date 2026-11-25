@@ -3803,3 +3803,214 @@ it.effect(
     );
   },
 );
+
+it.effect(
+  "t3_thread_configure propagates remaining projection lookup failures to unavailable status rather than missing usage",
+  () => {
+    const t3Id = ProviderInstanceId.make("t3-lookup-failure");
+    const t3Cap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+    };
+    const projectId = ProjectId.make("project:cp-f3");
+    const targetId = ThreadId.make("thread:cp-f3");
+    const selection = { instanceId: t3Id, model: "model-t3" };
+    const providerThreadId = ProviderThreadId.make("pt:cp-f3");
+    const providerSessionId = ProviderSessionId.make("ps:cp-f3");
+    const policy100k = { mode: "threshold", at: { unit: "tokens", value: 100_000 } } as const;
+    const rev1 = CommandId.make("cp-f3-current-rev");
+
+    return Effect.gen(function* () {
+      const failProviderTurnsLookup = yield* Ref.make(false);
+      const database = SqlitePersistence.layerMemory;
+      const adapters = ProviderAdapterRegistry.layerFromAdapters([
+        makeContextPolicyAdapter(t3Id, t3Cap),
+      ]);
+      const orchestration = ProviderReplayHarness.layerWithRegistry(
+        { name: "mcp-cp-f3" },
+        adapters,
+        { databaseLayer: database, runEffectWorker: false },
+      ).pipe(Layer.provideMerge(ServerSettings.layerTest()));
+      const baseMgmt = ThreadManagement.layer.pipe(
+        Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+        Layer.provideMerge(orchestration),
+      );
+      const flakyMgmt = Layer.effect(
+        ThreadManagement.ThreadManagementService,
+        Effect.gen(function* () {
+          const inner = yield* ThreadManagement.ThreadManagementService;
+          return ThreadManagement.ThreadManagementService.of({
+            ...inner,
+            getProjectThreadRecords: (target, fields, filter) =>
+              Ref.get(failProviderTurnsLookup).pipe(
+                Effect.flatMap((shouldFail) =>
+                  shouldFail && fields.some((field) => field === "providerTurns")
+                    ? Effect.fail(
+                        new ThreadManagement.ThreadManagementProjectionLoadError({
+                          ...target,
+                          cause: new Error("fixture: providerTurns lookup unavailable"),
+                        }),
+                      )
+                    : inner.getProjectThreadRecords(target, fields, filter),
+                ),
+              ),
+          });
+        }),
+      ).pipe(Layer.provideMerge(baseMgmt));
+      const layer = McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provideMerge(adapters),
+        Layer.provideMerge(flakyMgmt),
+      );
+
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const configure = (args: Record<string, unknown> = {}) =>
+          server
+            .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId, ...args } })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cp-f3-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: targetId,
+          projectId,
+          title: "Lookup failure fallback",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.context-policy.set",
+          commandId: rev1,
+          threadId: targetId,
+          contextPolicy: policy100k,
+        });
+        const seeded = yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("cp-f3-pt"),
+              type: "provider-thread.updated",
+              threadId: targetId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: t3Id,
+              occurredAt: now,
+              payload: {
+                id: providerThreadId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: t3Id,
+                providerSessionId,
+                appThreadId: targetId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver: ProviderDriverKind.make("codex"),
+                  nativeId: "native-cp-f3",
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                contextUsage: {
+                  usedTokens: 120_000,
+                  maxTokens: 200_000,
+                  policyMeasurement: {
+                    boundary: {
+                      runId: RunId.make("run:cp-f3"),
+                      attemptId: RunAttemptId.make("att:cp-f3"),
+                      providerTurnId: ProviderTurnId.make("pturn:cp-f3"),
+                    },
+                    attachment: {
+                      providerSessionId,
+                      providerThreadId,
+                      nativeThreadId: "native-cp-f3",
+                      generation: "gen-f3",
+                    },
+                    basis: { modelSelection: selection, windowTokens: 200_000 },
+                    quality: "exact",
+                    source: "modelStep",
+                    sampleOrdinal: 1,
+                  },
+                },
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            {
+              id: EventId.make("cp-f3-turn"),
+              type: "provider-turn.updated",
+              threadId: targetId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: t3Id,
+              occurredAt: now,
+              payload: {
+                id: ProviderTurnId.make("pturn:cp-f3"),
+                providerThreadId,
+                nodeId: NodeId.make("node:cp-f3"),
+                runAttemptId: null,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "completed",
+                startedAt: now,
+                completedAt: now,
+                tokenUsage: {
+                  usedTokens: 120_000,
+                  maxTokens: 200_000,
+                  autoCompactThreshold: 167_000,
+                  updatedAt: DateTime.formatIso(now),
+                },
+              },
+            },
+          ],
+        });
+
+        const healthyRead = yield* configure();
+        expect(healthyRead.isError).toBe(false);
+        expect(healthyRead.structuredContent).toMatchObject({
+          contextPolicyState: {
+            observedAutoCompactThreshold: 167_000,
+            effectiveStatus: { status: "pending", reason: "qualifiedUsage" },
+          },
+        });
+
+        yield* Ref.set(failProviderTurnsLookup, true);
+        const noOpWrite = yield* configure({ contextPolicy: policy100k });
+        expect(noOpWrite.isError).toBe(false);
+        expect(noOpWrite.structuredContent).toEqual({
+          sequence: seeded.at(-1)!.sequence,
+          contextPolicyAck: {
+            threadId: targetId,
+            contextPolicy: policy100k,
+            revision: rev1,
+            effectiveSource: "thread",
+            effectiveStatus: { status: "unavailable" },
+          },
+        });
+
+        const failedRead = yield* configure();
+        expect(declaredFailure(failedRead)).toMatchObject({ code: "orchestration_error" });
+      }).pipe(Effect.provide(layer));
+    });
+  },
+);

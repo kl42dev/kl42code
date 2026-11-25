@@ -456,7 +456,7 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
             )
             .pipe(
               Effect.map((records) => records.providerTurns ?? []),
-              Effect.orElseSucceed(() => []),
+              Effect.mapError(unavailable),
             );
     const effective = resolveEffectiveContextPolicy(input.thread, settings);
     const t3BoundaryStatus =
