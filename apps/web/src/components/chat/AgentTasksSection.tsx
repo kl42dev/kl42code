@@ -10,6 +10,7 @@ import {
   resolveThreadTaskFeedbackReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTasks,
+  selectThreadTaskTargetPage,
   type FlatThreadTaskRowItem,
   type ThreadTaskActionFeedback,
   type ThreadTaskRetryAction,
@@ -149,10 +150,10 @@ function focusTaskRowElement(container: HTMLElement | null, key: ThreadTaskKey):
 }
 
 interface ReceiptDetailsState {
+  readonly operationId: ThreadTaskRequestId;
   readonly loading: boolean;
   readonly revision: number;
   readonly requestedRevision: number;
-  readonly requestSeq: number;
   readonly onLaterPage: boolean;
   readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
   readonly cursor: string | null;
@@ -184,7 +185,11 @@ function RecentStopItem(props: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus inside the receipt or disclosure once a target page load commits
   useEffect(() => {
     const pending = pendingRestoreRef.current;
-    if (pending === null || detail === undefined || detail.loading) return;
+    if (detail === undefined) {
+      pendingRestoreRef.current = null;
+      return;
+    }
+    if (pending === null || detail.loading) return;
     pendingRestoreRef.current = null;
     const active = document.activeElement;
     const focusLost =
@@ -349,7 +354,7 @@ function RecentStopsDisclosure(props: {
   const gt = useGT();
   const fetchStopPage = useFetchThreadTaskStopPage();
   const mountedRef = useRef(true);
-  const requestSeqRef = useRef(0);
+  const targetRequestRef = useRef<symbol | null>(null);
   const disclosureRef = useRef<HTMLDivElement>(null);
   const historyFirstButtonRef = useRef<HTMLButtonElement>(null);
   const historyButtonRef = useRef<HTMLButtonElement>(null);
@@ -360,15 +365,14 @@ function RecentStopsDisclosure(props: {
   const [historyCursor, setHistoryCursor] = useState<string | null | undefined>(undefined);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
-  const [detailsByOperation, setDetailsByOperation] = useState<
-    Readonly<Record<string, ReceiptDetailsState>>
-  >({});
+  const [detail, setDetail] = useState<ReceiptDetailsState | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks unmount so in-flight receipt pages from an older access scope are discarded
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      targetRequestRef.current = null;
     };
   }, []);
 
@@ -397,25 +401,19 @@ function RecentStopsDisclosure(props: {
     targetRevision = 0,
   ) => {
     if (props.mode === "linked") return;
-    requestSeqRef.current += 1;
-    const seq = requestSeqRef.current;
-    const baselineRevision = cursor !== undefined ? targetRevision : 0;
-    setDetailsByOperation((current) => {
-      const existing = current[operationId];
-      return {
-        ...current,
-        [operationId]: {
-          loading: true,
-          revision: cursor ? (existing?.revision ?? baselineRevision) : 0,
-          requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
-          requestSeq: seq,
-          onLaterPage: cursor !== undefined,
-          targets: [],
-          cursor: null,
-          error: null,
-        },
-      };
-    });
+    const token = Symbol();
+    targetRequestRef.current = token;
+    const reading = {
+      operationId,
+      loading: true,
+      revision: cursor === undefined ? 0 : targetRevision,
+      requestedRevision: targetRevision,
+      onLaterPage: cursor !== undefined,
+      targets: [],
+      cursor: null,
+      error: null,
+    };
+    setDetail(reading);
     const result = await fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: props.accessKey,
@@ -429,106 +427,39 @@ function RecentStopsDisclosure(props: {
         },
       },
     });
-    if (!mountedRef.current) return;
-    // Mid-pagination revision change: discard the orphan suffix and restart cleanly from page 1.
-    if (
-      result._tag === "Success" &&
-      result.value.kind === "targets" &&
-      result.value.operationId === operationId &&
-      cursor !== undefined &&
-      baselineRevision > 0 &&
-      result.value.revision > baselineRevision
-    ) {
-      if (requestSeqRef.current === seq) {
-        void loadTargets(operationId, undefined, result.value.revision);
-      }
+    if (targetRequestRef.current !== token) return;
+    if (result._tag === "Failure") {
+      setDetail({ ...reading, loading: false, error: result.message });
       return;
     }
-    setDetailsByOperation((current) => {
-      const existing = current[operationId];
-      if (existing !== undefined && existing.requestSeq !== seq) {
-        return current;
-      }
-      if (result._tag === "Failure") {
-        return {
-          ...current,
-          [operationId]: {
-            loading: false,
-            revision: existing?.revision ?? 0,
-            requestedRevision: existing?.revision ?? 0,
-            requestSeq: seq,
-            onLaterPage: existing?.onLaterPage ?? false,
-            targets: existing?.targets ?? [],
-            cursor: existing?.cursor ?? null,
-            error: result.message,
-          },
-        };
-      }
-      if (result.value.kind !== "targets" || result.value.operationId !== operationId) {
-        return {
-          ...current,
-          [operationId]: {
-            loading: false,
-            revision: existing?.revision ?? 0,
-            requestedRevision: existing?.revision ?? 0,
-            requestSeq: seq,
-            onLaterPage: false,
-            targets: [],
-            cursor: null,
-            error: gt("Unexpected receipt page."),
-          },
-        };
-      }
-      if (baselineRevision > 0 && result.value.revision < baselineRevision) {
-        return {
-          ...current,
-          [operationId]: {
-            ...(existing ?? {
-              requestedRevision: baselineRevision,
-              requestSeq: seq,
-              onLaterPage: cursor !== undefined,
-              targets: [],
-              cursor: null,
-              error: null,
-            }),
-            revision: baselineRevision,
-            loading: false,
-          },
-        };
-      }
-      return {
-        ...current,
-        [operationId]: {
-          loading: false,
-          revision: result.value.revision,
-          requestedRevision: Math.max(
-            existing?.requestedRevision ?? 0,
-            targetRevision,
-            result.value.revision,
-          ),
-          requestSeq: seq,
-          onLaterPage: cursor !== undefined,
-          targets: result.value.targets,
-          cursor: result.value.cursor ?? null,
-          error: null,
-        },
-      };
+    const selected = selectThreadTaskTargetPage(result.value, operationId, targetRevision, cursor);
+    if (selected === null) {
+      setDetail({ ...reading, loading: false, error: gt("Unexpected receipt page.") });
+      return;
+    }
+    if (selected.kind === "restart") {
+      await loadTargets(operationId, undefined, selected.revision);
+      return;
+    }
+    setDetail({
+      ...reading,
+      loading: false,
+      revision: selected.page.revision,
+      targets: selected.page.targets,
+      cursor: selected.page.cursor ?? null,
     });
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- automatically reloads target outcomes from page 1 for an expanded receipt when the live cut advances its revision
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the first target page when the expanded receipt's live revision advances
   useEffect(() => {
-    if (props.mode === "linked") return;
-    for (const receipt of props.receipts) {
-      const detail = detailsByOperation[receipt.operationId];
-      if (
-        detail !== undefined &&
-        !detail.loading &&
-        receipt.revision > detail.revision &&
-        receipt.revision > detail.requestedRevision
-      ) {
-        void loadTargets(receipt.operationId, undefined, receipt.revision);
-      }
+    if (detail === null) return;
+    const current = props.receipts.find((receipt) => receipt.operationId === detail.operationId);
+    if (
+      current !== undefined &&
+      !detail.loading &&
+      current.revision > Math.max(detail.revision, detail.requestedRevision)
+    ) {
+      void loadTargets(detail.operationId, undefined, current.revision);
     }
   });
 
@@ -541,6 +472,8 @@ function RecentStopsDisclosure(props: {
     ) {
       pendingHistoryFocusRef.current = true;
     }
+    targetRequestRef.current = null;
+    setDetail(null);
     setHistoryLoading(true);
     setHistoryError(null);
     const result = await fetchStopPage({
@@ -561,13 +494,15 @@ function RecentStopsDisclosure(props: {
       return;
     }
     if (result.value.kind === "history") {
+      targetRequestRef.current = null;
+      setDetail(null);
       setHistoryReceipts(result.value.receipts);
       setHistoryOnLaterPage(cursor !== undefined);
       setHistoryCursor(result.value.cursor ?? null);
     }
   };
 
-  const hasExpandedDetail = Object.keys(detailsByOperation).length > 0;
+  const hasExpandedDetail = detail !== null;
   const receiptsListHeight = hasExpandedDetail
     ? Math.min(Math.max(allReceipts.length * 40 + 180, 220), 300)
     : Math.min(Math.max(allReceipts.length * 40, 52), 220);
@@ -586,7 +521,7 @@ function RecentStopsDisclosure(props: {
           <LegendList<ThreadTaskStopSummaryV1>
             data={allReceipts}
             keyExtractor={receiptItemKey}
-            extraData={{ detailsByOperation, mode: props.mode }}
+            extraData={{ detail, mode: props.mode }}
             estimatedItemSize={32}
             drawDistance={100}
             recycleItems={false}
@@ -596,7 +531,7 @@ function RecentStopsDisclosure(props: {
             renderItem={({ item: receipt }) => (
               <RecentStopItem
                 receipt={receipt}
-                detail={detailsByOperation[receipt.operationId]}
+                detail={detail?.operationId === receipt.operationId ? detail : undefined}
                 mode={props.mode}
                 disclosureRef={disclosureRef}
                 onLoadTargets={loadTargets}

@@ -1417,6 +1417,21 @@ export function receiptNeedsTargetDetail(receipt: ThreadTaskStopSummaryV1): bool
   );
 }
 
+/** @public Accepts one receipt revision or requests the first page of a newer revision. */
+export function selectThreadTaskTargetPage(
+  page: ThreadTaskStopPageV1 | null | undefined,
+  operationId: ThreadTaskRequestId,
+  revision: number,
+  cursor?: string,
+) {
+  if (page?.kind !== "targets" || page.operationId !== operationId || page.revision < revision) {
+    return null;
+  }
+  return cursor !== undefined && page.revision > revision
+    ? { kind: "restart" as const, revision: page.revision }
+    : { kind: "page" as const, page };
+}
+
 /** @public Selects the most relevant target outcome from a direct receipt page for a row action or summary. */
 export function selectThreadTaskReceiptTargetOutcome(input: {
   readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;

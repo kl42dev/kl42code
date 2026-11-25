@@ -78,6 +78,7 @@ import {
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTaskReceiptTargetOutcome,
+  selectThreadTaskTargetPage,
   selectThreadTasks,
   selectVisibleThreadTaskLocators,
   subagentTaskTargetSubtype,
@@ -3683,6 +3684,23 @@ describe("Thread Tasks environment atoms", () => {
     };
 
     // 1. Mismatched row.stop.operationId is ignored; stale target page revision < receipt.revision is rejected.
+    const targetsPage = threadTaskStopReceiptFixtures.targets;
+    const operationId = targetsPage.operationId;
+    const revision = targetsPage.revision;
+    expect(selectThreadTaskTargetPage(targetsPage, operationId, revision + 1, "next")).toBeNull();
+    expect(selectThreadTaskTargetPage(targetsPage, operationId, revision, "next")).toEqual({
+      kind: "page",
+      page: targetsPage,
+    });
+    expect(selectThreadTaskTargetPage(targetsPage, operationId, revision - 1, "next")).toEqual({
+      kind: "restart",
+      revision,
+    });
+    expect(selectThreadTaskTargetPage(targetsPage, operationId, revision - 1)).toEqual({
+      kind: "page",
+      page: targetsPage,
+    });
+
     const staleResult = await resolveThreadTaskReceiptOutcome({
       receipt: receiptRev2,
       row: rowWithOldStop,

@@ -9,6 +9,7 @@ import {
   resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTaskReceiptTargetOutcome,
+  selectThreadTaskTargetPage,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
   type ThreadTaskActionFeedback,
@@ -1819,18 +1820,17 @@ function ReceiptRow(props: {
         })
       : null,
   );
-  const matchingData =
-    targetsPage.data?.kind === "targets" &&
-    targetsPage.data.operationId === props.receipt.operationId &&
-    targetsPage.data.revision >= targetRevision
-      ? targetsPage.data
-      : null;
-  const midPageRevisionChanged =
-    cursor !== undefined && matchingData !== null && matchingData.revision > targetRevision;
+  const selectedPage = selectThreadTaskTargetPage(
+    targetsPage.data,
+    props.receipt.operationId,
+    targetRevision,
+    cursor,
+  );
+  const midPageRevisionChanged = selectedPage?.kind === "restart";
   if (midPageRevisionChanged) {
-    setPaging({ revision: matchingData.revision, cursor: undefined });
+    setPaging({ revision: selectedPage.revision, cursor: undefined });
   }
-  const pageData = midPageRevisionChanged ? null : matchingData;
+  const pageData = selectedPage?.kind === "page" ? selectedPage.page : null;
   const targets = pageData?.targets ?? [];
   const summary = threadTaskReceiptSummaryLabel(
     props.receipt,
