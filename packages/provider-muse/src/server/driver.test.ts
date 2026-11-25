@@ -215,7 +215,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
       }),
   );
 
-  it("declares T3 thread context policy and qualifies parsed Muse versions only", () => {
+  it("withholds Muse runtime thread context policy while keeping static declaration and manual compaction", () => {
     const capabilities = MuseDriver.getStaticCapabilities!(MuseDriver.defaultConfig());
     const expected = {
       mode: "t3",
@@ -225,6 +225,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
       applies: "turnBoundary",
       nativeMayCompactEarlier: true,
     } as const;
+    expect(capabilities.context?.manualCompaction).toBe(true);
     expect(capabilities.context?.autoCompaction).toEqual({
       mode: "native",
       threadPolicy: expected,
@@ -250,12 +251,13 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
         supportsConversationRollback: false,
       }) as const;
 
+    // Muse only produces a correlated lower-bound floor; automatic policy acts on exact readings only.
     expect(
       assess!({ snapshot: makeSnapshot("ready", "1.4.4-R2198.1"), declaration: expected }),
-    ).toEqual(expected);
+    ).toBeUndefined();
     expect(
       assess!({ snapshot: makeSnapshot("ready", "1.4.6-R5500.1"), declaration: expected }),
-    ).toEqual(expected);
+    ).toBeUndefined();
     expect(
       assess!({ snapshot: makeSnapshot("ready", "1.0.3-R2198.1"), declaration: expected }),
     ).toBeUndefined();

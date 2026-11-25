@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -256,7 +257,6 @@ export type OpenCodeDriverEnv =
   | Path.Path;
 
 const OPENCODE_V1_MIN_POLICY_VERSION = "1.3.15";
-const OPENCODE_V2_MIN_POLICY_VERSION = "2.0.18";
 
 function assessOpenCodeThreadContextPolicy<
   D extends Exclude<ContextPolicyCapability, { mode: "none" }>,
@@ -264,8 +264,9 @@ function assessOpenCodeThreadContextPolicy<
   readonly snapshot: ServerProvider;
   readonly declaration: D;
   readonly probed?: ProbedOpenCode;
+  readonly requireProbed?: boolean;
 }): D | undefined {
-  const { snapshot, declaration, probed } = input;
+  const { snapshot, declaration, probed, requireProbed } = input;
   if (
     !snapshot.enabled ||
     !snapshot.installed ||
@@ -277,49 +278,33 @@ function assessOpenCodeThreadContextPolicy<
     return undefined;
   }
   const parsed = parseSemver(snapshot.version);
-  if (parsed === null) {
+  const hasV2Presentation = (snapshot.supportedRuntimeModes?.length ?? 0) > 0;
+  // OpenCode 2.x step readings are display-only; only stable probed 1.x releases qualify.
+  if (
+    parsed === null ||
+    parsed.major !== 1 ||
+    parsed.prerelease.length > 0 ||
+    hasV2Presentation ||
+    compareSemverVersions(snapshot.version, OPENCODE_V1_MIN_POLICY_VERSION) < 0
+  ) {
     return undefined;
   }
-  const hasV2Presentation = (snapshot.supportedRuntimeModes?.length ?? 0) > 0;
-  if (parsed.major === 1) {
+  if (requireProbed === true && probed === undefined) {
+    return undefined;
+  }
+  if (probed !== undefined) {
+    const probedParsed = parseSemver(probed.version);
     if (
-      hasV2Presentation ||
-      compareSemverVersions(snapshot.version, OPENCODE_V1_MIN_POLICY_VERSION) < 0
+      probed.generation !== "v1" ||
+      probedParsed === null ||
+      probedParsed.major !== 1 ||
+      probedParsed.prerelease.length > 0 ||
+      compareSemverVersions(probed.version, OPENCODE_V1_MIN_POLICY_VERSION) < 0
     ) {
       return undefined;
     }
-    if (probed !== undefined) {
-      const probedParsed = parseSemver(probed.version);
-      if (
-        probed.generation !== "v1" ||
-        probedParsed?.major !== 1 ||
-        compareSemverVersions(probed.version, OPENCODE_V1_MIN_POLICY_VERSION) < 0
-      ) {
-        return undefined;
-      }
-    }
-    return declaration;
   }
-  if (parsed.major === 2) {
-    if (
-      !hasV2Presentation ||
-      compareSemverVersions(snapshot.version, OPENCODE_V2_MIN_POLICY_VERSION) < 0
-    ) {
-      return undefined;
-    }
-    if (probed !== undefined) {
-      const probedParsed = parseSemver(probed.version);
-      if (
-        probed.generation !== "v2" ||
-        probedParsed?.major !== 2 ||
-        compareSemverVersions(probed.version, OPENCODE_V2_MIN_POLICY_VERSION) < 0
-      ) {
-        return undefined;
-      }
-    }
-    return declaration;
-  }
-  return undefined;
+  return declaration;
 }
 
 export const OpenCodeDriver: ProviderDriver<
@@ -375,8 +360,11 @@ export const OpenCodeDriver: ProviderDriver<
       // The instance registry has already read a referenced password from its secret provider.
       serverPassword: settingsSecretLiteral(config.serverPassword),
     } satisfies OpenCodeSettings;
+    const lastProbedRuntime = yield* Ref.make<Option.Option<ProbedOpenCode>>(Option.none());
     const probeRuntime = (probeEnv: NodeJS.ProcessEnv) =>
       probeOpenCodeRuntime(effectiveConfig, probeEnv).pipe(
+        Effect.tap((probed) => Ref.set(lastProbedRuntime, Option.some(probed))),
+        Effect.tapError(() => Ref.set(lastProbedRuntime, Option.none())),
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, openCodeRuntime),
       );
@@ -877,14 +865,20 @@ export const OpenCodeDriver: ProviderDriver<
       afterUpdate,
       orchestrationAdapter: {
         ...orchestrationAdapter,
-        threadContextPolicy: Effect.all([snapshot.getSnapshot, runtimeProbe.lastSuccess]).pipe(
-          Effect.map(([current, probed]) =>
-            assessOpenCodeThreadContextPolicy({
+        threadContextPolicy: Effect.all([
+          snapshot.getSnapshot,
+          runtimeProbe.lastSuccess,
+          Ref.get(lastProbedRuntime),
+        ]).pipe(
+          Effect.map(([current, cachedV2, lastProbed]) => {
+            const probed = Option.isSome(cachedV2) ? cachedV2 : lastProbed;
+            return assessOpenCodeThreadContextPolicy({
               snapshot: current,
               declaration: OpenCodeAdapterV2.OPENCODE_THREAD_CONTEXT_POLICY,
+              requireProbed: true,
               ...(Option.isSome(probed) ? { probed: probed.value } : {}),
-            }),
-          ),
+            });
+          }),
         ),
       },
       textGeneration,

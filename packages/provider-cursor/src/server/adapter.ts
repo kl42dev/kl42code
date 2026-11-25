@@ -188,7 +188,7 @@ export const CursorProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
-export const CURSOR_THREAD_CONTEXT_POLICY = {
+const CURSOR_THREAD_CONTEXT_POLICY = {
   mode: "t3",
   thresholds: 1,
   canDisableRoutine: false,

@@ -1,5 +1,4 @@
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
-import { parseSemver } from "@t3tools/shared/semver";
 import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -25,13 +24,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import { makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
-import {
-  compareMuseVersions,
-  enrichMuseSnapshot,
-  latestMuseVersion,
-  museMaintenance,
-  parseMuseVersion,
-} from "./maintenance.ts";
+import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
 import { museUsageReader } from "./usage.ts";
 import type * as MuseUsageHome from "./MuseUsageHome.ts";
@@ -79,25 +72,8 @@ export const MuseDriver: ProviderDriver<
   configSchema: MuseSettings,
   defaultConfig: () => decodeMuseSettings({}),
   getStaticCapabilities: () => museStaticCapabilities,
-  assessNativeThreadContextPolicy: ({ snapshot, declaration }) => {
-    if (
-      !snapshot.enabled ||
-      !snapshot.installed ||
-      snapshot.status !== "ready" ||
-      snapshot.compatibilityAdvisory?.status === "broken" ||
-      snapshot.version === null
-    ) {
-      return undefined;
-    }
-    const version = parseMuseVersion(snapshot.version);
-    if (version === null) {
-      return undefined;
-    }
-    const parsed = parseSemver(version.replace(/-R\d+(?:\.\d+)?$/, ""));
-    return parsed !== null && parsed.major === 1 && compareMuseVersions(version, "1.4.4") >= 0
-      ? declaration
-      : undefined;
-  },
+  // Muse publishes a correlated lower-bound floor for display; automatic policy requires exact readings.
+  assessNativeThreadContextPolicy: () => undefined,
   create: Effect.fn("MuseDriver.create")(function* ({
     instanceId,
     displayName,

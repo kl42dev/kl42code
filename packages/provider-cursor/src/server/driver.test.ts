@@ -409,7 +409,7 @@ it.layer(layerTest)("CursorDriver", (it) => {
   );
 
   it.effect(
-    "gates Cursor thread context policy on runtime readiness across versionless snapshots",
+    "withholds Cursor runtime thread context policy while preserving static declaration and manual compaction",
     () =>
       Effect.gen(function* () {
         const capabilities = CursorDriver.getStaticCapabilities?.(CursorDriver.defaultConfig());
@@ -421,6 +421,7 @@ it.layer(layerTest)("CursorDriver", (it) => {
           applies: "turnBoundary",
           nativeMayCompactEarlier: true,
         } as const;
+        expect(capabilities?.context?.manualCompaction).toBe(true);
         expect(capabilities?.context?.autoCompaction).toEqual({
           mode: "native",
           threadPolicy: expected,
@@ -462,6 +463,7 @@ it.layer(layerTest)("CursorDriver", (it) => {
         ).toBeUndefined();
         expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toBeUndefined();
 
+        // Even when ready and authenticated, Cursor checkpoint bytes lack run provenance so policy stays closed.
         const readySnapshot = yield* instance.snapshot.refresh;
         expect(readySnapshot.version).toBeNull();
         expect(readySnapshot.status).toBe("ready");
@@ -470,8 +472,8 @@ it.layer(layerTest)("CursorDriver", (it) => {
             snapshot: readySnapshot,
             declaration: expected,
           }),
-        ).toEqual(expected);
-        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toEqual(expected);
+        ).toBeUndefined();
+        expect(yield* instance.orchestrationAdapter.threadContextPolicy!).toBeUndefined();
 
         failCatalog = true;
         const errorSnapshot = yield* instance.snapshot.refresh;
