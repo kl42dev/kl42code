@@ -22,8 +22,6 @@ import {
   isOrchestrationV2WorkActive,
   parseGoalCommand,
   type ChatAttachment,
-  type ContextPolicyAttachment,
-  type ContextPolicyMeasurement,
   type ContextPolicySnapshot,
   isProviderSendTurnSupportedImageMimeType,
   type OrchestrationV2AppThread,
@@ -260,16 +258,8 @@ interface ActiveTurn {
     output: number;
     reasoning: number;
   };
-  readonly openStepsByMessage: Map<
-    string,
-    Array<{ readonly model: ModelRef; readonly startOrdinal: number; readonly startSeq: number }>
-  >;
-  stepEventOrdinal: number;
-  compactionBarrierOrdinal: number;
-  compactionBarrierSeq: number;
-  lastStepEventSeq: number | undefined;
+  readonly openStepsByMessage: Map<string, number>;
   readonly seenCompactionTerminals: Set<string>;
-  readonly seenStepEndKeys: Set<string>;
   missingStepStart: boolean;
   missingStepTokens: boolean;
   // A reconnect dropped events, so steps may have ended unseen.
@@ -278,11 +268,7 @@ interface ActiveTurn {
   costUsd: number | null | undefined;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
-  lastStepQuality: "exact" | "lowerBound" | undefined;
-  lastStepModel: ModelRef | undefined;
-  readonly attemptId?: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
   readonly policyActive?: boolean;
-  readonly contextPolicyAttachment?: ContextPolicyAttachment;
   readonly isCompactionTurn?: boolean;
   compactionSucceeded: boolean;
   compactionFailed: string | undefined;
@@ -1647,16 +1633,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (status === "completed") {
         turn.compactionSucceeded = true;
         turn.lastStep = undefined;
-        turn.lastStepQuality = undefined;
-        turn.lastStepModel = undefined;
-        turn.lastStepEventSeq = undefined;
-      } else if (status === "failed") {
-        if (turn.policyActive === true) {
-          turn.lastStep = undefined;
-        }
-        turn.lastStepQuality = undefined;
-        turn.lastStepModel = undefined;
-        turn.lastStepEventSeq = undefined;
+      } else if (status === "failed" && turn.policyActive === true) {
+        turn.lastStep = undefined;
       }
       if (status === "completed" && state.providerThread.contextUsage !== null) {
         state.providerThread = {
@@ -1760,9 +1738,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       options: {
         readonly scope: string;
         readonly awaitingStart: boolean;
-        readonly attemptId?: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
         readonly policyActive?: boolean;
-        readonly contextPolicyAttachment?: ContextPolicyAttachment;
         readonly isCompactionTurn?: boolean;
       },
     ): ActiveTurn => ({
@@ -1777,12 +1753,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       nextOrdinal: providerTurn.ordinal * 100 + 1,
       usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
       openStepsByMessage: new Map(),
-      stepEventOrdinal: 0,
-      compactionBarrierOrdinal: -1,
-      compactionBarrierSeq: -1,
-      lastStepEventSeq: undefined,
       seenCompactionTerminals: new Set(),
-      seenStepEndKeys: new Set(),
       missingStepStart: false,
       missingStepTokens: false,
       missedEvents: false,
@@ -1790,13 +1761,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       costUsd: undefined,
       models: new Set(),
       lastStep: undefined,
-      lastStepQuality: undefined,
-      lastStepModel: undefined,
-      ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
       ...(options.policyActive === undefined ? {} : { policyActive: options.policyActive }),
-      ...(options.contextPolicyAttachment === undefined
-        ? {}
-        : { contextPolicyAttachment: options.contextPolicyAttachment }),
       ...(options.isCompactionTurn === undefined
         ? {}
         : { isCompactionTurn: options.isCompactionTurn }),
@@ -2474,8 +2439,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       });
     });
 
-    let nextPolicySampleOrdinal = 0;
-
     const finishTurn = Effect.fnUntraced(function* (
       state: ThreadState,
       terminal: TurnTerminal,
@@ -2545,81 +2508,31 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
-      const expectedRef = listedModelRef(turn.input.modelSelection, turn.input.runtimePolicy.cwd);
-      const normalizeVariant = (variant: string | undefined) =>
-        variant === undefined || variant === "default" ? undefined : variant;
-      const stepModel = turn.lastStepModel;
-      const stepModelMatchesBasis =
-        stepModel !== undefined &&
-        expectedRef !== undefined &&
-        stepModel.providerID === expectedRef.providerID &&
-        stepModel.id === expectedRef.id &&
-        normalizeVariant(stepModel.variant) === normalizeVariant(expectedRef.variant);
-      const qualifiedWindow = stepModelMatchesBasis
-        ? windowOf(turn.input.runtimePolicy.cwd, `${stepModel.providerID}/${stepModel.id}`)
-        : undefined;
       const cost =
         turn.missedEvents || turn.openStepsByMessage.size > 0
           ? undefined
           : providerReportedTurnCost(turn.costUsd);
-      let policyMeasurement: ContextPolicyMeasurement | undefined;
-      if (
-        turn.policyActive === true &&
-        state.subagent === undefined &&
-        terminal.status === "completed" &&
-        turn.input.runId !== null &&
-        turn.attemptId !== undefined &&
-        lastStep !== undefined &&
-        turn.lastStepQuality !== undefined &&
-        stepModelMatchesBasis &&
-        !turn.missedEvents &&
-        turn.openStepsByMessage.size === 0 &&
-        qualifiedWindow !== undefined &&
-        Number.isSafeInteger(qualifiedWindow) &&
-        qualifiedWindow > 0 &&
-        turn.contextPolicyAttachment !== undefined &&
-        turn.contextPolicyAttachment.nativeThreadId === state.sessionId
-      ) {
-        const nativeHeadId = promptOf(turn.providerTurn);
-        nextPolicySampleOrdinal += 1;
-        policyMeasurement = {
-          boundary: {
-            runId: turn.input.runId,
-            attemptId: turn.attemptId,
-            providerTurnId: turn.providerTurn.id,
-          },
-          attachment: turn.contextPolicyAttachment,
-          basis: {
-            modelSelection: turn.input.modelSelection,
-            windowTokens: qualifiedWindow,
-          },
-          quality: turn.lastStepQuality,
-          source: "modelStep",
-          ...(nativeHeadId === undefined ? {} : { nativeHeadId }),
-          sampleOrdinal: nextPolicySampleOrdinal,
-        };
-      }
-      const turnTokenUsagePayload =
-        lastStep === undefined
-          ? undefined
-          : {
-              usedTokens:
-                lastStep.input + lastStep.cache.read + lastStep.cache.write + lastStep.output,
-              maxTokens: window ?? null,
-              inputTokens: lastStep.input + lastStep.cache.read + lastStep.cache.write,
-              cachedInputTokens: lastStep.cache.read,
-              outputTokens: lastStep.output,
-              reasoningOutputTokens: lastStep.reasoning,
-              updatedAt: DateTime.formatIso(completedAt),
-              ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
-            };
+      // OpenCode 2.x step events carry no parent prompt ID, so step usage remains display-only.
       yield* emitProviderTurn(state, turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
         ...(cost === undefined ? {} : { cost }),
-        ...(turnTokenUsagePayload === undefined ? {} : { tokenUsage: turnTokenUsagePayload }),
+        ...(lastStep === undefined
+          ? {}
+          : {
+              tokenUsage: {
+                usedTokens:
+                  lastStep.input + lastStep.cache.read + lastStep.cache.write + lastStep.output,
+                maxTokens: window ?? null,
+                inputTokens: lastStep.input + lastStep.cache.read + lastStep.cache.write,
+                cachedInputTokens: lastStep.cache.read,
+                outputTokens: lastStep.output,
+                reasoningOutputTokens: lastStep.reasoning,
+                updatedAt: DateTime.formatIso(completedAt),
+              },
+            }),
       });
       // Subagent turns are runless; their calls own settlement.
       if (state.subagent !== undefined) {
@@ -2641,14 +2554,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         return;
       }
       const nextContextUsage =
-        turn.policyActive === true && turnTokenUsagePayload !== undefined
-          ? (() => {
-              const { maxTokens, ...rest } = turnTokenUsagePayload;
-              return maxTokens === null ? rest : { ...rest, maxTokens };
-            })()
-          : state.providerThread.contextUsage?.policyMeasurement !== undefined
-            ? stripPolicyMeasurement(state.providerThread.contextUsage)
-            : undefined;
+        state.providerThread.contextUsage?.policyMeasurement !== undefined
+          ? stripPolicyMeasurement(state.providerThread.contextUsage)
+          : undefined;
       state.providerThread = {
         ...state.providerThread,
         ...(nextContextUsage === undefined ? {} : { contextUsage: nextContextUsage }),
@@ -3111,9 +3019,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         }
         case "session.tool.success": {
-          if (turn.lastStepQuality === "exact") {
-            turn.lastStepQuality = "lowerBound";
-          }
           const call = state.calls.get(event.data.id);
           if (call !== undefined) {
             const childId = stringField(event.data.metadata, "sessionID");
@@ -3184,9 +3089,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         }
         case "session.tool.failed": {
-          if (turn.lastStepQuality === "exact") {
-            turn.lastStepQuality = "lowerBound";
-          }
           const aborted = event.data.error.type === "aborted";
           const call = state.calls.get(event.data.id);
           if (call !== undefined) {
@@ -3215,16 +3117,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           }
           const eventSeq = event.durable.seq;
           const terminalKey = `ended:${event.id}:${eventSeq}`;
-          if (
-            turn.compaction === undefined &&
-            (turn.seenCompactionTerminals.has(terminalKey) ||
-              (turn.lastStepEventSeq !== undefined && eventSeq < turn.lastStepEventSeq))
-          ) {
+          if (turn.compaction === undefined && turn.seenCompactionTerminals.has(terminalKey)) {
             return;
           }
           turn.seenCompactionTerminals.add(terminalKey);
-          turn.compactionBarrierOrdinal = ++turn.stepEventOrdinal;
-          turn.compactionBarrierSeq = Math.max(turn.compactionBarrierSeq, eventSeq);
           turn.compaction ??= {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
@@ -3237,16 +3133,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           }
           const eventSeq = event.durable.seq;
           const terminalKey = `failed:${event.id}:${eventSeq}`;
-          if (
-            turn.compaction === undefined &&
-            (turn.seenCompactionTerminals.has(terminalKey) ||
-              (turn.lastStepEventSeq !== undefined && eventSeq < turn.lastStepEventSeq))
-          ) {
+          if (turn.compaction === undefined && turn.seenCompactionTerminals.has(terminalKey)) {
             return;
           }
           turn.seenCompactionTerminals.add(terminalKey);
-          turn.compactionBarrierOrdinal = ++turn.stepEventOrdinal;
-          turn.compactionBarrierSeq = Math.max(turn.compactionBarrierSeq, eventSeq);
           turn.compaction ??= {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
@@ -3256,27 +3146,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         case "session.step.started": {
           const messageId = event.data.assistantMessageID;
-          const open = turn.openStepsByMessage.get(messageId) ?? [];
-          open.push({
-            model: event.data.model,
-            startOrdinal: ++turn.stepEventOrdinal,
-            startSeq: event.durable.seq,
-          });
-          turn.openStepsByMessage.set(messageId, open);
+          turn.openStepsByMessage.set(messageId, (turn.openStepsByMessage.get(messageId) ?? 0) + 1);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
         }
         case "session.step.ended":
         case "session.step.failed": {
           const messageId = event.data.assistantMessageID;
-          const eventSeq = event.durable.seq;
-          const stepEndKey = `${event.type}:${event.id}:${messageId}:${eventSeq}`;
           const openSteps = turn.openStepsByMessage.get(messageId);
-          if (openSteps === undefined && turn.seenStepEndKeys.has(stepEndKey)) return;
-          turn.seenStepEndKeys.add(stepEndKey);
-          const startedStep = openSteps?.shift();
-          if (startedStep === undefined) turn.missingStepStart = true;
-          else if (openSteps!.length === 0) turn.openStepsByMessage.delete(messageId);
+          if (openSteps === undefined) turn.missingStepStart = true;
+          else if (openSteps === 1) turn.openStepsByMessage.delete(messageId);
+          else turn.openStepsByMessage.set(messageId, openSteps - 1);
 
           const cost = providerReportedTurnCost(event.data.cost);
           turn.costUsd =
@@ -3284,36 +3164,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const tokens = event.data.tokens;
           if (tokens === undefined) {
             turn.missingStepTokens = true;
-            if (event.type === "session.step.failed") {
-              if (turn.policyActive === true) turn.lastStep = undefined;
-              turn.lastStepQuality = undefined;
-              turn.lastStepModel = undefined;
-              turn.lastStepEventSeq = undefined;
-            }
             return;
           }
           turn.steps += 1;
-          if (event.type === "session.step.ended") {
-            turn.lastStep = tokens;
-            const pastBarrier =
-              startedStep !== undefined &&
-              startedStep.startOrdinal > turn.compactionBarrierOrdinal &&
-              startedStep.startSeq >= turn.compactionBarrierSeq &&
-              eventSeq >= turn.compactionBarrierSeq;
-            if (pastBarrier) {
-              turn.lastStepModel = startedStep.model;
-              turn.lastStepQuality = "exact";
-              turn.lastStepEventSeq = eventSeq;
-            } else {
-              turn.lastStepModel = undefined;
-              turn.lastStepQuality = undefined;
-            }
-          } else {
-            turn.lastStep = turn.policyActive === true ? undefined : tokens;
-            turn.lastStepQuality = undefined;
-            turn.lastStepModel = undefined;
-            turn.lastStepEventSeq = undefined;
-          }
+          turn.lastStep = tokens;
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
           turn.usage.cached += tokens.cache.read;
           turn.usage.cacheWrite += tokens.cache.write;
@@ -4864,11 +4718,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const turn = makeTurn(turnInput, providerTurn, {
         scope: "",
         awaitingStart,
-        attemptId: turnInput.attemptId,
         policyActive: hasAdmittedContextPolicy(turnInput.contextPolicy),
-        ...(turnInput.contextPolicyAttachment === undefined
-          ? {}
-          : { contextPolicyAttachment: turnInput.contextPolicyAttachment }),
         isCompactionTurn,
       });
       if (streamFailure !== undefined) {

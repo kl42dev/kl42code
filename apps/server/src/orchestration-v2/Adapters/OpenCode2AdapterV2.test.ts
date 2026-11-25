@@ -563,7 +563,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
   );
 
   it.effect(
-    "qualifies 2.x step context measurements, invalidates compaction, and guards mid-turn compact",
+    "keeps OpenCode 2.x step context usage display-only while guarding mid-turn compact",
     () =>
       Effect.gen(function* () {
         const attachment = {
@@ -581,7 +581,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           delivery: "steer",
         });
         const { runtime, thread: initialThread } = yield* resumed([
-          // Turn 1: exact step-ended measurement
+          // Turn 1: ordinary step-ended measurement stays display-only
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
           event("session.step.started", {
@@ -604,7 +604,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             },
           }),
           event("session.execution.succeeded", { sessionID: SESSION }),
-          // Turn 2: tool runs after last step -> lowerBound
+          // Turn 2: tool runs after last step -> still display-only (never lowerBound)
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
           event("session.step.started", {
@@ -649,7 +649,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             2,
           ),
           event("session.execution.succeeded", { sessionID: SESSION }),
-          // Turn 3: pre-compaction step invalidated, then post-compaction step qualifies
+          // Turn 3: compaction clears pre-compaction usage and post-compaction step stays display-only
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
           event("session.step.started", {
@@ -750,40 +750,28 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           };
         });
 
-        // 1. Exact step measurement on turn and thread.
+        // 1. Ordinary step stays display-only without policyMeasurement.
         const turn1 = yield* runOne();
         assert.equal(turn1.terminal.status, "completed");
-        assert.deepEqual(turn1.providerTurn.tokenUsage?.policyMeasurement, {
-          boundary: {
-            runId: RunId.make("run:oc2-policy-1"),
-            attemptId: RunAttemptId.make("attempt:oc2-policy-1"),
-            providerTurnId: turn1.providerTurn.id,
-          },
-          attachment,
-          basis: { modelSelection: bigPickle, windowTokens: 160_000 },
-          quality: "exact",
-          source: "modelStep",
-          nativeHeadId: `msg_t3_turn_${SESSION}:attempt:oc2-policy-1`,
-          sampleOrdinal: 1,
-        });
-        assert.deepEqual(
-          turn1.providerThread.contextUsage?.policyMeasurement,
-          turn1.providerTurn.tokenUsage?.policyMeasurement,
-        );
+        assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 100_000);
+        assert.equal(turn1.providerTurn.tokenUsage?.maxTokens, 160_000);
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn1.providerThread.contextUsage?.policyMeasurement);
 
-        // 2. Tool after last step -> lowerBound.
+        // 2. Tool after last step stays display-only (no lowerBound).
         const turn2 = yield* runOne();
-        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.quality, "lowerBound");
-        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
+        assert.equal(turn2.providerTurn.tokenUsage?.usedTokens, 110_500);
+        assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn2.providerThread.contextUsage?.policyMeasurement);
 
-        // 3. Post-compaction step re-qualifies with post-compaction token count.
+        // 3. Post-compaction step keeps post-compaction display tokens without policyMeasurement.
         const turn3 = yield* runOne();
         assert.equal(turn3.terminal.status, "completed");
         assert.equal(turn3.providerTurn.tokenUsage?.usedTokens, 25_000);
-        assert.equal(turn3.providerTurn.tokenUsage?.policyMeasurement?.quality, "exact");
-        assert.equal(turn3.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 3);
+        assert.isUndefined(turn3.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn3.providerThread.contextUsage?.policyMeasurement);
 
-        // 4. Observed compaction failure emits failed item with summary, fails turn, and strips prior measurement.
+        // 4. Observed compaction failure emits failed item with summary, fails turn, and leaves no measurement.
         const turn4 = yield* runOne(true);
         assert.equal(turn4.terminal.status, "failed");
         assert.deepEqual(
@@ -834,92 +822,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
   );
 
   it.effect(
-    "declines 2.x policy qualification when step model or variant disagrees with admitted selection",
-    () =>
-      Effect.gen(function* () {
-        const attachment = {
-          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
-          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter"),
-          nativeThreadId: SESSION,
-          generation: "gen-oc2-model",
-        };
-        const { runtime, thread: initialThread } = yield* resumed([
-          // Turn 1: step reports opencode/different-model instead of admitted opencode/big-pickle
-          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-          promptAccepted,
-          event("session.step.started", {
-            sessionID: SESSION,
-            assistantMessageID: "msg_diff_1",
-            agent: "build",
-            model: { id: "different-model", providerID: "opencode", variant: "default" },
-            started: 1,
-          }),
-          event("session.step.ended", {
-            sessionID: SESSION,
-            assistantMessageID: "msg_diff_1",
-            finish: "stop",
-            cost: 0,
-            tokens: { input: 99_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
-          }),
-          event("session.execution.succeeded", { sessionID: SESSION }),
-          // Turn 2: step reports same model but different variant ("high" vs default)
-          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-          promptAccepted,
-          event("session.step.started", {
-            sessionID: SESSION,
-            assistantMessageID: "msg_diff_2",
-            agent: "build",
-            model: { id: "big-pickle", providerID: "opencode", variant: "high" },
-            started: 2,
-          }),
-          event("session.step.ended", {
-            sessionID: SESSION,
-            assistantMessageID: "msg_diff_2",
-            finish: "stop",
-            cost: 0,
-            tokens: { input: 98_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
-          }),
-          event("session.execution.succeeded", { sessionID: SESSION }),
-        ]);
-
-        let currentThread = initialThread;
-        for (const ordinal of [1, 2]) {
-          const collected = yield* runtime.events.pipe(
-            Stream.takeUntil((e) => e.type === "turn.terminal"),
-            Stream.runCollect,
-            Effect.forkScoped,
-          );
-          yield* runtime.startTurn({
-            ...turnInput(currentThread),
-            runId: RunId.make(`run:oc2-model-${ordinal}`),
-            runOrdinal: ordinal,
-            providerTurnOrdinal: ordinal,
-            attemptId: RunAttemptId.make(`attempt:oc2-model-${ordinal}`),
-            rootNodeId: NodeId.make(`node:oc2-model-${ordinal}`),
-            contextPolicy: {
-              key: { source: "thread", revision: CommandId.make("cmd-oc2-model") },
-              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
-              basis: { modelSelection: bigPickle },
-              resolution: { status: "pending", reason: "unknownWindow" },
-            } satisfies ContextPolicySnapshot,
-            contextPolicyAttachment: attachment,
-          });
-          const events = Array.from(yield* Fiber.join(collected));
-          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
-          assert(lastThread?.type === "provider_thread.updated");
-          currentThread = lastThread.providerThread;
-          const lastTurn = events.findLast(
-            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
-          );
-          assert(lastTurn?.type === "provider_turn.updated");
-          assert.isUndefined(lastTurn.providerTurn.tokenUsage?.policyMeasurement);
-          assert.isUndefined(lastThread.providerThread.contextUsage?.policyMeasurement);
-        }
-      }),
-  );
-
-  it.effect(
-    "deduplicates replayed 2.x compaction endings and treats unmatched step endings as display-only",
+    "deduplicates replayed 2.x compaction endings and preserves display-only step accounting",
     () =>
       Effect.gen(function* () {
         const attachment = {
@@ -947,7 +850,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           },
         });
         const { runtime, thread: initialThread } = yield* resumed([
-          // Turn 1: compaction -> valid post-compaction step -> replayed older compaction.ended
+          // Turn 1: compaction -> post-compaction step -> replayed older compaction.ended
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
           durableEvent("evt_cmp_start_1", 10, "session.compaction.started", {
@@ -994,35 +897,38 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             tokens: { input: 110_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
           }),
           durableEvent("evt_exec_ok_2", 21, "session.execution.succeeded", { sessionID: SESSION }),
-          // Turn 3: pre-compaction step started before compaction but ending after compaction is display-only
+          // Turn 3: duplicate step-end with two matching starts preserves baseline step billing without policyMeasurement
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
-          durableEvent("evt_step_start_pre", 30, "session.step.started", {
+          durableEvent("evt_step_start_3a", 30, "session.step.started", {
             sessionID: SESSION,
-            assistantMessageID: "msg_pre_3",
+            assistantMessageID: "msg_dup_3",
             agent: "build",
             model: { id: "big-pickle", providerID: "opencode", variant: "default" },
             started: 3,
           }),
-          durableEvent("evt_cmp_start_3", 31, "session.compaction.started", {
+          durableEvent("evt_step_start_3b", 31, "session.step.started", {
             sessionID: SESSION,
-            reason: "auto",
-            recent: "",
+            assistantMessageID: "msg_dup_3",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 4,
           }),
-          durableEvent("evt_cmp_end_3", 32, "session.compaction.ended", {
+          durableEvent("evt_step_end_3", 32, "session.step.ended", {
             sessionID: SESSION,
-            reason: "auto",
-            text: "Compacted",
-            recent: "",
-          }),
-          durableEvent("evt_step_end_pre", 33, "session.step.ended", {
-            sessionID: SESSION,
-            assistantMessageID: "msg_pre_3",
+            assistantMessageID: "msg_dup_3",
             finish: "stop",
-            cost: 0,
-            tokens: { input: 140_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+            cost: 0.01,
+            tokens: { input: 30_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
           }),
-          durableEvent("evt_exec_ok_3", 34, "session.execution.succeeded", { sessionID: SESSION }),
+          durableEvent("evt_step_end_3", 32, "session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_dup_3",
+            finish: "stop",
+            cost: 0.02,
+            tokens: { input: 31_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          durableEvent("evt_exec_ok_3", 33, "session.execution.succeeded", { sessionID: SESSION }),
         ]);
 
         let currentThread = initialThread;
@@ -1068,13 +974,15 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         const turn1 = yield* runTurn(1);
         assert.equal(turn1.compactions.filter((c) => c.status === "completed").length, 1);
         assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 25_000);
-        assert.isDefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
 
         const turn2 = yield* runTurn(2);
         assert.equal(turn2.providerTurn.tokenUsage?.usedTokens, 110_500);
         assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
 
         const turn3 = yield* runTurn(3);
+        assert.equal(turn3.providerTurn.tokenUsage?.usedTokens, 31_500);
+        assert.equal(turn3.providerTurn.turnTokenUsage?.inputTokens, 61_000);
         assert.isUndefined(turn3.providerTurn.tokenUsage?.policyMeasurement);
       }),
   );
@@ -1298,18 +1206,39 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         );
         assert(settledThread?.type === "provider_thread.updated");
         assert(settledTurn?.type === "provider_turn.updated");
-        assert.isDefined(settledThread.providerThread.contextUsage?.policyMeasurement);
+        assert.isUndefined(settledThread.providerThread.contextUsage?.policyMeasurement);
 
-        // 1. Passive readThreadSnapshot strips policyMeasurement while preserving display usage.
+        const staleThread = {
+          ...settledThread.providerThread,
+          contextUsage: {
+            usedTokens: 100_000,
+            maxTokens: 160_000,
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            policyMeasurement: {
+              boundary: {
+                runId: RunId.make("run:oc2-p2-2-prior"),
+                attemptId: RunAttemptId.make("attempt:oc2-p2-2-prior"),
+                providerTurnId: settledTurn.providerTurn.id,
+              },
+              attachment: { ...attachment, providerThreadId: initialThread.id },
+              basis: { modelSelection: bigPickle, windowTokens: 160_000 },
+              quality: "exact" as const,
+              source: "modelStep" as const,
+              sampleOrdinal: 1,
+            },
+          },
+        };
+
+        // 1. Passive readThreadSnapshot strips caller-supplied policyMeasurement while preserving display usage.
         const snap = yield* runtime.readThreadSnapshot({
-          providerThread: settledThread.providerThread,
+          providerThread: staleThread,
         });
         assert.equal(snap.providerThread.contextUsage?.usedTokens, 100_000);
         assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
 
-        // 2. Same-session rollback retires cached policyMeasurement on loaded.providerThread.
+        // 2. Same-session rollback retires caller-supplied policyMeasurement on loaded.providerThread.
         const rolledBack = yield* runtime.rollbackThread({
-          providerThread: settledThread.providerThread,
+          providerThread: staleThread,
           target: {
             type: "thread_start",
             checkpointId: CheckpointId.make("checkpoint:oc2-p2-2"),
@@ -1317,6 +1246,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           },
           providerThreadTurns: [settledTurn.providerTurn],
         });
+        assert.equal(rolledBack.providerThread.contextUsage?.usedTokens, 100_000);
         assert.isUndefined(rolledBack.providerThread.contextUsage?.policyMeasurement);
 
         const modelEventFiber = yield* runtime.events.pipe(
