@@ -4,6 +4,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -18,6 +19,8 @@ import {
   type RunId,
   ScheduledTaskId,
   ThreadId,
+  type ThreadTaskKey,
+  type ThreadTaskRequestId,
   TurnItemId,
 } from "@t3tools/contracts";
 import type {
@@ -50,6 +53,10 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import {
+  type InsertThreadTaskStopTargetInput,
+  ThreadTaskStopStore,
+} from "./ThreadTaskStopStore.ts";
 
 const instanceId = ProviderInstanceId.make("durable-work");
 const codexInstanceId = ProviderInstanceId.make("codex");
@@ -374,6 +381,130 @@ it.effect.each(["thread.stop", "queued-run.cancel"] as const)(
     }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each(["unfenced", "recovery-fenced"] as const)(
+  "Tasks cancelStart preserves Pi Durable bookkeeping for a reservation that is %s",
+  (reservation) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const initial = message(stoppedThread, "tasks-cancel-start");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch(initial);
+      const run = yield* runFor(initial);
+      const start = yield* startEffectFor(initial.commandId);
+      assert.isNotNull(run.activeAttemptId);
+      const fenced = reservation === "recovery-fenced";
+      if (fenced) yield* outbox.reconcileAfterProcessLoss;
+      const delivery = yield* sink.getPiDurableDelivery(start.id);
+      assert.isDefined(delivery);
+      assert.include(delivery, { phase: "reserved", fence: fenced ? "recovery" : null });
+
+      const result = yield* stopTaskRuns(stoppedThread, "row", [
+        {
+          ordinal: 0,
+          rowKey: "a".repeat(64) as ThreadTaskKey,
+          targetAction: "cancelStart",
+          disposition: "apply",
+          fence: {
+            kind: "initialStart",
+            runId: run.id,
+            attemptId: run.activeAttemptId,
+            effectId: start.id,
+          },
+          coalesceKey: null,
+          payloadJson: null,
+        },
+      ]);
+
+      assert.equal(result.status, fenced ? "stale_refused" : "committed");
+      if (result.status === "thread_deleted") return assert.fail("Expected a Tasks receipt");
+      assert.deepEqual(
+        result.receipt.targets[0]?.outcome,
+        fenced
+          ? { state: "refused", reason: "stale_generation" }
+          : { state: "confirmed", disposition: "cancelled" },
+      );
+      if (!fenced) {
+        assert.equal((yield* runFor(initial)).status, "interrupted");
+        yield* assertRetiredStart(start.id);
+        return;
+      }
+
+      assert.equal((yield* runFor(initial)).status, "starting");
+      assert.include(Option.getOrThrow(yield* outbox.get(start.id)), {
+        status: "pending",
+        attemptCount: 0,
+      });
+      assert.include(yield* sink.getPiDurableDelivery(start.id), {
+        phase: "reserved",
+        fence: "recovery",
+      });
+      assert.isFalse(
+        yield* outbox.cancelPendingById({
+          effectId: start.id,
+          threadId: stoppedThread,
+          runId: run.id,
+          reason: "Generic cancellation cannot take a Pi Durable reservation",
+        }),
+      );
+      assert.isTrue(
+        yield* sink.releasePiDurableDelivery({
+          effectId: start.id,
+          binding: delivery.binding,
+          owner: { epoch: "00000000-0000-4000-8000-000000000099", controllerGeneration: 1 },
+          proof: { kind: "never-authorized" },
+        }),
+      );
+    }).pipe(Effect.provide(layerQueue)),
+);
+
+const stopTaskRuns = Effect.fn("test.stopTaskRuns")(function* (
+  threadId: ThreadId,
+  selectionKind: "row" | "all",
+  targets: ReadonlyArray<Orchestrator.ThreadTaskStopPlanTargetInput>,
+  requestId = "00000000-0000-4000-8000-000000000001" as ThreadTaskRequestId,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const store = yield* ThreadTaskStopStore;
+  const write = (
+    receiptTargets: ReadonlyArray<InsertThreadTaskStopTargetInput>,
+    reason?: "stale_action_set" | "stale_generation",
+  ) =>
+    store.insertOperationInTransaction({
+      operationId: requestId,
+      threadId,
+      operationKind: "tasks",
+      selectionKind,
+      requestMethod: "applyThreadTaskAction",
+      destinationEnvironmentId: EnvironmentId.make("fixture-environment"),
+      principal: "fixture-operator",
+      audience: "ordinary",
+      canonicalRequestDigest: "a".repeat(64),
+      operationRefusalReason: reason ?? null,
+      targets: receiptTargets,
+    });
+  return yield* orchestrator.commitThreadTaskStopPlan({
+    threadId,
+    requestId,
+    getRunQueueGeneration: store.getRunQueueGeneration,
+    getRunStartEffectIds: store.getRunStartEffectIds,
+    beforePlan: Effect.succeed({ kind: "execute", selectionKind, targets }),
+    writeReceipt: ({ outcomes }) => write(outcomes),
+    writeStaleRefusal: ({ reason }) =>
+      write(
+        targets.map(({ ordinal, rowKey, targetAction }) => ({
+          ordinal,
+          rowKey,
+          action: targetAction,
+          targetKind: "sync",
+          outcome: { state: "refused", reason },
+        })),
+        reason,
+      ),
+  });
+});
+
 const runFor = Effect.fn("test.runFor")(function* (
   delivery: Pick<ReturnType<typeof message>, "threadId" | "messageId">,
 ) {
@@ -392,6 +523,305 @@ const startEffectFor = Effect.fn("test.startEffectFor")(function* (commandId: Co
   assert.isDefined(start);
   return start;
 });
+
+const taskQueueTarget = Effect.fn("test.taskQueueTarget")(function* (
+  run: OrchestrationV2Run,
+  disposition: "apply" | "hold",
+  ordinal = 0,
+) {
+  const store = yield* ThreadTaskStopStore;
+  return {
+    ordinal,
+    rowKey: String(ordinal + 1).repeat(64) as ThreadTaskKey,
+    targetAction: "removeQueued",
+    disposition,
+    fence: {
+      kind: "queue",
+      runId: run.id,
+      attemptId: run.activeAttemptId,
+      messageId: run.userMessageId,
+      queueGeneration: Option.getOrThrow(
+        yield* store.getRunQueueGeneration({ threadId: run.threadId, runId: run.id }),
+      ),
+      origin: "human",
+      held: run.queueHeld === true,
+    },
+    coalesceKey: null,
+    payloadJson: null,
+  } satisfies Orchestrator.ThreadTaskStopPlanTargetInput;
+});
+
+const reservePromotedSteer = Effect.fn("test.reservePromotedSteer")(function* () {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const outbox = yield* EffectOutbox.EffectOutboxV2;
+  const sink = yield* EventSinkV2;
+  yield* orchestrator.dispatch(create(stoppedThread));
+  const initial = message(stoppedThread, "tasks-steer-source");
+  yield* orchestrator.dispatch(initial);
+  const source = yield* runFor(initial);
+  const start = yield* claimStart(source.id);
+  const { finish } = yield* useFixtureReceipt(source, start, null, true, "interrupted");
+  const admitted = yield* sink.getPiDurableDelivery(start.id);
+  assert.isDefined(admitted?.owner);
+
+  const followUp = message(stoppedThread, "tasks-promoted-follow-up");
+  yield* orchestrator.dispatch({ ...followUp, dispatchMode: { type: "queue_after_active" } });
+  const queued = yield* runFor(followUp);
+  yield* orchestrator.dispatch({
+    type: "queued-message.promote-to-steer",
+    commandId: CommandId.make("tasks-reserve-promotion"),
+    threadId: stoppedThread,
+    targetRunId: source.id,
+    queuedRunId: queued.id,
+  });
+  const steer = Option.getOrThrow(yield* outbox.firstSteer(stoppedThread, followUp.messageId));
+  const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+  assert.equal(claimed.id, steer.id);
+  return {
+    followUp,
+    source,
+    finish,
+    queued,
+    owner: admitted.owner,
+    claim: { effectId: steer.id, workerId, attemptCount: claimed.attemptCount },
+  };
+});
+
+it.effect("refuses Tasks row removal on a pending protected steer slot", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const { followUp, queued, owner, claim } = yield* reservePromotedSteer();
+    const result = yield* stopTaskRuns(stoppedThread, "row", [
+      yield* taskQueueTarget(queued, "apply"),
+    ]);
+    if (result.status === "thread_deleted") return assert.fail("Expected a Tasks receipt");
+    assert.equal(result.status, "stale_refused");
+    assert.deepEqual(result.receipt.targets[0]?.outcome, {
+      state: "refused",
+      reason: "stale_generation",
+    });
+    assert.equal((yield* runFor(followUp)).status, "queued");
+    assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+    const state = yield* sink.getPiDurableProtectedSteer(claim.effectId);
+    assert.isDefined(state?.delivery.envelope);
+    const { identity } = state.request;
+    assert.isTrue(
+      yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
+        version: 1,
+        kind: "admission",
+        identity,
+        binding: state.delivery.binding,
+        fingerprint: state.delivery.envelope.fingerprint,
+        revision: 2,
+        receipt: { id: 2, identity, mode: "steer", status: "placed", entry: 2, afterEntry: 1 },
+      }),
+    );
+    assert.deepEqual(yield* sink.pendingPiDurableProtectedSteerSlots(stoppedThread), []);
+  }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect.each(["admitted", "recovery-fenced"] as const)(
+  "Stop all holds the promoted entry and interrupts the predecessor with an %s steer",
+  (phase) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const { followUp, queued, source, finish, owner, claim } = yield* reservePromotedSteer();
+      const sibling = message(stoppedThread, "tasks-queued-sibling");
+      yield* orchestrator.dispatch({ ...sibling, dispatchMode: { type: "queue_after_active" } });
+      const siblingRun = yield* runFor(sibling);
+      assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+      const state = yield* sink.getPiDurableProtectedSteer(claim.effectId);
+      assert.isDefined(state?.delivery.envelope);
+      const { identity } = state.request;
+      const proof = {
+        version: 1,
+        identity,
+        binding: state.delivery.binding,
+        fingerprint: state.delivery.envelope.fingerprint,
+      } as const;
+      const admitted = {
+        ...proof,
+        kind: "admission",
+        revision: 1,
+        receipt: { id: 2, identity, mode: "steer", status: "queued", afterEntry: 1 },
+      } as const;
+      if (phase === "admitted") {
+        assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, admitted));
+      } else {
+        yield* outbox.reconcileAfterProcessLoss;
+        assert.equal((yield* sink.getPiDurableDelivery(claim.effectId))?.fence, "recovery");
+      }
+      const interrupt = {
+        ordinal: 2,
+        rowKey: "3".repeat(64) as ThreadTaskKey,
+        targetAction: "interruptTurn",
+        disposition: "apply",
+        fence: {
+          kind: "provider",
+          handle: {
+            action: "interruptTurn",
+            threadId: stoppedThread,
+            runId: source.id,
+            attemptId: source.activeAttemptId!,
+            providerThreadId: source.providerThreadId!,
+            providerTurnId: ProviderTurnId.make(identity.providerTurnId),
+            providerSessionId: ProviderSessionId.make("fixture-session"),
+            providerInstanceId: instanceId,
+            registrationKey: "4".repeat(64) as ThreadTaskKey,
+            incarnation: "incarnation",
+            runtimeIncarnation: "runtime",
+            bindingIncarnation: "binding",
+            nativeThreadId: "native-thread",
+            nativeTurnId: identity.providerTurnId,
+          },
+        },
+        coalesceKey: null,
+        payloadJson: null,
+      } satisfies Orchestrator.ThreadTaskStopPlanTargetInput;
+      const result = yield* stopTaskRuns(stoppedThread, "all", [
+        yield* taskQueueTarget(queued, "hold"),
+        yield* taskQueueTarget(siblingRun, "hold", 1),
+        interrupt,
+      ]);
+      assert.equal(result.status, "committed");
+      if (result.status === "thread_deleted") return assert.fail("Expected a Tasks receipt");
+      assert.deepEqual(
+        result.receipt.targets.map(({ outcome }) => outcome),
+        [
+          { state: "confirmed", disposition: "held" },
+          { state: "confirmed", disposition: "held" },
+          { state: "accepted" },
+        ],
+      );
+      const held = { status: "queued", queueHeld: true, queueHoldReason: "tasks_stop" } as const;
+      assert.include(yield* runFor(followUp), held);
+      assert.include(yield* runFor(sibling), held);
+      const second = yield* stopTaskRuns(
+        stoppedThread,
+        "all",
+        [interrupt],
+        "00000000-0000-4000-8000-000000000002" as ThreadTaskRequestId,
+      );
+      assert.equal(second.status, "committed");
+
+      const earlyResume = yield* Effect.exit(
+        orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume-before-steer-settles"),
+          threadId: stoppedThread,
+        }),
+      );
+      assert.equal(earlyResume._tag, "Failure");
+      assert.include(yield* runFor(followUp), held);
+      assert.include(yield* runFor(sibling), held);
+
+      if (phase === "recovery-fenced") {
+        assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, admitted));
+      }
+      assert.equal(yield* finish, "committed");
+      assert.isTrue(
+        yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
+          ...proof,
+          kind: "declined",
+          revision: 2,
+          reason: "aborted",
+        }),
+      );
+      assert.deepEqual(yield* sink.pendingPiDurableProtectedSteerSlots(stoppedThread), []);
+      assert.include(yield* runFor(followUp), held);
+      assert.equal(
+        (yield* orchestrator.getThreadProjection(stoppedThread)).runs.find(
+          ({ id }) => id === source.id,
+        )?.status,
+        "interrupted",
+      );
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("tasks-resume-after-steer"),
+        threadId: stoppedThread,
+      });
+      assert.equal((yield* runFor(followUp)).status, "starting");
+      assert.equal((yield* runFor(sibling)).status, "queued");
+    }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("refuses a sibling slash command that would move a protected queue slot", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const { followUp, queued, source, claim, owner } = yield* reservePromotedSteer();
+    const compact = message(stoppedThread, "/compact");
+    yield* orchestrator.dispatch({ ...compact, dispatchMode: { type: "queue_after_active" } });
+    const sibling = yield* runFor(compact);
+    const result = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("promote-sibling-compact"),
+        threadId: stoppedThread,
+        queuedRunId: sibling.id,
+        targetRunId: source.id,
+      }),
+    );
+    assert.equal(result._tag, "Failure");
+    assert.equal((yield* runFor(followUp)).queuePosition, queued.queuePosition);
+    assert.equal((yield* runFor(compact)).queuePosition, sibling.queuePosition);
+    assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+  }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect.each(["Tasks-held", "cancelled", "reordered", "edited"] as const)(
+  "settles a promoted steer without authorizing it when its queue entry is already %s",
+  (entry) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const { followUp, queued, owner, claim } = yield* reservePromotedSteer();
+      const now = yield* DateTime.now;
+      const changed: Partial<OrchestrationV2Run> =
+        entry === "Tasks-held"
+          ? { queueHeld: true, queueHoldReason: "tasks_stop" }
+          : entry === "cancelled"
+            ? { status: "cancelled", queuePosition: null, completedAt: now }
+            : entry === "reordered"
+              ? { queuePosition: (queued.queuePosition ?? queued.ordinal) + 1 }
+              : {};
+      const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+      const queuedMessage = projection.messages.find(({ id }) => id === followUp.messageId);
+      assert.isDefined(queuedMessage);
+      yield* sink.write({
+        events: [
+          entry === "edited"
+            ? {
+                id: EventId.make("legacy-queue-message-edit"),
+                type: "message.updated",
+                threadId: stoppedThread,
+                runId: queued.id,
+                occurredAt: now,
+                payload: { ...queuedMessage, text: "Edited queued prompt", updatedAt: now },
+              }
+            : {
+                id: EventId.make("legacy-queue-slot-update"),
+                type: "run.updated",
+                threadId: stoppedThread,
+                runId: queued.id,
+                providerInstanceId: queued.providerInstanceId,
+                occurredAt: now,
+                payload: { ...queued, ...changed },
+              },
+        ],
+      });
+
+      assert.isFalse(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+      assert.isTrue(yield* orchestrator.sealUnsentProtectedSteer(stoppedThread, claim));
+      assert.deepEqual(yield* sink.pendingPiDurableProtectedSteerSlots(stoppedThread), []);
+      assert.deepInclude(yield* runFor(followUp), changed);
+      assert.include(Option.getOrThrow(yield* outbox.get(claim.effectId)), { status: "succeeded" });
+    }).pipe(Effect.provide(layerQueue)),
+);
 
 const workerId = "queue-hold-fixture";
 const claimStart = Effect.fn("test.claimStart")(function* (runId: RunId) {
@@ -468,7 +898,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   effect: EffectOutbox.OrchestrationEffectV2,
   providerSessionId: ProviderSessionId | null = null,
   currentRunOnly = false,
-  terminalStatus: "completed" | "failed" = "completed",
+  terminalStatus: "completed" | "failed" | "interrupted" = "completed",
   failureCode: "no_model" | "turn_limit" | "model_error" = "no_model",
   checkpointPending = false,
   alreadyAuthorized = false,
@@ -494,7 +924,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
     occurredAt: now,
   };
   const lifecycleEvents = (
-    status: "running" | "completed" | "failed",
+    status: "running" | "completed" | "failed" | "interrupted",
   ): OrchestrationV2DomainEvent[] => {
     const completedAt = status === "running" ? null : now;
     return [
@@ -827,7 +1257,7 @@ it.effect("starts the linked follow-up on the original conversation after a fres
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect.each(["resume", "newer Stop", "cancel"] as const)(
+it.effect.each(["resume", "newer Stop", "cancel", "Tasks hold", "Tasks cancel"] as const)(
   "reconciles an explicit queue selection after %s",
   (action) =>
     Effect.gen(function* () {
@@ -894,6 +1324,33 @@ it.effect.each(["resume", "newer Stop", "cancel"] as const)(
 
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        if (action === "Tasks hold" || action === "Tasks cancel") {
+          const run = yield* runFor(selected);
+          const hold = action === "Tasks hold";
+          const targets = hold ? [yield* taskQueueTarget(yield* runFor(head), "hold")] : [];
+          targets.push(yield* taskQueueTarget(run, hold ? "hold" : "apply", targets.length));
+          const result = yield* stopTaskRuns(stoppedThread, hold ? "all" : "row", targets);
+          assert.equal(result.status, "committed");
+          assert.include(
+            yield* runFor(selected),
+            hold ? { status: "queued", queueHoldReason: "tasks_stop" } : { status: "cancelled" },
+          );
+          if (hold) {
+            yield* orchestrator.dispatch({
+              type: "queue.resume",
+              commandId: CommandId.make("resume-after-tasks-hold"),
+              threadId: stoppedThread,
+            });
+            assert.equal((yield* runFor(head)).status, "starting");
+            assert.equal((yield* runFor(selected)).status, "queued");
+          }
+          const [selection] = yield* db<{ readonly pending: number }>`
+            SELECT pending FROM orchestration_v2_pi_durable_queue_selections
+            WHERE thread_id = ${stoppedThread} AND run_id = ${run.id}
+          `;
+          assert.equal(selection?.pending, 0);
+          return;
+        }
         if (action === "cancel") {
           const run = yield* runFor(selected);
           yield* orchestrator.dispatch({
@@ -2079,7 +2536,16 @@ it.effect.each([false, true])(
     }),
 );
 
-it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
+const protectedMailboxCases = [
+  "placed",
+  "withdrawn",
+  "linked",
+  "stopping",
+  "Tasks cancel linked",
+  "Tasks cancel linked start",
+] as const;
+
+it.effect.each(protectedMailboxCases)(
   "settles only the proved delegated offer on protected %s",
   (disposition) =>
     Effect.gen(function* () {
@@ -2250,6 +2716,82 @@ it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
                 linkedStartKey: piDurableLinkedStartKey(claim.id),
               };
       assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+      if (disposition === "Tasks cancel linked start") {
+        assert.equal(yield* finish, "committed");
+        yield* orchestrator.resumeQueuedRuns;
+        const linked = yield* runFor(wake);
+        assert.equal(linked.status, "starting");
+        const store = yield* ThreadTaskStopStore;
+        const [effectId] = yield* store.getRunStartEffectIds({
+          threadId: stoppedThread,
+          runId: linked.id,
+        });
+        assert.isDefined(effectId);
+        const result = yield* stopTaskRuns(stoppedThread, "row", [
+          {
+            ordinal: 0,
+            rowKey: "a".repeat(64) as ThreadTaskKey,
+            targetAction: "cancelStart",
+            disposition: "apply",
+            fence: {
+              kind: "initialStart",
+              runId: linked.id,
+              attemptId: linked.activeAttemptId!,
+              effectId,
+            },
+            coalesceKey: null,
+            payloadJson: null,
+          },
+        ]);
+        assert.equal(result.status, "committed");
+        assert.equal((yield* runFor(wake)).status, "interrupted");
+        yield* assertRetiredStart(effectId);
+        assert.deepEqual(yield* states(), ["disposed", "claimed"]);
+        const current = yield* runFor(original);
+        const next = current.delegatedCompletion?.delivery;
+        assert.isDefined(next);
+        assert.isNotNull(next);
+        assert.equal(next.generation, 2);
+        assert.deepEqual(next.taskIds, [siblingId]);
+        yield* orchestrator.dispatch({
+          ...message(stoppedThread, "delegated-protected-sibling"),
+          messageId: next.messageId,
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: {
+            parentRunId: root.id,
+            generation: next.generation,
+            taskIds: next.taskIds,
+          },
+        });
+        yield* orchestrator.dispatch({
+          type: "notification.delivery.accept",
+          commandId: CommandId.make("accept-protected-sibling"),
+          threadId: stoppedThread,
+          messageId: next.messageId,
+        });
+        assert.deepEqual(yield* states(), ["disposed", "delivered"]);
+        return;
+      }
+      if (disposition === "Tasks cancel linked") {
+        const linked = yield* runFor(wake);
+        const sql = yield* SqlClient.SqlClient;
+        const revisions = sql<{ readonly revision: number }>`
+          SELECT revision FROM orchestration_v2_pi_durable_queue_rechecks WHERE thread_id = ${stoppedThread}
+        `.pipe(Effect.map((rows) => rows[0]?.revision));
+        const before = yield* revisions;
+        assert.isDefined(before);
+        const target = yield* taskQueueTarget(linked, "apply");
+        const result = yield* stopTaskRuns(stoppedThread, "row", [
+          { ...target, fence: { ...target.fence, origin: "delegatedCompletion" } },
+        ]);
+        assert.equal(result.status, "committed");
+        assert.equal((yield* runFor(wake)).status, "cancelled");
+        assert.deepEqual(yield* states(), ["disposed", "claimed"]);
+        assert.equal(yield* revisions, before + 1);
+        return;
+      }
       if (disposition === "linked") {
         assert.deepEqual(yield* states(), ["claimed", "pending"]);
         assert.equal(yield* finish, "committed");
@@ -2261,7 +2803,7 @@ it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
         disposition === "withdrawn" ? "disposed" : "delivered",
         "claimed",
       ]);
-    }).pipe(Effect.provide(layerQueue)),
+    }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
 
 it.effect.each(["placed", "follow-up", "Stop before admission", "Stop after admission"] as const)(

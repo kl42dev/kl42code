@@ -735,6 +735,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND effect_type = 'provider-turn.start'
               AND status = 'pending'
               AND attempt_count = 0
+              AND NOT ${hasProtectedDelivery}
               AND json_valid(payload_json)
               AND json_extract(payload_json, '$.runId') = ${runId}
             RETURNING effect_id

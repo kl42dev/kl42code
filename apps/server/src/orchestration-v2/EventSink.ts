@@ -20,6 +20,7 @@ import {
   type ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PiDurableDeliveryStore from "./PiDurableDeliveryStore.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
@@ -309,6 +310,16 @@ export interface ThreadTaskPendingStartCancellation {
   readonly runId: RunId;
   readonly attemptId: RunAttemptId;
   readonly reason: string;
+  readonly piDurable?: boolean;
+  readonly linkedMessageId?: MessageId;
+}
+
+export interface ThreadTaskQueueMutation {
+  readonly runId: RunId;
+  readonly piDurable?: {
+    readonly attemptId: RunAttemptId;
+    readonly cancelLinked: boolean;
+  };
 }
 
 export type CommitThreadTaskStopResult<Receipt> =
@@ -325,6 +336,9 @@ export type CommitThreadTaskStopResult<Receipt> =
       readonly status: "policy_denied";
     }
   | {
+      readonly status: "queue_cas_missed";
+    }
+  | {
       readonly status: "start_cas_missed";
       readonly missedRunId: RunId;
       readonly missedEffectId: string;
@@ -334,6 +348,7 @@ class TaskStopRollback extends Schema.TaggedError<TaskStopRollback>()("TaskStopR
   result: Schema.Union([
     Schema.Struct({ status: Schema.Literal("thread_deleted") }),
     Schema.Struct({ status: Schema.Literal("policy_denied") }),
+    Schema.Struct({ status: Schema.Literal("queue_cas_missed") }),
     Schema.Struct({
       status: Schema.Literal("start_cas_missed"),
       missedRunId: RunId,
@@ -633,6 +648,13 @@ export interface EventSinkV2Shape {
     readonly rejectedAt: DateTime.Utc;
     readonly error: string;
   }) => Effect.Effect<CommandReceiptStore.CommandReceiptV2, EventSinkV2Error>;
+  readonly findThreadTaskStopState: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    { readonly deleted: boolean; readonly hasPiDurableSteers: boolean } | undefined,
+    EventSinkV2Error
+  >;
+  readonly hasPiDurableLinkedStart: (runId: RunId) => Effect.Effect<boolean, EventSinkV2Error>;
   /**
    * Atomically executes pending-only initial start CAS checks, optional domain events, and
    * the Tasks receipt write inside one SQLite transaction. Any CAS miss rolls back all work.
@@ -642,6 +664,8 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+    readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
+    readonly guardQueueSlots?: boolean;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2055,6 +2079,8 @@ const layerBase: Layer.Layer<
       readonly commandId: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+      readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
+      readonly guardQueueSlots?: boolean;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2062,12 +2088,21 @@ const layerBase: Layer.Layer<
       commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
-          const threadRows = yield* sql<{ readonly deleted_at: string | null }>`
-            SELECT deleted_at
+          const queueMutations = input.queueMutations ?? [];
+          const queueRunIds = queueMutations.map(({ runId }) => runId);
+          const occupiedSlot =
+            input.guardQueueSlots === false || queueRunIds.length === 0
+              ? sql`0`
+              : sql`EXISTS (${PiDurableDeliveryStore.protectedSteerSlotsQuery(sql, input.threadId, queueRunIds)})`;
+          const [thread] = yield* sql<{
+            readonly deleted_at: string | null;
+            readonly occupied_slot: number;
+          }>`
+            SELECT deleted_at, ${occupiedSlot} AS occupied_slot
             FROM orchestration_v2_projection_threads
             WHERE thread_id = ${input.threadId}
           `;
-          if (threadRows.length === 0 || threadRows[0]!.deleted_at !== null) {
+          if (thread === undefined || thread.deleted_at !== null) {
             return yield* new TaskStopRollback({ result: { status: "thread_deleted" } });
           }
 
@@ -2082,14 +2117,51 @@ const layerBase: Layer.Layer<
             }
           }
 
+          if (thread.occupied_slot === 1) {
+            return yield* new TaskStopRollback({ result: { status: "queue_cas_missed" } });
+          }
+
           const cancelledEffectIds: Array<string> = [];
+          const steerEffectIds: string[] = [];
+          const linkedMailboxes: { readonly messageId: MessageId; readonly effectId: string }[] =
+            [];
           for (const start of input.cancelPendingStarts) {
-            const cancelled = yield* effectOutbox.cancelPendingById({
-              effectId: start.effectId,
-              threadId: input.threadId,
-              runId: start.runId,
-              reason: start.reason,
-            });
+            const linked =
+              start.linkedMessageId === undefined
+                ? undefined
+                : yield* PiDurableDeliveryStore.cancelLinkedStart({
+                    threadId: input.threadId,
+                    runId: start.runId,
+                    attemptId: start.attemptId,
+                    unclaimedEffectId: start.effectId,
+                  }).pipe(
+                    Effect.provideService(SqlClient.SqlClient, sql),
+                    Effect.catchTags({ PiDurableDeliveryConflict: () => Effect.undefined }),
+                  );
+            if (linked !== undefined && start.linkedMessageId !== undefined) {
+              steerEffectIds.push(linked.steerEffectId);
+              linkedMailboxes.push({
+                effectId: linked.steerEffectId,
+                messageId: start.linkedMessageId,
+              });
+            }
+            const cancelled =
+              start.linkedMessageId !== undefined
+                ? linked !== undefined
+                : start.piDurable === true
+                  ? (yield* PiDurableDeliveryStore.cancelUnsentStart({
+                      threadId: input.threadId,
+                      runId: start.runId,
+                      attemptId: start.attemptId,
+                      reason: start.reason,
+                      unclaimedEffectId: start.effectId,
+                    }).pipe(Effect.provideService(SqlClient.SqlClient, sql))).length > 0
+                  : yield* effectOutbox.cancelPendingById({
+                      effectId: start.effectId,
+                      threadId: input.threadId,
+                      runId: start.runId,
+                      reason: start.reason,
+                    });
             if (!cancelled) {
               return yield* new TaskStopRollback({
                 result: {
@@ -2145,20 +2217,70 @@ const layerBase: Layer.Layer<
             cancelledEffectIds.push(start.effectId);
           }
 
-          const appended =
+          for (const { runId, piDurable } of queueMutations) {
+            if (piDurable?.cancelLinked !== true) continue;
+            const linked = yield* PiDurableDeliveryStore.cancelLinkedStart({
+              threadId: input.threadId,
+              runId,
+              attemptId: piDurable.attemptId,
+            }).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.catchTags({
+                PiDurableDeliveryConflict: () =>
+                  Effect.fail(new TaskStopRollback({ result: { status: "queue_cas_missed" } })),
+              }),
+            );
+            cancelledEffectIds.push(...linked.cancelled);
+            steerEffectIds.push(linked.steerEffectId);
+          }
+
+          let appended =
             input.events.length === 0
               ? { storedEvents: [], outcomes: [], ownershipThreadIds: [] }
               : yield* appendProjectedEvents(yield* normalizeEvents(input.events), input.commandId);
 
+          for (const { runId, piDurable } of queueMutations) {
+            if (piDurable === undefined || piDurable.cancelLinked) continue;
+            yield* PiDurableDeliveryStore.clearSelectedStart(
+              input.threadId,
+              runId,
+              piDurable.attemptId,
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          }
+
+          for (const mailbox of linkedMailboxes) {
+            const plan = yield* planProtectedMailbox({
+              ...mailbox,
+              threadId: input.threadId,
+              disposition: "disposed",
+            });
+            if (plan === undefined) continue;
+            const settled = yield* appendProjectedEvents(plan.events, plan.commandId);
+            appended = {
+              storedEvents: [...appended.storedEvents, ...settled.storedEvents],
+              outcomes: [...appended.outcomes, ...settled.outcomes],
+              ownershipThreadIds: [...appended.ownershipThreadIds, ...settled.ownershipThreadIds],
+            };
+          }
+
           const receipt = yield* input.writeReceipt.pipe(
             Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
           );
+
+          let recheck: ThreadId | undefined;
+          for (const effectId of steerEffectIds) {
+            const recorded = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            );
+            recheck = recorded ?? recheck;
+          }
 
           return {
             status: "committed" as const,
             receipt,
             ...appended,
             cancelledEffectIds,
+            recheck,
           };
         }),
         (result) => {
@@ -2167,8 +2289,21 @@ const layerBase: Layer.Layer<
               ? Effect.void
               : effectOutbox
                   .signalCancellations(result.cancelledEffectIds)
-                  .pipe(Effect.andThen(effectOutbox.notifyPendingStartChanged([input.threadId])));
-          const receiptCommitted = input.afterCommit?.(result.receipt) ?? Effect.void;
+                  .pipe(
+                    Effect.andThen(
+                      input.cancelPendingStarts.length > 0
+                        ? effectOutbox.notifyPendingStartChanged([input.threadId])
+                        : Effect.void,
+                    ),
+                  );
+          const receiptCommitted = (input.afterCommit?.(result.receipt) ?? Effect.void).pipe(
+            Effect.andThen(
+              result.recheck === undefined
+                ? Effect.void
+                : PubSub.publish(piDurableQueueRechecks, result.recheck),
+            ),
+            Effect.asVoid,
+          );
           return result.storedEvents.length === 0
             ? { orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)) }
             : storedEventPublication(
@@ -2445,7 +2580,7 @@ const layerBase: Layer.Layer<
       return result;
     });
 
-    const settleProtectedMailbox = Effect.fn("EventSink.settleProtectedMailbox")(function* (input: {
+    const planProtectedMailbox = Effect.fn("EventSink.planProtectedMailbox")(function* (input: {
       readonly threadId: ThreadId;
       readonly messageId: MessageId;
       readonly effectId: string;
@@ -2476,7 +2611,7 @@ const layerBase: Layer.Layer<
           MessageId.make(`message:mailbox:${parentRunId}:${generation}`),
       });
       if (events.length === 0) return;
-      yield* commitCommandEffect({
+      return {
         commandId,
         commandType:
           disposition === "delivered"
@@ -2493,7 +2628,14 @@ const layerBase: Layer.Layer<
         ),
         effects: [],
         updateDelegatedCompletionOnlyRunId: parentRunId,
-      });
+      };
+    });
+
+    const settleProtectedMailbox = Effect.fn("EventSink.settleProtectedMailbox")(function* (
+      input: Parameters<typeof planProtectedMailbox>[0],
+    ) {
+      const plan = yield* planProtectedMailbox(input);
+      if (plan !== undefined) yield* commitCommandEffect(plan);
     });
 
     const commitPiDurableUnit: EventSinkV2Shape["commitPiDurableUnit"] = Effect.fn(
@@ -2673,7 +2815,7 @@ const layerBase: Layer.Layer<
               proof,
             ).pipe(Effect.mapError(protectedSteerWriterError));
             if (typeof checked === "string") return checked;
-            const { disposition, state, held } = checked;
+            const { disposition, state, held, preserveWithdrawal } = checked;
             const handoff = yield* work(state, disposition, held).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
@@ -2690,7 +2832,7 @@ const layerBase: Layer.Layer<
               proof,
               disposition,
             }).pipe(Effect.mapError(protectedSteerWriterError));
-            if (disposition === "placed" || disposition === "withdrawn") {
+            if (disposition === "placed" || (disposition === "withdrawn" && !preserveWithdrawal)) {
               yield* settleProtectedMailbox({
                 threadId: state.delivery.threadId,
                 messageId: MessageId.make(state.request.identity.messageId),
@@ -2718,7 +2860,20 @@ const layerBase: Layer.Layer<
               Effect.mapError(protectedSteerWriterError),
             );
             if (checked === undefined) return "conflict" as const;
-            const { state, proof, held } = checked;
+            const { state, proof, held, missingFollowUp } = checked;
+            if (missingFollowUp) {
+              yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof, "withdrawn").pipe(
+                Effect.mapError(protectedSteerWriterError),
+              );
+              yield* settleProtectedMailbox({
+                threadId: state.delivery.threadId,
+                messageId: MessageId.make(state.request.identity.messageId),
+                effectId: claim.effectId,
+                disposition: "disposed",
+              }).pipe(Effect.mapError(protectedSteerWriterError));
+              yield* publishProtectedSteerProgress(claim.effectId, true, true);
+              return "committed" as const;
+            }
             const handoff = yield* work(state, proof, held).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
@@ -2727,7 +2882,7 @@ const layerBase: Layer.Layer<
                 new PiDurableDeliveryStore.PiDurableDeliveryConflict({ effectId: claim.effectId }),
               );
             yield* recordProtectedSteerHandoff(state, proof, handoff);
-            yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof).pipe(
+            yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof, "follow-up").pipe(
               Effect.mapError(protectedSteerWriterError),
             );
             yield* publishProtectedSteerProgress(claim.effectId, true, true);
@@ -3007,6 +3162,28 @@ const layerBase: Layer.Layer<
                 cause,
               }),
           ),
+        ),
+      findThreadTaskStopState: Effect.fn("EventSink.findThreadTaskStopState")(function* (threadId) {
+        const [row] = yield* sql<{
+          readonly deleted_at: string | null;
+          readonly has_steers: number;
+        }>`
+          SELECT deleted_at, EXISTS (
+            SELECT 1 FROM orchestration_v2_pi_durable_deliveries
+            WHERE thread_id = ${threadId} AND operation = 'steer'
+          ) AS has_steers
+          FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        );
+        if (row !== undefined)
+          return { deleted: row.deleted_at !== null, hasPiDurableSteers: row.has_steers === 1 };
+      }),
+      hasPiDurableLinkedStart: (runId) =>
+        PiDurableDeliveryStore.hasLinkedStart(runId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),
       commitThreadTaskStop: commitThreadTaskStopEffect,
       commitProjectCommand: (input) =>
