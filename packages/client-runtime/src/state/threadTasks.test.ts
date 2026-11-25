@@ -2912,6 +2912,9 @@ describe("Thread Tasks environment atoms", () => {
         const threadA = ThreadId.make("thread-a");
         const threadB = ThreadId.make("thread-b");
 
+        const readAccess = h.atoms.readAccessAtom(local.owner.environmentId);
+        const unmountAccess = h.registry.mount(readAccess);
+        const access = yield* awaitAtom(h.registry, readAccess, (a) => a.readable);
         const targetedA = h.atoms.targetedTasksAtom({
           environmentId: local.owner.environmentId,
           threadId: threadA,
@@ -2923,7 +2926,15 @@ describe("Thread Tasks environment atoms", () => {
           targetedA,
           (state) => state.sync.kind === "ready",
         );
-        yield* Effect.yieldNow;
+        const settledA = yield* Effect.promise(() =>
+          h.atoms.fetchReceiptPage(h.registry, {
+            environmentId: local.owner.environmentId,
+            expectedAccessKey: access.accessKey,
+            input: { threadId: threadA, page: { kind: "history" } },
+          }),
+        );
+        expect(settledA._tag).toBe("Success");
+        const baselineA = h.registry.get(targetedA);
 
         const observedA: Array<ThreadTasksState> = [];
         const unsubscribeA = h.registry.subscribe(targetedA, (next) => {
@@ -2939,9 +2950,12 @@ describe("Thread Tasks environment atoms", () => {
         unmountB();
 
         expect(observedA).toEqual([]);
-        expect(h.registry.get(targetedA)).toBe(readyA);
+        expect(h.registry.get(targetedA)).toBe(baselineA);
+        expect(baselineA.sync.kind).toBe("ready");
+        expect(readyA.sync.kind).toBe("ready");
         unsubscribeA();
         unmountA();
+        unmountAccess();
       }),
   );
 
@@ -2961,23 +2975,38 @@ describe("Thread Tasks environment atoms", () => {
 
         const makeRouteRuntime = () =>
           Effect.gen(function* () {
-            const makeSocket = () =>
-              makeSession(
+            const makeSocket = (frames: ReadonlyArray<ThreadTasksFrameV1> = local.frames) => {
+              const socket = makeSession(
                 {
                   repositoryIdentity: false,
                   threadTasksV1: true,
                   threadTaskActionsV1: true,
                 },
-                { directFrames: local.frames },
+                {
+                  directFrames: frames,
+                  applyThreadTaskAction: (input) => {
+                    replayedCalls.push({ input, socket });
+                    return Effect.succeed({ version: 1 as const, receipt: settledReceipt });
+                  },
+                },
               );
+              return socket;
+            };
             const initialSocket = makeSocket();
             const initialPrepared = makePreparedBearer(local.owner.environmentId, "conn-a");
             const sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
             const preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
+            const stateRef = yield* SubscriptionRef.make({
+              phase: "connected" as const,
+              lastFailure: null,
+              reconnectAttempts: 0,
+              nextRetryAt: null,
+            });
             const supervisor = {
               target: initialPrepared.target,
               session: sessionRef,
               prepared: preparedRef,
+              state: stateRef,
             } as unknown as EnvironmentSupervisor["Service"];
             const socketSessions = Atom.family((_env: EnvironmentId) =>
               Atom.make<AsyncResult.AsyncResult<ThreadTasksSocketSessionState, unknown>>(
@@ -3090,14 +3119,15 @@ describe("Thread Tasks environment atoms", () => {
         expect(h1.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
         unmount1();
 
-        // Case 2: Ambiguous Stop recorded on route A; all readers close; route swaps to bearer B;
-        // reopening Tasks MUST NOT replay A's UUID onto route B.
+        // Case 2: Ambiguous Stop admitted through real accessSnapshotAtom on route A; all readers close;
+        // route swaps to bearer B; reopening Tasks and completing a downstream read on B MUST NOT re-send A's Stop.
         const h2 = yield* makeRouteRuntime();
         const direct2 = h2.atoms.directTasksAtom(local.owner);
         const unmount2 = h2.registry.mount(direct2);
         yield* awaitAtom(h2.registry, direct2, (s) => s.sync.kind === "ready");
         const accessA = h2.registry.get(h2.atoms.readAccessAtom(local.owner.environmentId));
         expect(accessA.readable).toBe(true);
+        expect(accessA.accessKey).not.toBeNull();
 
         const ambiguousOutcome = yield* Effect.promise(() =>
           executeThreadTaskAction({
@@ -3105,6 +3135,8 @@ describe("Thread Tasks environment atoms", () => {
             pendingStore,
             ...local.owner,
             selection,
+            expectedAccessKey: accessA.accessKey,
+            accessSnapshotAtom: h2.atoms.accessSnapshotAtom(local.owner.environmentId),
             createRequestId: () => actionId,
             run: async () => ({ _tag: "Interrupted" }),
           }),
@@ -3150,13 +3182,20 @@ describe("Thread Tasks environment atoms", () => {
         yield* awaitAtom(h2.registry, direct2, (s) => s.sync.kind === "ready");
         const accessB = h2.registry.get(h2.atoms.readAccessAtom(local.owner.environmentId));
         expect(accessB.accessKey).not.toBe(accessA.accessKey);
-        yield* Effect.yieldNow;
+        const routeBMilestone = yield* Effect.promise(() =>
+          h2.atoms.fetchReceiptPage(h2.registry, {
+            environmentId: local.owner.environmentId,
+            expectedAccessKey: accessB.accessKey,
+            input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          }),
+        );
+        expect(routeBMilestone._tag).toBe("Success");
         expect(replayedCalls).toEqual([]);
         expect(h2.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
         reopen2();
 
         // Case 3: Ambiguous Stop admitted with explicit route+authority on Team Host account 1;
-        // all drawers close; Team Host account 2 connects to the same origin -> no replay.
+        // all drawers close; Team Host account 2 connects to the same origin -> no resend through downstream milestone.
         const h3 = yield* makeRouteRuntime();
         yield* SubscriptionRef.set(
           h3.preparedRef,
@@ -3178,6 +3217,7 @@ describe("Thread Tasks environment atoms", () => {
             pendingStore,
             ...local.owner,
             selection,
+            expectedAccessKey: teamAccess1.accessKey,
             accessSnapshotAtom: h3.atoms.accessSnapshotAtom(local.owner.environmentId),
             createRequestId: () => actionId,
             run: async () => ({ _tag: "Interrupted" }),
@@ -3203,10 +3243,171 @@ describe("Thread Tasks environment atoms", () => {
         yield* awaitAtom(h3.registry, direct3, (s) => s.sync.kind === "ready");
         const teamAccess2 = h3.registry.get(h3.atoms.readAccessAtom(local.owner.environmentId));
         expect(teamAccess2.accessKey).not.toBe(teamAccess1.accessKey);
-        yield* Effect.yieldNow;
+        const team2Milestone = yield* Effect.promise(() =>
+          h3.atoms.fetchReceiptPage(h3.registry, {
+            environmentId: local.owner.environmentId,
+            expectedAccessKey: teamAccess2.accessKey,
+            input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          }),
+        );
+        expect(team2Milestone._tag).toBe("Success");
         expect(replayedCalls).toEqual([]);
         expect(h3.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
         reopen3();
+
+        // Case 3b: Credential replacement at the SAME saved connectionId/URL while readers are closed -> no resend.
+        const hSameAddr = yield* makeRouteRuntime();
+        const directSameAddr = hSameAddr.atoms.directTasksAtom(local.owner);
+        const unmountSameAddr = hSameAddr.registry.mount(directSameAddr);
+        yield* awaitAtom(hSameAddr.registry, directSameAddr, (s) => s.sync.kind === "ready");
+        const sameAddrAccess1 = hSameAddr.registry.get(
+          hSameAddr.atoms.readAccessAtom(local.owner.environmentId),
+        );
+        const sameAddrAmb = yield* Effect.promise(() =>
+          executeThreadTaskAction({
+            registry: hSameAddr.registry,
+            pendingStore,
+            ...local.owner,
+            selection,
+            expectedAccessKey: sameAddrAccess1.accessKey,
+            accessSnapshotAtom: hSameAddr.atoms.accessSnapshotAtom(local.owner.environmentId),
+            createRequestId: () => actionId,
+            run: async () => ({ _tag: "Interrupted" }),
+          }),
+        );
+        expect(sameAddrAmb.kind).toBe("ambiguous");
+        const sameAddrRemoved = yield* waitAtomRemoved(hSameAddr.registry, directSameAddr);
+        unmountSameAddr();
+        yield* Deferred.await(sameAddrRemoved);
+        const sameAddrSocket2 = hSameAddr.makeSocket();
+        yield* SubscriptionRef.set(
+          hSameAddr.preparedRef,
+          Option.some(makePreparedBearer(local.owner.environmentId, "conn-a")),
+        );
+        yield* SubscriptionRef.set(hSameAddr.sessionRef, Option.some(sameAddrSocket2));
+        hSameAddr.registry.set(
+          hSameAddr.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: sameAddrSocket2,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+          }),
+        );
+        const reopenSameAddr = hSameAddr.registry.mount(directSameAddr);
+        yield* awaitAtom(hSameAddr.registry, directSameAddr, (s) => s.sync.kind === "ready");
+        const sameAddrAccess2 = hSameAddr.registry.get(
+          hSameAddr.atoms.readAccessAtom(local.owner.environmentId),
+        );
+        expect(sameAddrAccess2.accessKey).not.toBe(sameAddrAccess1.accessKey);
+        const sameAddrMilestone = yield* Effect.promise(() =>
+          hSameAddr.atoms.fetchReceiptPage(hSameAddr.registry, {
+            environmentId: local.owner.environmentId,
+            expectedAccessKey: sameAddrAccess2.accessKey,
+            input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          }),
+        );
+        expect(sameAddrMilestone._tag).toBe("Success");
+        expect(replayedCalls).toEqual([]);
+        expect(
+          hSameAddr.registry.get(pendingStore.feedbackAtom(pendingKey, sameAddrAccess2.accessKey))
+            ?.kind,
+        ).toBe("ambiguous");
+        reopenSameAddr();
+
+        // Case 3c: Ambiguous delegate Stop admitted through real accessSnapshotAtom; peer source revoked in next cut -> fenced & never re-sent.
+        const hPeer = yield* makeRouteRuntime();
+        const directPeer = hPeer.atoms.directTasksAtom(local.owner);
+        const unmountPeer = hPeer.registry.mount(directPeer);
+        const peerState1 = yield* awaitAtom(
+          hPeer.registry,
+          directPeer,
+          (s) => s.sync.kind === "ready",
+        );
+        const peerAccess1 = hPeer.registry.get(
+          hPeer.atoms.readAccessAtom(local.owner.environmentId),
+        );
+        const peerSourceKey = ThreadTaskKey.make("e".repeat(64));
+        const peerSelection = {
+          kind: "row" as const,
+          action: "interruptRemoteDelegatedTurn" as const,
+          locator: { kind: "subagent" as const, taskId: NodeId.make("remote-sub-p3") },
+          expectedGeneration: "d".repeat(64),
+        };
+        const peerKey = threadTaskSelectionPendingKey(
+          local.owner.environmentId,
+          local.owner.threadId,
+          peerSelection,
+        );
+        const peerAmb = yield* Effect.promise(() =>
+          executeThreadTaskAction({
+            registry: hPeer.registry,
+            pendingStore,
+            ...local.owner,
+            selection: peerSelection,
+            sourceKey: peerSourceKey,
+            expectedAccessKey: peerAccess1.accessKey,
+            accessSnapshotAtom: hPeer.atoms.accessSnapshotAtom(local.owner.environmentId),
+            createRequestId: () => actionId,
+            run: async () => ({ _tag: "Interrupted" }),
+          }),
+        );
+        expect(peerAmb.kind).toBe("ambiguous");
+        const revokedPeerHeader = {
+          version: 1 as const,
+          epoch: "77bb8d32-2168-4ce6-9d8a-0cb4c502d50e",
+          revision: 2,
+        };
+        const revokedPeerFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+          { ...revokedPeerHeader, kind: "reset", ownerAvailability: "complete", totalCount: 0 },
+          {
+            ...revokedPeerHeader,
+            kind: "rows",
+            index: 0,
+            entries: [
+              {
+                kind: "source",
+                source: {
+                  key: peerSourceKey,
+                  kind: "peer",
+                  label: "Revoked peer",
+                  availability: "permission_denied",
+                },
+              },
+            ],
+          },
+          { ...revokedPeerHeader, kind: "ready", totalCount: 0, finalChunkIndex: 0 },
+        ];
+        const peerSocket2 = hPeer.makeSocket(revokedPeerFrames);
+        yield* SubscriptionRef.set(hPeer.sessionRef, Option.some(peerSocket2));
+        hPeer.registry.set(
+          hPeer.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: peerSocket2,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+          }),
+        );
+        yield* awaitAtom(
+          hPeer.registry,
+          directPeer,
+          (s) => s.sync.kind === "ready" && s.connectionId !== peerState1.connectionId,
+        );
+        const peerAccess2 = hPeer.registry.get(
+          hPeer.atoms.readAccessAtom(local.owner.environmentId),
+        );
+        const peerMilestone = yield* Effect.promise(() =>
+          hPeer.atoms.fetchReceiptPage(hPeer.registry, {
+            environmentId: local.owner.environmentId,
+            expectedAccessKey: peerAccess2.accessKey,
+            input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          }),
+        );
+        expect(peerMilestone._tag).toBe("Success");
+        expect(replayedCalls).toEqual([]);
+        expect(hPeer.registry.get(pendingStore.feedbackAtom(peerKey))).toBeNull();
+        unmountPeer();
 
         // Case 4: Write in flight via accessSnapshotAtom with all drawers closed when read denial arrives.
         const h4 = yield* makeRouteRuntime();

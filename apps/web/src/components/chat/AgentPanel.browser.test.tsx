@@ -32,7 +32,7 @@ import {
   type AuthSessionState,
   type ServerConfig,
   type ThreadTaskSelectionV1,
-  type ThreadTaskStopPageV1,
+  ThreadTaskStopPageV1,
   type ThreadTaskStopSummaryV1,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
@@ -44,6 +44,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Profiler, useState } from "react";
@@ -1997,11 +1998,12 @@ it("windows paginated Recent stops receipts and targets and keeps focus inside t
   const threadRef = scopeThreadRef(environmentId, threadId);
   const localState = buildStateFromFixture(threadTasksFixtures.local);
 
-  const makeReceipt = (index: number): ThreadTaskStopSummaryV1 => ({
+  const decodeStopPage = Schema.decodeUnknownSync(ThreadTaskStopPageV1);
+  const makeEncodedReceipt = (index: number) => ({
     operationId: `${index.toString(16).padStart(8, "0")}-1111-4111-8111-111111111111`,
     revision: 1,
-    requestedAt: DateTime.makeUnsafe("2026-01-01T09:00:00Z"),
-    selectionKind: "all",
+    requestedAt: "2026-01-01T09:00:00.000Z",
+    selectionKind: "all" as const,
     settled: true,
     totals: {
       accepted: 0,
@@ -2021,47 +2023,60 @@ it("windows paginated Recent stops receipts and targets and keeps focus inside t
     outcome: { state: "confirmed" as const, disposition: "removed" as const },
   });
 
-  const historyPage1 = Array.from({ length: 30 }, (_, index) => makeReceipt(index + 1));
-  const historyPage2 = Array.from({ length: 30 }, (_, index) => makeReceipt(index + 31));
-  const targetPage1 = Array.from({ length: 35 }, (_, index) => makeTarget(index));
-  const targetPage2 = Array.from({ length: 35 }, (_, index) => makeTarget(index + 35));
+  // Schema-legal page size (<= 20 per page) across 3 history pages and 3 target pages.
+  const historyPages = [
+    decodeStopPage({
+      version: 1,
+      kind: "history",
+      cursor: "hist-2",
+      receipts: Array.from({ length: 20 }, (_, i) => makeEncodedReceipt(i + 1)),
+    }),
+    decodeStopPage({
+      version: 1,
+      kind: "history",
+      cursor: "hist-3",
+      receipts: Array.from({ length: 20 }, (_, i) => makeEncodedReceipt(i + 21)),
+    }),
+    decodeStopPage({
+      version: 1,
+      kind: "history",
+      receipts: Array.from({ length: 20 }, (_, i) => makeEncodedReceipt(i + 41)),
+    }),
+  ];
+  const targetPagesFor = (operationId: string) => [
+    decodeStopPage({
+      version: 1,
+      kind: "targets",
+      operationId,
+      revision: 5,
+      cursor: "tgt-2",
+      targets: Array.from({ length: 20 }, (_, i) => makeTarget(i)),
+    }),
+    decodeStopPage({
+      version: 1,
+      kind: "targets",
+      operationId,
+      revision: 5,
+      cursor: "tgt-3",
+      targets: Array.from({ length: 20 }, (_, i) => makeTarget(i + 20)),
+    }),
+    decodeStopPage({
+      version: 1,
+      kind: "targets",
+      operationId,
+      revision: 5,
+      targets: Array.from({ length: 20 }, (_, i) => makeTarget(i + 40)),
+    }),
+  ];
 
   const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({ request }) => {
     if (request.page.kind === "history") {
-      if (request.page.cursor === "hist-2") {
-        return {
-          _tag: "Success",
-          value: { version: 1, kind: "history", receipts: historyPage2 },
-        };
-      }
-      return {
-        _tag: "Success",
-        value: { version: 1, kind: "history", cursor: "hist-2", receipts: historyPage1 },
-      };
+      const idx = request.page.cursor === "hist-3" ? 2 : request.page.cursor === "hist-2" ? 1 : 0;
+      return { _tag: "Success", value: historyPages[idx]! };
     }
-    if (request.page.cursor === "tgt-2") {
-      return {
-        _tag: "Success",
-        value: {
-          version: 1,
-          kind: "targets",
-          operationId: request.page.operationId,
-          revision: 5,
-          targets: targetPage2,
-        },
-      };
-    }
-    return {
-      _tag: "Success",
-      value: {
-        version: 1,
-        kind: "targets",
-        operationId: request.page.operationId,
-        revision: 5,
-        cursor: "tgt-2",
-        targets: targetPage1,
-      },
-    };
+    const pages = targetPagesFor(request.page.operationId);
+    const idx = request.page.cursor === "tgt-3" ? 2 : request.page.cursor === "tgt-2" ? 1 : 0;
+    return { _tag: "Success", value: pages[idx]! };
   };
 
   await using screen = await render(
@@ -2089,31 +2104,36 @@ it("windows paginated Recent stops receipts and targets and keeps focus inside t
   );
 
   await screen.getByRole("button", { name: /Recent stops/ }).click();
-  const loadHistoryBtn = screen.getByRole("button", { name: "Load history", exact: true });
-  await loadHistoryBtn.click();
+  await screen.getByRole("button", { name: "Load history", exact: true }).click();
   const loadEarlierBtn = screen.getByRole("button", { name: "Load earlier stops", exact: true });
   await expect.element(loadEarlierBtn).toBeVisible();
-  // Focus stays inside Recent stops after loading intermediate history page.
   const disclosure = screen.container.querySelector("[data-tasks-recent-stops]");
   expect(disclosure).not.toBeNull();
   expect(disclosure!.contains(document.activeElement)).toBe(true);
 
+  // Page 2 -> Page 3 (final page) across 3 schema-legal 20-item history pages.
+  await loadEarlierBtn.click();
+  await expect
+    .element(screen.getByRole("button", { name: "First page", exact: true }))
+    .toBeVisible();
+  expect(disclosure!.contains(document.activeElement)).toBe(true);
   await loadEarlierBtn.click();
   await vi.waitFor(() => {
     expect(
       screen.getByRole("button", { name: "Load earlier stops", exact: true }).query(),
     ).toBeNull();
   });
-  // Focus MUST NOT drop to document.body when the final history page removes the button.
   expect(disclosure!.contains(document.activeElement)).toBe(true);
-  // History list MUST be windowed instead of mounting all 62 receipts at once.
   const mountedReceipts = disclosure!.querySelectorAll(
     "[data-tasks-receipt-item], :scope > ul > li",
   ).length;
   expect(mountedReceipts).toBeGreaterThan(0);
-  expect(mountedReceipts).toBeLessThan(30);
+  expect(mountedReceipts).toBeLessThan(20);
+  // First page returns to page 1.
+  await screen.getByRole("button", { name: "First page", exact: true }).click();
+  await expect.element(loadEarlierBtn).toBeVisible();
 
-  // Expand the first receipt and load two pages of targets (70 total).
+  // Expand the first receipt and walk 3 schema-legal 20-item target pages.
   await screen.getByRole("button", { name: "Details", exact: true }).first().click();
   const loadMoreTargetsBtn = screen.getByRole("button", {
     name: "Load more outcomes",
@@ -2121,19 +2141,22 @@ it("windows paginated Recent stops receipts and targets and keeps focus inside t
   });
   await expect.element(loadMoreTargetsBtn).toBeVisible();
   await loadMoreTargetsBtn.click();
+  await expect.element(loadMoreTargetsBtn).toBeVisible();
+  await loadMoreTargetsBtn.click();
   await vi.waitFor(() => {
     expect(
       screen.getByRole("button", { name: "Load more outcomes", exact: true }).query(),
     ).toBeNull();
   });
-  // Focus MUST NOT drop to document.body when the final target page removes the button.
   expect(disclosure!.contains(document.activeElement)).toBe(true);
-  // Target list MUST be windowed instead of mounting all 70 targets at once.
   const mountedTargets = disclosure!.querySelectorAll(
     "[data-tasks-receipt-target], ul ul > li",
   ).length;
   expect(mountedTargets).toBeGreaterThan(0);
-  expect(mountedTargets).toBeLessThan(35);
+  expect(mountedTargets).toBeLessThan(20);
+  // First page returns target view to page 1.
+  await screen.getByRole("button", { name: "First page", exact: true }).click();
+  await expect.element(loadMoreTargetsBtn).toBeVisible();
 });
 
 it("forwards revision to receipt target queries, restarts page 1 on mid-pagination revision change, and lets navigation return to First page (R2-3)", async () => {
