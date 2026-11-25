@@ -86,6 +86,24 @@ it("treats non-draining managed host recovery on a linked thread as not working"
       runs: [{ ...runningRun, managedHostRecovery: { state: "draining" } }],
     }),
   ).toBe(true);
+  expect(
+    isLinkedThreadWorking({
+      ...v2Projection,
+      runs: [
+        runningRun,
+        {
+          ...runningRun,
+          id: RunId.make("queued-pi-hold"),
+          ordinal: 2,
+          providerInstanceId: "piDurable" as never,
+          status: "queued" as const,
+          startedAt: null,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+    }),
+  ).toBe(true);
 });
 
 it.effect("keeps what it read while a linked environment is out of reach, and asks it again", () =>

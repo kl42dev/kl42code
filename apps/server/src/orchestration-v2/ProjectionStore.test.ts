@@ -7322,7 +7322,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const activeRunLookups = plan.filter(
         (detail) => detail.startsWith("SEARCH r ") && detail.includes("(thread_id=?"),
       );
-      assert.lengthOf(activeRunLookups, 5);
+      assert.lengthOf(activeRunLookups, 4);
       for (const lookup of activeRunLookups) {
         assert.include(lookup, "orchestration_v2_projection_runs_thread_status_idx");
       }

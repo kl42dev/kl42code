@@ -33,6 +33,7 @@ import {
   deriveThreadActivityRun,
   deriveThreadRuntime,
   formatModelSelectionEffort,
+  selectThreadQueueActionAvailability,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
   managedThreadRecovery,
@@ -627,6 +628,36 @@ describe("thread execution presentation", () => {
     });
     expect(threadRuntimeIsActive(drainingRuntime)).toBe(true);
     expect(drainingRuntime?.activityStartedAt).not.toBeNull();
+
+    // A queued Pi Durable failure hold must not suspend an independently running turn of another provider.
+    const runningCodex = {
+      ...run("running-codex", 1, "running"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      startedAt: now,
+    };
+    const queuedPiFailureHold = {
+      ...run("queued-pi", 2, "queued"),
+      providerInstanceId: ProviderInstanceId.make("piDurable"),
+      queueHeld: true,
+      managedHostRecovery: { state: "blocked" as const, blocker: "repeated-failure" as const },
+    };
+    const mixedProjection = {
+      ...v2Projection,
+      runs: [runningCodex, queuedPiFailureHold],
+      updatedAt: now,
+    };
+    const mixedRuntime = deriveThreadRuntime(mixedProjection);
+    const mixedLatestRun = deriveThreadActivityRun(mixedProjection);
+    expect(mixedRuntime?.activeRunId).toBe(runningCodex.id);
+    expect(mixedRuntime?.status).toBe("running");
+    expect(mixedRuntime?.managedHostRecovery).toBeUndefined();
+    expect(mixedRuntime?.activityStartedAt).not.toBeNull();
+    expect(threadRuntimeIsActive(mixedRuntime)).toBe(true);
+    expect(threadRuntimeHasInterruptibleRun(mixedRuntime)).toBe(true);
+    expect(
+      resolveThreadWorkingStartedAt({ latestRun: mixedLatestRun, runtime: mixedRuntime }),
+    ).toBe(DateTime.formatIso(now));
+    expect(selectThreadQueueActionAvailability(mixedProjection).allowed).toBe(true);
   });
 });
 

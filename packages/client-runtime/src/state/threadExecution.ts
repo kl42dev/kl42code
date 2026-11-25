@@ -541,7 +541,16 @@ export function deriveThreadStructureRuntime(
     (run) =>
       ACTIVITY_RUN_STATUSES.has(run.status) && !recoverySuspendsLiveWork(run.managedHostRecovery),
   );
-  const managedHostRecovery = findManagedHostRecoveryRun(projection.runs)?.managedHostRecovery;
+  // Live presentation follows the genuinely live run; queued recovery never suspends another live turn.
+  const managedHostRecovery =
+    liveActivityRun !== null
+      ? liveActivityRun.managedHostRecovery
+      : (
+          latestMatchingRun(
+            projection,
+            (run) => ACTIVITY_RUN_STATUSES.has(run.status) && run.managedHostRecovery !== undefined,
+          ) ?? findManagedHostRecoveryRun(projection.runs)
+        )?.managedHostRecovery;
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(
     derivePendingBackgroundWork({
       latestRun: latestRunProjection,

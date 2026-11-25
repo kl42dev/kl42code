@@ -181,6 +181,69 @@ it.effect(
         connected.projection.turnItems.filter((item) => item.type === "system_notice"),
       );
 
+      // A queued Pi Durable failure hold must not suppress an independently live Codex run in the shell.
+      const mixedThreadId = ThreadId.make("mixed-provider-thread");
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const codexRun: OrchestrationV2Run = {
+        ...original,
+        id: RunId.make("running-codex"),
+        threadId: mixedThreadId,
+        providerInstanceId: codexInstanceId,
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      };
+      const queuedPiHold: OrchestrationV2Run = {
+        ...original,
+        id: RunId.make("queued-pi-hold"),
+        threadId: mixedThreadId,
+        ordinal: 2,
+        activeAttemptId: null,
+        startedAt: null,
+        status: "queued",
+        queueHeld: true,
+        managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...base,
+            id: EventId.make("mixed-created"),
+            threadId: mixedThreadId,
+            type: "thread.created",
+            payload: {
+              ...thread,
+              id: mixedThreadId,
+              providerInstanceId: codexInstanceId,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+          },
+          {
+            ...base,
+            id: EventId.make("mixed-codex-running"),
+            threadId: mixedThreadId,
+            runId: codexRun.id,
+            type: "run.updated",
+            payload: codexRun,
+          },
+          {
+            ...base,
+            id: EventId.make("mixed-pi-queued-hold"),
+            threadId: mixedThreadId,
+            runId: queuedPiHold.id,
+            type: "run.updated",
+            payload: queuedPiHold,
+          },
+        ],
+      });
+      const mixedShell = yield* projections.getThreadShell(mixedThreadId);
+      const mixedProjection = (yield* projections.getThreadSnapshot(mixedThreadId)).projection;
+      const mixedInMemoryShell = ProjectionStore.threadShellFromProjection(mixedProjection);
+      for (const shell of [mixedShell, mixedInMemoryShell]) {
+        assert.equal(shell?.activeRunId, codexRun.id);
+        assert.equal(shell?.activityRunStatus, "running");
+        assert.isNotNull(shell?.activityRunStartedAt);
+        assert.isUndefined(shell?.managedHostRecovery);
+      }
+
       const warning = piDurablePresentationNotice({
         run: original,
         noticeCode: "pi-durable-shell-teardown-unconfirmed",
