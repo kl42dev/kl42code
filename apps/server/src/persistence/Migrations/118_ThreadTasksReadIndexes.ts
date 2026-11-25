@@ -32,12 +32,14 @@ export default Effect.gen(function* () {
       AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
   `;
 
-  // Active-work interrupt-request lookup seeks only run_interrupt_request items for live runs.
+  // Active-work interrupt-request lookup seeks only unresponsive run_interrupt_request items for live runs.
   yield* sql`
     CREATE INDEX IF NOT EXISTS orchestration_v2_projection_turn_items_interrupt_request_idx
     ON orchestration_v2_projection_turn_items (run_id, ordinal, turn_item_id)
     WHERE type = 'run_interrupt_request'
       AND run_id IS NOT NULL
+      AND json_valid(payload_json)
+      AND json_type(payload_json, '$.unresponsiveAt') IS NOT NULL
   `;
 
   // Active-work subagent lookups separate active, pending-delivery, and delegated children from
