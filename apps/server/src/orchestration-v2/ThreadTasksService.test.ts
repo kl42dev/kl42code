@@ -2076,8 +2076,28 @@ describe("ThreadTasksService", () => {
 
           // 1. Two runs sharing a provider thread: run2 sets pending: true, duplicate flag is a no-op,
           //    and older run1's late false/true writes are rejected without deleting or stealing ownership.
+          //    Use explicit registrations on the same invalidation channel plus a downstream marker on
+          //    markerThreadId to prove absence deterministically without scheduler yields.
+          const markerThreadId = ThreadId.make("thread:liveness-guards-marker");
           const livenessReader = yield* eventSink.openTasksInvalidationReader({
             threadIds: [threadId],
+          });
+          const markerReader = yield* eventSink.openTasksInvalidationReader({
+            threadIds: [markerThreadId],
+          });
+          const assertNoSignalAfterMarker = Effect.fnUntraced(function* (label: string) {
+            const posBefore = livenessReader.position();
+            yield* eventSink.notifyTasksInvalidated([markerThreadId]);
+            yield* markerReader.takeDirty;
+            assert.isAbove(
+              livenessReader.position(),
+              posBefore,
+              `${label}: downstream marker must advance router position`,
+            );
+            assert.isFalse(
+              yield* livenessReader.clearDirty,
+              `${label}: livenessReader must remain clean after downstream marker`,
+            );
           });
 
           const firstChanged = yield* eventSink.writeProviderLiveness({
@@ -2099,7 +2119,7 @@ describe("ThreadTasksService", () => {
             },
           });
           assert.isTrue(firstChanged, "initial pending=true transition must change state");
-          assert.isTrue(yield* livenessReader.clearDirty);
+          yield* livenessReader.takeDirty;
 
           const duplicateChanged = yield* eventSink.writeProviderLiveness({
             threadId,
@@ -2120,7 +2140,7 @@ describe("ThreadTasksService", () => {
             },
           });
           assert.isFalse(duplicateChanged, "identical pending=true flag must be a no-op");
-          assert.isFalse(yield* livenessReader.clearDirty);
+          yield* assertNoSignalAfterMarker("duplicate pending=true");
 
           const staleFalseChanged = yield* eventSink.writeProviderLiveness({
             threadId,
@@ -2141,6 +2161,7 @@ describe("ThreadTasksService", () => {
             },
           });
           assert.isFalse(staleFalseChanged, "stale run1 false must be rejected");
+          yield* assertNoSignalAfterMarker("stale run1 false");
           const afterStaleFalse = yield* projections.getThreadActiveWork(threadId);
           const hintRowAfterFalse = afterStaleFalse.providerLiveness.find(
             (r) => r.ownerKey === `provider_thread:${ptId}`,
@@ -2177,7 +2198,7 @@ describe("ThreadTasksService", () => {
             run2Id,
             "stale run1 true must not steal ownership from run2",
           );
-          assert.isFalse(yield* livenessReader.clearDirty);
+          yield* assertNoSignalAfterMarker("stale run1 true");
 
           // 2. Liveness-only update held inside a provider batch must NOT notify before commit,
           //    and a rolled-back liveness-only batch must persist nothing and emit zero invalidations.
@@ -2204,17 +2225,11 @@ describe("ThreadTasksService", () => {
             ),
           );
           yield* Deferred.await(enteredBatch);
-          assert.isFalse(
-            yield* livenessReader.clearDirty,
-            "liveness invalidation must NOT fire before batch commit",
-          );
+          yield* assertNoSignalAfterMarker("liveness invalidation before batch commit");
 
           yield* Deferred.succeed(releaseBatch, undefined);
           yield* Fiber.join(batchFiber);
-          assert.isTrue(
-            yield* livenessReader.clearDirty,
-            "liveness invalidation must fire after batch commit",
-          );
+          yield* livenessReader.takeDirty;
 
           // 3. Rollback of a liveness-only batch must persist nothing and emit zero signals.
           const rbTurnId = ProviderTurnId.make("pturn:live:rollback");
@@ -2237,10 +2252,7 @@ describe("ThreadTasksService", () => {
             ),
           );
           assert.equal(rollbackExit._tag, "Failure");
-          assert.isFalse(
-            yield* livenessReader.clearDirty,
-            "rolled-back liveness batch must emit zero invalidations",
-          );
+          yield* assertNoSignalAfterMarker("rolled-back liveness batch");
           const workAfterRollback = yield* projections.getThreadActiveWork(threadId);
           assert.isFalse(
             workAfterRollback.providerLiveness.some(
