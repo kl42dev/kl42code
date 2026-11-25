@@ -3435,4 +3435,253 @@ describe("MuseAdapterV2", () => {
         assert.isNull(terminal.failure);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "prevents stale Muse floor publication across pending newer readings and completes cross-terminal joins",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("p1-5-muse");
+        const harness = yield* makeHarness(fake);
+        let providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-p1-5",
+        };
+        const sourceRange = (streamId: string, sequence: number) => ({
+          first: { id: `evt-${streamId}-${sequence}`, sequence },
+          last: { id: `evt-${streamId}-${sequence}`, sequence },
+          stream: { kind: "run", id: streamId },
+        });
+        const startAttached = Effect.fnUntraced(function* (ordinal: number) {
+          const base = yield* turnInput(providerThread, ordinal, harness.policy);
+          yield* harness.runtime.startTurn({
+            ...base,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-muse-p1-5") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: base.modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
+            contextPolicyAttachment: attachment,
+          });
+          const started = yield* fake.takeCall("turn/start");
+          return { nativeId: started.commandId!, input: base };
+        });
+
+        // 1. Seq 10 matched (150k) -> seq 11 contextUsage (40k) pending -> turn/completed -> idle seq 11 tokenUsage.
+        //    turn/completed must NOT revert to 150k lowerBound; idle tokenUsage must complete the 40k join.
+        const turn1 = yield* startAttached(1);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 149_000,
+          usage: { inputTokens: 149_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn1.nativeId, 10),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 150_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn1.nativeId, 10),
+        });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 150_000,
+        );
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 40_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn1.nativeId, 11),
+        });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 40_000,
+        );
+        yield* fake.emit("turn/completed", { turnId: turn1.nativeId, terminal: "completed" });
+        const turn1Done = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const thread1Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread1Done.providerThread;
+        assert.equal(turn1Done.providerTurn.tokenUsage?.usedTokens, 40_000);
+        assert.isUndefined(turn1Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.equal(thread1Done.providerThread.contextUsage?.usedTokens, 40_000);
+        assert.isUndefined(thread1Done.providerThread.contextUsage?.policyMeasurement);
+
+        // Idle matching session/tokenUsage completes the carried-over seq 11 join.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 39_000,
+          usage: { inputTokens: 39_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn1.nativeId, 11),
+        });
+        const joinedThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.policyMeasurement !== undefined,
+        );
+        const joinedTurn = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.tokenUsage?.policyMeasurement !== undefined,
+        );
+        providerThread = joinedThread.providerThread;
+        assert.isTrue(joinedThread.sessionScoped);
+        assert.equal(joinedThread.providerThread.contextUsage?.usedTokens, 40_000);
+        assert.equal(
+          joinedThread.providerThread.contextUsage?.policyMeasurement?.quality,
+          "lowerBound",
+        );
+        assert.equal(joinedThread.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal, 1);
+        assert.deepStrictEqual(
+          joinedTurn.providerTurn.tokenUsage?.policyMeasurement,
+          joinedThread.providerThread.contextUsage?.policyMeasurement,
+        );
+
+        // 2. Idle context-first -> token-second ordering (seq 12) also completes the join cleanly.
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 48_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn1.nativeId, 12),
+        });
+        const idlePendingThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 48_000,
+        );
+        assert.isUndefined(idlePendingThread.providerThread.contextUsage?.policyMeasurement);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn1.nativeId,
+          modelId: turn1.input.modelSelection.model,
+          promptTokens: 47_000,
+          usage: { inputTokens: 47_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn1.nativeId, 12),
+        });
+        const idleJoinedThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) =>
+            e.providerThread.contextUsage?.usedTokens === 48_000 &&
+            e.providerThread.contextUsage.policyMeasurement !== undefined,
+        );
+        providerThread = idleJoinedThread.providerThread;
+        assert.isTrue(idleJoinedThread.sessionScoped);
+        assert.equal(
+          idleJoinedThread.providerThread.contextUsage?.policyMeasurement?.quality,
+          "lowerBound",
+        );
+        assert.equal(
+          idleJoinedThread.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal,
+          2,
+        );
+
+        // 3. Compaction barrier at seq 20 clears pending candidate at seq 20 so idle tokenUsage cannot publish it.
+        const turn2 = yield* startAttached(2);
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 95_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn2.nativeId, 20),
+        });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 95_000,
+        );
+        yield* fake.emit("item/completed", {
+          turnId: turn2.nativeId,
+          sourceRange: sourceRange(turn2.nativeId, 20),
+          item: {
+            itemId: "cmp-barrier-20",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            turnId: turn2.nativeId,
+          },
+        });
+        yield* harness.takeEvent("turn_item.updated", (e) => e.turnItem.type === "compaction");
+        yield* fake.emit("turn/completed", { turnId: turn2.nativeId, terminal: "completed" });
+        const thread2Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread2Done.providerThread;
+        assert.isNull(thread2Done.providerThread.contextUsage);
+        // Late idle tokenUsage for the compacted seq 20 must not resurrect a floor measurement;
+        // a later display-only update at seq 21 confirms seq 20 never published.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn2.nativeId,
+          modelId: turn2.input.modelSelection.model,
+          promptTokens: 94_000,
+          usage: { inputTokens: 94_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn2.nativeId, 20),
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 22_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn2.nativeId, 21),
+        });
+        const afterBarrierDisplay = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 22_000,
+        );
+        providerThread = afterBarrierDisplay.providerThread;
+        assert.isUndefined(afterBarrierDisplay.providerThread.contextUsage?.policyMeasurement);
+
+        // 4. Older compaction replay (seq 25) preserves a strictly newer pending candidate (seq 30).
+        const turn3 = yield* startAttached(3);
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 30_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(turn3.nativeId, 30),
+        });
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 30_000,
+        );
+        yield* fake.emit("item/completed", {
+          turnId: turn3.nativeId,
+          sourceRange: sourceRange(turn3.nativeId, 25),
+          item: {
+            itemId: "cmp-older-25",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            turnId: turn3.nativeId,
+          },
+        });
+        yield* harness.takeEvent("turn_item.updated", (e) => e.turnItem.type === "compaction");
+        yield* fake.emit("turn/completed", { turnId: turn3.nativeId, terminal: "completed" });
+        const thread3Done = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = thread3Done.providerThread;
+        assert.isUndefined(thread3Done.providerThread.contextUsage?.policyMeasurement);
+        yield* fake.emit("session/tokenUsage", {
+          turnId: turn3.nativeId,
+          modelId: turn3.input.modelSelection.model,
+          promptTokens: 29_000,
+          usage: { inputTokens: 29_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(turn3.nativeId, 30),
+        });
+        const survivedJoin = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.policyMeasurement !== undefined,
+        );
+        assert.isTrue(survivedJoin.sessionScoped);
+        assert.equal(survivedJoin.providerThread.contextUsage?.usedTokens, 30_000);
+        assert.equal(
+          survivedJoin.providerThread.contextUsage?.policyMeasurement?.quality,
+          "lowerBound",
+        );
+        assert.equal(survivedJoin.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal, 3);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

@@ -251,6 +251,14 @@ export interface MuseAdapterV2Options {
   };
 }
 
+interface MuseContextUsageCandidate {
+  readonly usedTokens: number;
+  readonly windowTokens: number;
+  readonly streamId: string;
+  readonly lastSequence: number;
+  readonly factKey: string;
+}
+
 interface ActiveTurn {
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   providerTurn: OrchestrationV2ProviderTurn;
@@ -269,29 +277,13 @@ interface ActiveTurn {
   interruptRequested: boolean;
   compact: boolean;
   readonly policyActive: boolean;
-  qualifiedContextUsage?:
-    | {
-        readonly usedTokens: number;
-        readonly windowTokens: number;
-        readonly streamId: string;
-        readonly lastSequence: number;
-        readonly factKey: string;
-      }
-    | undefined;
-  pendingContextUsage?:
-    | {
-        readonly usedTokens: number;
-        readonly windowTokens: number;
-        readonly streamId: string;
-        readonly lastSequence: number;
-        readonly factKey: string;
-      }
-    | undefined;
+  qualifiedContextUsage?: MuseContextUsageCandidate | undefined;
+  pendingContextUsage?: MuseContextUsageCandidate | undefined;
   readonly expectedModelId: string | undefined;
   readonly tokenUsageModelByFact: Map<string, string | null | "ambiguous">;
   modelChangedAway: boolean;
   unplacedCompactionBarrier: boolean;
-  latestRunUsageSeq?: number | undefined;
+  highestObservedRunUsageSeq?: number | undefined;
   compactionBarrierSeq?: number | undefined;
 }
 
@@ -591,11 +583,24 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             readonly modelSelection: ModelSelection;
             readonly attachment: ContextPolicyAttachment;
             readonly expectedModelId: string;
-            lastQualifiedSeq: number;
+            lastPublishedSeq: number;
+            highestObservedSeq: number;
             compactionBarrierSeq: number;
+            pendingContextUsage: MuseContextUsageCandidate | undefined;
             readonly tokenUsageModelByFact: Map<string, string | null | "ambiguous">;
           }
         | undefined;
+      const canPublishIdleBoundary = (
+        boundary: typeof lastCompletedBoundary,
+      ): boundary is NonNullable<typeof lastCompletedBoundary> =>
+        !broken &&
+        !closed &&
+        thread !== undefined &&
+        thread.appThreadId !== null &&
+        boundary !== undefined &&
+        thread.id === boundary.attachment.providerThreadId &&
+        thread.nativeThreadRef?.nativeId === boundary.attachment.nativeThreadId &&
+        session.id === boundary.attachment.providerSessionId;
       const updateThread = Effect.fnUntraced(function* (
         patch: Partial<OrchestrationV2ProviderThread>,
         emitOptions?: { readonly sessionScoped?: boolean },
@@ -1232,10 +1237,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           attachment.nativeThreadId === nativeSessionId
         ) {
           const barrierSeq = turn.compactionBarrierSeq ?? -1;
-          let lastQualifiedSeq = -1;
+          const highestObservedSeq = turn.highestObservedRunUsageSeq ?? -1;
+          let lastPublishedSeq = -1;
           const qualified = turn.qualifiedContextUsage;
-          if (qualified !== undefined && qualified.lastSequence > barrierSeq) {
-            lastQualifiedSeq = qualified.lastSequence;
+          if (
+            qualified !== undefined &&
+            qualified.lastSequence > barrierSeq &&
+            qualified.lastSequence === highestObservedSeq
+          ) {
+            lastPublishedSeq = qualified.lastSequence;
             nextPolicySampleOrdinal += 1;
             policyMeasurement = {
               boundary: {
@@ -1254,6 +1264,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               sampleOrdinal: nextPolicySampleOrdinal,
             };
           }
+          const carriedPending =
+            turn.pendingContextUsage !== undefined &&
+            turn.pendingContextUsage.lastSequence > barrierSeq &&
+            turn.pendingContextUsage.lastSequence === highestObservedSeq
+              ? turn.pendingContextUsage
+              : undefined;
           lastCompletedBoundary = {
             nativeId: turn.nativeId,
             runId: turn.input.runId,
@@ -1262,8 +1278,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             modelSelection: turn.input.modelSelection,
             attachment,
             expectedModelId: turn.expectedModelId,
-            lastQualifiedSeq,
+            lastPublishedSeq,
+            highestObservedSeq,
             compactionBarrierSeq: barrierSeq,
+            pendingContextUsage: carriedPending,
             tokenUsageModelByFact: new Map(turn.tokenUsageModelByFact),
           };
         }
@@ -1675,15 +1693,73 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             sourceRange?.stream.kind === "run" &&
             sourceRange.stream.id === lastCompletedBoundary.nativeId
           ) {
+            const key = museDurableFactKey(sourceRange);
             const normalizedModelId =
               typeof usage.modelId === "string" && usage.modelId.trim().length > 0
                 ? usage.modelId.trim()
                 : null;
-            recordMuseFactModel(
+            const recorded = recordMuseFactModel(
               lastCompletedBoundary.tokenUsageModelByFact,
-              museDurableFactKey(sourceRange),
+              key,
               normalizedModelId,
             );
+            if (lastCompletedBoundary.pendingContextUsage?.factKey === key) {
+              const pendingUsage = lastCompletedBoundary.pendingContextUsage;
+              lastCompletedBoundary.pendingContextUsage = undefined;
+              if (
+                canPublishIdleBoundary(lastCompletedBoundary) &&
+                recorded === lastCompletedBoundary.expectedModelId &&
+                pendingUsage.lastSequence > lastCompletedBoundary.lastPublishedSeq &&
+                pendingUsage.lastSequence > lastCompletedBoundary.compactionBarrierSeq &&
+                pendingUsage.lastSequence === lastCompletedBoundary.highestObservedSeq
+              ) {
+                lastCompletedBoundary.lastPublishedSeq = pendingUsage.lastSequence;
+                nextPolicySampleOrdinal += 1;
+                const policyMeasurement: ContextPolicyMeasurement = {
+                  boundary: {
+                    runId: lastCompletedBoundary.runId,
+                    attemptId: lastCompletedBoundary.attemptId,
+                    providerTurnId: lastCompletedBoundary.providerTurnId,
+                  },
+                  attachment: lastCompletedBoundary.attachment,
+                  basis: {
+                    modelSelection: lastCompletedBoundary.modelSelection,
+                    windowTokens: pendingUsage.windowTokens,
+                  },
+                  quality: "lowerBound",
+                  source: "session",
+                  nativeHeadId: lastCompletedBoundary.nativeId,
+                  sampleOrdinal: nextPolicySampleOrdinal,
+                };
+                const baseUsage = toThreadContextUsage(
+                  stripUsagePolicyMeasurement(lastProviderTurn?.tokenUsage),
+                );
+                const updatedAt = DateTime.formatIso(yield* DateTime.now);
+                const tokenUsage = {
+                  ...baseUsage,
+                  usedTokens: pendingUsage.usedTokens,
+                  maxTokens: pendingUsage.windowTokens,
+                  inputTokens: usage.usage.inputTokens,
+                  outputTokens: usage.usage.outputTokens,
+                  cachedInputTokens: usage.usage.cacheReadTokens ?? usage.usage.cachedTokens,
+                  reasoningOutputTokens: usage.usage.reasoningTokens,
+                  updatedAt,
+                  policyMeasurement,
+                };
+                yield* updateThread({ contextUsage: tokenUsage }, { sessionScoped: true });
+                if (
+                  lastProviderTurn !== undefined &&
+                  lastProviderTurn.id === lastCompletedBoundary.providerTurnId
+                ) {
+                  lastProviderTurn = { ...lastProviderTurn, tokenUsage };
+                  yield* emit({
+                    type: "provider_turn.updated",
+                    driver: MUSE_PROVIDER,
+                    providerTurn: lastProviderTurn,
+                  });
+                }
+              }
+            }
           }
           return;
         }
@@ -1711,11 +1787,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             ) {
               const barrierSeq = active.compactionBarrierSeq ?? -1;
               if (
-                sourceRange.last.sequence > (active.latestRunUsageSeq ?? -1) &&
+                sourceRange.last.sequence > (active.highestObservedRunUsageSeq ?? -1) &&
                 sourceRange.last.sequence > barrierSeq
               ) {
+                active.highestObservedRunUsageSeq = sourceRange.last.sequence;
                 const key = museDurableFactKey(sourceRange);
-                const candidate = {
+                const candidate: MuseContextUsageCandidate = {
                   usedTokens: usage.usedTokens,
                   windowTokens: usage.windowTokens,
                   streamId: sourceRange.stream.id,
@@ -1724,10 +1801,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 };
                 const recordedModel = active.tokenUsageModelByFact.get(key);
                 if (recordedModel === active.expectedModelId) {
-                  active.latestRunUsageSeq = sourceRange.last.sequence;
                   active.qualifiedContextUsage = candidate;
                   active.pendingContextUsage = undefined;
                 } else if (recordedModel === undefined) {
+                  // Clear any older qualified reading so turn/completed cannot publish stale tokens
+                  // while this strictly newer reading waits for its session/tokenUsage match.
+                  active.qualifiedContextUsage = undefined;
                   active.pendingContextUsage = candidate;
                 } else {
                   active.qualifiedContextUsage = undefined;
@@ -1736,46 +1815,54 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               }
             }
           } else if (
-            !broken &&
-            !closed &&
-            thread !== undefined &&
-            thread.appThreadId !== null &&
-            lastCompletedBoundary !== undefined &&
-            lastCompletedBoundary.expectedModelId !== undefined &&
-            thread.id === lastCompletedBoundary.attachment.providerThreadId &&
-            thread.nativeThreadRef?.nativeId === lastCompletedBoundary.attachment.nativeThreadId &&
-            session.id === lastCompletedBoundary.attachment.providerSessionId &&
+            canPublishIdleBoundary(lastCompletedBoundary) &&
             sourceRange?.stream.kind === "run" &&
             sourceRange.stream.id === lastCompletedBoundary.nativeId &&
             usage.windowTokens !== undefined &&
             usage.windowTokens > 0
           ) {
-            const recordedModel = lastCompletedBoundary.tokenUsageModelByFact.get(
-              museDurableFactKey(sourceRange),
-            );
             if (
-              recordedModel === lastCompletedBoundary.expectedModelId &&
-              sourceRange.last.sequence > lastCompletedBoundary.lastQualifiedSeq &&
+              sourceRange.last.sequence > lastCompletedBoundary.highestObservedSeq &&
               sourceRange.last.sequence > lastCompletedBoundary.compactionBarrierSeq
             ) {
-              lastCompletedBoundary.lastQualifiedSeq = sourceRange.last.sequence;
-              nextPolicySampleOrdinal += 1;
-              policyMeasurement = {
-                boundary: {
-                  runId: lastCompletedBoundary.runId,
-                  attemptId: lastCompletedBoundary.attemptId,
-                  providerTurnId: lastCompletedBoundary.providerTurnId,
-                },
-                attachment: lastCompletedBoundary.attachment,
-                basis: {
-                  modelSelection: lastCompletedBoundary.modelSelection,
-                  windowTokens: usage.windowTokens,
-                },
-                quality: "lowerBound",
-                source: "session",
-                nativeHeadId: lastCompletedBoundary.nativeId,
-                sampleOrdinal: nextPolicySampleOrdinal,
+              lastCompletedBoundary.highestObservedSeq = sourceRange.last.sequence;
+              const key = museDurableFactKey(sourceRange);
+              const candidate: MuseContextUsageCandidate = {
+                usedTokens: usage.usedTokens,
+                windowTokens: usage.windowTokens,
+                streamId: sourceRange.stream.id,
+                lastSequence: sourceRange.last.sequence,
+                factKey: key,
               };
+              const recordedModel = lastCompletedBoundary.tokenUsageModelByFact.get(key);
+              if (
+                recordedModel === lastCompletedBoundary.expectedModelId &&
+                sourceRange.last.sequence > lastCompletedBoundary.lastPublishedSeq
+              ) {
+                lastCompletedBoundary.pendingContextUsage = undefined;
+                lastCompletedBoundary.lastPublishedSeq = sourceRange.last.sequence;
+                nextPolicySampleOrdinal += 1;
+                policyMeasurement = {
+                  boundary: {
+                    runId: lastCompletedBoundary.runId,
+                    attemptId: lastCompletedBoundary.attemptId,
+                    providerTurnId: lastCompletedBoundary.providerTurnId,
+                  },
+                  attachment: lastCompletedBoundary.attachment,
+                  basis: {
+                    modelSelection: lastCompletedBoundary.modelSelection,
+                    windowTokens: usage.windowTokens,
+                  },
+                  quality: "lowerBound",
+                  source: "session",
+                  nativeHeadId: lastCompletedBoundary.nativeId,
+                  sampleOrdinal: nextPolicySampleOrdinal,
+                };
+              } else if (recordedModel === undefined) {
+                lastCompletedBoundary.pendingContextUsage = candidate;
+              } else {
+                lastCompletedBoundary.pendingContextUsage = undefined;
+              }
             }
           }
           const tokenUsage = {
@@ -1877,13 +1964,22 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               if (range?.stream.kind === "run" && range.stream.id === boundary.nativeId) {
                 const compSeq = range.last.sequence;
                 boundary.compactionBarrierSeq = Math.max(boundary.compactionBarrierSeq, compSeq);
-                if (compSeq >= boundary.lastQualifiedSeq) {
+                if (
+                  boundary.pendingContextUsage !== undefined &&
+                  boundary.pendingContextUsage.lastSequence <= compSeq
+                ) {
+                  boundary.pendingContextUsage = undefined;
+                }
+                if (compSeq >= boundary.highestObservedSeq) {
                   lastCompletedBoundary = undefined;
-                  if (thread?.contextUsage?.policyMeasurement !== undefined) {
-                    yield* updateThread({
-                      contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
-                    });
-                  }
+                }
+                if (
+                  compSeq >= boundary.lastPublishedSeq &&
+                  thread?.contextUsage?.policyMeasurement !== undefined
+                ) {
+                  yield* updateThread({
+                    contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
+                  });
                 }
               } else {
                 lastCompletedBoundary = undefined;
@@ -1927,14 +2023,25 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 const compSeq = range.last.sequence;
                 turn.compactionBarrierSeq = Math.max(turn.compactionBarrierSeq ?? -1, compSeq);
                 const newestSeq = Math.max(
-                  turn.latestRunUsageSeq ?? -1,
+                  turn.highestObservedRunUsageSeq ?? -1,
                   turn.qualifiedContextUsage?.lastSequence ?? -1,
+                  turn.pendingContextUsage?.lastSequence ?? -1,
                 );
+                if (
+                  turn.qualifiedContextUsage !== undefined &&
+                  turn.qualifiedContextUsage.lastSequence <= compSeq
+                ) {
+                  turn.qualifiedContextUsage = undefined;
+                }
+                if (
+                  turn.pendingContextUsage !== undefined &&
+                  turn.pendingContextUsage.lastSequence <= compSeq
+                ) {
+                  turn.pendingContextUsage = undefined;
+                }
                 if (compSeq < newestSeq) {
                   olderReplay = true;
                 } else {
-                  turn.qualifiedContextUsage = undefined;
-                  turn.pendingContextUsage = undefined;
                   lastCompletedBoundary = undefined;
                 }
               } else {
@@ -2074,12 +2181,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               if (turn.pendingContextUsage?.factKey === key) {
                 const pendingUsage = turn.pendingContextUsage;
                 turn.pendingContextUsage = undefined;
+                const barrierSeq = turn.compactionBarrierSeq ?? -1;
                 if (
                   !turn.modelChangedAway &&
+                  !turn.unplacedCompactionBarrier &&
                   turn.expectedModelId !== undefined &&
-                  recorded === turn.expectedModelId
+                  recorded === turn.expectedModelId &&
+                  pendingUsage.lastSequence > barrierSeq &&
+                  pendingUsage.lastSequence === (turn.highestObservedRunUsageSeq ?? -1)
                 ) {
-                  turn.latestRunUsageSeq = pendingUsage.lastSequence;
                   turn.qualifiedContextUsage = pendingUsage;
                 } else {
                   turn.qualifiedContextUsage = undefined;
