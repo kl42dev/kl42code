@@ -1,7 +1,9 @@
+import { readStoredProjectContextPolicy } from "@t3tools/client-runtime/state/threads";
 import {
   isManagedSettingPath,
   isNullableProjectSettingsOverride,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
+  type ContextPolicy,
   type EnvironmentId,
   type ProjectId,
   type ProjectScopedServerSettingKey,
@@ -12,6 +14,7 @@ import {
   clearProjectSettingsOverrides,
   resolveProjectSettings,
 } from "@t3tools/shared/projectSettings";
+import * as Equal from "effect/Equal";
 
 import { msg } from "gt-react-native";
 
@@ -136,5 +139,79 @@ export function planMobileScopedSettingsClear(
   return [...writes].map(([environmentId, projectSettingsOverrides]) => ({
     environmentId,
     patch: { projectSettingsOverrides } as ServerSettingsPatch,
+  }));
+}
+
+export interface MobileProjectContextPolicyState {
+  readonly supportedCount: number;
+  readonly totalCount: number;
+  readonly anySupported: boolean;
+  readonly allSupported: boolean;
+  readonly effective: ContextPolicy | undefined;
+  readonly revision: string | undefined;
+  readonly mixed: boolean;
+  readonly hasAnyEffective: boolean;
+  readonly hasUnstampedRaw: boolean;
+  readonly unstampedRaw: ContextPolicy | undefined;
+}
+
+export function readMobileProjectContextPolicyState(
+  targets: readonly ScopedMobileSettingsTarget[],
+): MobileProjectContextPolicyState {
+  const projectTargets = targets.filter((target) => target.projectId !== null);
+  const supportedEntries = projectTargets
+    .filter(
+      (target) =>
+        target.environment.serverConfig.environment.capabilities.projectContextPolicy === true,
+    )
+    .map((target) =>
+      readStoredProjectContextPolicy(
+        target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId!],
+      ),
+    );
+  const first = supportedEntries[0];
+  const mixed =
+    first !== undefined &&
+    supportedEntries.some((entry) => !Equal.equals(entry.effective, first.effective));
+  const unstamped = supportedEntries.find((entry) => entry.unstampedRaw !== undefined);
+  return {
+    supportedCount: supportedEntries.length,
+    totalCount: projectTargets.length,
+    anySupported: supportedEntries.length > 0,
+    allSupported: projectTargets.length > 0 && supportedEntries.length === projectTargets.length,
+    effective: first?.effective,
+    revision: first?.revision,
+    mixed,
+    hasAnyEffective: supportedEntries.some((entry) => entry.effective !== undefined),
+    hasUnstampedRaw: unstamped !== undefined,
+    unstampedRaw: unstamped?.unstampedRaw,
+  };
+}
+
+export function planMobileProjectContextPolicyPatch(
+  targets: readonly ScopedMobileSettingsTarget[],
+  projectSelected: boolean,
+  contextPolicy: ContextPolicy | null,
+): readonly {
+  readonly environmentId: EnvironmentId;
+  readonly patch: ServerSettingsPatch;
+}[] {
+  if (!projectSelected) return [];
+  const writes = new Map<
+    EnvironmentId,
+    Record<ProjectId, { readonly contextPolicy: ContextPolicy | null }>
+  >();
+  for (const target of targets) {
+    if (target.projectId === null) continue;
+    if (target.environment.serverConfig.environment.capabilities.projectContextPolicy !== true) {
+      continue;
+    }
+    const defaults = writes.get(target.environment.environmentId) ?? {};
+    defaults[target.projectId] = { contextPolicy };
+    writes.set(target.environment.environmentId, defaults);
+  }
+  return [...writes].map(([environmentId, projectContextDefaults]) => ({
+    environmentId,
+    patch: { projectContextDefaults } as ServerSettingsPatch,
   }));
 }

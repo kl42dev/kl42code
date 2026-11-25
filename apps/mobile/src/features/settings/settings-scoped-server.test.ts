@@ -10,8 +10,10 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SettingsTarget } from "./settings-environment-filter";
 import {
   managedSettingReason,
+  planMobileProjectContextPolicyPatch,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
+  readMobileProjectContextPolicyState,
   resolveMobileSettingsTargets,
   uniformMobileSetting,
 } from "./settings-scoped-server";
@@ -197,5 +199,104 @@ describe("managed settings across environments", () => {
     );
     expect(managedSettingReason(targets, ["defaultAutoPull"])).toBeUndefined();
     expect(managedSettingReason(targets.slice(0, 1), ["storageCleanup"])).toBeUndefined();
+  });
+});
+
+describe("mobile project context policy defaults", () => {
+  const environmentWithPolicyCap = (
+    environmentId: EnvironmentId,
+    settings: ServerSettings,
+    projectContextPolicy: boolean,
+  ): SettingsTarget =>
+    ({
+      environmentId,
+      serverConfig: {
+        settings,
+        environment: { capabilities: { projectSettingsOverrides: true, projectContextPolicy } },
+      },
+    }) as SettingsTarget;
+
+  it("refuses environment-wide writes and plans projectContextDefaults only for supporting servers", () => {
+    const policy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 8_000 },
+    };
+    const envTargets = resolveMobileSettingsTargets(
+      [environmentWithPolicyCap(firstId, DEFAULT_SERVER_SETTINGS, true)],
+      null,
+    );
+    expect(planMobileProjectContextPolicyPatch(envTargets, false, policy)).toEqual([]);
+
+    const projectTargets = resolveMobileSettingsTargets(
+      [
+        environmentWithPolicyCap(firstId, DEFAULT_SERVER_SETTINGS, true),
+        environmentWithPolicyCap(secondId, DEFAULT_SERVER_SETTINGS, false),
+      ],
+      [
+        { environmentId: firstId, id: firstProject },
+        { environmentId: secondId, id: secondProject },
+      ],
+    );
+    expect(planMobileProjectContextPolicyPatch(projectTargets, true, policy)).toEqual([
+      {
+        environmentId: firstId,
+        patch: { projectContextDefaults: { [firstProject]: { contextPolicy: policy } } },
+      },
+    ]);
+    expect(planMobileProjectContextPolicyPatch(projectTargets, true, null)).toEqual([
+      {
+        environmentId: firstId,
+        patch: { projectContextDefaults: { [firstProject]: { contextPolicy: null } } },
+      },
+    ]);
+  });
+
+  it("reads stamped policies, mixed state, partial capability support, and unstamped hand-edited entries", () => {
+    const targets = resolveMobileSettingsTargets(
+      [
+        environmentWithPolicyCap(
+          firstId,
+          {
+            ...DEFAULT_SERVER_SETTINGS,
+            projectSettingsOverrides: {
+              [firstProject]: {
+                contextPolicy: { mode: "off" },
+                contextPolicyRevision: "rev-1",
+              },
+            },
+          },
+          true,
+        ),
+        environmentWithPolicyCap(
+          secondId,
+          {
+            ...DEFAULT_SERVER_SETTINGS,
+            projectSettingsOverrides: {
+              [secondProject]: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+            },
+          },
+          true,
+        ),
+      ],
+      [
+        { environmentId: firstId, id: firstProject },
+        { environmentId: secondId, id: secondProject },
+      ],
+    );
+
+    expect(readMobileProjectContextPolicyState(targets)).toEqual({
+      supportedCount: 2,
+      totalCount: 2,
+      anySupported: true,
+      allSupported: true,
+      effective: { mode: "off" },
+      revision: "rev-1",
+      mixed: true,
+      hasAnyEffective: true,
+      hasUnstampedRaw: true,
+      unstampedRaw: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+    });
   });
 });
