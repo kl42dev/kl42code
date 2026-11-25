@@ -5,6 +5,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -52,6 +53,7 @@ import { usePromptStashStore } from "~/promptStashStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { environmentCatalog } from "~/connection/catalog";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
 import { environmentThreadDetails } from "~/state/threads";
 import {
@@ -67,6 +69,7 @@ import {
   installFakeEnvironment,
   projectionOf,
   rejectPendingCommand,
+  resetFakeEnvironmentSession,
   runningRun,
   threadWithHistory,
   threadWithQuestion,
@@ -1602,6 +1605,22 @@ it("selects a non-first pending request on Respond and opens linked-only childre
   await using screen = await render(<AppRoot router={router} />, {
     // AppRoot brings its own router.
     router: false,
+  });
+
+  // Trigger a fresh socket session and config refresh when earlier tests in this file already held a session.
+  await resetFakeEnvironmentSession();
+  await runAtomCommand(appAtomRegistry, environmentCatalog.retryNow, ENVIRONMENT_ID, {
+    reportFailure: false,
+  });
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() => {
+    const config = appAtomRegistry.get(serverEnvironment.configValueAtom(ENVIRONMENT_ID));
+    expect(config?.environment.capabilities.threadTasksV1).toBe(true);
+    expect(config?.environment.capabilities.peerLinks).toBe(true);
   });
 
   // Initially the first pending question is active in the composer.

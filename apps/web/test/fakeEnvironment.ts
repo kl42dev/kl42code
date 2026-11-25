@@ -579,18 +579,41 @@ const client = new Proxy(handlers, {
     }),
 });
 
-const session: EnvironmentConnectionLease["session"] = {
-  client: client as unknown as WsRpcProtocolClient,
-  initialConfig: Effect.sync(serverConfig),
-  subscribeServerConfig: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
-  ready: Effect.void,
-  probe: Effect.void,
-  inboundFrames: Effect.succeed(0),
-  closed: Effect.never,
+let activeSessionClose: Deferred.Deferred<never, ConnectionAttemptError> | null = null;
+
+/** Drops the current fake socket session so EnvironmentSupervisor opens a fresh one with updated config. */
+export async function resetFakeEnvironmentSession(): Promise<void> {
+  const close = activeSessionClose;
+  activeSessionClose = null;
+  if (close === null) return;
+  const { ConnectionTransientError } = await import("@t3tools/client-runtime/connection");
+  await Effect.runPromise(
+    Deferred.fail(
+      close,
+      new ConnectionTransientError({
+        reason: "transport",
+        detail: "Fake environment session reset",
+      }),
+    ),
+  );
+}
+
+const makeSession = (): EnvironmentConnectionLease["session"] => {
+  const closed = Deferred.makeUnsafe<never, ConnectionAttemptError>();
+  activeSessionClose = closed;
+  return {
+    client: client as unknown as WsRpcProtocolClient,
+    initialConfig: Effect.sync(serverConfig),
+    subscribeServerConfig: () =>
+      subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+    ready: Effect.void,
+    probe: Effect.void,
+    inboundFrames: Effect.succeed(0),
+    closed: Deferred.await(closed),
+  };
 };
 
-/** Stands in for client-runtime's ConnectionDriver: every connection opens the session above. */
+/** Stands in for client-runtime's ConnectionDriver: every connection opens a fresh session above. */
 export const fakeDriver = {
   connect: (
     entry: ConnectionCatalogEntry,
@@ -604,7 +627,7 @@ export const fakeDriver = {
         httpAuthorization: null,
         target: entry.target,
       },
-      session,
+      session: makeSession(),
       refusedRouteIds: [],
     }),
   preflight: () => Effect.succeed(true),

@@ -125,6 +125,7 @@ vi.mock("../../state/threadTasks", () => ({
   useThreadTaskActionPermission: () => true,
   useThreadTaskActionPending: () => false,
   useApplyThreadTaskAction: () => vi.fn(),
+  useResolveThreadTaskReceiptOutcome: () => vi.fn(async () => ({ kind: "none" as const })),
 }));
 vi.mock("./SubagentRow", () => ({
   SubagentRow: ({ subagent }: { subagent: OrchestrationV2Subagent }) => (
