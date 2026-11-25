@@ -717,6 +717,17 @@ it("verifies every contract rule maps to an existing enforcing test or child-onl
 
   const section91Text = contractMarkdown.slice(section91Start, section92Start);
   const section92Text = contractMarkdown.slice(section92Start, appendixStart);
+  // Section 9 tables are kept equal to the fixture by this guard, not generated.
+  expect(contractMarkdown.slice(section9Start, section91Start).toLowerCase()).not.toContain(
+    "generated",
+  );
+  expect(section91Text.slice(0, section91Text.indexOf("\n")).toLowerCase()).not.toContain(
+    "generated",
+  );
+  expect(section92Text.slice(0, section92Text.indexOf("\n")).toLowerCase()).not.toContain(
+    "generated",
+  );
+
   const contractT3Rows: Array<string> = [];
   for (const match of section91Text.matchAll(
     /^\|\s*`(R-[A-Z]+-\d+)`\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|$/gm,
@@ -731,13 +742,55 @@ it("verifies every contract rule maps to an existing enforcing test or child-onl
   }
   expect(contractT3Rows).toEqual(fixtureT3Rows);
 
-  const contractChildOnlyRules: Array<string> = [];
-  for (const match of section92Text.matchAll(/^\|\s*`(R-[A-Z]+-\d+)`\s*\|/gm)) {
-    contractChildOnlyRules.push(match[1]!);
+  const parseSection92Rows = (sectionText: string): Array<string> => {
+    const rows: Array<string> = [];
+    for (const match of sectionText.matchAll(
+      /^\|\s*`(R-[A-Z]+-\d+)`\s*\|\s*([^|]+?)\s*\|\s*((?:\\.|[^|\n])+?)\s*\|$/gm,
+    )) {
+      const ruleId = match[1]!;
+      const status = match[2]!.trim();
+      const obligation = match[3]!.trim().replaceAll("\\|", "|");
+      rows.push(`${ruleId}|${status}|${obligation}`);
+    }
+    return rows;
+  };
+  const section92DataLines = section92Text.split("\n").filter((line) => line.startsWith("| `"));
+  const contractChildOnlyRows = parseSection92Rows(section92Text);
+  expect(contractChildOnlyRows.length).toBe(section92DataLines.length);
+  const fixtureChildOnlyRows: Array<string> = [];
+  for (const ruleId of contractRules.allRules) {
+    const obligation = contractRules.childOnly[ruleId];
+    if (obligation === undefined) continue;
+    const status =
+      (contractRules.t3Enforced[ruleId]?.length ?? 0) > 0
+        ? "Two-sided (child half untested)"
+        : "Child-only (untested by T3)";
+    fixtureChildOnlyRows.push(`${ruleId}|${status}|${obligation}`);
   }
-  expect(contractChildOnlyRules).toEqual(
-    contractRules.allRules.filter((ruleId) => contractRules.childOnly[ruleId] !== undefined),
+  expect(contractChildOnlyRows).toEqual(fixtureChildOnlyRows);
+  // Control (G4): rewriting one §9.2 obligation's text MUST fail exact §9.2 comparison.
+  const driftedSection92 = section92Text.replace(
+    "Child serializes outbound stdout writes so frames never interleave bytes.",
+    "Child MAY interleave stdout writes.",
   );
+  expect(driftedSection92).not.toBe(section92Text);
+  expect(parseSection92Rows(driftedSection92)).not.toEqual(fixtureChildOnlyRows);
+
+  for (const requiredChildRule of [
+    "R-FRAME-2",
+    "R-FRAME-3",
+    "R-FRAME-4",
+    "R-FRAME-5",
+    "R-FRAME-6",
+    "R-FRAME-7",
+    "R-LAUNCH-4",
+    "R-AUTH-7",
+  ] as const) {
+    expect(
+      contractRules.childOnly[requiredChildRule],
+      `Missing child-side obligation for ${requiredChildRule}`,
+    ).toBeDefined();
+  }
 
   for (const ruleId of Object.keys(contractRules.t3Enforced)) {
     expect(allRuleSet.has(ruleId)).toBe(true);
