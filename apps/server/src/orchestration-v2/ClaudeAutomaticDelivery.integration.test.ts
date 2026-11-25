@@ -836,6 +836,7 @@ const wakeAssistant = (uuid: string) =>
 
 const instanceChanges = [
   "instance rename during wake",
+  "instance rename during a queued goal-shaped wake",
   "secret refresh during wake",
   "instance disabled during wake",
   "instance removed during wake",
@@ -858,18 +859,36 @@ const continuationScenarios = [
 
 const defaultWakeSelection = modelSelection;
 
-const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
+const laterClaudeWake = (
+  scenario:
+    | (typeof continuationScenarios)[number]
+    | "instance rename during subagent wake"
+    | "dispatch failure"
+    | "selected provider host unavailable",
+) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("claude-cancelled-continuation");
     const modelSelection =
       scenario === "instance removed during wake"
         ? { ...defaultWakeSelection, instanceId: ProviderInstanceId.make("fixture-claude") }
         : defaultWakeSelection;
-    const changesInstance = instanceChanges.some((change) => change === scenario);
+    const delegatedWake = scenario === "instance rename during subagent wake";
+    const changesInstance = delegatedWake || instanceChanges.some((change) => change === scenario);
+    const goalWake = scenario === "instance rename during a queued goal-shaped wake";
+    const hostUnavailable = scenario === "selected provider host unavailable";
+    const hostSelection = { instanceId: ProviderInstanceId.make("held-pi"), model: "fixture" };
+    const hostDriver = ProviderDriverKind.make("piDurable");
     const entry = { driver: ProviderDriverKind.make("claudeAgent"), enabled: true };
     const serverSettingsLayer = ServerSettings.layerTest({
       responseStreamingMode: "turn",
       ...(changesInstance ? { providerInstances: { [modelSelection.instanceId]: entry } } : {}),
+      ...(hostUnavailable
+        ? {
+            providerInstances: {
+              [hostSelection.instanceId]: { driver: hostDriver, enabled: true },
+            },
+          }
+        : {}),
     }).pipe(Layer.orDie);
     const sdkMessages = yield* Queue.unbounded<SDKMessage>();
     const processed = new WeakMap<SDKMessage, Deferred.Deferred<void>>();
@@ -890,6 +909,7 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
     const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
     const selectedNativeThreadId = "native-thread:selected-codex";
     const accepted = yield* Queue.unbounded<void>();
+    const failedDispatchCleanup = yield* Deferred.make<"ended" | "cleared">();
     const heldWake = yield* Deferred.make<Effect.Effect<void>>();
     const services =
       yield* Effect.context<
@@ -919,8 +939,19 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
               if (scenario === "released session" && continuations.length === 2) {
                 return Deferred.succeed(heldWake, requests.offer(request)).pipe(Effect.asVoid);
               }
+              if (scenario === "dispatch failure" && continuations.length === 2) {
+                return requests.offer({
+                  ...request,
+                  dispatchIfCurrent: () => Effect.die("fixture dispatch failure"),
+                  onRunEndedWithoutStarting: () =>
+                    Deferred.succeed(failedDispatchCleanup, "ended").pipe(Effect.asVoid),
+                  clearIfCurrent: () =>
+                    Deferred.succeed(failedDispatchCleanup, "cleared").pipe(Effect.asVoid),
+                });
+              }
               return requests.offer({
                 ...request,
+                ...(goalWake && continuations.length === 2 ? { detail: "/goal" } : {}),
                 dispatchIfCurrent: (dispatch) =>
                   Effect.asSome(dispatch).pipe(Effect.ensuring(Queue.offer(accepted, undefined))),
               });
@@ -1004,7 +1035,17 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
                     lastError: null,
                   },
                   events: Stream.never,
-                  ensureThread: () => Effect.die("expected the selected native thread"),
+                  ensureThread: ({ existingProviderThread }) =>
+                    delegatedWake && existingProviderThread !== undefined
+                      ? Effect.succeed({
+                          ...existingProviderThread,
+                          nativeThreadRef: {
+                            driver: selectedDriver,
+                            nativeId: selectedNativeThreadId,
+                            strength: "strong",
+                          },
+                        })
+                      : Effect.die("expected the selected native thread"),
                   resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
                   startTurn: (turn) =>
                     Effect.sync(() => selectedTurns.push(turn)).pipe(Effect.asVoid),
@@ -1075,9 +1116,12 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
                     }),
                 });
                 const id = adapter.instanceId;
+                const parentConfig = delegatedWake
+                  ? { [alternate.instanceId]: { driver: alternate.driver, enabled: true } }
+                  : {};
                 const { registry, mutator } =
                   yield* ProviderInstanceRegistry.makeProviderInstanceRegistry({
-                    configMap: { [id]: entry },
+                    configMap: { ...parentConfig, [id]: entry },
                     drivers: [makeDriver(adapter), makeDriver(alternate)],
                   });
                 if (scenario === "secret refresh during wake") {
@@ -1125,7 +1169,7 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
                       })
                       .pipe(Effect.orDie);
                     if (scenario !== "instance driver changed before reconcile")
-                      yield* mutator.reconcile({ [id]: changed });
+                      yield* mutator.reconcile({ ...parentConfig, [id]: changed });
                   }),
                 );
                 return registry;
@@ -1146,7 +1190,11 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const threadId = ThreadId.make("thread:cancelled-continuation");
+      const parentThreadId = ThreadId.make("thread:cancelled-continuation");
+      const delegationId = CommandId.make("delegate");
+      const threadId = delegatedWake
+        ? idAllocator.derive.delegatedTaskThread({ commandId: delegationId })
+        : parentThreadId;
       const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
         orchestrator.streamDomainEvents.pipe(
           Stream.filter(predicate),
@@ -1161,10 +1209,8 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
             event.payload.userMessageId === messageId &&
             event.payload.status === status,
         );
-      // A user turn that leaves a background task running when it ends.
-      const userTurnWithBackgroundTask = Effect.fnUntraced(function* (id: string, taskId: string) {
-        const running = yield* runUpdated(id, "running");
-        yield* orchestrator.dispatch({
+      const dispatchMessage = (id: string) =>
+        orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(id),
           threadId,
@@ -1175,6 +1221,14 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
           createdBy: "user",
           creationSource: "web",
         });
+      // Keep the background task in the session after the turn settles.
+      const turnWithBackgroundTask = Effect.fnUntraced(function* (
+        id: string,
+        taskId: string,
+        dispatch: ReturnType<typeof dispatchMessage>,
+      ) {
+        const running = yield* runUpdated(id, "running");
+        yield* dispatch;
         yield* worker.drain();
         yield* Fiber.join(running);
         const waiting = yield* runUpdated(id, "waiting");
@@ -1188,10 +1242,10 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
       yield* orchestrator.dispatch({
         type: "thread.create",
         commandId: CommandId.make("create"),
-        threadId,
+        threadId: parentThreadId,
         projectId: ProjectId.make("project:cancelled-continuation"),
         title: "Cancelled continuation",
-        modelSelection,
+        modelSelection: delegatedWake ? selection : modelSelection,
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
@@ -1199,9 +1253,75 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
         createdBy: "user",
         creationSource: "web",
       });
+      const beginRebuild = Effect.fnUntraced(function* () {
+        const rebuild = yield* (yield* Deferred.await(changeInstance)).pipe(Effect.forkScoped);
+        yield* Deferred.await(replacementStarted);
+        assert.isUndefined(yield* yield* Deferred.await(readRegisteredInstance));
+        return rebuild;
+      });
+      const finishRebuild = Effect.fnUntraced(function* (rebuild: Fiber.Fiber<void>) {
+        yield* Deferred.succeed(releaseReplacement, undefined);
+        yield* Fiber.join(rebuild);
+      });
+
+      if (delegatedWake) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("parent-message"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("parent-message"),
+          text: "Delegate the build.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+        assert.isNotNull(parentRun.rootNodeId);
+        const childMessage = idAllocator.derive.delegatedTaskMessage({ commandId: delegationId });
+        yield* turnWithBackgroundTask(
+          childMessage,
+          "child-build",
+          orchestrator.dispatch({
+            type: "delegated_task.request",
+            commandId: delegationId,
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "Run the build in the background.",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "settled_only",
+            createdBy: "agent",
+            creationSource: "mcp",
+          }),
+        );
+        yield* worker.drain();
+        const before = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.lengthOf(before.subagents, 1);
+        assert.equal(before.subagents[0]?.status, "completed");
+
+        const rebuild = yield* beginRebuild();
+        yield* offerAndWait(backgroundTaskNotification("child-build"));
+        yield* offerAndWait(wakeAssistant("child-wake"));
+        yield* Queue.take(accepted);
+
+        const child = yield* orchestrator.getThreadProjection(threadId);
+        const wakeRun = child.runs.find((run) => run.providerContinuation !== undefined);
+        assert.isDefined(wakeRun, "the child wake must be admitted during the rebuild");
+        const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+        const followup = parent.subagents.find((task) => task.id === wakeRun?.delegatedTaskId);
+        assert.equal(followup?.childThreadId, threadId);
+        assert.equal(followup?.driver, ClaudeAdapterV2.CLAUDE_PROVIDER);
+        assert.equal(parent.nodes.find((node) => node.id === followup?.id)?.kind, "subagent");
+        yield* finishRebuild(rebuild);
+        return;
+      }
 
       // The first run is still finalizing when its background task wakes Claude.
-      yield* userTurnWithBackgroundTask("first", "build-1");
+      yield* turnWithBackgroundTask("first", "build-1", dispatchMessage("first"));
       const queued = yield* watch(
         (event) => event.type === "run.created" && event.payload.status === "queued",
       );
@@ -1228,14 +1348,19 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
       assert.equal(idle.runs.find((run) => run.id === continuationRun.id)?.status, "cancelled");
       assert.isFalse(idle.runs.some((run) => run.status === "queued"));
 
-      yield* userTurnWithBackgroundTask("second", "build-2");
-      const queuedDuringRebuild = scenario === "instance rename before queued wake promotion";
+      yield* turnWithBackgroundTask("second", "build-2", dispatchMessage("second"));
+      const queuedDuringRebuild =
+        goalWake || scenario === "instance rename before queued wake promotion";
       if (scenario !== "queued pick" && !queuedDuringRebuild) yield* worker.drain();
       const switchSelection =
         scenario === "changed selection" ||
         scenario === "released session" ||
         scenario === "queued pick";
-      const selected = switchSelection ? selection : modelSelection;
+      const selected = hostUnavailable
+        ? hostSelection
+        : switchSelection
+          ? selection
+          : modelSelection;
       const selectedProviderThreadId = ProviderThreadId.make("pt:selected-codex");
       const sink = yield* EventSink.EventSinkV2;
       const before = yield* orchestrator.getThreadProjection(threadId);
@@ -1245,7 +1370,7 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
       )!;
       const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const openedBeforeWake = opened.length;
-      if (scenario === "changed selection" || scenario === "released session") {
+      if (scenario === "changed selection" || scenario === "released session" || hostUnavailable) {
         // A queued user turn can leave the busy Claude session live while switching providers.
         yield* sink.write({
           events: [
@@ -1269,11 +1394,11 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
               payload: {
                 ...source,
                 id: selectedProviderThreadId,
-                driver: selectedDriver,
+                driver: hostUnavailable ? hostDriver : selectedDriver,
                 providerInstanceId: selected.instanceId,
                 providerSessionId: ProviderSessionId.make("session:selected-codex"),
                 nativeThreadRef: {
-                  driver: selectedDriver,
+                  driver: hostUnavailable ? hostDriver : selectedDriver,
                   nativeId: selectedNativeThreadId,
                   strength: "strong",
                 },
@@ -1282,6 +1407,7 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
           ],
         });
       }
+      if (hostUnavailable) yield* sink.holdProviderHostQueue(hostSelection.instanceId);
       const queueUserMessage = (id: string, modelSelection?: typeof selection) =>
         orchestrator.dispatch({
           type: "message.dispatch",
@@ -1303,16 +1429,6 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
         event.payload.status === status &&
         event.payload.userMessageId !== MessageId.make("first") &&
         event.payload.userMessageId !== MessageId.make("second");
-      const beginRebuild = Effect.fnUntraced(function* () {
-        const rebuild = yield* (yield* Deferred.await(changeInstance)).pipe(Effect.forkScoped);
-        yield* Deferred.await(replacementStarted);
-        assert.isUndefined(yield* yield* Deferred.await(readRegisteredInstance));
-        return rebuild;
-      });
-      const finishRebuild = Effect.fnUntraced(function* (rebuild: Fiber.Fiber<void>) {
-        yield* Deferred.succeed(releaseReplacement, undefined);
-        yield* Fiber.join(rebuild);
-      });
       let rebuild: Fiber.Fiber<void> | undefined;
       if (changesInstance && scenario !== "instance rename before start") {
         if (
@@ -1326,6 +1442,10 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
       }
       yield* offerAndWait(backgroundTaskNotification("build-2"));
       yield* offerAndWait(wakeAssistant("wake-2"));
+      if (scenario === "dispatch failure") {
+        assert.equal(yield* Deferred.await(failedDispatchCleanup), "ended");
+        return;
+      }
       if (scenario === "released session") {
         const forward = yield* Deferred.await(heldWake);
         const request = continuations[1]!;
@@ -1359,6 +1479,16 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
         2,
         "the wake after a cancelled queued continuation must offer a new continuation",
       );
+      if (hostUnavailable) {
+        yield* orchestrator.resumeQueuedRuns;
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(
+          runs.find((run) => run.providerContinuation !== undefined && run.status !== "cancelled")
+            ?.status,
+          "queued",
+        );
+        return;
+      }
       if (
         scenario === "instance disabled during wake" ||
         scenario === "instance removed during wake" ||
@@ -1579,6 +1709,16 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
 it.effect.each(continuationScenarios)(
   "routes a later Claude wake after a queued continuation is cancelled (%s)",
   laterClaudeWake,
+);
+
+it.effect("admits a completed subagent child's wake during an instance rename", () =>
+  laterClaudeWake("instance rename during subagent wake"),
+);
+
+it.effect("releases the wake latch when dispatch fails", () => laterClaudeWake("dispatch failure"));
+
+it.effect("honors the selected provider host's queue hold while its adapter is absent", () =>
+  laterClaudeWake("selected provider host unavailable"),
 );
 
 // A steer Claude never read runs as the next turn, between the messages sent before and after
