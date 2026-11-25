@@ -1,8 +1,11 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { readStoredProjectContextPolicy } from "@t3tools/client-runtime/state/threads";
 import {
   type ClientSettingsPatch,
+  type ContextPolicy,
   DEFAULT_CLIENT_SETTINGS,
   type EnvironmentId,
+  type ExecutionEnvironmentCapabilities,
   globalIdleCompaction,
   idleCompactionPatch,
   isNullableProjectSettingsOverride,
@@ -40,6 +43,10 @@ interface ScopedSettingsEnvironment {
   readonly connection: { readonly phase: EnvironmentConnectionPhase };
   readonly serverConfig: {
     readonly settings: ServerSettings;
+    readonly environment?: {
+      readonly capabilities?: Partial<ExecutionEnvironmentCapabilities> &
+        Readonly<Record<string, unknown>>;
+    };
   } | null;
 }
 
@@ -500,6 +507,123 @@ export function planProjectOverridesClear(
   };
 }
 
+export interface ScopedProjectContextPolicyState {
+  readonly supportedCount: number;
+  readonly totalConnectedCount: number;
+  readonly anySupported: boolean;
+  readonly allSupported: boolean;
+  readonly effective: ContextPolicy | undefined;
+  readonly revision: string | undefined;
+  readonly mixed: boolean;
+  readonly hasAnyEffective: boolean;
+  readonly hasUnstampedRaw: boolean;
+  readonly unstampedRaw: ContextPolicy | undefined;
+}
+
+export function readScopedProjectContextPolicy(
+  scope: ResolvedSettingsScope,
+  connectedEnvironments: readonly ScopedSettingsEnvironment[],
+): ScopedProjectContextPolicyState {
+  if (scope.kind !== "project" && scope.kind !== "checkout") {
+    return {
+      supportedCount: 0,
+      totalConnectedCount: 0,
+      anySupported: false,
+      allSupported: false,
+      effective: undefined,
+      revision: undefined,
+      mixed: false,
+      hasAnyEffective: false,
+      hasUnstampedRaw: false,
+      unstampedRaw: undefined,
+    };
+  }
+  const byId = new Map(
+    connectedEnvironments.map((environment) => [environment.environmentId, environment]),
+  );
+  let totalConnectedCount = 0;
+  const supportedEntries: Array<ReturnType<typeof readStoredProjectContextPolicy>> = [];
+  for (const member of scope.members) {
+    const environment = byId.get(member.environmentId);
+    if (!environment?.serverConfig || environment.connection.phase !== "connected") continue;
+    totalConnectedCount += 1;
+    if (environment.serverConfig.environment?.capabilities?.projectContextPolicy !== true) continue;
+    supportedEntries.push(
+      readStoredProjectContextPolicy(
+        environment.serverConfig.settings.projectSettingsOverrides[member.id],
+      ),
+    );
+  }
+  const first = supportedEntries[0];
+  const mixed =
+    first !== undefined &&
+    supportedEntries.some((entry) => !Equal.equals(entry.effective, first.effective));
+  const unstamped = supportedEntries.find((entry) => entry.unstampedRaw !== undefined);
+  return {
+    supportedCount: supportedEntries.length,
+    totalConnectedCount,
+    anySupported: supportedEntries.length > 0,
+    allSupported: totalConnectedCount > 0 && supportedEntries.length === totalConnectedCount,
+    effective: first?.effective,
+    revision: first?.revision,
+    mixed,
+    hasAnyEffective: supportedEntries.some((entry) => entry.effective !== undefined),
+    hasUnstampedRaw: unstamped !== undefined,
+    unstampedRaw: unstamped?.unstampedRaw,
+  };
+}
+
+export function planScopedProjectContextPolicyPatch(
+  scope: ResolvedSettingsScope,
+  environments: readonly ScopedSettingsEnvironment[],
+  contextPolicy: ContextPolicy | null,
+) {
+  if (scope.kind !== "project" && scope.kind !== "checkout") {
+    return {
+      clientPatch: {} as ClientSettingsPatch,
+      hasClientWrite: false,
+      serverWrites: [] as ScopedServerWrite[],
+      unavailableReason: m(
+        msg("Context policy defaults are saved per project, not environment-wide."),
+      ),
+    };
+  }
+  const byId = new Map(environments.map((environment) => [environment.environmentId, environment]));
+  const writes = new Map<EnvironmentId, ScopedServerWrite>();
+  let connectedCount = 0;
+  for (const member of scope.members) {
+    const environment = byId.get(member.environmentId);
+    if (!environment?.serverConfig || environment.connection.phase !== "connected") continue;
+    connectedCount += 1;
+    if (environment.serverConfig.environment?.capabilities?.projectContextPolicy !== true) continue;
+    const settings = environment.serverConfig.settings;
+    const existing = writes.get(member.environmentId);
+    writes.set(member.environmentId, {
+      environmentId: member.environmentId,
+      label: environment.label,
+      previous: settings,
+      patch: {
+        projectContextDefaults: {
+          ...existing?.patch.projectContextDefaults,
+          [member.id]: { contextPolicy },
+        },
+      },
+    });
+  }
+  const serverWrites = [...writes.values()];
+  return {
+    clientPatch: {} as ClientSettingsPatch,
+    hasClientWrite: false,
+    serverWrites,
+    unavailableReason:
+      serverWrites.length > 0
+        ? null
+        : connectedCount > 0
+          ? m(msg("Update the selected environment to save a project context policy."))
+          : m(msg("Connect the selected checkouts to save a project context policy.")),
+  };
+}
+
 function writeWasDropped(value: unknown, before: unknown, saved: unknown): boolean {
   if (value === null) return before != null && Equal.equals(saved, before);
   if (isPlainObject(value) && !Array.isArray(before) && !Array.isArray(saved)) {
@@ -519,15 +643,31 @@ function writeWasDropped(value: unknown, before: unknown, saved: unknown): boole
 /** Older servers silently drop unknown keys; report them so rows cannot stay mixed forever. */
 function droppedSettingKeys(write: ScopedServerWrite, saved: ServerSettings | undefined) {
   if (saved === undefined) return [];
-  return Object.entries(write.patch).flatMap(([key, value]) =>
-    writeWasDropped(
+  return Object.entries(write.patch).flatMap(([key, value]) => {
+    if (key === "projectContextDefaults" && isPlainObject(value)) {
+      const savedOverrides = saved.projectSettingsOverrides;
+      const dropped = Object.entries(value).some(([projectId, entry]) => {
+        if (!isPlainObject(entry) || !("contextPolicy" in entry)) return false;
+        const desired = entry.contextPolicy;
+        const actual = savedOverrides[projectId as ProjectId];
+        if (desired === null) {
+          return actual?.contextPolicy !== undefined || actual?.contextPolicyRevision !== undefined;
+        }
+        return (
+          !Equal.equals(actual?.contextPolicy, desired) ||
+          actual?.contextPolicyRevision === undefined
+        );
+      });
+      return dropped ? [key] : [];
+    }
+    return writeWasDropped(
       value,
       write.previous[key as keyof ServerSettings],
       saved[key as keyof ServerSettings],
     )
       ? [key]
-      : [],
-  );
+      : [];
+  });
 }
 
 type ScopedSettingsPlan = ReturnType<typeof planScopedSettingsPatch>;

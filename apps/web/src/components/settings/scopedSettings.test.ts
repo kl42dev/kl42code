@@ -18,8 +18,10 @@ import {
   createScopedSettingsWriter,
   persistScopedSettingsPatch,
   planProjectOverridesClear,
+  planScopedProjectContextPolicyPatch,
   planScopedSettingsClear,
   planScopedSettingsPatch,
+  readScopedProjectContextPolicy,
   scopedIdleCompaction,
   resolveScopedSettingsTargets,
   scopedSettingsAreMixed,
@@ -998,5 +1000,139 @@ describe("model selection patches at project scope", () => {
       optionsPlan.serverWrites[0]?.patch.projectSettingsOverrides?.[projectId]
         ?.textGenerationModelSelection,
     ).toEqual({ ...saved, options });
+  });
+});
+
+describe("project context policy defaults", () => {
+  const withCapability = (env: ReturnType<typeof environment>, projectContextPolicy: boolean) => ({
+    ...env,
+    serverConfig:
+      env.serverConfig === null
+        ? null
+        : {
+            ...env.serverConfig,
+            environment: { capabilities: { projectContextPolicy } },
+          },
+  });
+
+  it("refuses environment-wide or all-scope writes and older servers without projectContextPolicy", () => {
+    const capServer = withCapability(server, true);
+    const oldServer = withCapability(server, false);
+
+    expect(planScopedProjectContextPolicyPatch(all, [capServer], { mode: "off" })).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("per project"),
+    });
+    expect(planScopedProjectContextPolicyPatch(named, [capServer], { mode: "off" })).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("per project"),
+    });
+    expect(
+      planScopedProjectContextPolicyPatch(checkout, [oldServer], { mode: "off" }),
+    ).toMatchObject({
+      serverWrites: [],
+      unavailableReason: expect.stringContaining("Update"),
+    });
+  });
+
+  it("plans projectContextDefaults patches only for supporting checkouts and never touches projectSettingsOverrides", () => {
+    const capServer = withCapability(server, true);
+    const oldLaptop = withCapability(laptop, false);
+    const policy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 8_000 },
+    };
+    const plan = planScopedProjectContextPolicyPatch(project, [capServer, oldLaptop], policy);
+    expect(plan.unavailableReason).toBeNull();
+    expect(plan.serverWrites).toHaveLength(1);
+    expect(plan.serverWrites[0]?.environmentId).toBe(server.environmentId);
+    expect(plan.serverWrites[0]?.patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy: policy } },
+    });
+    expect(plan.serverWrites[0]?.patch.projectSettingsOverrides).toBeUndefined();
+  });
+
+  it("does not report projectContextDefaults as dropped when the server stamps a revision, and flags dropped writes on older servers", async () => {
+    const capServer = withCapability(server, true);
+    const policy = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 7_500 },
+    };
+    const savePlan = planScopedProjectContextPolicyPatch(checkout, [capServer], policy);
+    const stampedResult = await persistScopedSettingsPatch(
+      savePlan,
+      async () => ({
+        _tag: "Success" as const,
+        value: {
+          ...DEFAULT_SERVER_SETTINGS,
+          projectSettingsOverrides: {
+            [projectId]: { contextPolicy: policy, contextPolicyRevision: "rev-1" },
+          },
+        },
+      }),
+      () => {},
+    );
+    expect(stampedResult.failedEnvironments).toEqual([]);
+    expect(stampedResult.savedEnvironmentCount).toBe(1);
+
+    // An older server that ignores projectContextDefaults leaves projectSettingsOverrides empty -> flagged as dropped.
+    const droppedResult = await persistScopedSettingsPatch(
+      savePlan,
+      async () => ({ _tag: "Success" as const, value: DEFAULT_SERVER_SETTINGS }),
+      () => {},
+    );
+    expect(droppedResult.failedEnvironments).toHaveLength(1);
+    expect(droppedResult.savedEnvironmentCount).toBe(0);
+
+    // Reset (null) succeeds when server clears both contextPolicy and contextPolicyRevision.
+    const clearPlan = planScopedProjectContextPolicyPatch(checkout, [capServer], null);
+    const clearedResult = await persistScopedSettingsPatch(
+      clearPlan,
+      async () => ({ _tag: "Success" as const, value: DEFAULT_SERVER_SETTINGS }),
+      () => {},
+    );
+    expect(clearedResult.failedEnvironments).toEqual([]);
+    expect(clearedResult.savedEnvironmentCount).toBe(1);
+  });
+
+  it("reads stamped values, mixed state across checkouts, and unstamped hand-edited entries", () => {
+    const stampedServer = withCapability(
+      environment("Server", {
+        settings: {
+          projectSettingsOverrides: {
+            [projectId]: {
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "rev-1",
+            },
+          },
+        },
+      }),
+      true,
+    );
+    const unstampedLaptop = withCapability(
+      environment("Laptop", {
+        settings: {
+          projectSettingsOverrides: {
+            [laptopProjectId]: {
+              contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+            },
+          },
+        },
+      }),
+      true,
+    );
+    const state = readScopedProjectContextPolicy(project, [stampedServer, unstampedLaptop]);
+    expect(state).toMatchObject({
+      supportedCount: 2,
+      totalConnectedCount: 2,
+      anySupported: true,
+      allSupported: true,
+      effective: { mode: "off" },
+      revision: "rev-1",
+      mixed: true,
+      hasAnyEffective: true,
+      hasUnstampedRaw: true,
+      unstampedRaw: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+    });
   });
 });

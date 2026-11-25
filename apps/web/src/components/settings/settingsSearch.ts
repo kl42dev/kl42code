@@ -324,6 +324,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("name icon emoji image checkout remove delete")],
   },
   {
+    id: "project-context-policy",
+    title: msg("Default compaction policy"),
+    to: "/settings/projects",
+    scope: "project",
+    searchTerms: [
+      msg("context policy compaction threshold auto-compact default off project window"),
+    ],
+  },
+  {
     id: "default-model",
     title: msg("Default model"),
     to: "/settings/threads",
