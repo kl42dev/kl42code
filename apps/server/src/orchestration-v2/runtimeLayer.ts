@@ -111,6 +111,10 @@ const layerStores = Layer.mergeAll(
 export const layerEventSink = EventSink.layerFromStores.pipe(
   Layer.provide(Layer.merge(layerStores, ThreadViewers.layer)),
 );
+const layerContextRescueSeedsProvided = ContextRescueSeeds.layer.pipe(
+  Layer.provide(TextGeneration.layerRescueSummary),
+  Layer.provide(TextGenerators.layer),
+);
 const layerContextRescueProvided = ContextRescueService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -120,10 +124,6 @@ const layerContextRescueProvided = ContextRescueService.layer.pipe(
       ProjectionStore.layer,
       ThreadCommandExecutor.layer,
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
-      ContextRescueSeeds.layer.pipe(
-        Layer.provide(TextGeneration.layerRescueSummary),
-        Layer.provide(TextGenerators.layer),
-      ),
     ),
   ),
 );
@@ -505,4 +505,5 @@ export const layerProduction = Layer.mergeAll(
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),
   Layer.provide(ContextRescueClientAuthority.layer),
+  Layer.provide(layerContextRescueSeedsProvided),
 );
