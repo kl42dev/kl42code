@@ -307,7 +307,6 @@ export interface PresentedContextPolicy {
   readonly activeAppliedNote: string | null;
   readonly timingNote: string | null;
   readonly divergenceNote: string | null;
-  readonly claudeIdleCompactionNote: string | null;
   readonly backgroundIgnoredNote: string | null;
   readonly nativeMayCompactEarlierNote: string | null;
   readonly cannotEditNote: string | null;
@@ -425,35 +424,6 @@ export function presentContextPolicy(
     );
   }
 
-  let claudeIdleCompactionNote: string | null = null;
-  if (
-    policy.claudeLegacyIdleCompaction !== null &&
-    policy.claudeLegacyIdleCompaction.mode !== "off"
-  ) {
-    if (policy.claudeLegacyIdleCompaction.suppressedByAppliedPolicy) {
-      claudeIdleCompactionNote =
-        policy.claudeLegacyIdleCompaction.mode === "beforeCacheExpires"
-          ? resolve(
-              msg(
-                "On-return compaction is paused while this applied policy is active; server compaction before the prompt cache expires still follows the Claude idle setting.",
-              ),
-            )
-          : resolve(
-              msg(
-                "On-return compaction prompt and pre-send compaction are paused while this applied policy is active.",
-              ),
-            );
-    } else if (policy.effectivePolicy?.mode === "off") {
-      claudeIdleCompactionNote = resolve(
-        msg("Claude idle compaction is still active because Off is not applied on this session."),
-      );
-    } else if (policy.effectivePolicy?.mode === "threshold") {
-      claudeIdleCompactionNote = resolve(
-        msg("Claude idle compaction remains active while this policy is not applied."),
-      );
-    }
-  }
-
   const backgroundIgnoredNote =
     (policy.status.kind === "applied" && policy.status.backgroundPointInactive) ||
     (policy.status.kind === "pending" &&
@@ -505,7 +475,6 @@ export function presentContextPolicy(
     activeAppliedNote,
     timingNote,
     divergenceNote,
-    claudeIdleCompactionNote,
     backgroundIgnoredNote,
     nativeMayCompactEarlierNote,
     cannotEditNote,

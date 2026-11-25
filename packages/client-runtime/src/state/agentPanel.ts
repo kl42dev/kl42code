@@ -3,9 +3,9 @@ import {
   PROVIDER_DISPLAY_NAMES,
   resolveContextPoint,
   resolveContextPolicy,
-  resolveIdleCompaction,
   type ContextPoint,
   type ContextPolicy,
+  type ContextPolicyAttachment,
   type ContextPolicyBasis,
   type ContextPolicyCapability,
   type ContextPolicyEffectiveKey,
@@ -37,10 +37,7 @@ import { Atom } from "effect/reactivity";
 import type { LinkedThreadView } from "../linkedThread.ts";
 import {
   deriveLatestContextWindowSnapshot,
-  isLegacyIdleCompactionSuppressedByPolicy,
   latestProviderTurnTokenUsage,
-  matchesProviderThreadContextPolicyAttachment,
-  sameContextPolicyEffectiveKey,
 } from "./contextWindow.ts";
 import type {
   EnvironmentThreadShell,
@@ -80,10 +77,7 @@ export interface AgentPanelConfig {
     >;
   };
   readonly providers: ReadonlyArray<Provider>;
-  readonly settings?: Pick<
-    ServerSettings,
-    "projectSettingsOverrides" | "providerInstances" | "compactIdleThreads" | "idleCompaction"
-  >;
+  readonly settings?: Pick<ServerSettings, "projectSettingsOverrides">;
 }
 
 export type AgentPanelContextPolicySource = "project" | "thread" | "providerDefaults" | "baseline";
@@ -190,10 +184,42 @@ export interface AgentPanelContextPolicy {
     readonly windowQualified: boolean;
   };
   readonly editable: AgentPanelContextPolicyEditability;
-  readonly claudeLegacyIdleCompaction: {
-    readonly mode: "off" | "onReturn" | "beforeCacheExpires";
-    readonly suppressedByAppliedPolicy: boolean;
-  } | null;
+}
+
+function sameContextPolicyEffectiveKey(
+  left: ContextPolicyEffectiveKey,
+  right: ContextPolicyEffectiveKey,
+): boolean {
+  if (left.source !== right.source) return false;
+  switch (left.source) {
+    case "baseline":
+      return true;
+    case "thread":
+      return right.source === "thread" && left.revision === right.revision;
+    case "project":
+      return (
+        right.source === "project" &&
+        left.projectId === right.projectId &&
+        left.revision === right.revision
+      );
+  }
+}
+
+function matchesProviderThreadContextPolicyAttachment(
+  attachment: ContextPolicyAttachment,
+  providerThread:
+    | Pick<OrchestrationV2ProviderThread, "id" | "providerSessionId" | "nativeThreadRef" | "status">
+    | undefined,
+): boolean {
+  if (providerThread === undefined) return false;
+  if (providerThread.status === "closed" || providerThread.status === "archived") return false;
+  return (
+    attachment.providerThreadId === providerThread.id &&
+    providerThread.providerSessionId !== null &&
+    attachment.providerSessionId === providerThread.providerSessionId &&
+    providerThread.nativeThreadRef !== null &&
+    attachment.nativeThreadId === providerThread.nativeThreadRef.nativeId
+  );
 }
 
 export interface StoredProjectContextPolicyState {
@@ -989,17 +1015,6 @@ function selectContextPolicy(input: {
       ? resolveContextPoint(effectivePolicy.backgroundAt, scaleWindowTokens)
       : undefined;
 
-  const claudeLegacyIdleCompaction =
-    evidenceCurrent && !isLinked && targetDriver === "claudeAgent" && config?.settings !== undefined
-      ? {
-          mode: resolveIdleCompaction(config.settings, targetSelection.instanceId),
-          suppressedByAppliedPolicy: isLegacyIdleCompactionSuppressedByPolicy(
-            projection,
-            targetSelection,
-          ),
-        }
-      : null;
-
   return {
     evidenceCurrent,
     source,
@@ -1044,7 +1059,6 @@ function selectContextPolicy(input: {
       scaleWindowTokens,
       sessionQualified,
     },
-    claudeLegacyIdleCompaction,
   };
 }
 

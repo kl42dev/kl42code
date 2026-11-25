@@ -1161,12 +1161,8 @@ describe("selectAgentPanel", () => {
       });
     });
 
-    it("surfaces binding failure/parked reasons and Claude idle compaction honesty", () => {
+    it("surfaces binding failure/parked reasons and conditional timing copy", () => {
       const cmdId = CommandId.make("cmd-claude");
-      const claudeSettings: AgentPanelConfig["settings"] = {
-        ...DEFAULT_SERVER_SETTINGS,
-        idleCompaction: "onReturn",
-      };
       const makeClaudePanel = (result: ContextPolicyBinding["result"]) =>
         select(
           policyProjection({
@@ -1191,18 +1187,16 @@ describe("selectAgentPanel", () => {
           }),
           policyConfig(nativeTwoThresholdsWithOff, {
             driver: "claudeAgent",
-            settings: claudeSettings,
+            settings: DEFAULT_SERVER_SETTINGS,
           }),
         )!;
 
       const parkedOff = makeClaudePanel({ status: "parked", reason: "unsupportedOff" });
-      expect(parkedOff.context.policy?.claudeLegacyIdleCompaction).toEqual({
-        mode: "onReturn",
-        suppressedByAppliedPolicy: false,
-      });
-      expect(
-        presentContextPolicy(parkedOff.context.policy!, "en", mFallback).claudeIdleCompactionNote,
-      ).toContain("still active because Off is not applied");
+      const presentedParked = presentContextPolicy(parkedOff.context.policy!, "en", mFallback);
+      expect(presentedParked.badgeTone).toBe("warning");
+      expect(presentedParked.badgeLabel).toBe("Saved, not applied");
+      expect(presentedParked.savedSummary).toBe("Off");
+      expect(presentedParked.timingNote).toBeNull();
 
       const failed = makeClaudePanel({ status: "failed", reason: "bindingFailed" });
       const presentedFailed = presentContextPolicy(failed.context.policy!, "en", mFallback);
@@ -1210,50 +1204,12 @@ describe("selectAgentPanel", () => {
       expect(presentedFailed.badgeLabel).toBe("Saved, failed to apply");
 
       const appliedOff = makeClaudePanel({ status: "applied", target: { mode: "off" } });
-      expect(appliedOff.context.policy?.claudeLegacyIdleCompaction).toEqual({
-        mode: "onReturn",
-        suppressedByAppliedPolicy: true,
-      });
-      expect(
-        presentContextPolicy(appliedOff.context.policy!, "en", mFallback).claudeIdleCompactionNote,
-      ).toBe(
-        "On-return compaction prompt and pre-send compaction are paused while this applied policy is active.",
+      const presentedAppliedOff = presentContextPolicy(appliedOff.context.policy!, "en", mFallback);
+      expect(presentedAppliedOff.badgeLabel).toBe("Applied");
+      expect(presentedAppliedOff.savedSummary).toBe("Off");
+      expect(presentedAppliedOff.statusDetail).toBe(
+        "Automatic compaction is off for this session.",
       );
-
-      // Before the cache expires (beta): server timer still follows the Claude idle setting.
-      const beforeCacheApplied = select(
-        policyProjection({
-          maxTokens: 200_000,
-          thread: {
-            contextPolicy: { mode: "off" },
-            contextPolicyRevision: cmdId,
-          },
-          effectiveContextPolicy: {
-            key: { source: "thread", revision: cmdId },
-            policy: { mode: "off" },
-          },
-          providerThread: {
-            driver: ProviderDriverKind.make("claudeAgent"),
-            contextPolicyBinding: {
-              key: { source: "thread", revision: cmdId },
-              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
-              attachment: policyAttachment,
-              result: { status: "applied", target: { mode: "off" } },
-            },
-          },
-        }),
-        policyConfig(nativeTwoThresholdsWithOff, {
-          driver: "claudeAgent",
-          settings: { ...DEFAULT_SERVER_SETTINGS, idleCompaction: "beforeCacheExpires" },
-        }),
-      )!;
-      const beforeCacheNote = presentContextPolicy(
-        beforeCacheApplied.context.policy!,
-        "en",
-        mFallback,
-      ).claudeIdleCompactionNote;
-      expect(beforeCacheNote).toContain("On-return compaction is paused");
-      expect(beforeCacheNote).toContain("before the prompt cache expires");
 
       // Unknown window pending state does not emit an unconditional timing note.
       const unknownWindowPending = select(
@@ -1273,7 +1229,7 @@ describe("selectAgentPanel", () => {
         presentContextPolicy(unknownWindowPending.context.policy!, "en", mFallback).timingNote,
       ).toBeNull();
       // Applied native policy carries conditional timing note.
-      expect(presentContextPolicy(appliedOff.context.policy!, "en", mFallback).timingNote).toBe(
+      expect(presentedAppliedOff.timingNote).toBe(
         "When this harness applies it, changes apply on the next request.",
       );
     });
@@ -1521,10 +1477,7 @@ describe("selectAgentPanel", () => {
             },
           },
         ],
-        settings: {
-          ...DEFAULT_SERVER_SETTINGS,
-          idleCompaction: "onReturn",
-        },
+        settings: DEFAULT_SERVER_SETTINGS,
       };
       const staleOff = selectAgentPanel({
         projection: cachedOffProjection,
@@ -1541,7 +1494,6 @@ describe("selectAgentPanel", () => {
       expect(staleOffCopy.contextPolicy?.statusDetail?.toLowerCase()).not.toContain(
         "off for this session",
       );
-      expect(staleOffCopy.contextPolicy?.claudeIdleCompactionNote).toBeNull();
       expect(staleOffCopy.contextRows.some((row) => row.id === "threshold")).toBe(true);
       expect(staleOffCopy.contextMeter.ticks).toContain(65);
     });

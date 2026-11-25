@@ -2183,7 +2183,7 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
   );
   expect(screen.container.textContent).toContain("Saved, not applied");
   expect(screen.container.textContent).toContain(
-    "Claude idle compaction is still active because Off is not applied on this session.",
+    "This provider or model version cannot turn automatic compaction off.",
   );
   expect(
     Array.from(screen.container.querySelectorAll("button")).some(

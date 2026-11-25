@@ -656,7 +656,6 @@ export function MobileContextPolicySection(props: {
   const notes = [
     presented.activeAppliedNote,
     presented.divergenceNote,
-    presented.claudeIdleCompactionNote,
     presented.backgroundIgnoredNote,
     presented.nativeMayCompactEarlierNote,
     presented.timingNote,

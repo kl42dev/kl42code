@@ -733,7 +733,6 @@ function makeContextPolicyPanel(options: {
           ],
           settings: {
             ...DEFAULT_SERVER_SETTINGS,
-            idleCompaction: "onReturn",
             projectSettingsOverrides:
               options.projectDefault !== undefined &&
               options.projectDefault.mode !== "providerDefaults"
@@ -888,15 +887,13 @@ describe("AgentPanel Context Policy controls", () => {
     });
     const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
 
-    // Read-only viewer: sees honest status + Claude idle compaction still active, NO Edit or bypass buttons.
+    // Read-only viewer: sees honest status and parked reason, NO Edit or bypass buttons.
     setup({ panel: parkedPanel, canEditContextPolicy: false });
     await using screen = await render(directPanelElement(ref, 300));
     await expect.element(screen.getByText("Saved, not applied", { exact: true })).toBeVisible();
     await expect
       .element(
-        screen.getByText(
-          "Claude idle compaction is still active because Off is not applied on this session.",
-        ),
+        screen.getByText("This provider or model version cannot turn automatic compaction off."),
       )
       .toBeVisible();
     await expect

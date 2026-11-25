@@ -1,7 +1,5 @@
 import {
   resolveIdleCompaction,
-  type ContextPolicyAttachment,
-  type ContextPolicyEffectiveKey,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ProviderTurnTokenUsage,
@@ -15,78 +13,10 @@ import {
   COMPACTION_SUGGESTION_MIN_TOKENS,
   isClaudeResumeCompactionQuestion,
 } from "@t3tools/shared/claudeCompaction";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 
 import { resolvePendingHandoff } from "../handoff.ts";
 import type { ThreadStructure, ThreadStructureTurnItem } from "./models.ts";
-
-export function sameContextPolicyEffectiveKey(
-  left: ContextPolicyEffectiveKey,
-  right: ContextPolicyEffectiveKey,
-): boolean {
-  if (left.source !== right.source) return false;
-  switch (left.source) {
-    case "baseline":
-      return true;
-    case "thread":
-      return right.source === "thread" && left.revision === right.revision;
-    case "project":
-      return (
-        right.source === "project" &&
-        left.projectId === right.projectId &&
-        left.revision === right.revision
-      );
-  }
-}
-
-export function matchesProviderThreadContextPolicyAttachment(
-  attachment: ContextPolicyAttachment,
-  providerThread:
-    | Pick<OrchestrationV2ProviderThread, "id" | "providerSessionId" | "nativeThreadRef" | "status">
-    | undefined,
-): boolean {
-  if (providerThread === undefined) return false;
-  if (providerThread.status === "closed" || providerThread.status === "archived") return false;
-  return (
-    attachment.providerThreadId === providerThread.id &&
-    providerThread.providerSessionId !== null &&
-    attachment.providerSessionId === providerThread.providerSessionId &&
-    providerThread.nativeThreadRef !== null &&
-    attachment.nativeThreadId === providerThread.nativeThreadRef.nativeId
-  );
-}
-
-/**
- * Legacy Claude idle compaction stays active unless the current attachment has a confirmed
- * applied binding matching the effective policy key and target model selection.
- */
-export function isLegacyIdleCompactionSuppressedByPolicy(
-  projection:
-    | Pick<ThreadStructure, "thread" | "providerThreads" | "effectiveContextPolicy">
-    | null
-    | undefined,
-  selection: ModelSelection | null | undefined,
-): boolean {
-  if (projection == null || selection == null) return false;
-  const active = projection.providerThreads.find(
-    (candidate) => candidate.id === projection.thread.activeProviderThreadId,
-  );
-  const binding = active?.contextPolicyBinding;
-  if (binding === undefined || binding.result.status !== "applied") return false;
-  if (binding.result.target.mode !== "threshold" && binding.result.target.mode !== "off") {
-    return false;
-  }
-  if (!matchesProviderThreadContextPolicyAttachment(binding.attachment, active)) return false;
-  if (!modelSelectionsEqual(binding.basis.modelSelection, selection)) return false;
-  const effectiveKey: ContextPolicyEffectiveKey =
-    projection.effectiveContextPolicy?.key ??
-    (projection.thread.contextPolicy !== undefined &&
-    projection.thread.contextPolicyRevision !== undefined
-      ? { source: "thread", revision: projection.thread.contextPolicyRevision }
-      : { source: "baseline" });
-  return sameContextPolicyEffectiveKey(binding.key, effectiveKey);
-}
 
 // Fallback TTL: Claude's 1h cache plus slack.
 const CLAUDE_RESUME_COMPACTION_FALLBACK_MS = 70 * 60_000;
@@ -359,7 +289,6 @@ export function compactBeforeSendTokens(input: {
   readonly projection: Pick<
     ThreadStructure,
     | "thread"
-    | "effectiveContextPolicy"
     | "contextTransfers"
     | "providerThreads"
     | "providerTurns"
@@ -385,7 +314,6 @@ export function compactBeforeSendTokens(input: {
     !input.threadIdle ||
     COMPACT_COMMAND_PATTERN.test(input.text) ||
     resolveIdleCompaction(input.settings, provider.instanceId) === "off" ||
-    isLegacyIdleCompactionSuppressedByPolicy(projection, input.selection) ||
     !provider.slashCommands.some((command) => command.name === "compact") ||
     resolvePendingHandoff(projection, input.selection, input.providers) !== null ||
     projection.runtimeRequests.some((request) => request.status === "pending") ||
