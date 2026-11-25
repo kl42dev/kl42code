@@ -5,6 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
+  AccessibilityInfo: {
+    announceForAccessibility: () => {},
+    announceForAccessibilityWithOptions: () => {},
+  },
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: ({
     children,
@@ -55,13 +59,15 @@ vi.mock("../../../components/ui/Button", () => ({
   Button: ({
     label,
     disabled,
+    size = "default",
     onPress,
   }: {
     label: string;
     disabled?: boolean;
+    size?: string;
     onPress: () => void;
   }) => (
-    <button type="button" disabled={disabled} onClick={onPress}>
+    <button type="button" data-size={size} disabled={disabled} onClick={onPress}>
       {label}
     </button>
   ),
@@ -70,18 +76,23 @@ vi.mock("../../../components/ui/SegmentedControl", () => ({
   SegmentedControl: <Value extends string>({
     options,
     selected,
+    size = "default",
+    disabled,
     onSelect,
   }: {
     options: ReadonlyArray<{ readonly value: Value; readonly label: string }>;
     selected: Value;
+    size?: string;
+    disabled?: boolean;
     onSelect: (value: Value) => void;
   }) => (
-    <div role="radiogroup">
+    <div role="radiogroup" data-size={size} data-disabled={String(Boolean(disabled))}>
       {options.map((option) => (
         <button
           key={option.value}
           type="button"
           aria-pressed={option.value === selected}
+          disabled={disabled}
           onClick={() => onSelect(option.value)}
         >
           {option.label}
@@ -244,5 +255,55 @@ describe("ProjectContextPolicySection scope boundaries", () => {
       mode: "threshold",
       at: { unit: "windowShare", basisPoints: 750 },
     });
+  });
+
+  it("uses 44pt/48dp touch targets, propagates disabled to segmented controls, and renders a read-only summary when readOnly", () => {
+    const onSave = vi.fn<(policy: ContextPolicy | null) => void>();
+    const savedState: MobileProjectContextPolicyState = {
+      ...emptySupportedState,
+      effective: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      revision: "rev-1",
+      hasAnyEffective: true,
+    };
+
+    // Writable with in-flight save (`disabled={true}`): touch target sizes + disabled propagated to segmented controls.
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-a11y|env-1:proj-1"
+          state={savedState}
+          disabled
+          onSave={onSave}
+        />,
+      );
+    });
+    const groups = Array.from(container.querySelectorAll('[role="radiogroup"]'));
+    expect(groups.length).toBeGreaterThanOrEqual(2);
+    for (const group of groups) {
+      expect(group.getAttribute("data-size")).toBe("touch");
+      expect(group.getAttribute("data-disabled")).toBe("true");
+    }
+    const buttonsWithSize = Array.from(container.querySelectorAll("button[data-size]"));
+    expect(buttonsWithSize.length).toBeGreaterThan(0);
+    for (const btn of buttonsWithSize) {
+      expect(btn.getAttribute("data-size")).toBe("default");
+    }
+
+    // Read-only permission (`readOnly={true}`): renders summary text only, zero editor buttons/radiogroups/inputs.
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-a11y|env-1:proj-1"
+          state={savedState}
+          disabled
+          readOnly
+          onSave={onSave}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("Compact at 80% of window");
+    expect(container.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(container.querySelector("input")).toBeNull();
+    expect(container.querySelectorAll("button")).toHaveLength(0);
   });
 });

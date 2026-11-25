@@ -19,8 +19,8 @@ import {
 } from "@t3tools/contracts";
 import { formatCount } from "@t3tools/shared/usageFormat";
 import { useGT, useLocale, useMessages } from "gt-react-native";
-import { useRef, useState } from "react";
-import { Pressable, TextInput, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { AccessibilityInfo, Pressable, TextInput, View } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
@@ -382,7 +382,8 @@ function MobileContextPolicyEditor(props: {
           <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Policy mode")}</Text>
           <SegmentedControl
             variant="card"
-            size="compact"
+            size="touch"
+            disabled={props.saving}
             options={modeOptions}
             selected={mode}
             onSelect={(next) => {
@@ -405,7 +406,8 @@ function MobileContextPolicyEditor(props: {
             <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Unit")}</Text>
             <SegmentedControl
               variant="card"
-              size="compact"
+              size="touch"
+              disabled={props.saving}
               options={[
                 { value: "windowShare" as const, label: gt("% of window") },
                 { value: "tokens" as const, label: gt("Tokens") },
@@ -439,7 +441,7 @@ function MobileContextPolicyEditor(props: {
                   {gt("Background compaction")}
                 </Text>
                 <Button
-                  size="compact"
+                  size="default"
                   tone="secondary"
                   disabled={props.saving}
                   label={backgroundEnabled ? gt("Remove") : gt("Add")}
@@ -499,14 +501,14 @@ function MobileContextPolicyEditor(props: {
       <View className="flex-row flex-wrap gap-2">
         <Button
           tone="primary"
-          size="compact"
+          size="default"
           label={props.saving ? gt("Saving…") : gt("Apply")}
           loading={props.saving}
           onPress={() => void handleApply()}
         />
         <Button
           tone="secondary"
-          size="compact"
+          size="default"
           label={gt("Cancel")}
           disabled={props.saving}
           onPress={props.onCancel}
@@ -514,7 +516,7 @@ function MobileContextPolicyEditor(props: {
         {policy.canResetToProject ? (
           <Button
             tone="secondary"
-            size="compact"
+            size="default"
             label={
               policy.projectDefault !== undefined
                 ? gt("Use project default")
@@ -527,7 +529,7 @@ function MobileContextPolicyEditor(props: {
         {policy.canBypassToProviderDefaults && mode !== "defaults" ? (
           <Button
             tone="secondary"
-            size="compact"
+            size="default"
             label={gt("Use provider defaults")}
             disabled={props.saving}
             onPress={() => void props.onSubmit({ mode: "providerDefaults" })}
@@ -536,6 +538,16 @@ function MobileContextPolicyEditor(props: {
       </View>
     </View>
   );
+}
+
+function announcePolite(message: string) {
+  if (typeof AccessibilityInfo.announceForAccessibilityWithOptions === "function") {
+    AccessibilityInfo.announceForAccessibilityWithOptions(message, { queue: true });
+    return;
+  }
+  if (typeof AccessibilityInfo.announceForAccessibility === "function") {
+    AccessibilityInfo.announceForAccessibility(message);
+  }
 }
 
 function fieldForServerError(message: string): MobileFieldError["field"] {
@@ -565,6 +577,24 @@ export function MobileContextPolicySection(props: {
   } | null>(null);
 
   const { policy, presented } = props;
+  const previousStatusRef = useRef<string | null>(null);
+  const statusAnnouncement =
+    presented.statusDetail === null
+      ? presented.badgeLabel
+      : `${presented.badgeLabel}. ${presented.statusDetail}`;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- speaks committed status changes through the platform screen reader without moving focus
+  useEffect(() => {
+    if (previousStatusRef.current === null) {
+      previousStatusRef.current = statusAnnouncement;
+      return;
+    }
+    if (previousStatusRef.current !== statusAnnouncement) {
+      previousStatusRef.current = statusAnnouncement;
+      announcePolite(statusAnnouncement);
+    }
+  }, [statusAnnouncement]);
+
   const canOpenEditor =
     props.canEdit &&
     props.onSave !== undefined &&
@@ -592,6 +622,7 @@ export function MobileContextPolicySection(props: {
     if (result.ok) {
       pendingCommandRef.current = null;
       setExpanded(false);
+      announcePolite(gt("Compaction policy saved."));
       return;
     }
     if (result.cancelled) {
@@ -645,7 +676,7 @@ export function MobileContextPolicySection(props: {
         </View>
         {canOpenEditor ? (
           <Button
-            size="compact"
+            size="default"
             tone="secondary"
             label={expanded ? gt("Close") : gt("Edit policy")}
             onPress={() => {
@@ -670,7 +701,9 @@ export function MobileContextPolicySection(props: {
       </View>
 
       {presented.statusDetail !== null ? (
-        <Text className="text-xs text-foreground-muted">{presented.statusDetail}</Text>
+        <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
+          {presented.statusDetail}
+        </Text>
       ) : null}
 
       {notes.map((note) => (
@@ -684,7 +717,7 @@ export function MobileContextPolicySection(props: {
           <View className="flex-row flex-wrap gap-2">
             {canQuickReset ? (
               <Button
-                size="compact"
+                size="default"
                 tone="secondary"
                 disabled={saving}
                 label={
@@ -697,7 +730,7 @@ export function MobileContextPolicySection(props: {
             ) : null}
             {canQuickBypass ? (
               <Button
-                size="compact"
+                size="default"
                 tone="secondary"
                 disabled={saving}
                 label={gt("Use provider defaults")}

@@ -153,6 +153,7 @@ const { mocks } = vi.hoisted(() => {
       dispatchCommandResult: null as
         | (() => Effect.Effect<unknown, MockDispatchError | ConnectionTransientError>)
         | null,
+      announcements: [] as Array<string>,
     },
   };
 });
@@ -331,7 +332,14 @@ function getLinkedViewAtom(key: string) {
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
-  AccessibilityInfo: { announceForAccessibility: () => {} },
+  AccessibilityInfo: {
+    announceForAccessibility: (message: string) => {
+      mocks.announcements.push(message);
+    },
+    announceForAccessibilityWithOptions: (message: string) => {
+      mocks.announcements.push(message);
+    },
+  },
   useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
   View: ({ children, testID }: { children?: ReactNode; testID?: string }) => (
     <div data-testid={testID}>{children}</div>
@@ -382,18 +390,23 @@ vi.mock("../../components/ui/SegmentedControl", () => ({
   SegmentedControl: <Value extends string>({
     options,
     selected,
+    size = "default",
+    disabled,
     onSelect,
   }: {
     options: readonly { readonly value: Value; readonly label: string }[];
     selected: Value;
+    size?: string;
+    disabled?: boolean;
     onSelect: (value: Value) => void;
   }) => (
-    <div>
+    <div role="radiogroup" data-size={size} data-disabled={String(Boolean(disabled))}>
       {options.map((option) => (
         <button
           key={option.value}
           type="button"
           aria-pressed={option.value === selected}
+          disabled={disabled}
           onClick={() => onSelect(option.value)}
         >
           {option.label}
@@ -442,15 +455,18 @@ vi.mock("../../components/ui/Button", () => ({
     label,
     accessibilityLabel,
     disabled,
+    size = "default",
     onPress,
   }: {
     label: string;
     accessibilityLabel?: string;
     disabled?: boolean;
+    size?: string;
     onPress?: () => void;
   }) => (
     <button
       type="button"
+      data-size={size}
       aria-label={accessibilityLabel ?? label}
       disabled={disabled}
       onClick={onPress}
@@ -810,6 +826,7 @@ function setupMocks() {
   mocks.contextPolicyPermissionCalls = [];
   mocks.dispatchedCommands = [];
   mocks.dispatchCommandResult = null;
+  mocks.announcements = [];
 
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -2416,4 +2433,63 @@ it("saves explicit providerDefaults bypass on mobile when toggling Custom thresh
   expect(screen.container.textContent).toContain(
     "Provider auto-compaction estimate (~170,000 tokens)",
   );
+
+  // Touch target sizes & polite save/status announcements without moving focus.
+  const editButton = Array.from(screen.container.querySelectorAll("button")).find(
+    (btn) => btn.textContent === "Edit policy",
+  )!;
+  expect(editButton.getAttribute("data-size")).toBe("default");
+  act(() => editButton.click());
+  const policyRadios = Array.from(screen.container.querySelectorAll('[role="radiogroup"]'));
+  for (const group of policyRadios) {
+    expect(group.getAttribute("data-size")).toBe("touch");
+  }
+  const applyBtn = Array.from(screen.container.querySelectorAll("button")).find(
+    (btn) => btn.textContent === "Apply",
+  )!;
+  expect(applyBtn.getAttribute("data-size")).toBe("default");
+  const focusBefore = document.activeElement;
+  mocks.announcements = [];
+  await act(async () => {
+    applyBtn.click();
+    await Promise.resolve();
+  });
+  expect(mocks.announcements).toContain("Compaction policy saved.");
+  expect(document.activeElement).toBe(focusBefore);
+
+  // Asynchronous binding transition (pending -> applied) announces politely without moving focus.
+  mocks.announcements = [];
+  mocks.detailStructures.set(threadRefKey(threadRef), {
+    environmentId,
+    projection: {
+      ...baseProjection,
+      providerThreads: [
+        {
+          ...baseProjection.providerThreads[0]!,
+          contextPolicyBinding: {
+            key: { source: "thread", revision: cmdId },
+            basis: { modelSelection: sampleModelSelection, windowTokens: 200_000 },
+            attachment: {
+              providerThreadId: activePtId,
+              providerSessionId: sessionId,
+              nativeThreadId: "native-bypass",
+              generation: "g-1",
+            },
+            result: { status: "applied", target: { mode: "threshold", atTokens: 160_000 } },
+          },
+        },
+      ],
+    },
+  });
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+    />,
+  );
+  expect(mocks.announcements.some((line) => line.includes("Applied"))).toBe(true);
+  expect(document.activeElement).toBe(focusBefore);
 });

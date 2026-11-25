@@ -11,8 +11,8 @@ import {
 import type { ContextPoint, ContextPolicy } from "@t3tools/contracts";
 import { formatCount } from "@t3tools/shared/usageFormat";
 import { useGT, useLocale, useMessages } from "gt-react-native";
-import { useState } from "react";
-import { Pressable, TextInput, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { AccessibilityInfo, Pressable, TextInput, View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
@@ -254,7 +254,8 @@ function ProjectContextPolicyEditor(props: {
         <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Default mode")}</Text>
         <SegmentedControl
           variant="card"
-          size="compact"
+          size="touch"
+          disabled={props.disabled}
           options={[
             { value: "defaults" as const, label: gt("Provider defaults") },
             { value: "threshold" as const, label: gt("Custom threshold") },
@@ -275,7 +276,8 @@ function ProjectContextPolicyEditor(props: {
             <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Unit")}</Text>
             <SegmentedControl
               variant="card"
-              size="compact"
+              size="touch"
+              disabled={props.disabled}
               options={[
                 { value: "windowShare" as const, label: gt("% of window") },
                 { value: "tokens" as const, label: gt("Tokens") },
@@ -308,7 +310,7 @@ function ProjectContextPolicyEditor(props: {
                 {gt("Background compaction")}
               </Text>
               <Button
-                size="compact"
+                size="default"
                 tone="secondary"
                 disabled={props.disabled}
                 label={backgroundEnabled ? gt("Remove") : gt("Add")}
@@ -394,7 +396,7 @@ function ProjectContextPolicyEditor(props: {
       <View className="flex-row flex-wrap gap-2">
         <Button
           tone="primary"
-          size="compact"
+          size="default"
           disabled={props.disabled}
           label={gt("Save project default")}
           onPress={handleSave}
@@ -402,7 +404,7 @@ function ProjectContextPolicyEditor(props: {
         {props.state.hasAnyEffective || props.state.hasUnstampedRaw ? (
           <Button
             tone="secondary"
-            size="compact"
+            size="default"
             disabled={props.disabled}
             label={gt("Reset to provider defaults")}
             onPress={() => props.onSave(null)}
@@ -413,20 +415,47 @@ function ProjectContextPolicyEditor(props: {
   );
 }
 
+function announcePolite(message: string) {
+  if (typeof AccessibilityInfo.announceForAccessibilityWithOptions === "function") {
+    AccessibilityInfo.announceForAccessibilityWithOptions(message, { queue: true });
+    return;
+  }
+  if (typeof AccessibilityInfo.announceForAccessibility === "function") {
+    AccessibilityInfo.announceForAccessibility(message);
+  }
+}
+
 export function ProjectContextPolicySection(props: {
   readonly scopeKey: string;
   readonly state: MobileProjectContextPolicyState;
   readonly disabled: boolean;
+  readonly readOnly?: boolean;
   readonly onSave: (policy: ContextPolicy | null) => void;
 }) {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
-  if (!props.state.anySupported) return null;
-
   const summary = props.state.mixed
     ? gt("Mixed across checkouts")
     : formatSavedContextPolicy(props.state.effective, locale, resolve);
+  const committedKey = `${props.scopeKey}:${props.state.revision ?? "none"}:${summary}`;
+  const previousCommittedRef = useRef<{
+    readonly scopeKey: string;
+    readonly key: string;
+  } | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- speaks committed policy changes within the same scope without moving focus
+  useEffect(() => {
+    const previous = previousCommittedRef.current;
+    previousCommittedRef.current = { scopeKey: props.scopeKey, key: committedKey };
+    if (previous === null || previous.scopeKey !== props.scopeKey) return;
+    if (previous.key !== committedKey) {
+      announcePolite(gt("Default compaction policy updated: {summary}.", { summary }));
+    }
+  }, [committedKey, gt, props.scopeKey, summary]);
+
+  if (!props.state.anySupported) return null;
+
   const editorKey = `${props.scopeKey}:${props.state.revision ?? "none"}:${JSON.stringify(props.state.effective ?? null)}:${JSON.stringify(props.state.unstampedRaw ?? null)}`;
 
   return (
@@ -455,12 +484,21 @@ export function ProjectContextPolicySection(props: {
           </Text>
         </View>
       ) : null}
-      <ProjectContextPolicyEditor
-        key={editorKey}
-        state={props.state}
-        disabled={props.disabled}
-        onSave={props.onSave}
-      />
+      {props.readOnly ? (
+        <View className="flex-row items-start justify-between gap-3 px-4 py-3">
+          <Text className="text-sm text-foreground-muted">{gt("Saved policy")}</Text>
+          <Text className="min-w-0 flex-1 text-right text-sm text-foreground tabular-nums">
+            {summary}
+          </Text>
+        </View>
+      ) : (
+        <ProjectContextPolicyEditor
+          key={editorKey}
+          state={props.state}
+          disabled={props.disabled}
+          onSave={props.onSave}
+        />
+      )}
     </SettingsSection>
   );
 }

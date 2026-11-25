@@ -448,6 +448,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     scopeKey={`${selectedProjectKey ?? "none"}|${targetsKey}`}
                     state={projectContextPolicyState}
                     disabled={disabled}
+                    readOnly={!canWriteSettings}
                     onSave={writeProjectContextPolicy}
                   />
                 ) : null}
