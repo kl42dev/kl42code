@@ -43,6 +43,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -110,6 +111,14 @@ const makeStoreLayer = () => {
 
 const envId = EnvironmentId.make("env-local");
 const threadId = ThreadId.make("thread-stop-store");
+const instanceId = ProviderInstanceId.make("codex");
+const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+const defaultAuthority: ThreadTasksAuthority = {
+  audience: "ordinary",
+  sessionId: AuthSessionId.make("sess:stop-service"),
+  principal: "op-main",
+  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+};
 const rowKeyA = "a".repeat(64) as ThreadTaskKey;
 const rowKeyB = "b".repeat(64) as ThreadTaskKey;
 const genA = "1".repeat(64) as ThreadTaskGeneration;
@@ -912,6 +921,332 @@ describe("ThreadTaskStopStore", () => {
   );
 
   it.effect(
+    "delivers receipt and schedule change notifications when interrupted during SQL commit finalization",
+    () =>
+      Effect.gen(function* () {
+        // Part 1: Standalone ThreadTaskStopStore.insertOperation and recordOutcome.
+        {
+          const base = yield* SqlClient.SqlClient;
+          let commitGate: Effect.Effect<void> | undefined;
+          const wrappedSql = new Proxy(base, {
+            get(target, key, receiver) {
+              if (key !== "withTransaction") return Reflect.get(target, key, receiver);
+              const withTx: SqlClient.SqlClient["withTransaction"] = <A, E, R>(
+                transaction: Effect.Effect<A, E, R>,
+              ) =>
+                target.withTransaction(
+                  (commitGate === undefined ? Effect.void : target.afterCommit(commitGate)).pipe(
+                    Effect.andThen(transaction),
+                  ),
+                );
+              return withTx;
+            },
+          });
+          const storeCtx = yield* Layer.build(
+            Layer.fresh(ThreadTaskStopStore.layer).pipe(
+              Layer.provide(Layer.succeed(SqlClient.SqlClient, wrappedSql)),
+            ),
+          );
+          const store = Context.get(storeCtx, ThreadTaskStopStore);
+
+          // 1a. insertOperation interrupted during commit finalization still publishes store.changes.
+          const insertCommitted = yield* Deferred.make<void>();
+          const finishInsertCommit = yield* Deferred.make<void>();
+          const insertObserved = yield* Deferred.make<ThreadTaskRequestId>();
+          const insertOpId = uuid(2110);
+          const insertSub = yield* store.changes.pipe(
+            Stream.filter((evt) => evt.operationId === insertOpId),
+            Stream.take(1),
+            Stream.runForEach((evt) => Deferred.succeed(insertObserved, evt.operationId)),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          commitGate = Deferred.succeed(insertCommitted, undefined).pipe(
+            Effect.andThen(Deferred.await(finishInsertCommit)),
+          );
+          const insertWriter = yield* store
+            .insertOperation({
+              operationId: insertOpId,
+              threadId,
+              operationKind: "tasks",
+              selectionKind: "row",
+              requestMethod: "applyThreadTaskAction",
+              destinationEnvironmentId: envId,
+              principal: "op-commit-int",
+              audience: "ordinary",
+              canonicalRequestDigest: digest,
+              targets: [
+                {
+                  ordinal: 0,
+                  rowKey: rowKeyA,
+                  action: "interruptTurn",
+                  targetKind: "provider",
+                  outcome: { state: "accepted" },
+                },
+              ],
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(insertCommitted);
+          yield* Effect.withFiber((fiber) =>
+            Effect.sync(() => insertWriter.interruptUnsafe(fiber.id)),
+          );
+          yield* Deferred.succeed(finishInsertCommit, undefined);
+          assert.isTrue(Exit.isFailure(yield* Fiber.await(insertWriter)));
+          commitGate = undefined;
+          assert.strictEqual(
+            Option.getOrThrow(yield* store.getOperation(insertOpId)).operation.revision,
+            1,
+          );
+          yield* Effect.yieldNow;
+          assert.isTrue(Option.isSome(yield* Deferred.poll(insertObserved)));
+          assert.strictEqual(yield* Deferred.await(insertObserved), insertOpId);
+          yield* Fiber.interrupt(insertSub);
+
+          // 1b. recordOutcome interrupted during commit finalization still publishes store.changes.
+          const outcomeCommitted = yield* Deferred.make<void>();
+          const finishOutcomeCommit = yield* Deferred.make<void>();
+          const outcomeObserved = yield* Deferred.make<ThreadTaskRequestId>();
+          const outcomeSub = yield* store.changes.pipe(
+            Stream.filter((evt) => evt.operationId === insertOpId),
+            Stream.take(1),
+            Stream.runForEach((evt) => Deferred.succeed(outcomeObserved, evt.operationId)),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          commitGate = Deferred.succeed(outcomeCommitted, undefined).pipe(
+            Effect.andThen(Deferred.await(finishOutcomeCommit)),
+          );
+          const outcomeWriter = yield* store
+            .recordOutcome({
+              operationId: insertOpId,
+              ordinal: 0,
+              outcome: { state: "confirmed", disposition: "interrupted" },
+              source: "evidence",
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(outcomeCommitted);
+          yield* Effect.withFiber((fiber) =>
+            Effect.sync(() => outcomeWriter.interruptUnsafe(fiber.id)),
+          );
+          yield* Deferred.succeed(finishOutcomeCommit, undefined);
+          assert.isTrue(Exit.isFailure(yield* Fiber.await(outcomeWriter)));
+          commitGate = undefined;
+          const afterOutcome = Option.getOrThrow(yield* store.getOperation(insertOpId));
+          assert.strictEqual(afterOutcome.operation.revision, 2);
+          assert.deepStrictEqual(afterOutcome.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          yield* Effect.yieldNow;
+          assert.isTrue(Option.isSome(yield* Deferred.poll(outcomeObserved)));
+          assert.strictEqual(yield* Deferred.await(outcomeObserved), insertOpId);
+          yield* Fiber.interrupt(outcomeSub);
+        }
+
+        // Part 2: ScheduledTaskService.applyThreadTaskScheduleAction (schedule Pause) interrupted
+        // during commit finalization still publishes both schedule invalidation and receipt change.
+        {
+          const schedProjectId = ProjectId.make("project:sched-commit-notify");
+          let scheduleCommitGate: Effect.Effect<void> | undefined;
+          const database = SqlitePersistence.layerMemory;
+          const replayLayer = ProviderReplayHarness.layerWithRegistry(
+            { name: "wp2a-schedule-commit-notify" },
+            ProviderAdapterRegistry.layerFromAdapters([
+              {
+                instanceId,
+                driver: ProviderDriverKind.make("codex"),
+                getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+                planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+              } as unknown as ProviderAdapter.ProviderAdapterV2["Service"],
+            ]),
+            { databaseLayer: database, runEffectWorker: false },
+          );
+          const wrappedScheduledLayer = Layer.unwrap(
+            Effect.gen(function* () {
+              const baseSql = yield* SqlClient.SqlClient;
+              const wrapped = new Proxy(baseSql, {
+                get(target, key, receiver) {
+                  if (key !== "withTransaction") return Reflect.get(target, key, receiver);
+                  const withTx: SqlClient.SqlClient["withTransaction"] = <A, E, R>(
+                    transaction: Effect.Effect<A, E, R>,
+                  ) =>
+                    target.withTransaction(
+                      (scheduleCommitGate === undefined
+                        ? Effect.void
+                        : target.afterCommit(scheduleCommitGate)
+                      ).pipe(Effect.andThen(transaction)),
+                    );
+                  return withTx;
+                },
+              });
+              return ScheduledTaskService.layer.pipe(
+                Layer.provide(Layer.succeed(SqlClient.SqlClient, wrapped)),
+              );
+            }),
+          );
+          const schedBaseLayer = Layer.mergeAll(
+            database,
+            replayLayer,
+            NodeCrypto.layer,
+            NodeServices.layer,
+            ManagedPolicy.layerTest().pipe(Layer.orDie),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed({
+                  projectId: schedProjectId,
+                  archivedAt: null,
+                  deletedAt: null,
+                } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/tmp/t3-sched-commit-notify",
+            }),
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          );
+
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const schedules = yield* ScheduledTaskService.ScheduledTaskService;
+            const store = yield* ThreadTaskStopStore;
+            const sql = yield* SqlClient.SqlClient;
+            const tid = ThreadId.make("thread:sched-commit-notify");
+            const scheduleId = ScheduledTaskId.make("schedule:commit-notify");
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("create:sched-commit-notify"),
+              threadId: tid,
+              projectId: schedProjectId,
+              title: "Schedule commit notify",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+            });
+            yield* schedules.upsert({
+              id: scheduleId,
+              title: "Notify check",
+              prompt: "Check prompt",
+              enabled: true,
+              schedule: { type: "interval", everyMs: 60_000 },
+              projectId: schedProjectId,
+              threadId: tid,
+              threadMode: "continue",
+              workspaceStrategy: { type: "root" },
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            });
+            const genRows = yield* sql<{
+              readonly config_generation: string;
+            }>`SELECT config_generation FROM scheduled_tasks WHERE task_id = ${scheduleId}`;
+            const configGeneration = genRows[0]!.config_generation;
+            const owner = { environmentId: envId, threadId: tid };
+            const fence = { kind: "schedule" as const, scheduleId, configGeneration };
+            const selection = {
+              kind: "row" as const,
+              action: "pauseSchedule" as const,
+              locator: { kind: "schedule" as const, scheduleId },
+              expectedGeneration: computeThreadTaskGeneration({
+                destinationEnvironmentId: envId,
+                threadId: tid,
+                action: "pauseSchedule",
+                fence,
+              }),
+            };
+            const work: ThreadTaskActiveWork = {
+              owner,
+              ownerAvailability: "complete",
+              sources: [],
+              rows: [],
+              backgroundOwners: [],
+              candidates: [
+                {
+                  owner,
+                  rowKey: rowKeyA,
+                  kind: "row",
+                  selection,
+                  fence,
+                },
+              ],
+            };
+            const stopService = yield* ThreadTaskStopService.pipe(
+              Effect.provide(
+                Layer.fresh(layerThreadTaskStopService).pipe(
+                  Layer.provide(
+                    Layer.succeed(ThreadTasksService, {
+                      readLocal: () => Effect.succeed(work),
+                      readSnapshot: () => Effect.die("unused"),
+                      subscribe: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            );
+
+            const opId = uuid(2111);
+            const schedCommitted = yield* Deferred.make<void>();
+            const finishSchedCommit = yield* Deferred.make<void>();
+            const receiptNotified = yield* Deferred.make<ThreadTaskRequestId>();
+            const scheduleDisabledNotified = yield* Deferred.make<boolean>();
+
+            const receiptSub = yield* store.changes.pipe(
+              Stream.filter((evt) => evt.operationId === opId),
+              Stream.take(1),
+              Stream.runForEach((evt) => Deferred.succeed(receiptNotified, evt.operationId)),
+              Effect.forkChild({ startImmediately: true }),
+            );
+            const scheduleSub = yield* schedules.subscribeList().pipe(
+              Stream.filter((list) =>
+                list.tasks.some((task) => task.id === scheduleId && task.enabled === false),
+              ),
+              Stream.take(1),
+              Stream.runForEach(() => Deferred.succeed(scheduleDisabledNotified, true)),
+              Effect.forkChild({ startImmediately: true }),
+            );
+
+            scheduleCommitGate = Deferred.succeed(schedCommitted, undefined).pipe(
+              Effect.andThen(Deferred.await(finishSchedCommit)),
+            );
+            const pauseFiber = yield* stopService
+              .apply({
+                owner,
+                authority: defaultAuthority,
+                request: { threadId: tid, requestId: opId, selection },
+              })
+              .pipe(Effect.forkChild);
+
+            yield* Deferred.await(schedCommitted);
+            yield* Effect.withFiber((fiber) =>
+              Effect.sync(() => pauseFiber.interruptUnsafe(fiber.id)),
+            );
+            yield* Deferred.succeed(finishSchedCommit, undefined);
+            assert.isTrue(Exit.isFailure(yield* Fiber.await(pauseFiber)));
+            scheduleCommitGate = undefined;
+
+            const [schedRow] = yield* sql<{ readonly enabled: number }>`
+              SELECT enabled FROM scheduled_tasks WHERE task_id = ${scheduleId}
+            `;
+            assert.strictEqual(schedRow?.enabled, 0);
+            const persisted = Option.getOrThrow(yield* store.getOperation(opId));
+            assert.deepStrictEqual(persisted.targets[0]?.outcome, {
+              state: "confirmed",
+              disposition: "paused",
+            });
+            yield* Effect.yieldNow;
+            assert.isTrue(Option.isSome(yield* Deferred.poll(receiptNotified)));
+            assert.strictEqual(yield* Deferred.await(receiptNotified), opId);
+            assert.isTrue(yield* Deferred.await(scheduleDisabledNotified));
+            yield* Fiber.interrupt(receiptSub);
+            yield* Fiber.interrupt(scheduleSub);
+          }).pipe(Effect.provide(wrappedScheduledLayer), Effect.provide(schedBaseLayer));
+        }
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
     "uses partial indexes without full table scans or temp B-trees for claim, due-time, drain, coalesce, and reconciliation queries",
     () =>
       Effect.gen(function* () {
@@ -1122,15 +1457,6 @@ describe("ThreadTaskStopStore", () => {
       }).pipe(Effect.scoped, Effect.provide(makeStoreLayer())),
   );
 });
-
-const instanceId = ProviderInstanceId.make("codex");
-const modelSelection = { instanceId, model: "gpt-5.1-codex" };
-const defaultAuthority: ThreadTasksAuthority = {
-  audience: "ordinary",
-  sessionId: AuthSessionId.make("sess:stop-service"),
-  principal: "op-main",
-  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
-};
 
 function makeIntegrationHarness(options?: {
   readonly extraCandidates?: (threadId: ThreadId) => Effect.Effect<

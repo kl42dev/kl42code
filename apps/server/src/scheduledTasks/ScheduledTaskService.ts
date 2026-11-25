@@ -1810,27 +1810,28 @@ export const layer = Layer.effect(
         const nowIso = iso(now);
         const origin = yield* readWebhookOrigin;
 
-        return yield* Effect.uninterruptibleMask((restore) =>
-          restore(
-            sql
-              .withTransaction(
-                Effect.gen(function* () {
-                  if (input.checkReplay !== undefined) {
-                    const replayed = yield* input
-                      .checkReplay()
-                      .pipe(
-                        Effect.mapError((error) => new ScheduleTaskReceiptCallbackError({ error })),
-                      );
-                    if (Option.isSome(replayed)) {
-                      return {
-                        outcome: replayed.value.outcome,
-                        receipt: replayed.value.receipt,
-                        mutated: false,
-                      };
-                    }
+        return yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              if (input.checkReplay !== undefined) {
+                const replayed = yield* input
+                  .checkReplay()
+                  .pipe(
+                    Effect.mapError((error) => new ScheduleTaskReceiptCallbackError({ error })),
+                  );
+                if (Option.isSome(replayed)) {
+                  if (input.afterCommit !== undefined) {
+                    yield* sql.afterCommit(input.afterCommit(replayed.value.receipt));
                   }
+                  return {
+                    outcome: replayed.value.outcome,
+                    receipt: replayed.value.receipt,
+                    mutated: false,
+                  };
+                }
+              }
 
-                  const rows = yield* sql<ScheduledTaskRow>`
+              const rows = yield* sql<ScheduledTaskRow>`
                 SELECT
                   task_id,
                   title,
@@ -1859,23 +1860,23 @@ export const layer = Layer.effect(
                 FROM scheduled_tasks
                 WHERE task_id = ${input.scheduleId}
               `;
-                  const row = rows[0];
-                  let outcome: ThreadTaskOutcomeV1;
-                  let mutated = false;
+              const row = rows[0];
+              let outcome: ThreadTaskOutcomeV1;
+              let mutated = false;
 
-                  if (row === undefined) {
-                    outcome = { state: "ended", terminalStatus: "removed" };
-                  } else if (row.thread_id !== input.threadId) {
-                    outcome = { state: "refused", reason: "ownership_mismatch" };
-                  } else if (row.config_generation !== input.expectedConfigGeneration) {
+              if (row === undefined) {
+                outcome = { state: "ended", terminalStatus: "removed" };
+              } else if (row.thread_id !== input.threadId) {
+                outcome = { state: "refused", reason: "ownership_mismatch" };
+              } else if (row.config_generation !== input.expectedConfigGeneration) {
+                outcome = { state: "refused", reason: "stale_generation" };
+              } else {
+                const current = yield* decodeRow(row, origin);
+                if (input.action === "pauseSchedule") {
+                  if (!current.enabled) {
                     outcome = { state: "refused", reason: "stale_generation" };
                   } else {
-                    const current = yield* decodeRow(row, origin);
-                    if (input.action === "pauseSchedule") {
-                      if (!current.enabled) {
-                        outcome = { state: "refused", reason: "stale_generation" };
-                      } else {
-                        const updated = yield* sql<{ readonly task_id: string }>`
+                    const updated = yield* sql<{ readonly task_id: string }>`
                       UPDATE scheduled_tasks
                       SET enabled = 0,
                           next_run_at = NULL,
@@ -1886,27 +1887,27 @@ export const layer = Layer.effect(
                         AND enabled = 1
                       RETURNING task_id
                     `;
-                        if (updated.length === 0) {
-                          outcome = { state: "refused", reason: "stale_generation" };
-                        } else {
-                          mutated = true;
-                          outcome = { state: "confirmed", disposition: "paused" };
-                        }
-                      }
+                    if (updated.length === 0) {
+                      outcome = { state: "refused", reason: "stale_generation" };
                     } else {
-                      if (current.enabled) {
-                        outcome = { state: "refused", reason: "stale_generation" };
-                      } else if (
-                        current.schedule.type === "webhook" &&
-                        webhookPolicyBlock !== undefined
-                      ) {
-                        outcome = { state: "refused", reason: "policy_denied" };
-                      } else {
-                        const next = nextRunAt({ enabled: true, schedule: current.schedule }, now);
-                        if (current.schedule.type === "once" && next === null) {
-                          outcome = { state: "refused", reason: "schedule_expired" };
-                        } else {
-                          const updated = yield* sql<{ readonly task_id: string }>`
+                      mutated = true;
+                      outcome = { state: "confirmed", disposition: "paused" };
+                    }
+                  }
+                } else {
+                  if (current.enabled) {
+                    outcome = { state: "refused", reason: "stale_generation" };
+                  } else if (
+                    current.schedule.type === "webhook" &&
+                    webhookPolicyBlock !== undefined
+                  ) {
+                    outcome = { state: "refused", reason: "policy_denied" };
+                  } else {
+                    const next = nextRunAt({ enabled: true, schedule: current.schedule }, now);
+                    if (current.schedule.type === "once" && next === null) {
+                      outcome = { state: "refused", reason: "schedule_expired" };
+                    } else {
+                      const updated = yield* sql<{ readonly task_id: string }>`
                         UPDATE scheduled_tasks
                         SET enabled = 1,
                             next_run_at = ${next},
@@ -1917,50 +1918,41 @@ export const layer = Layer.effect(
                           AND enabled = 0
                         RETURNING task_id
                       `;
-                          if (updated.length === 0) {
-                            outcome = { state: "refused", reason: "stale_generation" };
-                          } else {
-                            mutated = true;
-                            outcome = { state: "confirmed", disposition: "resumed" };
-                          }
-                        }
+                      if (updated.length === 0) {
+                        outcome = { state: "refused", reason: "stale_generation" };
+                      } else {
+                        mutated = true;
+                        outcome = { state: "confirmed", disposition: "resumed" };
                       }
                     }
                   }
+                }
+              }
 
-                  const receipt = yield* input
-                    .recordOutcome(outcome)
-                    .pipe(
-                      Effect.mapError((error) => new ScheduleTaskReceiptCallbackError({ error })),
-                    );
-                  return { outcome, receipt, mutated };
-                }),
-              )
-              .pipe(
-                Effect.mapError((cause): ScheduledTaskError | E =>
-                  isScheduleTaskReceiptCallbackError(cause)
-                    ? (cause.error as E)
-                    : isScheduledTaskError(cause)
-                      ? cause
-                      : taskError("Could not apply schedule task action.", {
-                          taskId: input.scheduleId,
-                          cause,
-                        }),
-                ),
-              ),
-          ).pipe(
-            Effect.tap((txResult) =>
-              Effect.gen(function* () {
-                if (txResult.mutated) {
-                  yield* notifyChanged;
-                }
-                if (input.afterCommit !== undefined) {
-                  yield* input.afterCommit(txResult.receipt);
-                }
-              }),
+              const receipt = yield* input
+                .recordOutcome(outcome)
+                .pipe(Effect.mapError((error) => new ScheduleTaskReceiptCallbackError({ error })));
+              if (mutated) {
+                yield* sql.afterCommit(notifyChanged);
+              }
+              if (input.afterCommit !== undefined) {
+                yield* sql.afterCommit(input.afterCommit(receipt));
+              }
+              return { outcome, receipt, mutated };
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause): ScheduledTaskError | E =>
+              isScheduleTaskReceiptCallbackError(cause)
+                ? (cause.error as E)
+                : isScheduledTaskError(cause)
+                  ? cause
+                  : taskError("Could not apply schedule task action.", {
+                      taskId: input.scheduleId,
+                      cause,
+                    }),
             ),
-          ),
-        );
+          );
       });
 
     const forgetWebhookTask = (id: ScheduledTaskId) =>

@@ -1076,23 +1076,23 @@ export class ThreadTaskStopStore extends Context.Service<
           insertOperationInTransaction,
 
           insertOperation: Effect.fn("ThreadTaskStopStore.insertOperation")(function* (input) {
-            return yield* Effect.uninterruptibleMask((restore) =>
-              restore(
-                sql
-                  .withTransaction(insertOperationInTransaction(input))
-                  .pipe(Effect.mapError(toThreadTasksError)),
-              ).pipe(
-                Effect.tap((result) =>
-                  result.kind === "inserted"
-                    ? notifyCommitted({
-                        threadId: result.operation.threadId,
-                        operationId: result.operation.operationId,
-                        hasPendingWork: result.hasPendingWork,
-                      })
-                    : Effect.void,
+            return yield* sql
+              .withTransaction(
+                insertOperationInTransaction(input).pipe(
+                  Effect.tap((result) =>
+                    result.kind === "inserted"
+                      ? sql.afterCommit(
+                          notifyCommitted({
+                            threadId: result.operation.threadId,
+                            operationId: result.operation.operationId,
+                            hasPendingWork: result.hasPendingWork,
+                          }),
+                        )
+                      : Effect.void,
+                  ),
                 ),
-              ),
-            );
+              )
+              .pipe(Effect.mapError(toThreadTasksError));
           }),
 
           notifyCommitted,
@@ -1627,13 +1627,13 @@ export class ThreadTaskStopStore extends Context.Service<
           notifyOutcomeRecorded,
 
           recordOutcome: Effect.fn("ThreadTaskStopStore.recordOutcome")(function* (input) {
-            const result = yield* Effect.uninterruptibleMask((restore) =>
-              restore(
-                sql
-                  .withTransaction(recordOutcomeInTransaction(input))
-                  .pipe(Effect.mapError(toThreadTasksError)),
-              ).pipe(Effect.tap(notifyOutcomeRecorded)),
-            );
+            const result = yield* sql
+              .withTransaction(
+                recordOutcomeInTransaction(input).pipe(
+                  Effect.tap((recorded) => sql.afterCommit(notifyOutcomeRecorded(recorded))),
+                ),
+              )
+              .pipe(Effect.mapError(toThreadTasksError));
             return { updated: result.updated, currentOutcome: result.currentOutcome };
           }),
 
@@ -1754,22 +1754,26 @@ export class ThreadTaskStopStore extends Context.Service<
                       }
                     }
 
-                    return { settledUnissued, markedLost, requeued, changedOps };
+                    if (requeued > 0 || changedOps.size > 0) {
+                      const pendingRequeued = requeued;
+                      const pendingOps = Array.from(changedOps.entries());
+                      yield* sql.afterCommit(
+                        Effect.gen(function* () {
+                          if (pendingRequeued > 0) {
+                            yield* notifyAvailable;
+                          }
+                          for (const [operationId, threadId] of pendingOps) {
+                            yield* publishChange({ threadId, operationId });
+                          }
+                        }),
+                      );
+                    }
+                    return { settledUnissued, markedLost, requeued };
                   }),
                 )
                 .pipe(Effect.mapError(toThreadTasksError));
 
-              if (summary.requeued > 0) {
-                yield* notifyAvailable;
-              }
-              for (const [operationId, threadId] of summary.changedOps) {
-                yield* publishChange({ threadId, operationId });
-              }
-              return {
-                settledUnissued: summary.settledUnissued,
-                markedLost: summary.markedLost,
-                requeued: summary.requeued,
-              };
+              return summary;
             },
           ),
 
