@@ -10,6 +10,9 @@ import {
   EventId,
   MessageId,
   NodeId,
+  PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
+  PeerThreadChildStatusFrameV1,
+  type PeerThreadChildStatusV1,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -40,10 +43,17 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Sse from "effect/encoding/Sse";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as LinkThreadHttp from "../peer/linkThreadHttp.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -52,6 +62,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -3538,6 +3549,29 @@ describe("ThreadTasksService", () => {
               pendingBackgroundTasks,
             },
           });
+          const ownerNode = {
+            id: EventId.make("e:rp:parent-child-node"),
+            type: "node.updated" as const,
+            threadId: parentChildId,
+            occurredAt: now,
+            payload: {
+              id: childOwnerNodeId,
+              threadId: parentChildId,
+              runId: null,
+              parentNodeId: null,
+              rootNodeId: childOwnerNodeId,
+              kind: "subagent" as const,
+              status: "completed" as const,
+              countsForRun: false,
+              providerThreadId: ptOwnerNode,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: now,
+            },
+          };
           yield* eventSink.write({
             events: [
               {
@@ -3545,34 +3579,13 @@ describe("ThreadTasksService", () => {
                 type: "thread.created",
                 threadId: parentChildId,
                 occurredAt: now,
-                payload: makeThread(parentChildId, now),
-              },
-              {
-                id: EventId.make("e:rp:parent-child-node"),
-                type: "node.updated",
-                threadId: parentChildId,
-                occurredAt: now,
                 payload: {
-                  id: childOwnerNodeId,
-                  threadId: parentChildId,
-                  runId: null,
-                  parentNodeId: null,
-                  rootNodeId: childOwnerNodeId,
-                  kind: "subagent",
-                  status: "completed",
-                  countsForRun: false,
-                  providerThreadId: ptOwnerNode,
-                  providerTurnId: null,
-                  nativeItemRef: null,
-                  runtimeRequestId: null,
-                  checkpointScopeId: null,
-                  startedAt: now,
-                  completedAt: now,
+                  ...makeThread(parentChildId, now),
+                  delegatedFrom: { environmentId: envId, threadId: parentId, title: "Parent" },
+                  linkOrigin: { sessionId: callerSessionId, label: "Parent" },
                 },
               },
-              makeOwnerNodeRosterEvent("e:rp:owner-node-roster:on", [
-                { taskId: "roster:on", kind: "command", description: "active child roster" },
-              ]),
+              makeOwnerNodeRosterEvent("e:rp:owner-node-roster:initially-empty", []),
               {
                 id: EventId.make("e:rp:subagent-parent-child"),
                 type: "subagent.updated",
@@ -3613,33 +3626,199 @@ describe("ThreadTasksService", () => {
               Stream.runForEach((frame) => Queue.offer(parentFrames, frame)),
               Effect.forkScoped,
             );
-          const parentInitial = yield* takeCut(parentFrames);
-          const initialChildRow = parentInitial
-            .flatMap((f) => (f.kind === "rows" ? f.entries : []))
-            .find(
-              (e) =>
-                e.kind === "row" &&
-                e.row.kind === "child" &&
-                e.row.navigation?.kind === "thread" &&
-                e.row.navigation.threadId === parentChildId,
-            );
-          assert.isDefined(initialChildRow);
-          const parentChildRowKey = initialChildRow?.kind === "row" ? initialChildRow.row.key : "";
+          const route = yield* HttpRouter.toHttpEffect(
+            LinkThreadHttp.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(ThreadTasksService.ThreadTasksService, tasks),
+                  Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
+                  Layer.succeed(EventSink.EventSinkV2, eventSink),
+                  Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                    getEnvironmentId: Effect.succeed(envId),
+                    getDescriptor: Effect.die("unused"),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const response = yield* route.pipe(
+            Effect.provideService(
+              HttpServerRequest.HttpServerRequest,
+              HttpServerRequest.fromWeb(
+                new Request(`http://127.0.0.1${PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE}`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    version: 1,
+                    parentEnvironmentId: envId,
+                    parentThreadId: parentId,
+                    childThreadIds: [parentChildId],
+                  }),
+                }),
+              ),
+            ),
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+                  authenticateMcpClient: () =>
+                    Effect.succeed({
+                      sessionId: AuthSessionId.make(callerSessionId),
+                      label: "Parent",
+                      access: "read-only",
+                      peerLink: true,
+                      mayShareDevices: false,
+                    }),
+                }),
+                Layer.mock(ThreadManagement.ThreadManagementService)({}),
+                Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
+                ServerSettings.layerTest({ linkedEnvironmentsEnabled: true }),
+                NodeCrypto.layer,
+              ),
+            ),
+          );
+          assert.strictEqual(response.status, 200);
+          if (response.body._tag !== "Stream")
+            return yield* Effect.die("Expected child-status SSE");
+          const decodeStatus = Schema.decodeUnknownEffect(
+            Schema.fromJsonString(Schema.toCodecJson(PeerThreadChildStatusFrameV1)),
+          );
+          const httpStatuses = yield* Queue.unbounded<PeerThreadChildStatusV1>();
+          yield* response.body.stream.pipe(
+            Stream.decodeText,
+            Stream.pipeThroughChannel(Sse.decode()),
+            Stream.mapEffect((event) => decodeStatus(event.data)),
+            Stream.runForEach((frame) =>
+              frame.kind === "rows" ? Queue.offerAll(httpStatuses, frame.children) : Effect.void,
+            ),
+            Effect.forkScoped,
+          );
+          const activeStatus: PeerThreadChildStatusV1 = {
+            threadId: parentChildId,
+            status: "active",
+            activity: ["background"],
+          };
+          const idleStatus: PeerThreadChildStatusV1 = { threadId: parentChildId, status: "idle" };
+          assert.deepEqual(yield* Queue.take(httpStatuses), idleStatus);
 
-          // Clear the referenced roster under reportingThreadId -> parent stream must remove parentChildRowKey.
+          const isChild = (entry: {
+            readonly kind: string;
+            readonly row?: (typeof directFirst.rows)[number];
+          }) =>
+            entry.kind === "row" &&
+            entry.row?.kind === "child" &&
+            entry.row.navigation?.kind === "thread" &&
+            entry.row.navigation.threadId === parentChildId;
+          const parentInitial = yield* takeCut(parentFrames);
+          assert.isFalse(parentInitial.some((f) => f.kind === "rows" && f.entries.some(isChild)));
+
+          // Write the roster while its owner node is missing, then insert the node.
+          const liveRoster = [
+            { taskId: "roster:on", kind: "command" as const, description: "active child roster" },
+          ];
+          yield* eventSink.write({
+            events: [makeOwnerNodeRosterEvent("e:rp:owner-node-roster:on", liveRoster)],
+          });
+          yield* eventSink.write({ events: [ownerNode] });
+          yield* TestClock.adjust("500 millis");
+          const appeared = (yield* Queue.clear(parentFrames))
+            .flatMap((f) => (f.kind === "patch" ? f.upserts : []))
+            .find(isChild);
+          assert.isDefined(appeared, "inserting the owner node must wake the mounted parent");
+          assert.deepEqual(yield* Queue.clear(httpStatuses), [activeStatus]);
+          const parentChildRowKey = appeared?.kind === "row" ? appeared.row.key : "";
+
+          // Clear and reopen under the reporting thread after the provider ID drops out of interest.
           yield* eventSink.write({
             events: [makeOwnerNodeRosterEvent("e:rp:owner-node-roster:off", [])],
           });
           yield* TestClock.adjust("500 millis");
-          const parentUpdated = yield* takeCut(parentFrames);
-          const removedChild = parentUpdated.some(
-            (f) =>
-              f.kind === "patch" &&
-              f.removes.some((r) => r.kind === "row" && r.key === parentChildRowKey),
-          );
           assert.isTrue(
-            removedChild,
-            "parent stream must wake and remove local child row when referenced roster clears under another threadId",
+            (yield* Queue.clear(parentFrames)).some(
+              (f) =>
+                f.kind === "patch" &&
+                f.removes.some((r) => r.kind === "row" && r.key === parentChildRowKey),
+            ),
+            "clearing the roster must remove the child",
+          );
+          assert.deepEqual(yield* Queue.clear(httpStatuses), [idleStatus]);
+
+          yield* eventSink.write({
+            events: [makeOwnerNodeRosterEvent("e:rp:owner-node-roster:back", liveRoster)],
+          });
+          const fresh = yield* tasks.readSnapshot({
+            owner: { environmentId: envId, threadId: parentId },
+            authority: ordinaryOperator,
+          });
+          assert.isTrue(fresh.rows.some((row) => isChild({ kind: "row", row })));
+          yield* TestClock.adjust("500 millis");
+          assert.isTrue(
+            (yield* Queue.clear(parentFrames)).some(
+              (f) => f.kind === "patch" && f.upserts.some(isChild),
+            ),
+            "reopening the roster under the reporting thread must wake the mounted parent",
+          );
+          assert.deepEqual(yield* Queue.clear(httpStatuses), [activeStatus]);
+
+          const reportingReader = yield* eventSink.openTasksInvalidationReader({
+            threadIds: [reportingThreadId],
+          });
+          yield* eventSink.write({
+            events: [
+              {
+                ...ownerNode,
+                id: EventId.make("e:rp:owner-node:moved"),
+                threadId: reportingThreadId,
+                payload: { ...ownerNode.payload, threadId: reportingThreadId },
+              },
+            ],
+          });
+          assert.isTrue(yield* reportingReader.clearDirty, "the new node owner must be notified");
+          yield* TestClock.adjust("500 millis");
+          assert.isTrue(
+            (yield* Queue.clear(parentFrames)).some(
+              (f) =>
+                f.kind === "patch" &&
+                f.removes.some((r) => r.kind === "row" && r.key === parentChildRowKey),
+            ),
+            "moving the owner node must wake its previous owner",
+          );
+          assert.deepEqual(yield* Queue.clear(httpStatuses), [idleStatus]);
+
+          const freshOwnerNodeId = NodeId.make("node:rp:fresh-owner");
+          yield* eventSink.write({
+            events: [
+              {
+                ...ownerNode,
+                id: EventId.make("e:rp:fresh-owner-node"),
+                payload: {
+                  ...ownerNode.payload,
+                  id: freshOwnerNodeId,
+                  rootNodeId: freshOwnerNodeId,
+                },
+              },
+            ],
+          });
+          yield* TestClock.adjust("500 millis");
+          assert.deepEqual(yield* Queue.clear(httpStatuses), []);
+          const firstRoster = makeOwnerNodeRosterEvent("e:rp:first-roster", liveRoster);
+          yield* eventSink.write({
+            events: [
+              {
+                ...firstRoster,
+                payload: {
+                  ...firstRoster.payload,
+                  id: ProviderThreadId.make("pt:rp:first-roster"),
+                  ownerNodeId: freshOwnerNodeId,
+                },
+              },
+            ],
+          });
+          yield* TestClock.adjust("500 millis");
+          assert.deepEqual(yield* Queue.clear(httpStatuses), [activeStatus]);
+          assert.isTrue(
+            (yield* Queue.clear(parentFrames)).some(
+              (frame) => frame.kind === "patch" && frame.upserts.some(isChild),
+            ),
+            "the first provider write for a new owner must wake the mounted parent",
           );
 
           yield* Fiber.interrupt(parentFiber);

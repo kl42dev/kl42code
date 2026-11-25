@@ -147,13 +147,14 @@ function isTasksRelevantTurnItemType(type: OrchestrationV2TurnItem["type"]): boo
 
 /**
  * Static, content-free classification of domain events for Tasks routing.
- * Collects only the thread and provider-owner IDs the events name; readers compare cuts.
+ * Uses event IDs and the projection write's ownership metadata; readers compare cuts.
  */
 function collectTasksInvalidationTargets(
   events: ReadonlyArray<OrchestrationV2StoredEvent>,
+  ownershipThreadIds: ReadonlyArray<ThreadId>,
 ): TasksInvalidationTargets {
   if (events.length === 0) return EMPTY_TASKS_INVALIDATION_TARGETS;
-  const threadIds = new Set<ThreadId>();
+  const threadIds = new Set(ownershipThreadIds);
   const providerThreadIds = new Set<ProviderThreadId>();
   for (const stored of events) {
     const event = stored.event;
@@ -201,6 +202,9 @@ function collectTasksInvalidationTargets(
         }
         providerThreadIds.add(event.payload.id);
         break;
+      case "node.updated":
+        // Only inserts and moves contribute ownership metadata.
+        break;
       case "provider-turn.updated":
         threadIds.add(event.threadId);
         providerThreadIds.add(event.payload.providerThreadId);
@@ -238,7 +242,6 @@ function collectTasksInvalidationTargets(
       case "thread.model-selection-updated":
       case "thread.guest-share-updated":
       case "run.output-submitted":
-      case "node.updated":
       case "plan.updated":
       case "checkpoint-scope.created":
       case "checkpoint.captured":
@@ -796,34 +799,36 @@ const layerBase: Layer.Layer<
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       commandId?: CommandId,
     ) {
+      const ownershipThreadIds: Array<ThreadId> = [];
       const append = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
         eventStore.append({ ...(commandId === undefined ? {} : { commandId }), events });
       const terminal = (event: OrchestrationV2DomainEvent) =>
         event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload);
-      let storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
-      if (events.some(terminal)) {
-        const stored: Array<OrchestrationV2StoredEvent> = [];
-        for (const event of events) {
-          // Compute totals from the same projection state the terminal event will describe.
-          if (event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload)) {
-            const update = yield* projectionStore.apply(event);
-            stored.push(
-              ...(yield* append([update === undefined ? event : { ...event, ...update }])),
-            );
-          } else {
-            const items = yield* append([event]);
-            stored.push(...items);
-            for (const item of items) yield* projectionStore.apply(item.event);
+      const storedEvents = yield* Effect.gen(function* () {
+        if (events.some(terminal)) {
+          const stored: Array<OrchestrationV2StoredEvent> = [];
+          for (const event of events) {
+            // Compute totals from the same projection state the terminal event will describe.
+            if (event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload)) {
+              const update = yield* projectionStore.apply(event);
+              stored.push(
+                ...(yield* append([update === undefined ? event : { ...event, ...update }])),
+              );
+            } else {
+              const items = yield* append([event]);
+              stored.push(...items);
+              for (const item of items) yield* projectionStore.apply(item.event);
+            }
           }
+          return stored;
         }
-        storedEvents = stored;
-      } else {
-        storedEvents = yield* append(events);
-        yield* Effect.forEach(storedEvents, (stored) => projectionStore.apply(stored.event), {
+        const stored = yield* append(events);
+        yield* Effect.forEach(stored, (item) => projectionStore.apply(item.event), {
           concurrency: 1,
           discard: true,
         });
-      }
+        return stored;
+      }).pipe(Effect.provideService(ProjectionStore.ProjectionOwnerThreadIds, ownershipThreadIds));
       const sequence = storedEvents.at(-1)?.sequence;
       if (sequence !== undefined) {
         const batch = yield* CurrentProviderBatch;
@@ -835,7 +840,7 @@ const layerBase: Layer.Layer<
       return {
         storedEvents,
         outcomes: yield* runOutcomes.prepare(storedEvents),
-        tasksTargets: collectTasksInvalidationTargets(storedEvents),
+        tasksTargets: collectTasksInvalidationTargets(storedEvents, ownershipThreadIds),
       };
     });
 

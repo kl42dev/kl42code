@@ -1163,6 +1163,11 @@ export class ProviderBatchProjectionState extends Context.Reference<
   defaultValue: () => undefined,
 }) {}
 
+export const ProjectionOwnerThreadIds = Context.Reference<Array<ThreadId> | undefined>(
+  "t3/orchestration-v2/ProjectionStore/ProjectionOwnerThreadIds",
+  { defaultValue: () => undefined },
+);
+
 // Runs per projected event or once per batch; the projection or batch commit span traces it.
 export const writeThreadTouches = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
@@ -2990,6 +2995,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "node.updated": {
+              const ownershipThreadIds = yield* ProjectionOwnerThreadIds;
+              if (ownershipThreadIds !== undefined) {
+                const [prior] = yield* sql<{ readonly thread_id: ThreadId }>`
+                  SELECT thread_id FROM orchestration_v2_projection_nodes
+                  WHERE node_id = ${event.payload.id}
+                `;
+                if (prior?.thread_id !== event.payload.threadId) {
+                  if (prior !== undefined) ownershipThreadIds.push(prior.thread_id);
+                  ownershipThreadIds.push(event.payload.threadId);
+                }
+              }
               const payloadJson = yield* encodeNodePayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
@@ -3168,21 +3184,47 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "provider-thread.updated": {
-              const existingRows = (event.payload.pendingBackgroundTasks ?? []).some(
+              const ownershipThreadIds = yield* ProjectionOwnerThreadIds;
+              const needsPriorPayload = (event.payload.pendingBackgroundTasks ?? []).some(
                 (task) => task.runId === undefined,
-              )
-                ? yield* sql<PayloadRow>`
-                    SELECT payload_json
-                    FROM orchestration_v2_projection_provider_threads
-                    WHERE provider_thread_id = ${event.payload.id}
-                    LIMIT 1
-                  `
-                : [];
-              const existing = existingRows[0];
+              );
+              const [existing] =
+                ownershipThreadIds !== undefined || needsPriorPayload
+                  ? yield* sql<{
+                      readonly app_thread_id: ThreadId | null;
+                      readonly prior_node_thread_id: ThreadId | null;
+                      readonly node_thread_id: ThreadId | null;
+                      readonly payload_json: string | null;
+                    }>`
+                      SELECT
+                        prior.thread_id AS app_thread_id,
+                        prior_node.thread_id AS prior_node_thread_id,
+                        owner_node.thread_id AS node_thread_id,
+                        CASE WHEN ${needsPriorPayload} THEN prior.payload_json END AS payload_json
+                      FROM (SELECT 1)
+                      LEFT JOIN orchestration_v2_projection_provider_threads AS prior
+                        ON prior.provider_thread_id = ${event.payload.id}
+                      LEFT JOIN orchestration_v2_projection_nodes AS prior_node
+                        ON prior_node.node_id = prior.owner_node_id
+                      LEFT JOIN orchestration_v2_projection_nodes AS owner_node
+                        ON owner_node.node_id = ${event.payload.ownerNodeId}
+                    `
+                  : [];
+              if (ownershipThreadIds !== undefined && existing !== undefined) {
+                if (existing.app_thread_id !== null) {
+                  ownershipThreadIds.push(existing.app_thread_id);
+                }
+                if (existing.prior_node_thread_id !== null) {
+                  ownershipThreadIds.push(existing.prior_node_thread_id);
+                }
+                if (existing.node_thread_id !== null) {
+                  ownershipThreadIds.push(existing.node_thread_id);
+                }
+              }
               const payloadJson = yield* encodeProviderThreadPayload(
                 attributePendingBackgroundTasks(
                   event.payload,
-                  existing === undefined
+                  existing?.payload_json == null
                     ? undefined
                     : yield* decodeProviderThreadPayload(existing.payload_json),
                   event.runId,
