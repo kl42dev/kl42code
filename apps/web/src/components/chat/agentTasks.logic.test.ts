@@ -35,6 +35,7 @@ import {
   presentThreadTaskRow,
   presentThreadTaskStopSummary,
   presentThreadTasksStopAll,
+  presentThreadTasksUnavailable,
   promotePendingRequest,
   resolveTaskThreadNavigation,
   resolveTasksFocusFallback,
@@ -436,5 +437,22 @@ describe("agentTasks.logic", () => {
       expect(koTranslations[keyId]).not.toContain("알림");
       expect(koTranslations[keyId]).toContain("재개");
     }
+  });
+
+  it("uses neutral non-progress copy after stream retry exhaustion while keeping terminal reasons intact (R2-2)", () => {
+    for (const reason of ["offline", "incomplete"] as const) {
+      const text = presentThreadTasksUnavailable(reason, "direct", m, { exhausted: true });
+      expect(text).toMatch(/not available/i);
+      expect(text).not.toMatch(/reconnecting|retrying/i);
+    }
+    expect(
+      presentThreadTasksUnavailable("permission_denied", "direct", m, { exhausted: true }),
+    ).toContain("permission");
+    expect(presentThreadTasksUnavailable("expired", "linked", m, { exhausted: true })).toContain(
+      "expired",
+    );
+    expect(
+      presentThreadTasksUnavailable("unsupported", "direct", m, { exhausted: true }),
+    ).toContain("unavailable");
   });
 });

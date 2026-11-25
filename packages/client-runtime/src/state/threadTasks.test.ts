@@ -4056,4 +4056,136 @@ describe("Thread Tasks environment atoms", () => {
         unmountDirect();
       }),
   );
+
+  it.effect(
+    "reports stream exhaustion after retry budget, supports read-only manual refresh, and keeps terminal errors non-retryable (R2-2)",
+    () =>
+      Effect.gen(function* () {
+        let directAttempts = 0;
+        let applyCalls = 0;
+        let recoverDirect = false;
+        const { registry, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directStream: () => {
+              directAttempts += 1;
+              if (recoverDirect) {
+                return Stream.fromIterable(local.frames).pipe(Stream.concat(Stream.never));
+              }
+              return Stream.fromIterable(local.frames);
+            },
+            applyThreadTaskAction: () => {
+              applyCalls += 1;
+              return Effect.succeed({
+                version: 1 as const,
+                receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+              });
+            },
+          },
+        );
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const exhaustedAtom = atoms.directStreamExhaustedAtom(local.owner);
+        const unmountDirect = registry.mount(directAtom);
+        const unmountExhausted = registry.mount(exhaustedAtom);
+
+        yield* awaitAtom(registry, directAtom, (s) => s.sync.kind === "unavailable");
+        expect(registry.get(exhaustedAtom)).toBe(false);
+        for (let step = 0; step < 4; step += 1) {
+          yield* TestClock.adjust("5 seconds");
+        }
+        yield* awaitAtom(registry, exhaustedAtom, (exhausted) => exhausted === true);
+        expect(directAttempts).toBe(4);
+        yield* TestClock.adjust("10 seconds");
+        expect(directAttempts).toBe(4);
+
+        recoverDirect = true;
+        atoms.retryDirectTasks(registry, local.owner);
+        yield* awaitAtom(registry, directAtom, (s) => s.sync.kind === "ready");
+        expect(registry.get(exhaustedAtom)).toBe(false);
+        expect(directAttempts).toBe(5);
+        expect(applyCalls).toBe(0);
+
+        unmountExhausted();
+        unmountDirect();
+
+        // Terminal permission_denied never enters exhausted state and ignores manual refresh.
+        let deniedAttempts = 0;
+        const deniedRuntime = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directStream: () => {
+              deniedAttempts += 1;
+              return Stream.fail(
+                new EnvironmentAuthorizationError({
+                  requiredScope: AuthOrchestrationReadScope,
+                  message: "Denied",
+                }),
+              );
+            },
+          },
+        );
+        const deniedAtom = deniedRuntime.atoms.directTasksAtom(local.owner);
+        const deniedExhausted = deniedRuntime.atoms.directStreamExhaustedAtom(local.owner);
+        const unmountDenied = deniedRuntime.registry.mount(deniedAtom);
+        const unmountDeniedEx = deniedRuntime.registry.mount(deniedExhausted);
+        yield* awaitAtom(
+          deniedRuntime.registry,
+          deniedAtom,
+          (s) => s.sync.kind === "unavailable" && s.sync.reason === "permission_denied",
+        );
+        expect(deniedRuntime.registry.get(deniedExhausted)).toBe(false);
+        expect(deniedAttempts).toBe(1);
+        deniedRuntime.atoms.retryDirectTasks(deniedRuntime.registry, local.owner);
+        yield* TestClock.adjust(2_000);
+        expect(deniedAttempts).toBe(1);
+        expect(deniedRuntime.registry.get(deniedExhausted)).toBe(false);
+        unmountDeniedEx();
+        unmountDenied();
+
+        // Linked stream exhaustion on transient PeerLinkThreadReadError(unreachable) recovers on retryLinkedTasks.
+        let linkedAttempts = 0;
+        let recoverLinked = false;
+        const linkedRuntime = yield* makeTestRuntime(
+          { repositoryIdentity: false, peerThreadTasksRelayV1: true },
+          {
+            linkedStream: () => {
+              linkedAttempts += 1;
+              if (recoverLinked) {
+                return Stream.fromIterable(fixtures.linked.frames).pipe(
+                  Stream.concat(Stream.never),
+                );
+              }
+              return Stream.fail(
+                new PeerLinkThreadReadError({
+                  reason: "unreachable",
+                  label: "Studio",
+                  message: "Peer offline",
+                }),
+              );
+            },
+          },
+        );
+        const linkedTarget = {
+          viaEnvironmentId: local.owner.environmentId,
+          ...fixtures.linked.owner,
+        };
+        const linkedAtom = linkedRuntime.atoms.linkedTasksAtom(linkedTarget);
+        const linkedExhausted = linkedRuntime.atoms.linkedStreamExhaustedAtom(linkedTarget);
+        const unmountLinked = linkedRuntime.registry.mount(linkedAtom);
+        const unmountLinkedEx = linkedRuntime.registry.mount(linkedExhausted);
+        yield* awaitAtom(linkedRuntime.registry, linkedAtom, (s) => s.sync.kind === "unavailable");
+        for (let step = 0; step < 4; step += 1) {
+          yield* TestClock.adjust("5 seconds");
+        }
+        yield* awaitAtom(linkedRuntime.registry, linkedExhausted, (ex) => ex === true);
+        expect(linkedAttempts).toBe(4);
+        recoverLinked = true;
+        linkedRuntime.atoms.retryLinkedTasks(linkedRuntime.registry, linkedTarget);
+        yield* awaitAtom(linkedRuntime.registry, linkedAtom, (s) => s.sync.kind === "ready");
+        expect(linkedRuntime.registry.get(linkedExhausted)).toBe(false);
+        expect(linkedAttempts).toBe(5);
+        unmountLinkedEx();
+        unmountLinked();
+      }),
+  );
 });

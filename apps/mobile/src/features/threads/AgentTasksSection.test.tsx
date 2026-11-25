@@ -42,6 +42,8 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     startScheduleById: vi.fn(),
     connectLinked: vi.fn(),
     applyTaskAction: vi.fn(),
+    retryTasks: vi.fn(),
+    exhausted: false,
     canAct: true,
     canEditSchedule: true,
     ownConnectedEnvironments: new Set<string>(),
@@ -316,13 +318,23 @@ vi.mock("../../state/threadTasks", () => ({
     const state = useAtomValue(directStateAtom);
     if (target !== null) mocks.directTasksRenderCount += 1;
     const effective = target === null ? initialThreadTasksState : state;
-    return { state: effective, view: selectThreadTasks(effective) };
+    return {
+      state: effective,
+      view: selectThreadTasks(effective),
+      exhausted: mocks.exhausted,
+      retry: mocks.retryTasks,
+    };
   },
   useLinkedThreadTasks: (target: unknown) => {
     const state = useAtomValue(linkedStateAtom);
     if (target !== null) mocks.linkedTasksRenderCount += 1;
     const effective = target === null ? initialThreadTasksState : state;
-    return { state: effective, view: selectThreadTasks(effective) };
+    return {
+      state: effective,
+      view: selectThreadTasks(effective),
+      exhausted: mocks.exhausted,
+      retry: mocks.retryTasks,
+    };
   },
   useThreadTaskActionPermission: () => mocks.canAct,
   useThreadTasksReadAccess: () => ({
@@ -384,6 +396,8 @@ beforeEach(() => {
   mocks.connectLinked.mockReset();
   mocks.applyTaskAction.mockReset();
   mocks.applyTaskAction.mockResolvedValue({ kind: "skipped" });
+  mocks.retryTasks.mockReset();
+  mocks.exhausted = false;
   mocks.canAct = true;
   mocks.canEditSchedule = true;
   mocks.ownConnectedEnvironments.clear();
@@ -2103,5 +2117,46 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
       registry.set(linkedPanelAtom, makeAgentPanel(2_000, "Remote Mac"));
     });
     expect(mocks.linkedTasksRenderCount).toBe(rendersAfterMount);
+  });
+
+  it("shows neutral exhausted copy with read-only Refresh tasks and no spinner or reconnecting copy (R2-2)", () => {
+    const base = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const offlineStale = reduceThreadTasks(base, {
+      kind: "unavailable",
+      connectionId: base.connectionId!,
+      reason: "offline",
+    });
+    mocks.exhausted = true;
+    registry.set(directStateAtom, offlineStale);
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={threadTasksFixtures.local.owner.environmentId}
+            threadId={threadTasksFixtures.local.owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    expect(container.textContent).toContain("Live Tasks updates are not available right now.");
+    expect(container.textContent).not.toMatch(/Reconnecting|Retrying/i);
+    expect(container.querySelector("[data-testid='activity-indicator']")).toBeNull();
+    const refreshBtn = buttonByLabel("Refresh tasks");
+    expect(refreshBtn).toBeDefined();
+    act(() => refreshBtn!.click());
+    expect(mocks.retryTasks).toHaveBeenCalledTimes(1);
+    expect(mocks.applyTaskAction).not.toHaveBeenCalled();
+
+    // Terminal permission_denied never offers Refresh tasks.
+    const denied = reduceThreadTasks(base, {
+      kind: "unavailable",
+      connectionId: base.connectionId!,
+      reason: "permission_denied",
+    });
+    act(() => registry.set(directStateAtom, denied));
+    expect(container.textContent).toContain("This connection cannot read Tasks here.");
+    expect(buttonByLabel("Refresh tasks")).toBeUndefined();
   });
 });

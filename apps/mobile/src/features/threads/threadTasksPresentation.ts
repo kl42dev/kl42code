@@ -309,7 +309,14 @@ export function threadTaskReadOnlyReasonLabel(
 export function threadTasksAvailabilityLabel(
   availability: Exclude<ThreadTasksAvailability, "complete">,
   resolve: MessageResolver = m,
+  options?: { readonly exhausted?: boolean },
 ): string {
+  if (
+    options?.exhausted === true &&
+    (availability === "offline" || availability === "incomplete")
+  ) {
+    return resolve(msg("Live Tasks updates are not available right now."));
+  }
   switch (availability) {
     case "unsupported":
       return resolve(msg("Tasks requires a newer server."));

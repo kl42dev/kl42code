@@ -84,6 +84,13 @@ export interface ThreadTasksOverride {
     selection: ThreadTaskSelectionV1,
   ) => boolean;
   readonly getReadAccess?: (environmentId: EnvironmentId) => ThreadTasksReadAccess;
+  readonly isDirectExhausted?: (environmentId: EnvironmentId, threadId: ThreadId) => boolean;
+  readonly isLinkedExhausted?: (
+    viaEnvironmentId: EnvironmentId,
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ) => boolean;
+  readonly onRetryTasks?: () => void;
   readonly supportsActions?: boolean;
   readonly dispatchAction?: (input: {
     readonly environmentId: EnvironmentId;
@@ -228,6 +235,32 @@ export function useDirectThreadTasks(
       : initialThreadTasksState;
 }
 
+export function useDirectThreadTasksExhausted(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): { readonly exhausted: boolean; readonly retry: () => void } {
+  const override = useContext(ThreadTasksContext);
+  const registry = useContext(RegistryContext) ?? appAtomRegistry;
+  const transport = override?.transport ?? threadTasksEnvironment;
+  const live = useAtomValue(
+    override?.getDirectState !== undefined || override?.isDirectExhausted !== undefined
+      ? FALSE_PERMISSION_ATOM
+      : transport.directStreamExhaustedAtom({ environmentId, threadId }),
+  );
+  const exhausted =
+    override?.isDirectExhausted !== undefined
+      ? override.isDirectExhausted(environmentId, threadId)
+      : live === true;
+  const retry = () => {
+    if (override?.onRetryTasks !== undefined) {
+      override.onRetryTasks();
+      return;
+    }
+    transport.retryDirectTasks(registry, { environmentId, threadId });
+  };
+  return { exhausted, retry };
+}
+
 export function useLinkedThreadTasks(input: {
   readonly viaEnvironmentId: EnvironmentId;
   readonly environmentId: EnvironmentId;
@@ -248,6 +281,36 @@ export function useLinkedThreadTasks(input: {
     : isThreadTasksState(live)
       ? live
       : initialThreadTasksState;
+}
+
+export function useLinkedThreadTasksExhausted(input: {
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly enabled?: boolean;
+}): { readonly exhausted: boolean; readonly retry: () => void } {
+  const override = useContext(ThreadTasksContext);
+  const registry = useContext(RegistryContext) ?? appAtomRegistry;
+  const transport = override?.transport ?? threadTasksEnvironment;
+  const enabled = input.enabled !== false;
+  const live = useAtomValue(
+    !enabled || override?.getLinkedState !== undefined || override?.isLinkedExhausted !== undefined
+      ? FALSE_PERMISSION_ATOM
+      : transport.linkedStreamExhaustedAtom(input),
+  );
+  const exhausted = !enabled
+    ? false
+    : override?.isLinkedExhausted !== undefined
+      ? override.isLinkedExhausted(input.viaEnvironmentId, input.environmentId, input.threadId)
+      : live === true;
+  const retry = () => {
+    if (override?.onRetryTasks !== undefined) {
+      override.onRetryTasks();
+      return;
+    }
+    transport.retryLinkedTasks(registry, input);
+  };
+  return { exhausted, retry };
 }
 
 export function useTargetedThreadTasks(input: {

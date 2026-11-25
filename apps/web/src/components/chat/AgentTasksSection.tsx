@@ -42,10 +42,12 @@ import { useLinkedEnvironments } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import {
   useDirectThreadTasks,
+  useDirectThreadTasksExhausted,
   useDispatchThreadTaskAction,
   useFetchThreadTaskStopPage,
   useIsThreadTaskActionPending,
   useLinkedThreadTasks,
+  useLinkedThreadTasksExhausted,
   useResolveThreadTaskReceiptOutcome,
   useThreadTaskActionFeedback,
   useThreadTaskActionPermission,
@@ -1067,6 +1069,8 @@ function AgentTasksSectionBody(props: {
   readonly panelRef?: ScopedThreadRef | null | undefined;
   readonly threadId: ThreadId;
   readonly state: ThreadTasksState;
+  readonly exhausted: boolean;
+  readonly onRetryTasks: () => void;
   readonly readAccess: ThreadTasksReadAccess;
   readonly headingThreadKey?: string | undefined;
   readonly focusRequestId: number | null;
@@ -1540,14 +1544,26 @@ function AgentTasksSectionBody(props: {
       ) : null}
 
       {unavailableReason !== null ? (
-        <p className="text-xs text-muted-foreground">
-          {presentThreadTasksUnavailable(unavailableReason, props.state.mode, resolve)}
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-xs text-muted-foreground">
+            {presentThreadTasksUnavailable(unavailableReason, props.state.mode, resolve, {
+              exhausted: props.exhausted,
+            })}
+          </p>
+          {props.exhausted &&
+          (unavailableReason === "offline" || unavailableReason === "incomplete") ? (
+            <Button type="button" variant="outline" size="xs" onClick={props.onRetryTasks}>
+              {gt("Refresh tasks")}
+            </Button>
+          ) : null}
+        </div>
       ) : null}
 
       {selected.stale ? (
         <p role="status" className="text-2xs text-muted-foreground">
-          {gt("Showing last complete list while reconnecting; stop actions are paused.")}
+          {props.exhausted
+            ? gt("Showing last complete list; stop actions are paused.")
+            : gt("Showing last complete list while reconnecting; stop actions are paused.")}
         </p>
       ) : null}
 
@@ -1664,6 +1680,7 @@ export const DirectAgentTasksSection = memo(function DirectAgentTasksSection({
   const threadKey = scopedThreadKey(rightPanelHostRef(threadRef));
   const focusTarget = useRightPanelStore((store) => store.agentSectionTargetByThreadKey[threadKey]);
   const state = useDirectThreadTasks(environmentId, threadId);
+  const { exhausted, retry } = useDirectThreadTasksExhausted(environmentId, threadId);
   const readAccess = useThreadTasksReadAccess(environmentId);
   const consumeFocus = (requestId: number) => {
     useRightPanelStore.getState().consumeAgentSectionTarget(threadRef, requestId);
@@ -1674,6 +1691,8 @@ export const DirectAgentTasksSection = memo(function DirectAgentTasksSection({
       panelRef={threadRef}
       threadId={threadId}
       state={state}
+      exhausted={exhausted}
+      onRetryTasks={retry}
       readAccess={readAccess}
       headingThreadKey={threadKey}
       focusRequestId={focusTarget?.section === "tasks" ? focusTarget.requestId : null}
@@ -1696,12 +1715,14 @@ export function LinkedAgentTasksSection({
   onConnect,
   focusOnMount,
 }: LinkedAgentTasksSectionProps) {
-  const state = useLinkedThreadTasks({
+  const linkedInput = {
     viaEnvironmentId,
     environmentId,
     threadId,
     enabled: visible !== false,
-  });
+  };
+  const state = useLinkedThreadTasks(linkedInput);
+  const { exhausted, retry } = useLinkedThreadTasksExhausted(linkedInput);
   const [mountFocusRequestId, setMountFocusRequestId] = useState<number | null>(() =>
     focusOnMount ? 1 : null,
   );
@@ -1712,6 +1733,8 @@ export function LinkedAgentTasksSection({
       panelRef={panelRef ?? null}
       threadId={threadId}
       state={state}
+      exhausted={exhausted}
+      onRetryTasks={retry}
       readAccess={{
         readable:
           state.sync.kind === "ready" &&

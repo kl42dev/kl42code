@@ -168,7 +168,10 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       : null;
   const directTasks = useDirectThreadTasks(directTarget);
   const linkedTasks = useLinkedThreadTasks(linkedTarget);
-  const { state, view } = props.mode === "direct" ? directTasks : linkedTasks;
+  const activeTasks = props.mode === "direct" ? directTasks : linkedTasks;
+  const { state, view } = activeTasks;
+  const exhausted = activeTasks.exhausted === true;
+  const retryTasks = activeTasks.retry;
 
   const config = useEnvironmentServerConfig(props.mode === "direct" ? props.environmentId : null);
   const savedConnection = useSavedRemoteConnection(
@@ -674,7 +677,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
             type="monochrome"
           />
           <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
-            {gt("Reconnecting… Actions are paused until Tasks refreshes.")}
+            {exhausted
+              ? gt("Showing last complete list; actions are paused.")
+              : gt("Reconnecting… Actions are paused until Tasks refreshes.")}
           </Text>
         </View>
       ) : null}
@@ -694,9 +699,25 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
           </Text>
         </View>
       ) : view.status === "unavailable" && view.reason !== null ? (
-        <Text className="text-sm text-foreground-muted">
-          {threadTasksAvailabilityLabel(view.reason, messages)}
-        </Text>
+        <View className="gap-2">
+          <Text className="text-sm text-foreground-muted">
+            {threadTasksAvailabilityLabel(view.reason, messages, { exhausted })}
+          </Text>
+          {exhausted &&
+          (view.reason === "offline" || view.reason === "incomplete") &&
+          retryTasks !== undefined ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt("Refresh tasks")}
+              onPress={retryTasks}
+              className="min-h-[44px] android:min-h-[48px] self-start justify-center rounded-full bg-secondary px-3.5 active:opacity-70"
+            >
+              <Text className="font-t3-medium text-xs text-secondary-foreground">
+                {gt("Refresh tasks")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
 
       {view.status === "ready" &&

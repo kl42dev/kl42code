@@ -2137,12 +2137,14 @@ function reduceTasksStream(input: {
   readonly owner: Owner;
   readonly subscribeEnvironmentId: EnvironmentId;
   readonly accessStream: Stream.Stream<TasksAccessSnapshot>;
+  readonly retrySignalStream?: Stream.Stream<number>;
   readonly retryDelay: Duration.Input;
   readonly openSessionStream: (
     session: RpcSession,
   ) => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
   readonly onAuthoritySync?: (accessKey: string, grantKey: string) => Effect.Effect<void>;
   readonly onAuthorityReset?: () => Effect.Effect<void>;
+  readonly onExhaustedChange?: (exhausted: boolean) => Effect.Effect<void>;
   readonly onReadyCut?: (
     cut: Cut,
     access: Extract<TasksAccessSnapshot, { readonly kind: "ready" }>,
@@ -2155,6 +2157,7 @@ function reduceTasksStream(input: {
       let lastReadyGrantKey: string | null = null;
       let lastRouteKey: string | null = null;
       let currentState = initialThreadTasksState;
+      let terminalStreamFailure = false;
 
       const apply = (event: ThreadTasksEvent): ThreadTasksState => {
         currentState = reduceThreadTasks(currentState, event);
@@ -2163,6 +2166,8 @@ function reduceTasksStream(input: {
       const syncAuthority = (accessKey: string, grantKey: string) =>
         input.onAuthoritySync?.(accessKey, grantKey) ?? Effect.void;
       const resetAuthority = () => input.onAuthorityReset?.() ?? Effect.void;
+      const setExhausted = (exhausted: boolean) =>
+        input.onExhaustedChange?.(exhausted) ?? Effect.void;
 
       const runAttempt = (
         access: Extract<TasksAccessSnapshot, { readonly kind: "ready" }>,
@@ -2176,14 +2181,21 @@ function reduceTasksStream(input: {
           let retryReason: Unavailable | null = null;
           let sawTerminalError = false;
 
-          const connectStep = Stream.sync(() =>
-            apply({
-              kind: "connect",
-              connectionId,
-              owner: input.owner,
-              mode: input.mode,
-              retainCut: attempt === 0 ? initialRetainCut : currentState.cut !== null,
-            }),
+          const connectStep = Stream.fromEffect(
+            attempt === 0 ? setExhausted(false) : Effect.void,
+          ).pipe(
+            Stream.drain,
+            Stream.concat(
+              Stream.sync(() =>
+                apply({
+                  kind: "connect",
+                  connectionId,
+                  owner: input.owner,
+                  mode: input.mode,
+                  retainCut: attempt === 0 ? initialRetainCut : currentState.cut !== null,
+                }),
+              ),
+            ),
           );
 
           const framesStep = input.openSessionStream(session).pipe(
@@ -2222,6 +2234,7 @@ function reduceTasksStream(input: {
                 );
               }
               sawTerminalError = true;
+              terminalStreamFailure = true;
               const terminalReason = unavailableReasonFromCause(cause);
               const terminalState = apply({
                 kind: "unavailable",
@@ -2229,10 +2242,9 @@ function reduceTasksStream(input: {
                 reason: terminalReason,
               });
               if (terminalReason !== "offline" && terminalReason !== "incomplete") {
-                return Stream.fromEffect(resetAuthority()).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.succeed(terminalState)),
-                );
+                return Stream.fromEffect(
+                  resetAuthority().pipe(Effect.andThen(setExhausted(false))),
+                ).pipe(Stream.drain, Stream.concat(Stream.succeed(terminalState)));
               }
               return Stream.succeed(terminalState);
             }),
@@ -2258,8 +2270,13 @@ function reduceTasksStream(input: {
                 );
               }
             }
-            if (retryReason === null || attempt >= MAX_TASKS_STREAM_RETRIES) {
+            if (retryReason === null) {
               return emitEnded;
+            }
+            if (attempt >= MAX_TASKS_STREAM_RETRIES) {
+              return emitEnded.pipe(
+                Stream.concat(Stream.fromEffect(setExhausted(true)).pipe(Stream.drain)),
+              );
             }
             const delay = subscriptionRetryDelay(input.retryDelay, attempt);
             return emitEnded.pipe(
@@ -2275,10 +2292,19 @@ function reduceTasksStream(input: {
           return connectStep.pipe(Stream.concat(framesStep), Stream.concat(afterAttempt));
         });
 
-      return input.accessStream.pipe(
-        Stream.changesWith(sameAccessSnapshot),
+      const sourceStream: Stream.Stream<readonly [TasksAccessSnapshot, number]> =
+        input.retrySignalStream === undefined
+          ? input.accessStream.pipe(Stream.map((access) => [access, 0] as const))
+          : input.accessStream.pipe(Stream.zipLatest(input.retrySignalStream));
+      return sourceStream.pipe(
+        Stream.changesWith(
+          (prev, next) =>
+            sameAccessSnapshot(prev[0], next[0]) &&
+            (next[0].kind !== "ready" || terminalStreamFailure || prev[1] === next[1]),
+        ),
         Stream.switchMap(
-          (access): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+          ([access]): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+            terminalStreamFailure = false;
             switch (access.kind) {
               case "loading": {
                 const routeChanged =
@@ -2293,14 +2319,19 @@ function reduceTasksStream(input: {
                   !routeChanged && currentState.cut !== null && lastReadyGrantKey !== null;
                 const connectionId = `loading:${++connectionSeq}`;
                 lastConnectionId = connectionId;
-                const emit = Stream.sync(() =>
-                  apply({
-                    kind: "connect",
-                    connectionId,
-                    owner: input.owner,
-                    mode: input.mode,
-                    retainCut,
-                  }),
+                const emit = Stream.fromEffect(setExhausted(false)).pipe(
+                  Stream.drain,
+                  Stream.concat(
+                    Stream.sync(() =>
+                      apply({
+                        kind: "connect",
+                        connectionId,
+                        owner: input.owner,
+                        mode: input.mode,
+                        retainCut,
+                      }),
+                    ),
+                  ),
                 );
                 return routeChanged
                   ? Stream.fromEffect(resetAuthority()).pipe(Stream.drain, Stream.concat(emit))
@@ -2315,29 +2346,34 @@ function reduceTasksStream(input: {
                   lastReadyGrantKey = null;
                   lastRouteKey = access.routeKey;
                 }
-                const emit = Stream.suspend(() => {
-                  if (routeChanged || lastConnectionId === null) {
-                    const connectionId = `offline:${++connectionSeq}`;
-                    lastConnectionId = connectionId;
-                    return Stream.fromIterable([
-                      apply({
-                        kind: "connect",
-                        connectionId,
-                        owner: input.owner,
-                        mode: input.mode,
-                        retainCut: !routeChanged && currentState.cut !== null,
-                      }),
-                      apply({ kind: "unavailable", connectionId, reason: "offline" }),
-                    ]);
-                  }
-                  return Stream.succeed(
-                    apply({
-                      kind: "unavailable",
-                      connectionId: lastConnectionId,
-                      reason: "offline",
+                const emit = Stream.fromEffect(setExhausted(false)).pipe(
+                  Stream.drain,
+                  Stream.concat(
+                    Stream.suspend(() => {
+                      if (routeChanged || lastConnectionId === null) {
+                        const connectionId = `offline:${++connectionSeq}`;
+                        lastConnectionId = connectionId;
+                        return Stream.fromIterable([
+                          apply({
+                            kind: "connect",
+                            connectionId,
+                            owner: input.owner,
+                            mode: input.mode,
+                            retainCut: !routeChanged && currentState.cut !== null,
+                          }),
+                          apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                        ]);
+                      }
+                      return Stream.succeed(
+                        apply({
+                          kind: "unavailable",
+                          connectionId: lastConnectionId,
+                          reason: "offline",
+                        }),
+                      );
                     }),
-                  );
-                });
+                  ),
+                );
                 return routeChanged
                   ? Stream.fromEffect(resetAuthority()).pipe(Stream.drain, Stream.concat(emit))
                   : emit;
@@ -2347,7 +2383,9 @@ function reduceTasksStream(input: {
                 lastRouteKey = access.routeKey;
                 const connectionId = `unsupported:${++connectionSeq}`;
                 lastConnectionId = connectionId;
-                return Stream.fromEffect(resetAuthority()).pipe(
+                return Stream.fromEffect(
+                  resetAuthority().pipe(Effect.andThen(setExhausted(false))),
+                ).pipe(
                   Stream.drain,
                   Stream.concat(
                     Stream.fromIterable([
@@ -2368,7 +2406,9 @@ function reduceTasksStream(input: {
                 lastRouteKey = access.routeKey;
                 const connectionId = `denied:${++connectionSeq}`;
                 lastConnectionId = connectionId;
-                return Stream.fromEffect(resetAuthority()).pipe(
+                return Stream.fromEffect(
+                  resetAuthority().pipe(Effect.andThen(setExhausted(false))),
+                ).pipe(
                   Stream.drain,
                   Stream.concat(
                     Stream.fromIterable([
@@ -2666,6 +2706,29 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
         // Registry disposal already cleared atoms.
       }
     });
+  const streamExhaustedAtom = Atom.family((key: string) =>
+    Atom.make(false).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:exhausted:${key}`)),
+  );
+  const streamRetryTickAtom = Atom.family((key: string) =>
+    Atom.make(0).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:retry-tick:${key}`)),
+  );
+  const setStreamExhausted = (
+    registry: AtomRegistry.AtomRegistry,
+    streamKey: string,
+    exhausted: boolean,
+  ) =>
+    Effect.sync(() => {
+      try {
+        registry.set(streamExhaustedAtom(streamKey), exhausted);
+      } catch {
+        // Registry disposal already cleared atoms.
+      }
+    });
+  const triggerStreamRetry = (registry: AtomRegistry.AtomRegistry, streamKey: string) => {
+    if (!registry.get(streamExhaustedAtom(streamKey))) return;
+    const tickAtom = streamRetryTickAtom(streamKey);
+    registry.set(tickAtom, registry.get(tickAtom) + 1);
+  };
   const directOpenAtom = Atom.family((key: string) =>
     Atom.make(false).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-open:${key}`)),
   );
@@ -2691,10 +2754,12 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
     const ownerEnvId = EnvironmentId.make(environmentId);
     const ownerThreadId = ThreadId.make(threadId);
     const rpcInput = { threadId: ownerThreadId };
+    const streamKey = `direct:${key}`;
     return runtime
       .atom(
-        (get) =>
-          reduceTasksStream({
+        (get) => {
+          get.mount(streamExhaustedAtom(streamKey));
+          return reduceTasksStream({
             mode: "direct",
             owner: {
               environmentId: ownerEnvId,
@@ -2702,6 +2767,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
             },
             subscribeEnvironmentId: ownerEnvId,
             accessStream: get.stream(accessAtom(ownerEnvId)("threadTasksV1")),
+            retrySignalStream: get.stream(streamRetryTickAtom(streamKey)),
             retryDelay,
             openSessionStream: (session) =>
               subscribeInSession(
@@ -2725,9 +2791,12 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                   // Registry disposal already cleared atoms.
                 }
               }),
+            onExhaustedChange: (exhausted) =>
+              setStreamExhausted(get.registry, streamKey, exhausted),
             onReadyCut: (cut, access) =>
               reconcileReadyCut(get.registry, ownerEnvId, ownerThreadId, cut, access),
-          }),
+          });
+        },
         { initialValue: initialThreadTasksState },
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-stream:${key}`));
@@ -2819,10 +2888,12 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       environmentId: EnvironmentId.make(environmentId),
       threadId: ThreadId.make(threadId),
     };
+    const streamKey = `linked:${key}`;
     return runtime
       .atom(
-        (get) =>
-          reduceTasksStream({
+        (get) => {
+          get.mount(streamExhaustedAtom(streamKey));
+          return reduceTasksStream({
             mode: "linked",
             owner: {
               environmentId: EnvironmentId.make(environmentId),
@@ -2830,10 +2901,14 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
             },
             subscribeEnvironmentId: viaEnvId,
             accessStream: get.stream(accessAtom(viaEnvId)("peerThreadTasksRelayV1")),
+            retrySignalStream: get.stream(streamRetryTickAtom(streamKey)),
             retryDelay,
             openSessionStream: (session) =>
               subscribeInSession(session, WS_METHODS.peerLinksSubscribeThreadTasks, rpcInput),
-          }),
+            onExhaustedChange: (exhausted) =>
+              setStreamExhausted(get.registry, streamKey, exhausted),
+          });
+        },
         { initialValue: initialThreadTasksState },
       )
       .pipe(
@@ -2979,6 +3054,13 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   return {
     directTasksAtom: (target: Owner) =>
       directAtom(JSON.stringify([target.environmentId, target.threadId])),
+    directStreamExhaustedAtom: (target: Owner) =>
+      streamExhaustedAtom(`direct:${JSON.stringify([target.environmentId, target.threadId])}`),
+    retryDirectTasks: (registry: AtomRegistry.AtomRegistry, target: Owner) =>
+      triggerStreamRetry(
+        registry,
+        `direct:${JSON.stringify([target.environmentId, target.threadId])}`,
+      ),
     targetedTasksAtom: (target: Owner & { readonly targets: ReadonlyArray<ThreadTaskLocator> }) =>
       targetedAtom(
         JSON.stringify([
@@ -2989,6 +3071,18 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       ),
     linkedTasksAtom: (target: Owner & { readonly viaEnvironmentId: EnvironmentId }) =>
       linkedAtom(JSON.stringify([target.viaEnvironmentId, target.environmentId, target.threadId])),
+    linkedStreamExhaustedAtom: (target: Owner & { readonly viaEnvironmentId: EnvironmentId }) =>
+      streamExhaustedAtom(
+        `linked:${JSON.stringify([target.viaEnvironmentId, target.environmentId, target.threadId])}`,
+      ),
+    retryLinkedTasks: (
+      registry: AtomRegistry.AtomRegistry,
+      target: Owner & { readonly viaEnvironmentId: EnvironmentId },
+    ) =>
+      triggerStreamRetry(
+        registry,
+        `linked:${JSON.stringify([target.viaEnvironmentId, target.environmentId, target.threadId])}`,
+      ),
     accessSnapshotAtom: (environmentId: EnvironmentId) =>
       accessAtom(environmentId)("threadTasksV1"),
     readAccessAtom,

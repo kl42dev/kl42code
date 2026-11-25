@@ -64,15 +64,26 @@ export function useThreadTasksReadAccess(
 export interface ThreadTasksHookResult {
   readonly state: ThreadTasksState;
   readonly view: ThreadTasksView;
+  readonly exhausted?: boolean;
+  readonly retry?: () => void;
 }
 
 export function useDirectThreadTasks(
   target: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId } | null,
 ): ThreadTasksHookResult {
+  const registry = useContext(RegistryContext);
   const state = useAtomValue(
     target === null ? IDLE_TASKS_STATE_ATOM : threadTasksEnvironment.directTasksAtom(target),
   );
-  return { state, view: selectThreadTasks(state) };
+  const exhausted = useAtomValue(
+    target === null
+      ? NO_TASK_ACTION_PERMISSION_ATOM
+      : threadTasksEnvironment.directStreamExhaustedAtom(target),
+  );
+  const retry = () => {
+    if (target !== null) threadTasksEnvironment.retryDirectTasks(registry, target);
+  };
+  return { state, view: selectThreadTasks(state), exhausted, retry };
 }
 
 export function useLinkedThreadTasks(
@@ -82,10 +93,19 @@ export function useLinkedThreadTasks(
     readonly threadId: ThreadId;
   } | null,
 ): ThreadTasksHookResult {
+  const registry = useContext(RegistryContext);
   const state = useAtomValue(
     target === null ? IDLE_TASKS_STATE_ATOM : threadTasksEnvironment.linkedTasksAtom(target),
   );
-  return { state, view: selectThreadTasks(state) };
+  const exhausted = useAtomValue(
+    target === null
+      ? NO_TASK_ACTION_PERMISSION_ATOM
+      : threadTasksEnvironment.linkedStreamExhaustedAtom(target),
+  );
+  const retry = () => {
+    if (target !== null) threadTasksEnvironment.retryLinkedTasks(registry, target);
+  };
+  return { state, view: selectThreadTasks(state), exhausted, retry };
 }
 
 export function useTargetedThreadTasks(

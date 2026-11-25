@@ -374,7 +374,11 @@ export function presentThreadTasksUnavailable(
   reason: Exclude<ThreadTasksAvailability, "complete">,
   mode: "direct" | "linked" | "targeted",
   resolve: MessageResolver,
+  options?: { readonly exhausted?: boolean },
 ): string {
+  if (options?.exhausted === true && (reason === "offline" || reason === "incomplete")) {
+    return resolve(msg("Live Tasks updates are not available right now."));
+  }
   switch (reason) {
     case "unsupported":
       return mode === "linked"
