@@ -1473,6 +1473,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           Effect.fnUntraced(function* (
             state: OpenCodeThreadState,
             patch: Partial<OrchestrationV2ProviderThread>,
+            options?: { readonly sessionScoped?: boolean },
           ) {
             const updatedAt = yield* DateTime.now;
             state.providerThread = { ...state.providerThread, ...patch, updatedAt };
@@ -1480,6 +1481,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               type: "provider_thread.updated",
               driver: OPENCODE_PROVIDER,
               providerThread: state.providerThread,
+              ...(options?.sessionScoped === true ? { sessionScoped: true as const } : {}),
             });
           });
 
@@ -4253,8 +4255,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       status: created.status,
                       updatedAt: created.updatedAt,
                     };
-              registerThread(nativeSession, providerThread, null).permission = permission;
-              return providerThread;
+              const state = registerThread(nativeSession, providerThread, null);
+              state.permission = permission;
+              return state.providerThread;
             },
             (effect, threadInput) =>
               effect.pipe(
@@ -4286,7 +4289,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               if (threadInput.runtimePolicy !== undefined) {
                 yield* applyPermissionRules(state, threadInput.runtimePolicy);
               }
-              return providerThread;
+              return state.providerThread;
             },
             (effect, threadInput) =>
               effect.pipe(
@@ -4868,6 +4871,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     (turn === undefined || turn === null) &&
                     interruptInput.requestRuntimeRestart === true
                   ) {
+                    const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
+                    if (clearedUsage !== state.providerThread.contextUsage) {
+                      yield* updateProviderThread(
+                        state,
+                        { contextUsage: clearedUsage },
+                        { sessionScoped: true },
+                      );
+                    }
                     for (const controller of commandControllers.get(sessionId) ?? [])
                       controller.abort();
                     const wake = state.wake;

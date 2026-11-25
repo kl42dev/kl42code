@@ -2845,6 +2845,8 @@ describe("OpenCodeAdapterV2", () => {
             }),
             fork: async () => ({ data: { id: forkId, time: { created: 1, updated: 2 } } }),
             update: async () => ({ data: {} }),
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
           },
         });
         const providerThread = harness.providerThread;
@@ -2965,14 +2967,69 @@ describe("OpenCodeAdapterV2", () => {
         assert(settledThread?.type === "provider_thread.updated");
         assert.isDefined(settledThread.providerThread.contextUsage?.policyMeasurement);
 
-        // 1. Passive readThreadSnapshot strips policyMeasurement.
+        // 1. Passive readThreadSnapshot strips policyMeasurement while preserving display counters.
         const snap = yield* harness.runtime.readThreadSnapshot({
           providerThread: settledThread.providerThread,
         });
         assert.equal(snap.providerThread.contextUsage?.usedTokens, 110_000);
+        assert.equal(snap.providerThread.contextUsage?.maxTokens, 200_000);
+        assert.equal(snap.providerThread.contextUsage?.inputTokens, 108_000);
+        assert.equal(snap.providerThread.contextUsage?.outputTokens, 2_000);
         assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
 
-        // 2. Rollback fork strips policyMeasurement from returned snapshot and registered fork state.
+        // 2. P2-3: Idle recovery Stop retires the cached qualifier through session-scoped persistence.
+        const idleStopFiber = yield* harness.runtime.events.pipe(
+          Stream.filter((e) => e.type === "provider_thread.updated"),
+          Stream.takeUntil(
+            (e) =>
+              e.type === "provider_thread.updated" &&
+              e.providerThread.nativeThreadRef?.nativeId === "root-p2-2-v1" &&
+              e.sessionScoped !== true,
+          ),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* harness.runtime.interruptTurn({
+          providerThread: settledThread.providerThread,
+          providerTurnId: ProviderTurnId.make("provider-turn:settled"),
+          requestRuntimeRestart: true,
+        });
+        // A following busy event flushes the stream deterministically even before the fix.
+        yield* Effect.promise(() => nativeEvents.push(status("busy", "root-p2-2-v1")));
+        const idleStopEvents = Array.from(yield* Fiber.join(idleStopFiber));
+        const idleClearEvent = idleStopEvents.find(
+          (e) => e.type === "provider_thread.updated" && e.sessionScoped === true,
+        );
+        assert(idleClearEvent?.type === "provider_thread.updated");
+        assert.isUndefined(idleClearEvent.providerThread.contextUsage?.policyMeasurement);
+        assert.equal(idleClearEvent.providerThread.contextUsage?.usedTokens, 110_000);
+        assert.equal(idleClearEvent.providerThread.contextUsage?.maxTokens, 200_000);
+        assert.equal(idleClearEvent.providerThread.contextUsage?.inputTokens, 108_000);
+        assert.equal(idleClearEvent.providerThread.contextUsage?.outputTokens, 2_000);
+
+        // 3. P2-3: resumeThread and ensureThread return and store the same sanitized thread.
+        const resumed = yield* harness.runtime.resumeThread({
+          providerThread: settledThread.providerThread,
+        });
+        assert.isUndefined(resumed.contextUsage?.policyMeasurement);
+        assert.equal(resumed.contextUsage?.usedTokens, 110_000);
+        assert.equal(resumed.contextUsage?.maxTokens, 200_000);
+        assert.equal(resumed.contextUsage?.inputTokens, 108_000);
+        assert.equal(resumed.contextUsage?.outputTokens, 2_000);
+
+        const ensured = yield* harness.runtime.ensureThread({
+          threadId: harness.threadId,
+          modelSelection,
+          runtimePolicy: harness.policy,
+          existingProviderThread: settledThread.providerThread,
+        });
+        assert.isUndefined(ensured.contextUsage?.policyMeasurement);
+        assert.equal(ensured.contextUsage?.usedTokens, 110_000);
+        assert.equal(ensured.contextUsage?.maxTokens, 200_000);
+        assert.equal(ensured.contextUsage?.inputTokens, 108_000);
+        assert.equal(ensured.contextUsage?.outputTokens, 2_000);
+
+        // 4. Rollback fork strips policyMeasurement from returned snapshot and registered fork state.
         const rolledBack = yield* harness.runtime.rollbackThread({
           providerThread: settledThread.providerThread,
           target: {
