@@ -631,17 +631,13 @@ const NO_FEEDBACK_ATOM = Atom.make<ThreadTaskActionFeedback | null>(null).pipe(
   Atom.withLabel("thread-tasks:feedback:none"),
 );
 
-const MAX_SETTLED_FEEDBACK_ENTRIES = 32;
+const MAX_FEEDBACK_ENTRIES = 32;
 
 interface StoredThreadTaskFeedback {
   readonly authorityKey: string | null;
   readonly grantKey: string | null;
   readonly sourceKey?: ThreadTaskKey;
   readonly feedback: ThreadTaskActionFeedback;
-}
-
-function isSettledThreadTaskFeedback(feedback: ThreadTaskActionFeedback): boolean {
-  return feedback.kind === "error" || (feedback.kind === "receipt" && feedback.receipt.settled);
 }
 
 function environmentFromPendingKey(key: string): EnvironmentId | null {
@@ -760,25 +756,22 @@ export function createThreadTaskPendingStore() {
   ) => {
     const currentFeedback = registry.get(feedbackByKeyAtom);
     const nextFeedback = new Map(currentFeedback);
-    // Re-insert to maintain recency order for settled-entry eviction.
+    // Re-insert to maintain recency order and bound all retained entries while no reader is open.
     nextFeedback.delete(key);
     nextFeedback.set(key, entry);
-    if (isSettledThreadTaskFeedback(entry.feedback)) {
-      let settledCount = 0;
-      for (const candidate of nextFeedback.values()) {
-        if (isSettledThreadTaskFeedback(candidate.feedback)) {
-          settledCount += 1;
+    if (nextFeedback.size > MAX_FEEDBACK_ENTRIES) {
+      let excess = nextFeedback.size - MAX_FEEDBACK_ENTRIES;
+      for (const [candidateKey, candidate] of nextFeedback.entries()) {
+        if (excess <= 0) break;
+        if (candidate.feedback.kind !== "ambiguous") {
+          nextFeedback.delete(candidateKey);
+          excess -= 1;
         }
       }
-      if (settledCount > MAX_SETTLED_FEEDBACK_ENTRIES) {
-        let excess = settledCount - MAX_SETTLED_FEEDBACK_ENTRIES;
-        for (const [candidateKey, candidate] of nextFeedback.entries()) {
-          if (excess <= 0) break;
-          if (isSettledThreadTaskFeedback(candidate.feedback)) {
-            nextFeedback.delete(candidateKey);
-            excess -= 1;
-          }
-        }
+      for (const candidateKey of nextFeedback.keys()) {
+        if (excess <= 0) break;
+        nextFeedback.delete(candidateKey);
+        excess -= 1;
       }
     }
     registry.set(feedbackByKeyAtom, nextFeedback);
@@ -1058,20 +1051,15 @@ export function createThreadTaskPendingStore() {
           nextFeedback.delete(key);
           continue;
         }
-        if (entry.feedback.kind === "ambiguous") {
-          const committed = cut.receipts.get(entry.feedback.request.requestId);
-          if (committed !== undefined) {
-            nextFeedback ??= new Map(currentFeedback);
-            nextFeedback.set(key, {
-              ...entry,
-              feedback: {
-                kind: "receipt",
-                receipt: committed,
-                selection: entry.feedback.request.selection,
-                authorityKey: entry.authorityKey,
-              },
-            });
-          }
+        const operationId =
+          entry.feedback.kind === "receipt"
+            ? entry.feedback.receipt.operationId
+            : entry.feedback.kind === "ambiguous"
+              ? entry.feedback.request.requestId
+              : null;
+        if (operationId !== null && cut.receipts.has(operationId)) {
+          nextFeedback ??= new Map(currentFeedback);
+          nextFeedback.delete(key);
         }
       }
       if (nextFeedback !== null) {

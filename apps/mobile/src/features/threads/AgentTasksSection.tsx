@@ -9,6 +9,7 @@ import {
   resolveThreadTaskRetryAction,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
+  type ThreadTaskActionFeedback,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   EnvironmentId,
@@ -240,6 +241,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly authorityKey: string;
     readonly pendingKey: string;
     readonly selection: ThreadTaskSelectionV1;
+    readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const lastStopAllMatchesAuthority =
     scopeAuthorityKey !== null && lastStopAll?.authorityKey === scopeAuthorityKey;
@@ -252,13 +254,26 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     sessionAccessKey,
   );
   const rawStopAllFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
-  const stopAllFeedback =
+  const liveStopAllReceipt =
+    lastStopAllMatchesAuthority && lastStopAll.operationId !== undefined
+      ? (view.receipts.get(lastStopAll.operationId) ?? null)
+      : null;
+  const stopAllFeedback: ThreadTaskActionFeedback | null =
     rawStopAllFeedback?.kind === "receipt"
       ? {
           ...rawStopAllFeedback,
           receipt: resolveLatestThreadTaskReceipt(view.receipts, rawStopAllFeedback.receipt),
         }
-      : rawStopAllFeedback;
+      : rawStopAllFeedback !== null
+        ? rawStopAllFeedback
+        : liveStopAllReceipt !== null && lastStopAllMatchesAuthority
+          ? {
+              kind: "receipt",
+              receipt: liveStopAllReceipt,
+              selection: lastStopAll.selection,
+              authorityKey: sessionAccessKey,
+            }
+          : null;
   const [lastRowAction, setLastRowAction] = useState<{
     readonly authorityKey: string;
     readonly rowKey: ThreadTaskKey;
@@ -271,7 +286,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const stopAllCapturedSelection =
     currentStopAllFeedback !== null
       ? (stopAllAction?.selection ?? null)
-      : lastStopAllMatchesAuthority && lastStopAllFeedback !== null
+      : lastStopAllMatchesAuthority && (lastStopAllFeedback !== null || liveStopAllReceipt !== null)
         ? lastStopAll.selection
         : (stopAllAction?.selection ?? null);
   const stopAllPending = useThreadTaskActionPending(
@@ -310,6 +325,18 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
+      return;
+    }
+    const operationId =
+      outcome.kind === "receipt"
+        ? outcome.receipt.operationId
+        : outcome.kind === "ambiguous"
+          ? outcome.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastStopAll((current) =>
+        current?.pendingKey === submittedKey ? { ...current, operationId } : current,
+      );
     }
   };
 
@@ -458,6 +485,18 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
+      return;
+    }
+    const operationId =
+      outcome.kind === "receipt"
+        ? outcome.receipt.operationId
+        : outcome.kind === "ambiguous"
+          ? outcome.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastStopAll((current) =>
+        current?.pendingKey === submittedKey ? { ...current, operationId } : current,
+      );
     }
   };
   const stopAllFeedbackText =

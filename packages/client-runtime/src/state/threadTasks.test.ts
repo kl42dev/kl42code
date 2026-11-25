@@ -2410,9 +2410,10 @@ describe("Thread Tasks environment atoms", () => {
         const reconciledFromCut = yield* awaitAtom(
           registry,
           pendingStore.feedbackAtom(keyB),
-          (feedback) => feedback?.kind === "receipt",
+          (feedback) => feedback === null,
         );
-        expect(reconciledFromCut?.kind).toBe("receipt");
+        expect(reconciledFromCut).toBeNull();
+        expect(registry.get(directAtom).cut?.receipts.has(existingReceiptId)).toBe(true);
         expect(replayedInputs).toEqual([]);
 
         unmount();
@@ -3689,13 +3690,11 @@ describe("Thread Tasks environment atoms", () => {
         // Oldest settled entries were evicted; most recent settled entries stay retained.
         expect(registry.get(pendingStore.feedbackAtom(settledKeys[0]!, authKey))).toBeNull();
         expect(registry.get(pendingStore.feedbackAtom(settledKeys[99]!, authKey))).not.toBeNull();
-        // Active ambiguous and unsettled (outstanding) feedback MUST NOT be evicted by the settled bound.
+        // Active ambiguous entry is retained ahead of non-ambiguous entries; stale unsettled receipt stays within the cap.
         expect(registry.get(pendingStore.feedbackAtom(ambiguousKey, authKey))?.kind).toBe(
           "ambiguous",
         );
-        expect(registry.get(pendingStore.feedbackAtom(unsettledKey, authKey))?.kind).toBe(
-          "receipt",
-        );
+        expect(registry.get(pendingStore.feedbackAtom(unsettledKey, authKey))).toBeNull();
 
         // Steady-state authority sync does not scan feedbackByKeyAtom.
         pendingStore.syncAuthority(registry, envA, authKey);
@@ -4257,6 +4256,147 @@ describe("Thread Tasks environment atoms", () => {
           r2._tag === "Success" && r2.value.kind === "targets" ? r2.value.revision : null,
         ).toBe(2);
         unmount();
+      }),
+  );
+
+  it.effect(
+    "drops local feedback as soon as the committed stream publishes its operationId and bounds all retained entries while readers are closed (R2-4)",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const opId = ThreadTaskRequestId.make("44444444-1111-4111-8111-111111111111");
+        const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+        const settledReceipt = {
+          ...baseReceipt,
+          operationId: opId,
+          selectionKind: "row" as const,
+          settled: true,
+          revision: 2,
+          totals: {
+            accepted: 0,
+            outstanding: 0,
+            confirmed: 1,
+            ended: 0,
+            refused: 0,
+            unsupported: 0,
+            failed: 0,
+          },
+        };
+        const inProgressReceipt = {
+          ...settledReceipt,
+          settled: false,
+          revision: 1,
+          totals: {
+            accepted: 1,
+            outstanding: 0,
+            confirmed: 0,
+            ended: 0,
+            refused: 0,
+            unsupported: 0,
+            failed: 0,
+          },
+        };
+        const publishSettled = yield* Deferred.make<void>();
+        const { registry, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            pendingStore,
+            directStream: () =>
+              Stream.fromIterable(local.frames).pipe(
+                Stream.concat(
+                  Stream.fromEffect(Deferred.await(publishSettled)).pipe(
+                    Stream.flatMap(() =>
+                      Stream.fromIterable(
+                        local.frames.map((frame) => {
+                          const next = { ...frame, revision: frame.revision + 1 };
+                          return next.kind === "rows"
+                            ? {
+                                ...next,
+                                entries: [
+                                  ...next.entries,
+                                  { kind: "receipt" as const, receipt: settledReceipt },
+                                ],
+                              }
+                            : next;
+                        }),
+                      ),
+                    ),
+                  ),
+                ),
+                Stream.concat(Stream.never),
+              ),
+          },
+        );
+        const direct = atoms.directTasksAtom(local.owner);
+        const unmount = registry.mount(direct);
+        const readyState = yield* awaitAtom(registry, direct, (s) => s.sync.kind === "ready");
+        const accessKey = registry.get(atoms.readAccessAtom(local.owner.environmentId)).accessKey!;
+        const queuedRow = Array.from(readyState.cut!.rows.values()).find(
+          (row) => row.control.kind === "row",
+        )!;
+        const selection = selectThreadTaskAction(readyState, queuedRow.key)!.selection;
+        const key = threadTaskSelectionPendingKey(
+          local.owner.environmentId,
+          local.owner.threadId,
+          selection,
+        );
+
+        const outcome = yield* Effect.promise(() =>
+          executeThreadTaskAction({
+            registry,
+            pendingStore,
+            environmentId: local.owner.environmentId,
+            threadId: local.owner.threadId,
+            selection,
+            expectedAccessKey: accessKey,
+            createRequestId: () => opId,
+            run: async () => ({
+              _tag: "Success",
+              value: { version: 1, receipt: inProgressReceipt },
+            }),
+          }),
+        );
+        expect(outcome.kind).toBe("receipt");
+        expect(registry.get(pendingStore.feedbackAtom(key, accessKey))?.kind).toBe("receipt");
+
+        // Once the committed stream publishes opId, local keep-alive feedback MUST be dropped.
+        yield* Deferred.succeed(publishSettled, undefined);
+        yield* awaitAtom(registry, direct, (s) => s.cut?.receipts.get(opId)?.settled === true);
+        expect(registry.get(pendingStore.feedbackAtom(key, accessKey))).toBeNull();
+        unmount();
+
+        // With no reader open, inserting 40 unsettled (settled: false) receipts MUST stay bounded <= 32.
+        const unsettledKeys: string[] = [];
+        for (let i = 0; i < 40; i += 1) {
+          const gen = (i + 10).toString(16).padStart(64, "0");
+          const sel = { ...selection, expectedGeneration: gen };
+          const k = threadTaskSelectionPendingKey(
+            local.owner.environmentId,
+            local.owner.threadId,
+            sel,
+          );
+          unsettledKeys.push(k);
+          const ticket = pendingStore.begin(registry, k, { authorityKey: accessKey })!;
+          pendingStore.finish(registry, ticket, {
+            kind: "receipt",
+            receipt: {
+              ...inProgressReceipt,
+              operationId: ThreadTaskRequestId.make(
+                `${i.toString(16).padStart(8, "0")}-4444-4444-8444-444444444444`,
+              ),
+              settled: false,
+            },
+            selection: sel,
+          });
+        }
+        const retainedUnsettled = unsettledKeys.filter(
+          (k) => registry.get(pendingStore.feedbackAtom(k, accessKey)) !== null,
+        ).length;
+        expect(retainedUnsettled).toBeLessThanOrEqual(32);
+        expect(registry.get(pendingStore.feedbackAtom(unsettledKeys[0]!, accessKey))).toBeNull();
+        expect(
+          registry.get(pendingStore.feedbackAtom(unsettledKeys[39]!, accessKey)),
+        ).not.toBeNull();
       }),
   );
 });

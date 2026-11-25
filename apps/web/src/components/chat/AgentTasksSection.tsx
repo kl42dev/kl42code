@@ -10,6 +10,7 @@ import {
   resolveThreadTaskRetryAction,
   selectThreadTasks,
   type FlatThreadTaskRowItem,
+  type ThreadTaskActionFeedback,
   type ThreadTaskRetryAction,
   type ThreadTasksReadAccess,
   type ThreadTasksState,
@@ -681,9 +682,12 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const [lastSubmitted, setLastSubmitted] = useState<{
     readonly scopeKey: string;
     readonly selection: ThreadTaskRowSelectionV1;
+    readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const lastSubmittedSelection =
     lastSubmitted?.scopeKey === scopeKey ? lastSubmitted.selection : null;
+  const lastSubmittedOperationId =
+    lastSubmitted?.scopeKey === scopeKey ? (lastSubmitted.operationId ?? null) : null;
   const actionAllowed = useThreadTaskActionPermission(environmentId, selection);
   const currentPending = useIsThreadTaskActionPending(
     environmentId,
@@ -711,12 +715,6 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
     authorityKey,
   );
   const storeFeedback = currentFeedback ?? lastFeedback;
-  const capturedSelection =
-    currentFeedback !== null
-      ? selection
-      : lastFeedback !== null
-        ? lastSubmittedSelection
-        : selection;
   const dispatchAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const [resolvedTargetOutcome, setResolvedTargetOutcome] = useState<{
@@ -730,11 +728,30 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const feedbackReceipt =
     storeFeedback?.kind === "receipt"
       ? resolveLatestThreadTaskReceipt(props.receipts, storeFeedback.receipt)
-      : null;
-  const effectiveStoreFeedback =
+      : storeFeedback?.kind === "ambiguous"
+        ? (props.receipts.get(storeFeedback.request.requestId) ?? null)
+        : lastSubmittedOperationId !== null
+          ? (props.receipts.get(lastSubmittedOperationId) ?? null)
+          : null;
+  const effectiveStoreFeedback: ThreadTaskActionFeedback | null =
     storeFeedback?.kind === "receipt" && feedbackReceipt !== null
       ? { ...storeFeedback, receipt: feedbackReceipt }
-      : storeFeedback;
+      : storeFeedback !== null
+        ? storeFeedback
+        : feedbackReceipt !== null && lastSubmittedSelection !== null
+          ? {
+              kind: "receipt",
+              receipt: feedbackReceipt,
+              selection: lastSubmittedSelection,
+              authorityKey,
+            }
+          : null;
+  const capturedSelection =
+    currentFeedback !== null
+      ? selection
+      : lastFeedback !== null || (storeFeedback === null && feedbackReceipt !== null)
+        ? lastSubmittedSelection
+        : selection;
   const feedbackError =
     storeFeedback?.kind === "ambiguous" || storeFeedback?.kind === "error"
       ? (storeFeedback.errorMessage ?? gt("Could not stop task."))
@@ -901,7 +918,24 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       );
       return;
     }
+    if (result.kind === "ambiguous") {
+      setLastSubmitted((current) =>
+        current?.scopeKey === capturedScopeKey &&
+        current.selection.expectedGeneration === actionSelection.expectedGeneration &&
+        current.selection.action === actionSelection.action
+          ? { ...current, operationId: result.request.requestId }
+          : current,
+      );
+      return;
+    }
     if (result.kind !== "receipt") return;
+    setLastSubmitted((current) =>
+      current?.scopeKey === capturedScopeKey &&
+      current.selection.expectedGeneration === actionSelection.expectedGeneration &&
+      current.selection.action === actionSelection.action
+        ? { ...current, operationId: result.receipt.operationId }
+        : current,
+    );
     const resolved = await resolveReceiptOutcome({
       environmentId,
       threadId,
@@ -1163,11 +1197,14 @@ function AgentTasksSectionBody(props: {
   const [lastStopAll, setLastStopAll] = useState<{
     readonly scopeKey: string;
     readonly selection: ThreadTaskSelectionV1;
+    readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const selected = selectThreadTasks(props.state);
   const cutReady = selected.status === "ready";
   const stopAllSelection = selected.stopAllAction?.selection ?? null;
   const lastStopAllSelection = lastStopAll?.scopeKey === scopeKey ? lastStopAll.selection : null;
+  const lastStopAllOperationId =
+    lastStopAll?.scopeKey === scopeKey ? (lastStopAll.operationId ?? null) : null;
   const authorityKey =
     props.readAccess.readable && props.state.mode !== "linked" ? props.readAccess.accessKey : null;
   const currentStopAllFeedback = useThreadTaskActionFeedback(
@@ -1183,13 +1220,30 @@ function AgentTasksSectionBody(props: {
     authorityKey,
   );
   const stopAllStoreFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
+  const stopAllReceipt =
+    resolveThreadTaskFeedbackReceipt(props.state, stopAllStoreFeedback) ??
+    (lastStopAllOperationId !== null
+      ? (selected.receipts.get(lastStopAllOperationId) ?? null)
+      : null);
+  const effectiveStopAllFeedback: ThreadTaskActionFeedback | null =
+    stopAllStoreFeedback?.kind === "receipt" && stopAllReceipt !== null
+      ? { ...stopAllStoreFeedback, receipt: stopAllReceipt }
+      : stopAllStoreFeedback !== null
+        ? stopAllStoreFeedback
+        : stopAllReceipt !== null && lastStopAllSelection !== null
+          ? {
+              kind: "receipt",
+              receipt: stopAllReceipt,
+              selection: lastStopAllSelection,
+              authorityKey,
+            }
+          : null;
   const stopAllCapturedSelection =
     currentStopAllFeedback !== null
       ? stopAllSelection
-      : lastStopAllFeedback !== null
+      : lastStopAllFeedback !== null || (stopAllStoreFeedback === null && stopAllReceipt !== null)
         ? lastStopAllSelection
         : stopAllSelection;
-  const stopAllReceipt = resolveThreadTaskFeedbackReceipt(props.state, stopAllStoreFeedback);
   const fetchStopPage = useFetchThreadTaskStopPage();
   const [stopAllTargetsState, setStopAllTargetsState] = useState<{
     readonly scopeKey: string;
@@ -1302,7 +1356,7 @@ function AgentTasksSectionBody(props: {
   const stopAllRetry = resolveThreadTaskRetryAction({
     ready: cutReady,
     capturedSelection: stopAllCapturedSelection,
-    feedback: stopAllStoreFeedback,
+    feedback: effectiveStopAllFeedback,
     rowStop: null,
     rowSelection: null,
     receiptTargets: matchingStopAllTargets ?? null,
@@ -1418,6 +1472,20 @@ function AgentTasksSectionBody(props: {
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.scopeKey === capturedScopeKey ? null : current));
+      return;
+    }
+    const operationId =
+      outcome.kind === "receipt"
+        ? outcome.receipt.operationId
+        : outcome.kind === "ambiguous"
+          ? outcome.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastStopAll((current) =>
+        current?.scopeKey === capturedScopeKey && current.selection === stopAllSelection
+          ? { ...current, operationId }
+          : current,
+      );
     }
   };
 
@@ -1431,11 +1499,12 @@ function AgentTasksSectionBody(props: {
     )
       return;
     const capturedScopeKey = scopeKey;
-    setLastStopAll({ scopeKey: capturedScopeKey, selection: stopAllRetry.selection });
+    const retrySelection = stopAllRetry.selection;
+    setLastStopAll({ scopeKey: capturedScopeKey, selection: retrySelection });
     const outcome = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
-      selection: stopAllRetry.selection,
+      selection: retrySelection,
       expectedAccessKey: authorityKey,
       ...(stopAllRetry.mode === "replay"
         ? { requestId: stopAllRetry.requestId }
@@ -1443,6 +1512,20 @@ function AgentTasksSectionBody(props: {
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.scopeKey === capturedScopeKey ? null : current));
+      return;
+    }
+    const operationId =
+      outcome.kind === "receipt"
+        ? outcome.receipt.operationId
+        : outcome.kind === "ambiguous"
+          ? outcome.request.requestId
+          : undefined;
+    if (operationId !== undefined) {
+      setLastStopAll((current) =>
+        current?.scopeKey === capturedScopeKey && current.selection === retrySelection
+          ? { ...current, operationId }
+          : current,
+      );
     }
   };
 
