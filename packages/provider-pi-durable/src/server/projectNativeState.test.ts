@@ -8,13 +8,15 @@ import {
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@t3tools/contracts";
-import type {
-  PiDurableFeedBody,
-  PiDurableFeedFrame,
-  PiDurableHistoryEntry,
-  PiDurableLiveView,
+import {
+  PiDurableModelCauseV1,
+  type PiDurableFeedBody,
+  type PiDurableFeedFrame,
+  type PiDurableHistoryEntry,
+  type PiDurableLiveView,
 } from "@t3tools/contracts/piDurableHost";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 
 import {
   makeProviderFailure,
@@ -27,6 +29,7 @@ import { PI_DURABLE_DRIVER, nativeBindingId, nativeTurn, nativeRef } from "./nat
 import { makeNativeStateProjector } from "./projectNativeState.ts";
 
 const at = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+const isModelCause = Schema.is(PiDurableModelCauseV1);
 const binding = { storageId: fixtureStorageId, conversationId: 1 };
 const epoch = "00000000-0000-4000-8000-000000000001";
 const threadId = ThreadId.make("fixture-thread");
@@ -409,6 +412,21 @@ it("keeps the consumer alive for an owned child and clears it after the child's 
   expect(finished.at(-1)).toMatchObject({ type: "background_work.updated", pending: false });
 });
 
+it("stores new ordinal anchors incrementally across durable pages", () => {
+  const { projector } = setup();
+  projector.admit(admitted, at);
+  projector.entries(binding, rows.slice(0, 3), at);
+  const first = projector.takeDurableAnchors(binding);
+  expect(first.anchors.lastEntry).toBe(rows[2]?.id);
+  expect(first.itemAnchors.length).toBeGreaterThan(0);
+  projector.entries(binding, rows.slice(3), at);
+  const second = projector.takeDurableAnchors(binding);
+  expect(second.anchors.lastEntry).toBe(15);
+  expect(second.anchors.nextOrdinal).toBeGreaterThanOrEqual(first.anchors.nextOrdinal);
+  expect(second.itemAnchors.every(({ anchor }) => anchor >= first.anchors.nextOrdinal)).toBe(true);
+  expect(projector.takeDurableAnchors(binding).itemAnchors).toEqual([]);
+});
+
 it("reconciles an epoch reset without changing committed item identities or accepting old frames", () => {
   const { projector, frame } = setup();
   projector.admit(admitted, at);
@@ -444,6 +462,45 @@ it("reconciles an epoch reset without changing committed item identities or acce
     throw new Error("Expected answer events");
   expect(committed.message.id).toBe(partial.message.id);
 });
+
+it.each([
+  { version: 1, attempt: 2, httpStatus: 429 },
+  { version: 1, attempt: 2, kind: "context_overflow" },
+] as const)(
+  "restores the structured model cause only for the exact terminal start (%j)",
+  (modelCause) => {
+    expect(isModelCause(modelCause)).toBe(true);
+    const { projector } = setup();
+    const receipt = { ...admitted, status: "unanswered" as const, reason: "model_error" };
+    projector.admit(receipt, at);
+    const cursor = { epoch, sequence: 1 };
+    projector.reset(
+      binding,
+      cursor,
+      {
+        ...empty,
+        failure: { taskId: 11, first: receipt.entry + 1, reason: "model_error", modelCause },
+      },
+      at,
+      [receipt],
+    );
+    expect(projector.takeDurableAnchors(binding).anchors.modelCause).toBeUndefined();
+    projector.reset(
+      binding,
+      cursor,
+      {
+        ...empty,
+        failure: { taskId: 10, first: receipt.entry, reason: "model_error", modelCause },
+      },
+      at,
+      [receipt],
+    );
+    expect(projector.takeDurableAnchors(binding).anchors.modelCause).toEqual({
+      taskId: 10,
+      ...modelCause,
+    });
+  },
+);
 
 it("settles a manual compaction without a summary and leaves the context unchanged", () => {
   const { projector, frame } = setup();

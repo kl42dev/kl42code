@@ -148,6 +148,10 @@ import {
   type ThreadHistoryPrefix,
 } from "./threadHistoryPaging.ts";
 
+const encodeAttachmentIdList = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(Schema.String)),
+);
+
 export class ProjectionStoreApplyEventError extends Schema.TaggedError<ProjectionStoreApplyEventError>()(
   "ProjectionStoreApplyEventError",
   {
@@ -576,6 +580,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadAttachmentIds: (
     threadId: ThreadId,
     options?: { readonly includeShownByLiveFork?: boolean },
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
+  readonly getProtectedAttachmentIds: (
+    threadId: ThreadId,
+    attachmentIds: ReadonlyArray<string>,
   ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
   readonly getRollbackToolImageAttachmentIds: (
     threadId: ThreadId,
@@ -10220,6 +10228,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       searchThread: readOnReader(searchThread),
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
+      getProtectedAttachmentIds: Effect.fn("ProjectionStore.getProtectedAttachmentIds")(
+        function* (_threadId, attachmentIds) {
+          if (attachmentIds.length === 0) return [];
+          const encoded = yield* encodeAttachmentIdList(attachmentIds);
+          const rows = yield* sql<{ readonly attachment_id: string }>`
+            SELECT DISTINCT attachment_id
+            FROM orchestration_v2_pi_durable_attachment_refs
+            WHERE attachment_id IN (SELECT value FROM json_each(${encoded}))
+          `.pipe(NodeSqliteClient.readOnly);
+          return rows.map(({ attachment_id }) => attachment_id);
+        },
+        (effect, threadId) =>
+          effect.pipe(
+            Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
+          ),
+      ),
       getRollbackToolImageAttachmentIds: readOnReader(getRollbackToolImageAttachmentIds),
     } satisfies ProjectionStoreV2Shape;
   }),

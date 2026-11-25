@@ -414,6 +414,8 @@ export type ThreadManagementError = typeof ThreadManagementError.Type;
 type ThreadManagementFailure = ThreadManagementError | Orchestrator.OrchestratorV2Error;
 
 export interface ThreadManagementServiceShape {
+  readonly commitProtectedSteer: Orchestrator.OrchestratorV2Shape["commitProtectedSteer"];
+  readonly sealUnsentProtectedSteer: Orchestrator.OrchestratorV2Shape["sealUnsentProtectedSteer"];
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
   ) => Stream.Stream<OrchestrationV2SearchThreadResult, Orchestrator.OrchestratorV2Error>;
@@ -1830,6 +1832,8 @@ const make = Effect.gen(function* () {
   });
 
   return ThreadManagementService.of({
+    commitProtectedSteer: orchestrator.commitProtectedSteer,
+    sealUnsentProtectedSteer: orchestrator.sealUnsentProtectedSteer,
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
       Stream.unwrap(

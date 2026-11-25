@@ -3,6 +3,7 @@ import type { OrchestrationV2NativeChildWork } from "@t3tools/contracts";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   ChatAttachment,
+  ChatAttachmentId,
   type ContextPolicyAttachment,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
@@ -46,6 +47,19 @@ import {
   TurnItemId,
   UsageTokenTotals,
 } from "@t3tools/contracts";
+import {
+  PiDurableDeliveryProof,
+  PiDurableUnitBoundary,
+  PiDurableWaitV1,
+  type PiDurableDecisionV1,
+  type PiDurableDecisionResult,
+  type PiDurableBinding,
+  type PiDurableCreationReservation,
+  type PiDurablePreparedDelivery,
+  type PiDurableProtectedSteer,
+  type PiDurableSteerSeal,
+  type PiDurableRecoveryOwner,
+} from "@t3tools/contracts/piDurableHost";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import type * as Effect from "effect/Effect";
@@ -161,7 +175,7 @@ export const ProviderAdapterV2SessionStatus = Schema.Literals([
 ]);
 export type ProviderAdapterV2SessionStatus = typeof ProviderAdapterV2SessionStatus.Type;
 
-export const ProviderAdapterV2Event = Schema.Union([
+const NormalizedProviderEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("app_thread.created"),
     driver: ProviderDriverKind,
@@ -294,7 +308,35 @@ export const ProviderAdapterV2Event = Schema.Union([
     retainedRuntimeRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   }),
 ]);
+type NormalizedProviderEvent = typeof NormalizedProviderEvent.Type;
+const PiDurableEventUnit = Schema.Struct({
+  type: Schema.Literal("pi_durable.unit"),
+  driver: ProviderDriverKind,
+  threadId: ThreadId,
+  runId: RunId,
+  attemptId: RunAttemptId,
+  boundary: PiDurableUnitBoundary,
+  proof: Schema.optionalKey(PiDurableDeliveryProof),
+  terminal: Schema.optionalKey(Schema.Literal(true)),
+  anchors: Schema.optionalKey(Schema.Json),
+  itemAnchors: Schema.optionalKey(
+    Schema.Array(Schema.Struct({ nativeKey: Schema.String, anchor: Schema.Json })),
+  ),
+  ownedConversations: Schema.optionalKey(Schema.Array(Schema.Number)),
+  waits: Schema.optionalKey(Schema.Array(PiDurableWaitV1)),
+  attachmentIds: Schema.optionalKey(Schema.Array(ChatAttachmentId)),
+  events: Schema.Array(NormalizedProviderEvent),
+  acknowledge: Schema.declare(
+    (value): value is (result: "committed" | "duplicate" | "conflict") => void =>
+      typeof value === "function",
+  ),
+});
+export const ProviderAdapterV2Event = Schema.Union([
+  ...NormalizedProviderEvent.members,
+  PiDurableEventUnit,
+]);
 export type ProviderAdapterV2Event = typeof ProviderAdapterV2Event.Type;
+export type ProviderAdapterV2PiDurableUnit = typeof PiDurableEventUnit.Type;
 
 export class ProviderAdapterCapabilitiesError extends Schema.TaggedError<ProviderAdapterCapabilitiesError>()(
   "ProviderAdapterCapabilitiesError",
@@ -679,6 +721,36 @@ export interface ProviderAdapterV2OpenSessionInput extends ProviderAdapterV2Cont
   ) => Effect.Effect<ProviderAdapterThreadAdmission | undefined, ProviderAdapterProtocolError>;
 }
 
+export interface ProviderAdapterV2PiDurableDelivery {
+  readonly frozen?: PiDurablePreparedDelivery;
+  readonly linkedSteerSeal?: PiDurableSteerSeal;
+  readonly parkOnReadinessRefusal?: (
+    reason: "model-unavailable" | "credential-unavailable",
+    absence: {
+      readonly owner: PiDurableRecoveryOwner;
+      readonly binding: PiDurableBinding;
+      readonly fingerprint: string;
+    },
+  ) => Effect.Effect<boolean>;
+  readonly authorize: (
+    owner: PiDurableRecoveryOwner,
+    envelope: PiDurablePreparedDelivery,
+  ) => Effect.Effect<void, ProviderAdapterDeliveryUnknownError>;
+}
+
+export interface ProviderAdapterV2PiDurableSteerDelivery {
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly binding: PiDurableBinding;
+  readonly steer: PiDurableProtectedSteer;
+  readonly fingerprint: string;
+  readonly previouslyAuthorized: boolean;
+  readonly authorize: (owner: PiDurableRecoveryOwner) => Effect.Effect<boolean>;
+  readonly commit: (
+    owner: PiDurableRecoveryOwner,
+    proof: PiDurableDeliveryProof,
+  ) => Effect.Effect<boolean>;
+}
+
 export interface ProviderAdapterV2EnsureThreadInput extends ProviderAdapterV2ContextPolicyInput {
   readonly threadId: ThreadId;
   readonly title?: string;
@@ -687,6 +759,11 @@ export interface ProviderAdapterV2EnsureThreadInput extends ProviderAdapterV2Con
   readonly providerSessionId?: ProviderSessionId;
   readonly existingProviderThread?: OrchestrationV2ProviderThread;
   readonly forceNewNativeThread?: boolean;
+  readonly piDurableReservation?: {
+    readonly binding: PiDurableBinding;
+    readonly creation?: PiDurableCreationReservation;
+    readonly replayEffectId?: string;
+  };
 }
 
 export interface ProviderAdapterV2TurnInput extends ProviderAdapterV2ContextPolicyInput {
@@ -700,6 +777,8 @@ export interface ProviderAdapterV2TurnInput extends ProviderAdapterV2ContextPoli
   readonly restartContinuationOfRunId?: RunId;
   readonly resume?: true;
   readonly deliveryRequestId?: string;
+  readonly piDurableDelivery?: ProviderAdapterV2PiDurableDelivery;
+  readonly piDurableCheckpointScopeId?: string;
   readonly attemptId: RunAttemptId;
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -961,6 +1040,9 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;
+  readonly subscribePiDurableEvents?: (
+    target: Pick<ProviderAdapterV2PiDurableUnit, "threadId" | "runId" | "attemptId">,
+  ) => Effect.Effect<ProviderAdapterV2EventSubscription>;
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
   /** Root-subscription probe; replacement checks opt in to subagents owned by the live process. */
   readonly hasPendingBackgroundWorkForThread?: (
@@ -1016,6 +1098,9 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  readonly steerProtectedTurn?: (
+    input: ProviderAdapterV2PiDurableSteerDelivery,
+  ) => Effect.Effect<void, ProviderAdapterV2Error>;
   /** Applies a thread's new selection to its running process where the provider can; otherwise it waits for the next turn. */
   readonly applyModelSelection?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
@@ -1069,6 +1154,19 @@ export interface ProviderAdapterV2SessionRuntime {
     /** Also hide it from the provider's own clients where it can; resuming it must restore it. */
     readonly archive?: boolean;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
+  readonly deliverPiDurableDecision?: (input: {
+    readonly wait: PiDurableWaitV1;
+    readonly decision: PiDurableDecisionV1;
+    readonly authorize: (
+      owner: PiDurableRecoveryOwner,
+    ) => Effect.Effect<boolean, ProviderAdapterV2Error>;
+  }) => Effect.Effect<
+    {
+      readonly owner: PiDurableRecoveryOwner;
+      readonly outcome: PiDurableDecisionResult;
+    },
+    ProviderAdapterV2Error
+  >;
   readonly respondToRuntimeRequest: (
     input: ProviderAdapterV2RuntimeRequestResponseInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

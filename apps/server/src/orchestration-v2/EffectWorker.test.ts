@@ -101,6 +101,8 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderTurnControlService.ProviderTurnControlServiceV2,
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
+        resolvePiDurableTarget: () => Effect.undefined,
+        steerProtected: () => Effect.void,
         interrupt: input.interrupt ?? (() => Effect.void),
         steer: input.steer ?? (() => Effect.void),
         applyModelSelection: () => Effect.void,
@@ -371,40 +373,55 @@ it.effect.each([
   }),
 );
 
-it.effect("does not report an answer whose last delivery attempt is interrupted", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const reported = yield* Ref.make(0);
-    const layer = layerExecutorFor({
-      events: yield* Ref.make<ReadonlyArray<string>>([]),
-      respond: () => Effect.interrupt,
-      threads: {
-        dispatch: (command) =>
-          Ref.update(reported, (count) =>
-            command.type === "runtime-request.delivery.fail" ? count + 1 : count,
-          ).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
-      },
-    });
-    const exit = yield* Effect.gen(function* () {
-      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
-      return yield* Effect.exit(
-        executor.execute(
-          {
-            ...restartEffect(now, { type: "detach" }),
-            request: {
-              type: "runtime-request.respond",
-              providerSessionId: oldSessionId,
-              requestId: RuntimeRequestId.make("runtime-request:effect-worker-interrupted"),
-              answers: { next: "Ship it" },
+it.effect.each(["interrupted", "protected"] as const)(
+  "keeps an unproved %s answer without reporting terminal delivery failure",
+  (delivery) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const reported = yield* Ref.make(0);
+      const layer = layerExecutorFor({
+        events: yield* Ref.make<ReadonlyArray<string>>([]),
+        respond: (input) =>
+          delivery === "interrupted"
+            ? Effect.interrupt
+            : Effect.gen(function* () {
+                assert.equal(input.piDurableClaim?.effectId, "effect:restart:detach");
+                return yield* new RuntimeRequestService.RuntimeRequestResponseExecutionError({
+                  reason: "provider-session-not-active",
+                  threadId,
+                  providerSessionId: oldSessionId,
+                  requestId: input.requestId,
+                });
+              }),
+        threads: {
+          dispatch: (command) =>
+            Ref.update(reported, (count) =>
+              command.type === "runtime-request.delivery.fail" ? count + 1 : count,
+            ).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+        },
+      });
+      const exit = yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        return yield* Effect.exit(
+          executor.execute(
+            {
+              ...restartEffect(now, { type: "detach" }),
+              ...(delivery === "protected" ? { protectedPiDurable: true } : {}),
+              request: {
+                type: "runtime-request.respond",
+                providerSessionId: oldSessionId,
+                requestId: RuntimeRequestId.make("runtime-request:effect-worker-interrupted"),
+                answers: { next: "Ship it" },
+              },
             },
-          },
-          { willRetry: false },
-        ),
-      );
-    }).pipe(Effect.provide(layer));
-    assert.isTrue(Exit.hasInterrupts(exit));
-    assert.equal(yield* Ref.get(reported), 0);
-  }),
+            { willRetry: false },
+          ),
+        );
+      }).pipe(Effect.provide(layer));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.equal(Exit.hasInterrupts(exit), delivery === "interrupted");
+      assert.equal(yield* Ref.get(reported), 0);
+    }),
 );
 
 it.effect("requeues a claim when a pre-execution worker check fails", () =>

@@ -227,6 +227,7 @@ function stageFixtureInstructions(
 }
 const instructionRevision = "65ec3842-90ca-4eea-9731-dff4d64a1b83";
 
+// Managed runtime fixtures use the supported host's private filesystem paths.
 it.live.skipIf(!hostSupported)(
   "refuses older native offers including coding v1.7 while retaining management v1",
   () =>
@@ -303,6 +304,7 @@ it.live.skipIf(!hostSupported)(
     }),
 );
 
+// Managed runtime fixtures use the supported host's private filesystem paths.
 it.live.skipIf(!hostSupported)(
   "pins each instance's transport during admitted work and refuses redirect, revoked and stale admission",
   () =>
@@ -434,6 +436,7 @@ it.live.skipIf(!hostSupported)(
     }),
 );
 
+// Managed runtime fixtures use the supported host's private filesystem paths.
 it.live.skipIf(!hostSupported)(
   "uses the pinned OpenAI Responses catalog and an explicit API key",
   () =>

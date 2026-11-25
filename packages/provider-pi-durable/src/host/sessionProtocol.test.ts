@@ -1,25 +1,41 @@
-import { CompactionTask } from "@earendil-works/pi-durable";
+import { CompactionTask, type TaskId } from "@earendil-works/pi-durable";
 import { expect, it } from "@effect/vitest";
-import type { PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
+import { EnvironmentId, RuntimeRequestId } from "@t3tools/contracts";
+import { PiDurableReply, type PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
+import pin from "../../runtime/pin.json" with { type: "json" };
 import { hostSupported, resolveHostPaths, type HostPaths } from "../paths.ts";
-import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
+import {
+  admissionFingerprint,
+  piDurableActionFingerprint,
+  piDurableDecision,
+  piDurableLinkedStartKey,
+  protectedSteerFingerprint,
+  piDurableWaitId,
+} from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
+import type { JsonlPeer } from "../protocol/peer.ts";
 import { NATIVE_SESSION_OFFER } from "../protocol/session.ts";
 import { connectHost } from "../server/hostClient.ts";
 import {
   fixtureInput,
   fixtureStorageId,
   nativeHome,
+  nativeStorageOwner,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { makeCodingExecution } from "./codingTools.ts";
 import { serveHost } from "./main.ts";
 import { acquireHostOwnership } from "./ownership.ts";
-import { makeNativeSessions } from "./sessions.ts";
+import { makeSessionProtocol } from "./sessionProtocol.ts";
+import { makeNativeSessions, verifiesCurrentRunOnlyWriter } from "./sessions.ts";
 
+// The fixtures use private native storage and Unix sockets on supported Pi Durable host platforms.
 const live = it.live.skipIf(!hostSupported);
+const localStorage = it.live.skipIf(!hostSupported);
+const decodeReply = Schema.decodeUnknownSync(PiDurableReply);
 
 async function attach(
   paths: HostPaths,
@@ -257,6 +273,424 @@ const approvalExecution = (cwd: string) => ({
   environment: { T3CODE_THREAD_ID: approvalCapabilities.threadId },
   policy: approvalPolicy,
 });
+
+function checkLocalDecision(outcome: "applied" | "closed") {
+  return Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([
+      (_transcript, { reply, call }) => reply(call("needs_approval", {})),
+      "The synthetic tool is settled.",
+    ]);
+    const execution = await makeCodingExecution(undefined, { offlineApprovalBridge: true });
+    const owner = nativeStorageOwner(home.input);
+    const protocol = makeSessionProtocol(owner, { ...runtime, execution });
+    const closed = Promise.withResolvers<void>();
+    let response: unknown;
+    const peer: JsonlPeer = {
+      closed: closed.promise,
+      send: (value, flushed) => {
+        response = value;
+        flushed?.();
+      },
+      read: () => Promise.reject(new Error("Direct dispatch needs no network read")),
+      close: () => {
+        throw new Error("Direct dispatch needs no socket close");
+      },
+      flushAndClose: () => closed.resolve(),
+    };
+    const descriptor = { instanceModels: false, acknowledgeBoundStop: false };
+    const first = protocol.controller(peer, descriptor);
+    const current = protocol.controller(peer, descriptor);
+    const guard = () => {};
+    const request = async (
+      controller: typeof first,
+      generation: number,
+      method: string,
+      body: unknown,
+    ) => {
+      await controller.dispatch(
+        { kind: "session", id: method, generation, method, body },
+        guard,
+        "open",
+      );
+      const reply = decodeReply(response);
+      if (reply.kind !== "session-reply") throw new Error("Expected the direct session reply");
+      return reply.result;
+    };
+    const work = protocol.work;
+    try {
+      const created = await request(first, 1, "create", {
+        storageId: fixtureStorageId,
+        execution: approvalExecution(home.input.paths.baseDir),
+      });
+      if (created.method !== "create") throw new Error("Expected a reserved root");
+      const { binding } = created;
+      await request(first, 1, "configure", { binding, model: runtime.model });
+      const capabilities = { binding, capabilities: approvalCapabilities };
+      await request(first, 1, "set-thread-capabilities", capabilities);
+      const parked = Promise.withResolvers<void>();
+      const observation = await work.withSession(binding, ({ harness, context }) =>
+        harness.observeTaskGraph(
+          {
+            advance: (call) => {
+              if (call.kind !== "value") return;
+              if (
+                Object.values(call.value.tasks).some(
+                  (task) => task.kind === "pi.tool" && task.state.status === "sleeping",
+                )
+              )
+                parked.resolve();
+            },
+            end: () => parked.reject(new Error("The fixture closed before parking its tool")),
+          },
+          context,
+        ),
+      );
+      try {
+        await request(first, 1, "submit", { binding, input: fixtureInput, policy: approvalPolicy });
+        await parked.promise;
+      } finally {
+        observation.detach();
+      }
+      const pending = await request(first, 1, "pending-approvals", { binding });
+      if (pending.method !== "pending-approvals" || pending.approvals[0] === undefined) {
+        throw new Error("Expected the native approval to be parked");
+      }
+      const approval = pending.approvals[0];
+      const waitIdentity = {
+        environmentId: EnvironmentId.make("offline-approval"),
+        instanceId: owner.record.instanceId,
+        runId: fixtureInput.identity.runId,
+        attemptId: fixtureInput.identity.attemptId,
+        binding,
+        taskId: approval.taskId,
+        signal: "t3.approval:decision",
+      };
+      const wait = {
+        ...waitIdentity,
+        version: 1 as const,
+        waitId: piDurableWaitId(waitIdentity),
+        requestId: RuntimeRequestId.make("offline-approval-request"),
+        permissionRevision: approval.permissionRevision,
+        subject: approval.authorityId,
+        actionFingerprint: piDurableActionFingerprint(approval.callId, approval.tool),
+      };
+      const decision = piDurableDecision(wait.waitId, "effect:fixture-response", "approve");
+      const body = { wait, decision };
+      expect(await request(first, 1, "lookup-decision", body)).toMatchObject({
+        outcome: { kind: "absent" },
+      });
+
+      if (outcome === "closed") {
+        expect(
+          await work.withSession(binding, ({ harness, context }) =>
+            harness.abortTask(approval.taskId as TaskId, context),
+          ),
+        ).toBe("marked");
+        expect(
+          await request(first, 1, "deliver-decision", { ...body, authorityGeneration: 1 }),
+        ).toMatchObject({ outcome: { kind: "closed" } });
+        return;
+      }
+      expect(
+        await work.withApprovals(
+          binding,
+          (approvals, session) => approvals.deliverDecision(session, wait, decision, guard, true),
+          guard,
+        ),
+      ).toEqual({ kind: "unavailable" });
+      await expect(
+        request(first, 1, "deliver-decision", { ...body, authorityGeneration: 2 }),
+      ).rejects.toMatchObject({ code: "stale-controller" });
+      first.revokeAuthority();
+      expect(
+        await request(first, 1, "deliver-decision", { ...body, authorityGeneration: 1 }),
+      ).toMatchObject({ outcome: { kind: "revoked" } });
+      expect(await request(current, 2, "lookup-decision", body)).toMatchObject({
+        outcome: { kind: "absent" },
+      });
+      await request(current, 2, "set-thread-capabilities", capabilities);
+      const receipt = { kind: "receipt", decision, outcome: "applied" };
+      expect(
+        await request(current, 2, "deliver-decision", { ...body, authorityGeneration: 2 }),
+      ).toMatchObject({ outcome: receipt });
+      await work.withSession(binding, ({ conversation, context }) =>
+        conversation.waitForIdle(context),
+      );
+      current.revokeAuthority();
+      expect(await request(current, 2, "lookup-decision", body)).toMatchObject({
+        outcome: receipt,
+      });
+      expect(
+        await request(current, 2, "deliver-decision", { ...body, authorityGeneration: 2 }),
+      ).toMatchObject({ outcome: receipt });
+      const competing = piDurableDecision(wait.waitId, decision.responseEffectId, "deny");
+      expect(
+        await request(current, 2, "deliver-decision", {
+          wait,
+          decision: competing,
+          authorityGeneration: 2,
+        }),
+      ).toMatchObject({ outcome: { kind: "conflict" } });
+      expect(runtime.calls()).toBe(2);
+    } finally {
+      closed.resolve();
+      await work.interruptAndClose();
+    }
+  });
+}
+
+localStorage("looks up and commits a native decision once under checked authority", () =>
+  checkLocalDecision("applied"),
+);
+localStorage("reports a closed native wait without applying its answer", () =>
+  checkLocalDecision("closed"),
+);
+
+localStorage(
+  "replays protected placement misses after restart without touching a foreign run",
+  () =>
+    Effect.promise(async () => {
+      using home = nativeHome();
+      const firstEntered = Promise.withResolvers<void>();
+      const firstAnswer = Promise.withResolvers<string>();
+      const secondEntered = Promise.withResolvers<void>();
+      const secondAnswer = Promise.withResolvers<string>();
+      const runtime = await offlineRuntime([
+        () => {
+          firstEntered.resolve();
+          return firstAnswer.promise;
+        },
+        () => {
+          secondEntered.resolve();
+          return secondAnswer.promise;
+        },
+        "A locally sealed follow-up answered.",
+      ]);
+      const owner = nativeStorageOwner({
+        ...home.input,
+        runtime: {
+          ...home.input.runtime,
+          storage: { format: pin.protocol.storage.format, writer: pin.currentRunOnly.writer },
+        },
+      });
+      const descriptor = { instanceModels: false, acknowledgeBoundStop: false };
+      expect(verifiesCurrentRunOnlyWriter(owner.record.runtime)).toBe(true);
+      const closed = Promise.withResolvers<void>();
+      let response: unknown;
+      const peer: JsonlPeer = {
+        send(value) {
+          response = value;
+        },
+        read: () => Promise.reject(new Error("Unexpected read")),
+        close: () => {
+          throw new Error("Direct dispatch needs no socket close");
+        },
+        flushAndClose: () => closed.resolve(),
+        closed: closed.promise,
+      };
+      let protocol = makeSessionProtocol(owner, runtime);
+      const request = async (method: string, body: unknown, currentRunOnly = true) => {
+        const controller = protocol.controller(peer, { ...descriptor, currentRunOnly });
+        await controller.dispatch(
+          { kind: "session", id: method, generation: 1, method, body },
+          () => {},
+          "open",
+        );
+        const reply = decodeReply(response);
+        if (reply.kind !== "session-reply") throw new Error("Expected a protected session reply");
+        return reply.result;
+      };
+      try {
+        const created = await request("create", { storageId: fixtureStorageId });
+        if (created.method !== "create") throw new Error("Expected the native binding");
+        const { binding } = created;
+        const start = { ...fixtureInput, model: runtime.model };
+        await request("submit", { binding, input: start });
+        await firstEntered.promise;
+        const steer = {
+          version: 1 as const,
+          identity: {
+            ...start.identity,
+            deliveryId: "protected-steer",
+            messageId: "protected-message",
+          },
+          text: "Protected input.",
+          target: {
+            deliveryId: start.identity.deliveryId,
+            fingerprint: admissionFingerprint(owner.record.instanceId, binding, start),
+          },
+        };
+        await expect(
+          request("submit-protected-steer", { binding, steer }, false),
+        ).rejects.toMatchObject({
+          code: "unsupported-operation",
+        });
+        expect(await request("submit-protected-steer", { binding, steer })).toMatchObject({
+          proof: { kind: "admission", receipt: { status: "queued" } },
+        });
+        const linkedStart = {
+          ...start,
+          identity: {
+            deliveryId: "separate-start-effect",
+            runId: "follow-up-run",
+            attemptId: "follow-up-attempt",
+            providerTurnId: "follow-up-turn",
+            messageId: steer.identity.messageId,
+          },
+          text: "Edited queued input.",
+        };
+        const localSeal = {
+          version: 1,
+          kind: "steer-seal",
+          reason: "never-authorized",
+          revision: 1,
+          identity: steer.identity,
+          binding,
+          fingerprint: protectedSteerFingerprint(owner.record.instanceId, binding, steer),
+          linkedStartKey: piDurableLinkedStartKey(steer.identity.deliveryId),
+        };
+        await expect(
+          request("submit-linked-start", { binding, input: linkedStart, steerSeal: localSeal }),
+        ).rejects.toMatchObject({ code: "admission-conflict" });
+        firstAnswer.resolve("First root answered.");
+        await protocol.work.withSession(binding, ({ conversation, context }) =>
+          conversation.waitForIdle(context),
+        );
+        const lookup = {
+          binding,
+          deliveryId: steer.identity.deliveryId,
+          fingerprint: protectedSteerFingerprint(owner.record.instanceId, binding, steer),
+        };
+        const sealed = await request("lookup-protected-steer", lookup);
+        expect(sealed).toMatchObject({
+          proof: {
+            kind: "steer-seal",
+            reason: "unplaced",
+            linkedStartKey: piDurableLinkedStartKey(steer.identity.deliveryId),
+          },
+        });
+        if (sealed.method !== "lookup-protected-steer" || sealed.proof?.kind !== "steer-seal") {
+          throw new Error("Expected the original native seal");
+        }
+        await protocol.work.interruptAndClose();
+        protocol = makeSessionProtocol(owner, runtime);
+        await request("open", { binding });
+        expect(await request("lookup-protected-steer", lookup)).toEqual(sealed);
+        const late = (deliveryId: string) => ({
+          ...steer,
+          identity: { ...steer.identity, deliveryId, messageId: deliveryId },
+        });
+        expect(
+          await request("submit-protected-steer", { binding, steer: late("idle") }),
+        ).toMatchObject({
+          proof: { kind: "steer-seal", reason: "idle" },
+        });
+        const linked = { binding, input: linkedStart, steerSeal: sealed.proof };
+        const unavailable = {
+          ...linkedStart,
+          model: { ...runtime.model, modelId: "not-installed" },
+        };
+        await expect(
+          request("submit-linked-start", { ...linked, input: unavailable }),
+        ).rejects.toMatchObject({ code: "model-unavailable" });
+        expect(
+          await request("lookup-admission", {
+            binding,
+            deliveryId: unavailable.identity.deliveryId,
+            fingerprint: admissionFingerprint(owner.record.instanceId, binding, unavailable),
+          }),
+        ).toMatchObject({ receipt: null });
+        const accepted = await request("submit-linked-start", linked);
+        await secondEntered.promise;
+        expect(await request("submit-linked-start", linked)).toEqual(accepted);
+        const observed = await protocol.work.observe(binding);
+        try {
+          expect(observed.feed.subscribe()).toMatchObject({
+            status: "snapshot",
+            receipts: expect.arrayContaining([
+              expect.objectContaining({ deliveryId: linkedStart.identity.deliveryId }),
+            ]),
+          });
+        } finally {
+          await observed.release();
+        }
+        await expect(
+          request("submit-linked-start", {
+            ...linked,
+            input: {
+              ...linkedStart,
+              identity: { ...linkedStart.identity, deliveryId: "competing-start-effect" },
+            },
+          }),
+        ).rejects.toMatchObject({ code: "admission-conflict" });
+        expect(
+          await request("lookup-admission", {
+            binding,
+            deliveryId: linkedStart.identity.deliveryId,
+            fingerprint: admissionFingerprint(owner.record.instanceId, binding, linkedStart),
+          }),
+        ).toMatchObject({
+          receipt: { identity: linkedStart.identity, deliveryId: linkedStart.identity.deliveryId },
+        });
+        const foreign = late("foreign-steer");
+        expect(await request("submit-protected-steer", { binding, steer: foreign })).toMatchObject({
+          proof: { kind: "steer-seal", reason: "foreign-owner" },
+        });
+        await expect(
+          request("submit-protected-steer", {
+            binding,
+            steer: { ...foreign, text: "Changed input." },
+          }),
+        ).rejects.toMatchObject({ code: "admission-conflict" });
+        expect(await request("lookup-protected-steer", lookup)).toEqual(sealed);
+        secondAnswer.resolve("Second root answered.");
+        await protocol.work.withSession(binding, ({ conversation, context }) =>
+          conversation.waitForIdle(context),
+        );
+        const localSteer = late("local-steer");
+        const neverAuthorized = {
+          ...localSeal,
+          identity: localSteer.identity,
+          fingerprint: protectedSteerFingerprint(owner.record.instanceId, binding, localSteer),
+          linkedStartKey: piDurableLinkedStartKey(localSteer.identity.deliveryId),
+        };
+        const localStart = {
+          ...linkedStart,
+          identity: {
+            deliveryId: "local-start-effect",
+            runId: "local-start-run",
+            attemptId: "local-start-attempt",
+            providerTurnId: "local-start-turn",
+            messageId: localSteer.identity.messageId,
+          },
+        };
+        expect(
+          await request("submit-linked-start", {
+            binding,
+            input: localStart,
+            steerSeal: neverAuthorized,
+          }),
+        ).toMatchObject({ receipt: { identity: localStart.identity } });
+        await protocol.work.withSession(binding, ({ conversation, context }) =>
+          conversation.waitForIdle(context),
+        );
+        expect(
+          await request("lookup-protected-steer", {
+            binding,
+            deliveryId: localSteer.identity.deliveryId,
+            fingerprint: neverAuthorized.fingerprint,
+          }),
+        ).toMatchObject({ proof: neverAuthorized });
+        expect(runtime.calls()).toBe(3);
+      } finally {
+        firstAnswer.resolve("Fixture cleanup.");
+        secondAnswer.resolve("Fixture cleanup.");
+        closed.resolve();
+        await protocol.work.interruptAndClose();
+      }
+    }),
+);
 
 live("blocks a new approval if the controller detaches before the tool call", () =>
   Effect.promise(async () => {

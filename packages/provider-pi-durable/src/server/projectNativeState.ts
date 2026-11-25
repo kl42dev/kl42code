@@ -6,6 +6,7 @@ import {
   type ChatImageAttachment,
   type ModelSelection,
   type NodeId,
+  type ProviderSessionId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderRetry,
@@ -28,6 +29,7 @@ import type {
   PiDurableTaskView,
   PiDurableTaskOutcome,
   PiDurableUsageCounters,
+  PiDurableWaitV1,
 } from "@t3tools/contracts/piDurableHost";
 import * as DateTime from "effect/DateTime";
 
@@ -46,7 +48,7 @@ import {
   nativeRef,
 } from "./nativeIds.ts";
 
-type Event = ProviderAdapterV2Event;
+type Event = Exclude<ProviderAdapterV2Event, { type: "pi_durable.unit" }>;
 type Commit = Extract<PiDurableFeedBody, { type: "commit" }>;
 type Receipt = Commit["receipts"][number];
 type Admission = Extract<PiDurableSessionResult, { method: "submit" }>["receipt"];
@@ -249,18 +251,20 @@ export function makeNativeStateProjector(
   let retry:
     | { retry: OrchestrationV2ProviderRetry; at: DateTime.Utc; waiting: boolean }
     | undefined;
-  let failureReason: { taskId: number; reason: string } | undefined;
+  let failureReason: PiDurableLiveView["failure"];
   let lastRunTask: number | undefined;
 
   const key = (conversation: Conversation, ...parts: ReadonlyArray<string | number>) =>
     nativeItemKey(nativeTurnId, conversation.id, ...parts);
   // The event sink assigns persisted thread-wide positions. These ordinals belong to this turn.
   const ordinals = new Map<string, number>();
+  let ordinalDelta: Array<{ nativeKey: string; anchor: number }> = [];
   function itemOrdinal(nativeItemId: string) {
     const existing = ordinals.get(nativeItemId);
     if (existing !== undefined) return existing;
     const ordinal = ordinals.size + 1;
     ordinals.set(nativeItemId, ordinal);
+    ordinalDelta.push({ nativeKey: nativeItemId, anchor: ordinal });
     return ordinal;
   }
   const failureOrdinal = itemOrdinal("terminal-failure");
@@ -752,7 +756,20 @@ export function makeNativeStateProjector(
       ) {
         lastRunTask = view.run.taskId;
       }
-      if (view.failure?.taskId === lastRunTask) failureReason = view.failure;
+      const failure = view.failure;
+      if (
+        failure !== undefined &&
+        (failure.taskId === lastRunTask ||
+          (view.run === undefined &&
+            lastRunTask === undefined &&
+            failure.first !== undefined &&
+            rootReceipt?.entry === failure.first &&
+            rootReceipt.status === "unanswered" &&
+            rootReceipt.reason === failure.reason))
+      ) {
+        lastRunTask = failure.taskId;
+        failureReason = failure;
+      }
       const retryAt = generation?.retryAt ?? generation?.pollAt;
       if (generation !== undefined && retryAt !== undefined) {
         const delay = Math.max(0, Math.trunc(retryAt - DateTime.toEpochMillis(now)));
@@ -1041,6 +1058,15 @@ export function makeNativeStateProjector(
     for (const child of body.children)
       events.push(...addChild(conversation, child.conversationId, child.taskId, now));
     for (const task of body.tasks) {
+      if (
+        conversation === root &&
+        task.kind === "pi.generation" &&
+        task.id === lastRunTask &&
+        task.status === "failed" &&
+        task.modelCause !== undefined
+      ) {
+        failureReason = { taskId: task.id, reason: "model_error", modelCause: task.modelCause };
+      }
       if (task.kind === "pi.compaction") {
         if (task.status !== "completed")
           events.push(...compaction(conversation, task.id, workStatus(task.status), now));
@@ -1183,6 +1209,31 @@ export function makeNativeStateProjector(
       manualTask ??= taskId;
       return accept(afterEntry, now);
     },
+    takeDurableAnchors(binding: PiDurableBinding) {
+      const conversation = getConversation(binding);
+      const itemAnchors = ordinalDelta;
+      ordinalDelta = [];
+      return {
+        itemAnchors,
+        anchors: {
+          version: 1,
+          lastEntry: conversation?.lastEntry ?? 0,
+          position: conversation?.position ?? 0,
+          nextOrdinal: ordinals.size + 1,
+          usage: { ...usage },
+          usageKnown,
+          reasoningKnown,
+          nativeTaskId: lastRunTask ?? null,
+          ...(failureReason?.modelCause === undefined || failureReason.taskId !== lastRunTask
+            ? {}
+            : {
+                modelCause: { taskId: failureReason.taskId, ...failureReason.modelCause },
+              }),
+          maintenanceTaskId: manualTask ?? null,
+          pendingChildren,
+        },
+      };
+    },
     toolImageTarget(binding: PiDurableBinding) {
       const conversation = getConversation(binding);
       if (conversation === undefined) return;
@@ -1229,6 +1280,8 @@ export function makeNativeStateProjector(
       conversation.cursor = frame.cursor;
       const body = frame.body;
       switch (body.type) {
+        case "fixture-wait":
+          return [];
         case "entries":
           return applyEntries(conversation, body.entries, now, images);
         case "view":
@@ -1260,6 +1313,43 @@ export function makeNativeStateProjector(
             },
             now,
           );
+    },
+    fixtureWait(
+      wait: PiDurableWaitV1,
+      providerSessionId: ProviderSessionId,
+      now: DateTime.Utc,
+    ): Event[] {
+      if (
+        !accepted ||
+        !root.active ||
+        wait.runId !== identity.runId ||
+        wait.attemptId !== identity.attemptId ||
+        wait.instanceId !== root.thread.providerInstanceId ||
+        nativeBindingId(wait.binding) !== nativeBindingId(input.binding)
+      )
+        return [];
+      const nativeId = key(root, "fixture-wait", wait.waitId);
+      if (requests.has(nativeId)) return [];
+      const request = {
+        id: wait.requestId,
+        nodeId: root.turn.nodeId,
+        providerTurnId: root.turn.id,
+        nativeRequestRef: nativeRef(nativeId),
+        kind: "permission",
+        status: "pending",
+        responseCapability: { type: "live", providerSessionId },
+        createdAt: now,
+        resolvedAt: null,
+      } satisfies OrchestrationV2RuntimeRequest;
+      requests.set(nativeId, request);
+      return [
+        {
+          type: "runtime_request.updated",
+          driver,
+          threadId: root.threadId,
+          runtimeRequest: request,
+        },
+      ];
     },
     // Only a typed bridge signal can produce an approval. A sleeping task is insufficient.
     approval(

@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type ProviderThreadId,
   type RunId,
@@ -14,6 +15,95 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
+
+export function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted"
+  );
+}
+
+export function planProtectedMailboxSettlement(input: {
+  readonly projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "subagents">;
+  readonly message: OrchestrationV2ConversationMessage;
+  readonly disposition: "delivered" | "disposed";
+  readonly now: DateTime.Utc;
+  readonly nextMessageId: (generation: number) => MessageId;
+}): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> {
+  const { message, projection, disposition, now } = input;
+  const ownership = message.delegatedCompletion;
+  const parent = projection.runs.find(({ id }) => id === ownership?.parentRunId);
+  const cohort = parent?.delegatedCompletion;
+  const offer = cohort?.delivery;
+  if (
+    parent === undefined ||
+    ownership === undefined ||
+    cohort?.disposition !== "open" ||
+    offer?.messageId !== message.id ||
+    offer.generation !== ownership.generation ||
+    offer.taskIds.length !== ownership.taskIds.length ||
+    !offer.taskIds.every((id) => ownership.taskIds.includes(id))
+  )
+    return [];
+  const tasks = projection.subagents.filter(
+    (task) => task.origin === "app_owned" && task.runId === parent.id,
+  );
+  const claimed = tasks.filter(
+    (task) => offer.taskIds.includes(task.id) && task.completionDelivery?.state === "claimed",
+  );
+  if (claimed.length !== offer.taskIds.length) return [];
+  const live =
+    parent.status === "running" || parent.status === "starting" || parent.status === "preparing";
+  const pending =
+    projection.thread.archivedAt !== null || projection.thread.deletedAt !== null
+      ? []
+      : tasks.filter(
+          (task) =>
+            task.completionDelivery?.state === "pending" &&
+            isTerminalDelegatedTaskStatus(task.status) &&
+            (!live || task.completionWake === "always"),
+        );
+  const next =
+    pending.length === 0
+      ? null
+      : {
+          generation: cohort.nextGeneration,
+          messageId: input.nextMessageId(cohort.nextGeneration),
+          taskIds: pending.map(({ id }) => id),
+        };
+  return [
+    ...[
+      ...claimed.map((task) => ({ task, state: disposition })),
+      ...pending.map((task) => ({ task, state: "claimed" as const })),
+    ].map(({ task, state }) => ({
+      type: "subagent.updated" as const,
+      threadId: parent.threadId,
+      runId: parent.id,
+      nodeId: task.id,
+      driver: task.driver,
+      providerInstanceId: task.providerInstanceId,
+      occurredAt: now,
+      payload: { ...task, completionDelivery: { state, observedByRunId: null }, updatedAt: now },
+    })),
+    {
+      type: "run.updated",
+      threadId: parent.threadId,
+      runId: parent.id,
+      providerInstanceId: parent.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        ...parent,
+        delegatedCompletion: {
+          ...cohort,
+          nextGeneration: cohort.nextGeneration + (next === null ? 0 : 1),
+          delivery: next,
+        },
+      },
+    },
+  ];
+}
 
 export function matchesProviderContinuationSession(
   session: OrchestrationV2ProviderSession,

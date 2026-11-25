@@ -1,5 +1,7 @@
 import {
   CommandId,
+  MessageId,
+  EventId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -15,6 +17,7 @@ import {
   type ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as PiDurableDeliveryStore from "./PiDurableDeliveryStore.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -35,6 +38,7 @@ import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 
+import { planProtectedMailboxSettlement } from "./NotificationMailbox.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
@@ -85,6 +89,16 @@ interface ProviderBatchPublication {
   projectedSequence: number | undefined;
   eventCount: number;
 }
+export const InPiDurableUnit = Context.Reference<boolean>(
+  "t3/orchestration-v2/EventSink/InPiDurableUnit",
+  { defaultValue: () => false },
+);
+
+export function runAfterPiDurableCommit(sink: EventSinkV2Shape, work: Effect.Effect<void>) {
+  return Effect.flatMap(InPiDurableUnit, (inUnit) =>
+    inUnit ? sink.afterPiDurableCommit(work) : work,
+  );
+}
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
@@ -119,6 +133,119 @@ export interface EventSinkV2Shape {
     effect: Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E | EventSinkV2Error, R>;
 
+  readonly afterPiDurableCommit: (effect: Effect.Effect<void>) => Effect.Effect<void>;
+  readonly commitPiDurableUnit: <E, R>(
+    input: PiDurableDeliveryStore.PiDurableUnitCommit,
+    work: Effect.Effect<unknown, E, R>,
+  ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
+  readonly getPiDurableProtectedSteer: (
+    effectId: string,
+  ) => Effect.Effect<
+    PiDurableDeliveryStore.PiDurableProtectedSteerState | undefined,
+    EventSinkV2Error
+  >;
+  readonly pendingPiDurableProtectedSteerSlots: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.pendingProtectedSteerSlots>>,
+    EventSinkV2Error
+  >;
+  readonly authorizePiDurableProtectedSteer: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.authorizeProtectedSteer>
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly commitPiDurableProtectedSteer: <E, R>(
+    owner: Parameters<typeof PiDurableDeliveryStore.checkProtectedSteerProof>[0],
+    proof: Parameters<typeof PiDurableDeliveryStore.checkProtectedSteerProof>[1],
+    work: (
+      state: PiDurableDeliveryStore.PiDurableProtectedSteerState,
+      disposition: NonNullable<PiDurableDeliveryStore.PiDurableProtectedSteerState["disposition"]>,
+      held: boolean,
+    ) => Effect.Effect<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"], E, R>,
+  ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
+  readonly sealPiDurableUnsentProtectedSteer: <E, R>(
+    claim: PiDurableDeliveryStore.PiDurableClaim,
+    work: (
+      state: PiDurableDeliveryStore.PiDurableProtectedSteerState,
+      proof: Extract<
+        NonNullable<PiDurableDeliveryStore.PiDurableUnitCommit["proof"]>,
+        { kind: "steer-seal" }
+      >,
+      held: boolean,
+    ) => Effect.Effect<NonNullable<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"]>, E, R>,
+  ) => Effect.Effect<"committed" | "conflict", EventSinkV2Error | E, R>;
+  readonly releasePiDurableDelivery: (
+    input: Parameters<typeof PiDurableDeliveryStore.releaseDelivery>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly piDurableQueueRechecks: Stream.Stream<ThreadId>;
+  readonly pendingPiDurableQueueRechecks: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly revision: number }>,
+    EventSinkV2Error
+  >;
+  readonly consumePiDurableQueueRecheck: (
+    input: Parameters<typeof PiDurableDeliveryStore.consumeQueueRecheck>[0],
+  ) => Effect.Effect<void, EventSinkV2Error>;
+  readonly getPiDurableCursor: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getCursor>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getCursor>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableDelivery: (
+    effectId: string,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getDelivery>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableLinkedSteerSeal: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getLinkedSteerSeal>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getLinkedSteerSeal>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableLinkedReadiness: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getLinkedReadiness>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getLinkedReadiness>>,
+    EventSinkV2Error
+  >;
+  readonly parkPiDurableLinkedStart: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.parkLinkedStart>
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly findPiDurableAutomaticLinkedStarts: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.findAutomaticLinkedStarts>>,
+    EventSinkV2Error
+  >;
+  readonly findPiDurableCausalQueueHolds: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.findCausalQueueHolds>
+  ) => Effect.Effect<ReadonlyArray<RunId>, EventSinkV2Error>;
+  readonly getPiDurableSelectedStart: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getSelectedStart>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getSelectedStart>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableAdmittedStart: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getAdmittedStart>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getAdmittedStart>>,
+    EventSinkV2Error
+  >;
+  readonly getPiDurableWait: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getWait>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getWait>>,
+    EventSinkV2Error
+  >;
+  readonly authorizePiDurableDecision: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.authorizeDecision>
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly settlePiDurableDecision: (
+    input: Parameters<typeof PiDurableDeliveryStore.settleDecision>[0],
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
   readonly write: (input: {
     /** Return no events if another thread owns this native session at commit time. */
     readonly unlessNativeThreadOwned?: Pick<
@@ -130,6 +257,9 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeWithEffects: (input: {
+    readonly piDurableFailureHold?: Parameters<
+      typeof PiDurableDeliveryStore.recordFailureQueueHolds
+    >[0];
     /**
      * Rebuilds each run.updated from the stored row with only its delegatedCompletion replaced.
      * The batch must not also change that run's lifecycle.
@@ -153,6 +283,9 @@ export interface EventSinkV2Shape {
     readonly expectedStatus: OrchestrationV2Run["status"];
     readonly unlessProviderHostQueueHeld?: ProviderInstanceId;
     readonly cancelProviderStart?: boolean;
+    readonly ifStalePiDurableAutomaticStart?: PiDurableDeliveryStore.PiDurableClaim;
+    readonly piDurableSend?: Parameters<typeof PiDurableDeliveryStore.authorizeSend>[0];
+    readonly piDurableQueueSelection?: PiDurableDeliveryStore.PiDurableQueueSelection;
     /** Also refuse while this run interrupt request is stored without its result. */
     readonly unlessInterruptRequested?: {
       readonly requestId: OrchestrationV2TurnItem["id"];
@@ -230,6 +363,13 @@ export interface EventSinkV2Shape {
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
     readonly providerHostQueueResume?: ProviderHostQueueResume;
+    readonly piDurableQueueRecheckSource?: string;
+    readonly resetPiDurableAllowance?: true;
+    readonly selectedPiDurableRunId?: RunId;
+    readonly piDurableCancelLinkedStart?: Pick<
+      Parameters<typeof PiDurableDeliveryStore.cancelLinkedStart>[0],
+      "runId" | "attemptId"
+    >;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -315,6 +455,7 @@ const layerBase: Layer.Layer<
       },
     );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+    const piDurableQueueRechecks = yield* PubSub.unbounded<ThreadId>();
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
@@ -515,6 +656,19 @@ const layerBase: Layer.Layer<
         if (batch !== undefined) batch.projectedSequence = sequence;
         else yield* recordProjectedSequence(sequence);
       }
+      if (
+        events.some(
+          (event) => event.type === "checkpoint.captured" && event.payload.status === "ready",
+        )
+      ) {
+        for (const { event } of storedEvents) {
+          if (event.type === "run.updated" && event.payload.status === "completed") {
+            yield* PiDurableDeliveryStore.resetAllowanceOnCheckpoint(event.payload).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            );
+          }
+        }
+      }
       // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
       return { storedEvents, outcomes: yield* runOutcomes.prepare(storedEvents) };
     });
@@ -579,6 +733,18 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(events)
               : events,
           );
+          if (input.piDurableFailureHold !== undefined) {
+            yield* PiDurableDeliveryStore.recordFailureQueueHolds(
+              input.piDurableFailureHold,
+              normalized.flatMap((event) =>
+                event.type === "run.updated" &&
+                event.payload.status === "queued" &&
+                event.payload.queueHeld === true
+                  ? [event.payload]
+                  : [],
+              ),
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          }
           const { storedEvents: committed, outcomes } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
@@ -624,6 +790,7 @@ const layerBase: Layer.Layer<
             const current = rows[0];
             if (
               current === undefined ||
+              (input.piDurableSend !== undefined && input.piDurableQueueSelection !== undefined) ||
               current.status !== input.expectedStatus ||
               current.active_attempt_id !== input.activeAttemptId ||
               (input.unlessProviderHostQueueHeld !== undefined &&
@@ -636,6 +803,16 @@ const layerBase: Layer.Layer<
                 storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
               };
             }
+            if (
+              input.ifStalePiDurableAutomaticStart !== undefined &&
+              !(yield* PiDurableDeliveryStore.isStaleAutomaticStart(
+                input.ifStalePiDurableAutomaticStart,
+                input.threadId,
+                input.runId,
+                input.activeAttemptId,
+              ).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+            )
+              return { committed: false as const, storedEvents: [] };
             if (input.unlessInterruptRequested !== undefined) {
               const { requestId, resultId } = input.unlessInterruptRequested;
               const pending = yield* sql<{ readonly pending: number }>`
@@ -655,6 +832,30 @@ const layerBase: Layer.Layer<
               }
             }
 
+            if (
+              input.piDurableSend !== undefined &&
+              !(yield* PiDurableDeliveryStore.authorizeSend(input.piDurableSend).pipe(
+                Effect.provideService(SqlClient.SqlClient, sql),
+              ))
+            ) {
+              return {
+                committed: false as const,
+                storedEvents: [],
+                outcomes: [],
+                cancelledEffectIds: [],
+              };
+            }
+            const selection = input.piDurableQueueSelection;
+            if (
+              selection !== undefined &&
+              (selection.threadId !== input.threadId ||
+                selection.runId !== input.runId ||
+                selection.attemptId !== input.activeAttemptId ||
+                !(yield* PiDurableDeliveryStore.consumeSelectedStart(selection).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                )))
+            )
+              return { committed: false as const, storedEvents: [] };
             const normalized = yield* normalizeEvents(
               input.guardPendingUserInputCancellations === true
                 ? yield* guardUserInputCancellations(input.events)
@@ -665,15 +866,26 @@ const layerBase: Layer.Layer<
               input.commandId,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
-            const cancelledEffectIds =
-              input.cancelProviderStart === true
-                ? yield* effectOutbox.cancelUnsettled({
-                    threadId: input.threadId,
-                    runId: input.runId,
-                    effectTypes: ["provider-turn.start"],
-                    reason: "The provider host queue is held.",
-                  })
-                : [];
+            let cancelledEffectIds: ReadonlyArray<string> = [];
+            if (input.cancelProviderStart === true) {
+              // A rewound run reserves against the current conversation when it leaves the queue.
+              const reason = "The provider host queue is held.";
+              const protectedEffectIds = yield* PiDurableDeliveryStore.cancelUnsentStart({
+                threadId: input.threadId,
+                runId: input.runId,
+                attemptId: input.activeAttemptId,
+                reason,
+              }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              cancelledEffectIds = [
+                ...protectedEffectIds,
+                ...(yield* effectOutbox.cancelUnsettled({
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  effectTypes: ["provider-turn.start"],
+                  reason,
+                })),
+              ];
+            }
             return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
           }),
           (result) =>
@@ -871,6 +1083,13 @@ const layerBase: Layer.Layer<
             const existing = yield* existingCommandResult(input.commandId);
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
+          const linkedCancel =
+            input.piDurableCancelLinkedStart === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.cancelLinkedStart({
+                  threadId: input.threadId,
+                  ...input.piDurableCancelLinkedStart,
+                }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
 
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
@@ -905,6 +1124,36 @@ const layerBase: Layer.Layer<
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
+          const releasedBindings = new Map<ProviderThreadId | null, ProviderInstanceId>();
+          if (input.resetPiDurableAllowance === true) {
+            for (const event of input.events) {
+              if (event.type !== "run.created" && event.type !== "run.updated") continue;
+              const { providerThreadId, providerInstanceId } = event.payload;
+              if (providerThreadId === null || event.threadId !== input.threadId) continue;
+              if (
+                event.type === "run.created" &&
+                event.payload.status === "starting" &&
+                event.payload.queueHeld !== true
+              ) {
+                releasedBindings.set(providerThreadId, providerInstanceId);
+                continue;
+              }
+              if (
+                event.type !== "run.updated" ||
+                event.payload.status !== "queued" ||
+                event.payload.queueHeld !== false ||
+                event.payload.activeAttemptId === null
+              )
+                continue;
+              const previous = yield* projectionStore.getRun(event.threadId, event.payload.id);
+              if (
+                previous?.activeAttemptId === event.payload.activeAttemptId &&
+                (previous.queueHeld === true || input.selectedPiDurableRunId === event.payload.id)
+              ) {
+                releasedBindings.set(providerThreadId, providerInstanceId);
+              }
+            }
+          }
           const normalized = yield* normalizeEvents(
             runId === undefined
               ? input.events
@@ -914,6 +1163,22 @@ const layerBase: Layer.Layer<
             normalized,
             input.commandId,
           );
+          if (input.commandType === "queued-run.cancel" && linkedCancel === undefined) {
+            for (const { event } of storedEvents) {
+              if (
+                event.type === "run.updated" &&
+                event.payload.status === "cancelled" &&
+                event.threadId === input.threadId &&
+                event.payload.activeAttemptId !== null
+              ) {
+                yield* PiDurableDeliveryStore.clearSelectedStart(
+                  event.threadId,
+                  event.payload.id,
+                  event.payload.activeAttemptId,
+                ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              }
+            }
+          }
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
             storedEvents.at(-1)?.sequence ??
@@ -932,7 +1197,24 @@ const layerBase: Layer.Layer<
               resume.holdSequence
           ) {
             yield* persistProviderHostQueueHold(resume.instanceId, false, input.acceptedAt);
+            if (input.resetPiDurableAllowance === true)
+              releasedBindings.set(null, resume.instanceId);
           }
+          for (const [providerThreadId, instanceId] of releasedBindings) {
+            yield* PiDurableDeliveryStore.resetAllowanceForQueueRelease(
+              input.threadId,
+              instanceId,
+              providerThreadId,
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          }
+          const selectedStartWake =
+            input.selectedPiDurableRunId === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.recordSelectedStart(
+                  input.threadId,
+                  input.selectedPiDurableRunId,
+                  input.commandId,
+                ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
@@ -944,14 +1226,64 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          const recheckSource =
+            input.piDurableQueueRecheckSource ?? selectedStartWake ?? linkedCancel?.steerEffectId;
+          const recheck =
+            recheckSource === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.recordQueueRecheck(recheckSource).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                );
+          const localHandoffs = yield* Effect.forEach(
+            input.effects.flatMap((effect) =>
+              effect.piDurableLocalHandoff === undefined ? [] : [effect.piDurableLocalHandoff],
+            ),
+            Effect.fnUntraced(function* (handoff) {
+              if (!(yield* PiDurableDeliveryStore.sealNeverAuthorizedSteer(handoff))) return;
+              const effectId = handoff.proof.identity.deliveryId;
+              return {
+                effectId,
+                recheck: yield* PiDurableDeliveryStore.recordQueueRecheck(effectId),
+              };
+            }),
+          ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          const cancellation = input.cancelUnsettledEffects;
           const cancelledEffectIds =
-            input.cancelUnsettledEffects === undefined
+            cancellation === undefined
               ? []
               : yield* effectOutbox.cancelUnsettled({
                   threadId: input.threadId,
-                  ...input.cancelUnsettledEffects,
+                  ...cancellation,
                 });
-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
+          const cancelled = [...cancelledEffectIds, ...(linkedCancel?.cancelled ?? [])];
+          if (cancellation?.effectTypes.includes("provider-turn.start")) {
+            for (const { event } of storedEvents) {
+              if (
+                event.type !== "run.updated" ||
+                event.payload.status !== "interrupted" ||
+                event.threadId !== input.threadId ||
+                event.payload.activeAttemptId === null
+              )
+                continue;
+              cancelled.push(
+                ...(yield* PiDurableDeliveryStore.cancelUnsentStart({
+                  threadId: event.threadId,
+                  runId: event.payload.id,
+                  attemptId: event.payload.activeAttemptId,
+                  reason: cancellation.reason,
+                }).pipe(Effect.provideService(SqlClient.SqlClient, sql))),
+              );
+            }
+          }
+          return {
+            receipt,
+            storedEvents,
+            outcomes,
+            committed: true as const,
+            cancelledEffectIds: cancelled,
+            localHandoffs,
+            recheck,
+          };
         }),
         (result) =>
           Effect.gen(function* () {
@@ -959,7 +1291,17 @@ const layerBase: Layer.Layer<
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            if (result.committed) {
+              yield* publishStoredEvents(result.storedEvents, result.outcomes);
+              if (result.recheck !== undefined)
+                yield* PubSub.publish(piDurableQueueRechecks, result.recheck);
+              for (const local of result.localHandoffs) {
+                if (local === undefined) continue;
+                yield* effectOutbox.signalPiDurableSettlement(local.effectId);
+                if (local.recheck !== undefined)
+                  yield* PubSub.publish(piDurableQueueRechecks, local.recheck);
+              }
+            }
           }),
       );
       return {
@@ -1212,6 +1554,294 @@ const layerBase: Layer.Layer<
       return result;
     });
 
+    const settleProtectedMailbox = Effect.fn("EventSink.settleProtectedMailbox")(function* (input: {
+      readonly threadId: ThreadId;
+      readonly messageId: MessageId;
+      readonly effectId: string;
+      readonly disposition: "delivered" | "disposed";
+    }) {
+      const { threadId, messageId, effectId, disposition } = input;
+      const message = (yield* projectionStore.getMessagesById(threadId, [messageId])).get(
+        messageId,
+      );
+      if (message?.delegatedCompletion === undefined) return;
+      const { parentRunId } = message.delegatedCompletion;
+      const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "subagents"], {
+        runIds: [parentRunId],
+        subagentRunIds: [parentRunId],
+      });
+      const now = yield* DateTime.now;
+      const commandId = CommandId.make(
+        disposition === "delivered"
+          ? `command:mailbox-accepted:${effectId}`
+          : `command:mailbox-disposed:${effectId}`,
+      );
+      const events = planProtectedMailboxSettlement({
+        projection,
+        message,
+        disposition,
+        now,
+        nextMessageId: (generation) =>
+          MessageId.make(`message:mailbox:${parentRunId}:${generation}`),
+      });
+      if (events.length === 0) return;
+      yield* commitCommandEffect({
+        commandId,
+        commandType:
+          disposition === "delivered"
+            ? "notification.delivery.accept"
+            : "delegated_task.completion-delivery.dispose",
+        threadId,
+        acceptedAt: now,
+        events: events.map(
+          (event, index) =>
+            ({
+              ...event,
+              id: EventId.make(`event:${commandId}:${index}`),
+            }) as OrchestrationV2DomainEvent,
+        ),
+        effects: [],
+        updateDelegatedCompletionOnlyRunId: parentRunId,
+      });
+    });
+
+    const commitPiDurableUnit: EventSinkV2Shape["commitPiDurableUnit"] = Effect.fn(
+      "orchestrationV2.EventSink.commitPiDurableUnit",
+    )(function* <E, R>(
+      input: PiDurableDeliveryStore.PiDurableUnitCommit,
+      work: Effect.Effect<unknown, E, R>,
+    ) {
+      if (
+        (yield* CurrentProviderBatch) !== undefined ||
+        (input.proof?.kind === "steer-seal" && input.handoff === undefined)
+      ) {
+        return "conflict" as const;
+      }
+      const writerError = (cause: unknown) => new EventSinkWriteError({ eventCount: 0, cause });
+      return yield* withProviderBatch(
+        Effect.gen(function* () {
+          const status = yield* PiDurableDeliveryStore.checkUnit(input).pipe(
+            Effect.mapError(writerError),
+          );
+          if (status !== "ready") return status;
+          yield* work.pipe(Effect.provideService(InPiDurableUnit, true));
+          if (input.handoff !== undefined) {
+            yield* PiDurableDeliveryStore.checkHandoff(input.proof, input.handoff).pipe(
+              Effect.mapError(writerError),
+            );
+          }
+          if (input.proof !== undefined) {
+            const settled = yield* PiDurableDeliveryStore.applyProof(
+              input.boundary.owner,
+              input.proof,
+            ).pipe(Effect.mapError(writerError));
+            if (input.handoff !== undefined && input.proof.kind === "steer-seal") {
+              yield* PiDurableDeliveryStore.recordLinkedSteerStart(input.handoff, input.proof).pipe(
+                Effect.mapError(writerError),
+              );
+            }
+            if (
+              input.proof.kind === "admission" &&
+              input.proof.receipt.mode === "start" &&
+              input.proof.receipt.status === "placed"
+            ) {
+              const recorded = yield* PiDurableDeliveryStore.getDelivery(
+                input.boundary.effectId,
+              ).pipe(Effect.mapError(writerError));
+              if (
+                recorded !== undefined &&
+                (yield* PiDurableDeliveryStore.getLinkedSteerSeal(
+                  recorded.runId,
+                  recorded.attemptId,
+                ).pipe(Effect.mapError(writerError))) !== undefined
+              ) {
+                yield* settleProtectedMailbox({
+                  threadId: recorded.threadId,
+                  messageId: MessageId.make(input.proof.identity.messageId),
+                  effectId: recorded.effectId,
+                  disposition: "delivered",
+                }).pipe(Effect.mapError(writerError));
+              }
+            }
+            if (settled) {
+              const batch = yield* CurrentProviderBatch;
+              batch?.publish.push(
+                effectOutbox.signalPiDurableSettlement(input.proof.identity.deliveryId),
+              );
+              if (
+                input.handoff !== undefined ||
+                (input.proof.kind === "admission" &&
+                  input.proof.receipt.mode === "steer" &&
+                  input.proof.receipt.entry !== undefined)
+              ) {
+                const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(
+                  input.proof.identity.deliveryId,
+                ).pipe(Effect.mapError(writerError));
+                if (threadId !== undefined) {
+                  batch?.publish.push(
+                    PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+                  );
+                }
+              }
+            }
+          }
+          for (const wait of input.waits ?? []) {
+            yield* PiDurableDeliveryStore.registerWait(input.boundary, wait).pipe(
+              Effect.mapError(writerError),
+            );
+          }
+          yield* PiDurableDeliveryStore.recordUnit(input).pipe(Effect.mapError(writerError));
+          if (input.terminal === true) {
+            const effectId = input.boundary.effectId;
+            const targets = yield* PiDurableDeliveryStore.failedLinkedFollowUps(effectId).pipe(
+              Effect.mapError(writerError),
+            );
+            for (const { threadId, runId } of targets) {
+              const run = yield* projectionStore
+                .getRun(threadId, runId)
+                .pipe(Effect.mapError(writerError));
+              if (run === undefined) continue;
+              yield* writeEffect({
+                events: [
+                  {
+                    id: EventId.make(`event:pi-durable-failure-hold:${effectId}:${runId}`),
+                    type: "run.updated",
+                    threadId,
+                    runId,
+                    occurredAt: yield* DateTime.now,
+                    providerInstanceId: run.providerInstanceId,
+                    payload: { ...run, queueHeld: true },
+                  },
+                ],
+                effects: [],
+              }).pipe(Effect.mapError(writerError));
+            }
+            const released = yield* PiDurableDeliveryStore.releaseUnsentSteersForTerminalStart(
+              effectId,
+            ).pipe(Effect.mapError(writerError));
+            if (targets.length > 0 || released)
+              yield* publishProtectedSteerProgress(effectId, false, true);
+          }
+          return "committed" as const;
+        }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+      );
+    });
+
+    const protectedSteerWriterError = (cause: unknown) =>
+      new EventSinkWriteError({ eventCount: 0, cause });
+    const recordProtectedSteerHandoff = Effect.fn("EventSink.recordProtectedSteerHandoff")(
+      function* (
+        { followUp }: PiDurableDeliveryStore.PiDurableProtectedSteerState,
+        proof: Parameters<typeof PiDurableDeliveryStore.recordUnsentProtectedSteer>[0],
+        handoff: PiDurableDeliveryStore.PiDurableUnitCommit["handoff"],
+      ) {
+        if (
+          handoff === undefined ||
+          handoff.runId !== followUp.runId ||
+          handoff.attemptId !== followUp.attemptId ||
+          handoff.rootNodeId !== followUp.rootNodeId ||
+          handoff.queueOrdinal !== followUp.queueOrdinal
+        )
+          return yield* new PiDurableDeliveryStore.PiDurableDeliveryConflict({
+            effectId: proof.identity.deliveryId,
+          });
+        yield* PiDurableDeliveryStore.checkHandoff(proof, handoff);
+        yield* PiDurableDeliveryStore.recordLinkedSteerStart(handoff, proof);
+      },
+      Effect.mapError(protectedSteerWriterError),
+    );
+    const publishProtectedSteerProgress = Effect.fn("EventSink.publishProtectedSteerProgress")(
+      function* (effectId: string, settled: boolean, terminal: boolean) {
+        const batch = yield* CurrentProviderBatch;
+        if (settled) batch?.publish.push(effectOutbox.signalPiDurableSettlement(effectId));
+        if (terminal) {
+          if (!settled) batch?.publish.push(effectOutbox.notifyAvailable());
+          const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId);
+          if (threadId !== undefined) {
+            batch?.publish.push(
+              PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+            );
+          }
+        }
+      },
+      Effect.mapError(protectedSteerWriterError),
+    );
+
+    const commitPiDurableProtectedSteer: EventSinkV2Shape["commitPiDurableProtectedSteer"] =
+      Effect.fn("orchestrationV2.EventSink.commitPiDurableProtectedSteer")(
+        function* (owner, proof, work) {
+          const apply = Effect.gen(function* () {
+            const checked = yield* PiDurableDeliveryStore.checkProtectedSteerProof(
+              owner,
+              proof,
+            ).pipe(Effect.mapError(protectedSteerWriterError));
+            if (typeof checked === "string") return checked;
+            const { disposition, state, held } = checked;
+            const handoff = yield* work(state, disposition, held).pipe(
+              Effect.provideService(InPiDurableUnit, true),
+            );
+            if (held && handoff?.held !== true)
+              return yield* protectedSteerWriterError(
+                new PiDurableDeliveryStore.PiDurableDeliveryConflict({
+                  effectId: proof.identity.deliveryId,
+                }),
+              );
+            if (proof.kind === "steer-seal")
+              yield* recordProtectedSteerHandoff(state, proof, handoff);
+            const settled = yield* PiDurableDeliveryStore.recordProtectedSteerProof({
+              owner,
+              proof,
+              disposition,
+            }).pipe(Effect.mapError(protectedSteerWriterError));
+            if (disposition === "placed" || disposition === "withdrawn") {
+              yield* settleProtectedMailbox({
+                threadId: state.delivery.threadId,
+                messageId: MessageId.make(state.request.identity.messageId),
+                effectId: state.delivery.effectId,
+                disposition: disposition === "placed" ? "delivered" : "disposed",
+              }).pipe(Effect.mapError(protectedSteerWriterError));
+            }
+            yield* publishProtectedSteerProgress(
+              proof.identity.deliveryId,
+              settled,
+              disposition !== "queued",
+            );
+            return "committed" as const;
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          return yield* (yield* CurrentProviderBatch) === undefined
+            ? withProviderBatch(apply)
+            : apply;
+        },
+      );
+    const sealPiDurableUnsentProtectedSteer: EventSinkV2Shape["sealPiDurableUnsentProtectedSteer"] =
+      Effect.fn("orchestrationV2.EventSink.sealPiDurableUnsentProtectedSteer")(
+        function* (claim, work) {
+          const apply = Effect.gen(function* () {
+            const checked = yield* PiDurableDeliveryStore.checkUnsentProtectedSteer(claim).pipe(
+              Effect.mapError(protectedSteerWriterError),
+            );
+            if (checked === undefined) return "conflict" as const;
+            const { state, proof, held } = checked;
+            const handoff = yield* work(state, proof, held).pipe(
+              Effect.provideService(InPiDurableUnit, true),
+            );
+            if (held && !handoff.held)
+              return yield* protectedSteerWriterError(
+                new PiDurableDeliveryStore.PiDurableDeliveryConflict({ effectId: claim.effectId }),
+              );
+            yield* recordProtectedSteerHandoff(state, proof, handoff);
+            yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof).pipe(
+              Effect.mapError(protectedSteerWriterError),
+            );
+            yield* publishProtectedSteerProgress(claim.effectId, true, true);
+            return "committed" as const;
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          return yield* (yield* CurrentProviderBatch) === undefined
+            ? withProviderBatch(apply)
+            : apply;
+        },
+      );
+
     const coordinator = yield* ProviderCommitBatch.make(
       (work) =>
         withProviderBatch(work).pipe(
@@ -1265,6 +1895,134 @@ const layerBase: Layer.Layer<
       ),
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
+      commitPiDurableUnit,
+      commitPiDurableProtectedSteer,
+      sealPiDurableUnsentProtectedSteer,
+      getPiDurableProtectedSteer: (effectId) =>
+        PiDurableDeliveryStore.getProtectedSteer(effectId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      pendingPiDurableProtectedSteerSlots: (threadId) =>
+        PiDurableDeliveryStore.pendingProtectedSteerSlots(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      authorizePiDurableProtectedSteer: (...args) =>
+        sql
+          .withTransaction(
+            PiDurableDeliveryStore.authorizeProtectedSteer(...args).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ),
+          )
+          .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      afterPiDurableCommit: Effect.fn("EventSink.afterPiDurableCommit")(function* (effect) {
+        const batch = yield* CurrentProviderBatch;
+        if (batch === undefined || !(yield* InPiDurableUnit)) return yield* effect;
+        batch.publish.push(effect);
+      }),
+      releasePiDurableDelivery: (input) =>
+        commitThenPublishNow(
+          Effect.gen(function* () {
+            const released = yield* PiDurableDeliveryStore.releaseDelivery(input);
+            const threadId = released
+              ? yield* PiDurableDeliveryStore.recordQueueRecheck(input.effectId)
+              : undefined;
+            return { released, threadId };
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+          ({ released, threadId }) =>
+            (released ? effectOutbox.notifyAvailable() : Effect.void).pipe(
+              Effect.andThen(
+                threadId === undefined
+                  ? Effect.void
+                  : PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+              ),
+            ),
+        ).pipe(
+          Effect.map(({ released }) => released),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      piDurableQueueRechecks: Stream.fromPubSub(piDurableQueueRechecks),
+      pendingPiDurableQueueRechecks: (threadId) =>
+        PiDurableDeliveryStore.pendingQueueRechecks(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      consumePiDurableQueueRecheck: (input) =>
+        PiDurableDeliveryStore.consumeQueueRecheck(input).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableWait: (...args) =>
+        PiDurableDeliveryStore.getWait(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      authorizePiDurableDecision: (...args) =>
+        sql
+          .withTransaction(
+            PiDurableDeliveryStore.authorizeDecision(...args).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ),
+          )
+          .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      settlePiDurableDecision: (input) =>
+        commitThenPublishNow(
+          PiDurableDeliveryStore.settleDecision(input).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+          (settled) =>
+            settled
+              ? effectOutbox.signalPiDurableSettlement(input.decision.responseEffectId)
+              : Effect.void,
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      getPiDurableCursor: (...args) =>
+        PiDurableDeliveryStore.getCursor(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableDelivery: (effectId) =>
+        PiDurableDeliveryStore.getDelivery(effectId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableLinkedSteerSeal: (...args) =>
+        PiDurableDeliveryStore.getLinkedSteerSeal(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableLinkedReadiness: (...args) =>
+        PiDurableDeliveryStore.getLinkedReadiness(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      parkPiDurableLinkedStart: (...args) =>
+        commitThenPublishNow(
+          PiDurableDeliveryStore.parkLinkedStart(...args).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
+          (parked) => (parked ? effectOutbox.notifyAvailable() : Effect.void),
+        ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      findPiDurableAutomaticLinkedStarts: (threadId) =>
+        PiDurableDeliveryStore.findAutomaticLinkedStarts(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      findPiDurableCausalQueueHolds: (...args) =>
+        PiDurableDeliveryStore.findCausalQueueHolds(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableSelectedStart: (...args) =>
+        PiDurableDeliveryStore.getSelectedStart(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableAdmittedStart: (...args) =>
+        PiDurableDeliveryStore.getAdmittedStart(...args).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
       write: (input) =>
         writeEffect({ ...input, effects: [] }).pipe(
           Effect.mapError(

@@ -3,15 +3,14 @@ import * as Effect from "effect/Effect";
 import type { ConversationId, EntryId, SubmissionId } from "@earendil-works/pi-durable";
 
 import { hostSupported } from "../paths.ts";
-import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
   fixtureStorageId,
   nativeHome,
+  nativeStorageOwner,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { historyEntry, inspectSession, pageHistory, readUsage } from "./history.ts";
-import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported);
@@ -52,7 +51,7 @@ live(
   () =>
     Effect.promise(async () => {
       using home = nativeHome();
-      const owner = acquireHostOwnership(home.input, V1_OFFER);
+      const owner = nativeStorageOwner(home.input);
       const sessions = makeNativeSessions(owner, await offlineRuntime([]));
       try {
         const { binding } = await sessions.create(fixtureStorageId);
@@ -134,7 +133,6 @@ live(
         expect(inherited.activeFrom).toBe(reset);
       } finally {
         await sessions.interruptAndClose();
-        owner.release();
       }
     }),
 );
@@ -142,7 +140,7 @@ live(
 live("returns bounded entries and committed usage without restarting a settled storage", () =>
   Effect.promise(async () => {
     using home = nativeHome();
-    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const owner = nativeStorageOwner(home.input);
     const runtime = await offlineRuntime(["Fixture answer."]);
     const sessions = makeNativeSessions(owner, runtime);
     try {
@@ -188,7 +186,6 @@ live("returns bounded entries and committed usage without restarting a settled s
       expect(runtime.calls()).toBe(1);
     } finally {
       await sessions.interruptAndClose();
-      owner.release();
     }
   }),
 );

@@ -25,6 +25,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  RunAttemptId,
   RunId,
   ThreadId,
   ThreadInstructionsReadError,
@@ -2682,6 +2683,108 @@ it.effect("ProviderSessionManagerV2 interrupts event subscriptions on server shu
 
     yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
   }),
+);
+
+it.effect.each(["unmatched", "abandoned", "session-closed", "committed"] as const)(
+  "acknowledges a durable unit once when its recipient is %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const driver = ProviderDriverKind.make("piDurable");
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadId = ThreadId.make("thread:unit-recipient");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* sink.write({
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId,
+              now: yield* DateTime.now,
+              driver,
+            }),
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const source = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const target = {
+          threadId,
+          runId: RunId.make("original-run"),
+          attemptId: RunAttemptId.make("original-attempt"),
+        };
+        const unrelated = yield* runtime.subscribeEvents!;
+        const recipient = yield* (
+          runtime.subscribePiDurableEvents?.(target) ?? runtime.subscribeEvents!
+        );
+        const results: string[] = [];
+        const unit = {
+          ...target,
+          ...(scenario === "unmatched" ? { attemptId: RunAttemptId.make("other-attempt") } : {}),
+          type: "pi_durable.unit",
+          driver,
+          events: [],
+          boundary: {
+            version: 1,
+            effectId: "unit-effect",
+            binding: { storageId: "01000000-0000-4000-8000-000000000001", conversationId: 1 },
+            owner: { epoch: "02000000-0000-4000-8000-000000000001", controllerGeneration: 1 },
+            sourceId: "source",
+            digest: "0".repeat(64),
+            from: null,
+            to: { token: "source", rawEntry: 0, revision: 1 },
+          },
+          acknowledge: (result) => {
+            results.push(result);
+          },
+        } satisfies ProviderAdapter.ProviderAdapterV2PiDurableUnit;
+        yield* Queue.offer(source, unit);
+        if (scenario === "session-closed") {
+          const received = yield* Deferred.make<void>();
+          yield* recipient.events.pipe(
+            Stream.runForEach((event) => {
+              assert.equal(event.type, "pi_durable.unit");
+              return Deferred.succeed(received, undefined).pipe(Effect.andThen(Effect.never));
+            }),
+            Effect.forkScoped,
+          );
+          yield* Deferred.await(received);
+          yield* manager.close(providerSessionId);
+        } else {
+          if (scenario !== "unmatched") {
+            yield* recipient.events.pipe(
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  assert.equal(event.type, "pi_durable.unit");
+                  if (scenario === "committed" && event.type === "pi_durable.unit") {
+                    event.acknowledge("committed");
+                    event.acknowledge("conflict");
+                  }
+                }),
+              ),
+              Stream.runHead,
+            );
+          }
+          yield* Queue.offer(source, {
+            type: "provider_session.updated",
+            driver,
+            providerSession: runtime.providerSession,
+          });
+          const following = Option.getOrThrow(yield* unrelated.events.pipe(Stream.runHead));
+          assert.equal(following.type, "provider_session.updated");
+        }
+        assert.deepEqual(results, [scenario === "committed" ? "committed" : "conflict"]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest({ state, driver, idleTimeoutMs: 60_000 })));
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 drains subscribers when the provider stops", () =>

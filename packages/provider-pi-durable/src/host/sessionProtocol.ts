@@ -13,6 +13,8 @@ import { makeInstructionStaging } from "./instructions.ts";
 import type { NativeFeed } from "./nativeState.ts";
 import { makeNativeSessions, type NativeRuntime } from "./sessions.ts";
 
+export { verifiesCurrentRunOnlyWriter } from "./sessions.ts";
+
 type Owner = Parameters<typeof makeNativeSessions>[0];
 type Subscription = {
   binding: PiDurableBinding;
@@ -32,7 +34,8 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     {
       instanceModels,
       acknowledgeBoundStop,
-    }: { instanceModels: boolean; acknowledgeBoundStop: boolean },
+      currentRunOnly = false,
+    }: { instanceModels: boolean; acknowledgeBoundStop: boolean; currentRunOnly?: boolean },
   ) {
     const subscriptions = new Map<string, Subscription>();
     const instructions = makeInstructionStaging();
@@ -98,6 +101,11 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
       let start: (() => void) | undefined;
       let startAbort: (() => void) | undefined;
       let pendingSubscriptionId: string | undefined;
+      function protectedSteerGuard() {
+        if (!currentRunOnly) throw new HostError({ code: "unsupported-operation" });
+        guard();
+        if (authority.signal.aborted) throw new HostError({ code: "stale-controller" });
+      }
       try {
         const result = await run();
         guard();
@@ -134,7 +142,12 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             assertAdmission();
             return {
               method: command.method,
-              ...(await sessions.create(command.body.storageId, guard, command.body.execution)),
+              ...(await sessions.create(
+                command.body.storageId,
+                guard,
+                command.body.execution,
+                command.body.creationId,
+              )),
             };
           case "open":
             return {
@@ -194,7 +207,33 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               ),
             };
           }
-          case "submit": {
+          case "lookup-decision": {
+            const { wait, decision } = command.body;
+            return {
+              method: command.method,
+              outcome: await sessions.withApprovals(
+                wait.binding,
+                (approvals, session) => approvals.lookupDecision(session, wait, decision, guard),
+                guard,
+              ),
+            };
+          }
+          case "deliver-decision": {
+            const { wait, decision, authorityGeneration } = command.body;
+            if (authorityGeneration !== request.generation)
+              throw new HostError({ code: "stale-controller" });
+            return {
+              method: command.method,
+              outcome: await sessions.withApprovals(
+                wait.binding,
+                (approvals, session, paused) =>
+                  approvals.deliverDecision(session, wait, decision, guard, paused),
+                guard,
+              ),
+            };
+          }
+          case "submit":
+          case "submit-linked-start": {
             const {
               binding,
               input,
@@ -203,15 +242,18 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               instructionRevision,
               attachedMessageDigest,
             } = command.body;
+            const steerSeal =
+              command.method === "submit-linked-start" ? command.body.steerSeal : undefined;
             const receipt = await sessions.submit(
               binding,
               input,
-              guard,
+              steerSeal === undefined ? guard : protectedSteerGuard,
               admission,
               () => authorizeModel(modelRevision),
               policy,
               instructions.get(binding, instructionRevision),
               attachedMessageDigest,
+              steerSeal,
             );
             if (input.mode === "start" && instructionRevision !== undefined) {
               instructions.release(binding, instructionRevision);
@@ -228,6 +270,41 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                   command.body.fingerprint,
                   guard,
                 )) ?? null,
+            };
+          case "submit-protected-steer": {
+            const { binding, steer, modelRevision, policy } = command.body;
+            return {
+              method: command.method,
+              proof: await sessions.submitProtectedSteer(
+                binding,
+                steer,
+                protectedSteerGuard,
+                admission,
+                () => authorizeModel(modelRevision),
+                policy,
+              ),
+            };
+          }
+          case "lookup-protected-steer": {
+            const { binding, deliveryId, fingerprint } = command.body;
+            return {
+              method: command.method,
+              proof: await sessions.lookupProtectedSteer(
+                binding,
+                { deliveryId, fingerprint },
+                protectedSteerGuard,
+              ),
+            };
+          }
+          case "lookup-maintenance":
+            return {
+              method: command.method,
+              receipt: await sessions.lookupMaintenance(
+                command.body.binding,
+                command.body.deliveryId,
+                command.body.fingerprint,
+                guard,
+              ),
             };
           case "abort": {
             const { binding, background, deliveryId } = command.body;

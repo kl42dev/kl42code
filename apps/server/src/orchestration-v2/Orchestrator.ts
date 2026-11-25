@@ -1,4 +1,16 @@
-import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
+import {
+  piDurableLinkedStartKey,
+  protectedSteerFingerprint,
+  runUsesPiDurable,
+} from "@t3tools/provider-pi-durable/server";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { ProviderTurnId, withMessageSenderNote } from "@t3tools/contracts";
+import type {
+  PiDurableRecoveryOwner,
+  PiDurableDeliveryProof,
+  PiDurableSteerSeal,
+  PiDurableQueuedFollowUp,
+} from "@t3tools/contracts/piDurableHost";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
@@ -168,12 +180,14 @@ import {
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
+  isTerminalDelegatedTaskStatus,
   isUndeliveredMailboxSteer,
   matchesProviderContinuationSession,
   matchesProviderContinuationThread,
   providerContinuationNotice,
+  planProtectedMailboxSettlement,
 } from "./NotificationMailbox.ts";
-import { EventSinkV2, type ProviderHostQueueResume } from "./EventSink.ts";
+import { EventSinkV2, type EventSinkV2Shape, type ProviderHostQueueResume } from "./EventSink.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import {
   decideGuestMessageSend,
@@ -186,6 +200,11 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
+import type {
+  PiDurableClaim,
+  PiDurableProtectedSteerState,
+  PiDurableQueueSelection,
+} from "./PiDurableDeliveryStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -434,6 +453,15 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface OrchestratorV2Shape {
+  readonly commitProtectedSteer: (
+    threadId: ThreadId,
+    owner: PiDurableRecoveryOwner,
+    proof: PiDurableDeliveryProof,
+  ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  readonly sealUnsentProtectedSteer: (
+    threadId: ThreadId,
+    claim: PiDurableClaim,
+  ) => Effect.Effect<boolean, OrchestratorProjectionError>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly withProviderQueuesHeld: <A, E, R>(
     instanceId: ProviderInstanceId,
@@ -1058,15 +1086,6 @@ const parentTaskSyncRetry = Schedule.exponential("1 second").pipe(
   ),
   Schedule.upTo({ duration: Duration.hours(1) }),
 );
-
-function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]): boolean {
-  return (
-    status === "completed" ||
-    status === "failed" ||
-    status === "cancelled" ||
-    status === "interrupted"
-  );
-}
 
 function delegatedTaskTerminalStatus(
   status: OrchestrationV2Run["status"],
@@ -2266,11 +2285,274 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.fnUntraced(function* (
       events: ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">>,
       effects: ReadonlyArray<PendingOrchestrationEffectV2> = [],
-      options: { readonly updateDelegatedCompletionOnly?: boolean } = {},
+      options: {
+        readonly updateDelegatedCompletionOnly?: boolean;
+        readonly piDurableQueueSelection?: PiDurableQueueSelection;
+        readonly piDurableFailureHold?: NonNullable<
+          Parameters<EventSinkV2Shape["writeWithEffects"]>[0]["piDurableFailureHold"]
+        >;
+      } = {},
     ) {
       const withIds = yield* Effect.forEach(events, (event) => makeSystemEvent(event));
-      yield* eventSink.writeWithEffects({ events: withIds, effects, ...options });
+      const { piDurableQueueSelection, ...writeOptions } = options;
+      if (piDurableQueueSelection !== undefined) {
+        yield* eventSink.writeIfRunCurrent({
+          threadId: piDurableQueueSelection.threadId,
+          runId: piDurableQueueSelection.runId,
+          activeAttemptId: piDurableQueueSelection.attemptId,
+          expectedStatus: "queued",
+          events: withIds,
+          effects,
+          piDurableQueueSelection,
+        });
+      } else {
+        yield* eventSink.writeWithEffects({ events: withIds, effects, ...writeOptions });
+      }
     });
+
+  const writeProtectedSteerDisposition = Effect.fn("Orchestrator.writeProtectedSteerDisposition")(
+    function* (
+      threadId: ThreadId,
+      state: PiDurableProtectedSteerState,
+      disposition: "placed" | "withdrawn" | "follow-up",
+      seal: PiDurableSteerSeal | undefined,
+      heldBeforePlacement: boolean,
+    ) {
+      const { delivery, followUp, promoted } = state;
+      const messageId = state.request.identity.messageId;
+      const conflict = new OrchestratorProjectionError({
+        threadId,
+        cause: `Protected steer projection does not match ${delivery.effectId}.`,
+      });
+      if (threadId !== delivery.threadId) return yield* conflict;
+      const projection = yield* readCommandProjection(threadId, {
+        keepRunIds: [delivery.runId, followUp.runId],
+        keepMessageId: messageId,
+      });
+      const source = projection.runs.find((run) => run.id === delivery.runId);
+      const sourceAttempt = projection.attempts.find(
+        (attempt) => attempt.id === delivery.attemptId,
+      );
+      const message = projection.messages.find((row) => row.id === messageId);
+      const item = yield* projectionStore
+        .getTurnItem({ threadId, itemId: idAllocator.derive.userTurnItem({ messageId }) })
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      const restored = promoted
+        ? projection.runs.find((run) => run.id === followUp.runId)
+        : undefined;
+      if (
+        source === undefined ||
+        sourceAttempt === undefined ||
+        sourceAttempt.providerThreadId === null ||
+        message === undefined ||
+        (item?.type !== "user_message" && item?.type !== "notification") ||
+        message.runId !== (restored?.id ?? source.id) ||
+        (promoted &&
+          (restored?.status !== "queued" || restored.activeAttemptId !== followUp.attemptId))
+      )
+        return yield* conflict;
+
+      const now = yield* DateTime.now;
+      const base = { threadId, providerInstanceId: delivery.instanceId, occurredAt: now };
+      const events: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+      let handoff: PiDurableQueuedFollowUp | undefined;
+      let runId = source.id;
+      let nodeId = sourceAttempt.rootNodeId;
+      let providerTurnId: ProviderTurnId | null = ProviderTurnId.make(
+        state.request.identity.providerTurnId,
+      );
+      if (disposition === "follow-up") {
+        if (seal === undefined) return yield* conflict;
+        const held =
+          heldBeforePlacement ||
+          restored?.queueHeld === true ||
+          source.status === "failed" ||
+          (yield* providerHostHoldsQueue(
+            projection.thread.providerInstanceId,
+            delivery.instanceId,
+          )) ||
+          (yield* projectionStore.hasRunInterruptRequest(threadId, source.id));
+        runId = followUp.runId;
+        nodeId = followUp.rootNodeId;
+        providerTurnId = null;
+        const queued = { ...base, runId, nodeId };
+        const providerThreadId = sourceAttempt.providerThreadId;
+        if (restored === undefined) {
+          events.push(
+            {
+              ...queued,
+              type: "run.updated",
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: nextRunOrdinal(projection),
+                providerInstanceId: delivery.instanceId,
+                modelSelection: source.modelSelection,
+                providerThreadId,
+                userMessageId: messageId,
+                rootNodeId: nodeId,
+                activeAttemptId: followUp.attemptId,
+                status: "queued",
+                queueHeld: held,
+                queuePosition: followUp.queueOrdinal,
+                requestedAt: message.createdAt,
+                startedAt: null,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+                interactionMode: source.interactionMode ?? projection.thread.interactionMode,
+              },
+            },
+            {
+              ...queued,
+              type: "run-attempt.updated",
+              payload: {
+                id: followUp.attemptId,
+                runId,
+                attemptOrdinal: 1,
+                rootNodeId: nodeId,
+                providerInstanceId: delivery.instanceId,
+                providerThreadId,
+                providerTurnId: null,
+                reason: "initial",
+                status: "pending",
+                startedAt: null,
+                completedAt: null,
+              },
+            },
+            {
+              ...queued,
+              type: "node.updated",
+              payload: {
+                id: nodeId,
+                threadId,
+                runId,
+                parentNodeId: null,
+                rootNodeId: nodeId,
+                kind: "root_turn",
+                status: "pending",
+                countsForRun: true,
+                providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: null,
+                completedAt: null,
+              },
+            },
+          );
+        } else {
+          const { steerWhenReadyRunId: _deferred, ...queuedRun } = restored;
+          const attempt = projection.attempts.find(({ id }) => id === followUp.attemptId);
+          const node = projection.nodes.find(({ id }) => id === nodeId);
+          if (attempt === undefined || node === undefined) return yield* conflict;
+          events.push(
+            {
+              ...queued,
+              type: "run.updated",
+              payload: { ...queuedRun, providerThreadId, queueHeld: held },
+            },
+            { ...queued, type: "run-attempt.updated", payload: { ...attempt, providerThreadId } },
+            { ...queued, type: "node.updated", payload: { ...node, providerThreadId } },
+          );
+        }
+        handoff = {
+          version: 1,
+          ...followUp,
+          steerEffectId: delivery.effectId,
+          linkedStartKey: seal.linkedStartKey,
+          binding: delivery.binding,
+          messageId,
+          held,
+        };
+      } else if (restored !== undefined) {
+        events.push(...queuedRunCancellationEvents(projection, restored, now));
+      }
+
+      const target = { ...base, runId, nodeId };
+      const updatedMessage = { ...message, runId, nodeId, updatedAt: now };
+      events.push(
+        { ...target, type: "message.updated", payload: updatedMessage },
+        {
+          ...target,
+          type: "turn-item.updated",
+          payload: {
+            ...item,
+            runId,
+            nodeId,
+            providerThreadId: sourceAttempt.providerThreadId,
+            providerTurnId,
+            ...(item.type === "user_message" && disposition === "follow-up"
+              ? { inputIntent: "queued_turn" as const }
+              : {}),
+            status:
+              disposition === "follow-up"
+                ? "pending"
+                : disposition === "placed"
+                  ? "completed"
+                  : "cancelled",
+            completedAt: disposition === "follow-up" ? null : now,
+            updatedAt: now,
+          },
+        },
+      );
+      yield* writeSystemEvents(events);
+      return handoff;
+    },
+  );
+
+  const commitProtectedSteer = Effect.fn("Orchestrator.commitProtectedSteer")(function* (
+    threadId: ThreadId,
+    owner: PiDurableRecoveryOwner,
+    proof: PiDurableDeliveryProof,
+  ) {
+    return yield* threadDispatch.withLock(
+      threadId,
+      eventSink
+        .commitPiDurableProtectedSteer(owner, proof, (state, disposition, held) =>
+          disposition === "queued"
+            ? Effect.undefined
+            : writeProtectedSteerDisposition(
+                threadId,
+                state,
+                disposition,
+                proof.kind === "steer-seal" ? proof : undefined,
+                held,
+              ),
+        )
+        .pipe(
+          Effect.map((result) => result !== "conflict"),
+          Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+        ),
+    );
+  });
+
+  const sealUnsentProtectedSteer = Effect.fn("Orchestrator.sealUnsentProtectedSteer")(function* (
+    threadId: ThreadId,
+    claim: PiDurableClaim,
+  ) {
+    return yield* threadDispatch.withLock(
+      threadId,
+      eventSink
+        .sealPiDurableUnsentProtectedSteer(claim, (state, proof, held) =>
+          writeProtectedSteerDisposition(threadId, state, "follow-up", proof, held).pipe(
+            Effect.filterOrFail(
+              (handoff) => handoff !== undefined,
+              () =>
+                new OrchestratorProjectionError({
+                  threadId,
+                  cause: "A sealed steer requires its queued follow-up.",
+                }),
+            ),
+          ),
+        )
+        .pipe(
+          Effect.map((result) => result === "committed"),
+          Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+        ),
+    );
+  });
 
   const completionDeliveryRun = (
     projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
@@ -2364,6 +2646,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return { thread, parentRun, runs, messages, subagents };
     });
 
+  const isProtectedMailboxDelivery = Effect.fn("Orchestrator.isProtectedMailboxDelivery")(
+    function* (threadId: ThreadId, messageId: MessageId) {
+      const effect = Option.getOrUndefined(yield* effectOutbox.firstSteer(threadId, messageId));
+      if (effect === undefined) return false;
+      const delivery = yield* eventSink.getPiDurableDelivery(effect.id);
+      return delivery?.operation === "steer";
+    },
+    (effect, threadId) =>
+      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
+
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
@@ -2388,6 +2681,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const message = messages.messages[0];
       if (message !== undefined) {
         if (message.delegatedCompletion === undefined || message.runId === null) return;
+        if (yield* isProtectedMailboxDelivery(threadId, delivery.messageId)) return;
         const runs = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
           runIds: [message.runId],
         });
@@ -2858,17 +3152,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly failedRunId?: RunId;
         readonly endedRunId?: RunId;
         readonly queuedRunId?: RunId;
+        readonly selectionCommandId?: CommandId;
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
       },
     ) {
       yield* reconcileRuntimeModeChange(threadId);
-      if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
+      if ((yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId)).length > 0) return;
+      const recordedSelection = yield* eventSink.getPiDurableSelectedStart(
+        threadId,
+        options?.selectionCommandId,
+      );
+      const selectedStart = recordedSelection?.ready === true ? recordedSelection : undefined;
+      if (
+        recordedSelection !== undefined &&
+        selectedStart === undefined &&
+        options?.selectionCommandId !== undefined
+      )
+        return;
+      const selectedRunId = selectedStart?.runId ?? options?.queuedRunId;
+      const automaticStarts =
+        options?.userStarted === true || selectedStart !== undefined
+          ? []
+          : yield* eventSink.findPiDurableAutomaticLinkedStarts(threadId);
+      if (!(yield* projectionStore.canStartQueuedRun(threadId)) && automaticStarts.length === 0)
+        return;
       let projection = yield* readCommandProjection(threadId);
       if (
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
+        (projection.thread.runtimeModeChange !== undefined &&
+          projection.thread.runtimeModeChange !== null &&
+          projection.thread.runtimeModeChange.status !== "applied") ||
         projection.runs.some(isActiveRun)
       ) {
         return;
@@ -2877,12 +3193,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (yield* cancelStaleQuestionWakes(projection)) {
         projection = yield* readCommandProjection(threadId);
       }
-      let storedQueuedRun =
-        options?.queuedRunId === undefined
+      const predecessor = latestExecutedRun(projection.runs);
+      const automaticByRunId = new Map(
+        automaticStarts
+          .filter(
+            (candidate) =>
+              predecessor?.status === "failed" &&
+              predecessor.id === candidate.predecessorRunId &&
+              predecessor.activeAttemptId === candidate.predecessorAttemptId,
+          )
+          .map((candidate) => [candidate.runId, candidate]),
+      );
+      const nextEligibleRun = () =>
+        automaticByRunId.size === 0
           ? nextQueuedRun(projection)
-          : projection.runs.find(
-              (run) => run.id === options.queuedRunId && run.status === "queued",
+          : queuedRunsInDeliveryOrder(projection).find(
+              (run) => run.queueHeld !== true || automaticByRunId.has(run.id),
             );
+      let storedQueuedRun =
+        selectedRunId === undefined
+          ? nextEligibleRun()
+          : projection.runs.find((run) => run.id === selectedRunId && run.status === "queued");
       while (storedQueuedRun !== undefined) {
         const run = storedQueuedRun;
         const continuation = run.providerContinuation;
@@ -2919,7 +3250,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ]),
         ]);
         projection = yield* readCommandProjection(threadId);
-        storedQueuedRun = nextQueuedRun(projection);
+        storedQueuedRun = nextEligibleRun();
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -2950,22 +3281,60 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const continuation = storedQueuedRun.providerContinuation;
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const linkedSteer =
+        storedQueuedRun.activeAttemptId !== null &&
+        runUsesPiDurable(storedQueuedRun, projection.providerThreads)
+          ? yield* eventSink.getPiDurableLinkedSteerSeal(
+              storedQueuedRun.id,
+              storedQueuedRun.activeAttemptId,
+            )
+          : undefined;
+      const modelSelection =
+        linkedSteer === undefined && selectedStart === undefined
+          ? queuedRunModelSelection(projection, storedQueuedRun)
+          : storedQueuedRun.modelSelection;
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
-      const userStarted = options?.userStarted === true;
+      const userStarted = options?.userStarted === true || selectedStart !== undefined;
+      const automaticStart = automaticByRunId.get(queuedRun.id);
+      const failedRun = latestExecutedRun(projection.runs);
+      const failedRunId =
+        (options?.latestRunEnded === true ||
+          (!userStarted && automaticStart === undefined && automaticByRunId.size > 0)) &&
+        failedRun?.status === "failed"
+          ? failedRun.id
+          : options?.failedRunId;
+      const applyCausalFailureHold =
+        !userStarted && automaticStart === undefined && failedRunId !== undefined;
+      const causalHolds = new Set(
+        automaticStart === undefined
+          ? []
+          : yield* eventSink.findPiDurableCausalQueueHolds(threadId, automaticStart),
+      );
+      const holdProjection =
+        automaticStart === undefined
+          ? projection
+          : {
+              ...projection,
+              runs: projection.runs.filter(
+                (candidate) =>
+                  !automaticByRunId.has(candidate.id) && !causalHolds.has(candidate.id),
+              ),
+            };
       const hostHoldsQueue = () =>
         providerHostHoldsQueue(
           userStarted ? queuedRun.providerInstanceId : projection.thread.providerInstanceId,
           queuedRun.providerInstanceId,
         );
+      const managedQueueHeld =
+        !userStarted &&
+        (yield* heldManagedRun(holdProjection, queuedRun.providerInstanceId)) !== undefined;
       if (
         hostIsStopping(projection.thread.providerInstanceId, queuedRun.providerInstanceId) ||
-        (!userStarted &&
-          (yield* heldManagedRun(projection, queuedRun.providerInstanceId)) !== undefined) ||
+        (managedQueueHeld && !applyCausalFailureHold) ||
         (yield* hostHoldsQueue())
       )
         return;
@@ -2984,12 +3353,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
       // Failed worktree creation would run queued work in the project checkout; wait for the user.
-      const failedRun = latestExecutedRun(projection.runs);
       const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
-      const failedRunId =
-        options?.latestRunEnded === true && failedRun?.status === "failed"
-          ? failedRun.id
-          : options?.failedRunId;
       const failureClass =
         failedRun && failedRunId !== undefined && failedRun.id === failedRunId
           ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
@@ -3015,6 +3379,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? !projectOverride
           : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
       const providerFailed =
+        automaticStart === undefined &&
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
@@ -3034,6 +3399,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 );
               });
         const now = yield* DateTime.now;
+        const causalFailure =
+          !worktreeMissing &&
+          !instanceDisabledForProject &&
+          providerFailed &&
+          failedRun?.activeAttemptId != null &&
+          runUsesPiDurable(failedRun, projection.providerThreads)
+            ? {
+                threadId,
+                runId: failedRun.id,
+                attemptId: failedRun.activeAttemptId,
+                instanceId: failedRun.providerInstanceId,
+              }
+            : undefined;
         yield* writeSystemEvents(
           projection.runs
             .filter((run) => run.status === "queued" && !wakes.some((wake) => wake.id === run.id))
@@ -3045,9 +3423,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               occurredAt: now,
               payload: { ...run, queueHeld: true },
             })),
+          [],
+          causalFailure === undefined ? {} : { piDurableFailureHold: causalFailure },
         );
-        return wakes.length > 0;
+        return wakes.length > 0 || (causalFailure !== undefined && automaticByRunId.size > 0);
       }
+      if (managedQueueHeld) return;
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
       // Started runs have prompts; cancelled queued messages do not.
       const newerRunIds = projection.runs
@@ -3120,7 +3501,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const followsCurrent =
-        continuation === undefined && followsCurrentConversation(queuedMessage);
+        linkedSteer === undefined &&
+        continuation === undefined &&
+        followsCurrentConversation(queuedMessage);
       const freshContext = queuedRun.freshContext === true;
       // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
       const supersededForkTransfer =
@@ -3131,6 +3514,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
       // A run queued before a fresh run started is bound to the conversation that run left behind.
       const followsLatestContext =
+        linkedSteer === undefined &&
         continuation === undefined &&
         !freshContext &&
         (followsCurrent || providerThreadPredatesBoundary(storedProviderThread, contextBoundary));
@@ -3494,6 +3878,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         status: "starting",
         queuePosition: null,
+        ...(automaticStart === undefined ? {} : { queueHeld: false }),
         startedAt: null,
         contextHandoffId: activeHandoff?.id ?? null,
         ...wakeWorkStartedAt(
@@ -3800,8 +4185,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId,
             threadId,
             request: { type: "provider-turn.start", runId: queuedRun.id },
+            ...(automaticStart === undefined
+              ? {}
+              : {
+                  piDurableAutomaticStopSequence: automaticStart.stopSequence,
+                }),
           },
         ],
+        selectedStart === undefined ? {} : { piDurableQueueSelection: selectedStart },
       );
     },
     (effect, threadId, options?) =>
@@ -3955,6 +4346,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           candidate.runId === item.runId,
       );
       if (run === undefined || message === undefined || isActiveRun(run)) continue;
+      const firstEffect = Option.getOrUndefined(
+        yield* effectOutbox.firstSteer(threadId, message.id),
+      );
+      if (
+        firstEffect !== undefined &&
+        (yield* eventSink.getPiDurableProtectedSteer(firstEffect.id)) !== undefined
+      )
+        continue;
       if (runUsesPiDurable(run, projection.providerThreads)) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
@@ -4076,9 +4475,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const recheckPiDurableQueue = Effect.fn("Orchestrator.recheckPiDurableQueue")(
+    function* (threadId: ThreadId) {
+      const [pending] = yield* eventSink.pendingPiDurableQueueRechecks(threadId);
+      if (pending === undefined) return;
+      yield* startNextQueuedRun(threadId, { latestRunEnded: true });
+      yield* effectOutbox.notifyAvailable();
+      yield* eventSink.consumePiDurableQueueRecheck(pending);
+    },
+    (effect, threadId) => threadDispatch.withLock(threadId, effect),
+    (effect, threadId) =>
+      Effect.catchCause(effect, (cause) =>
+        Effect.logWarning("Failed to recheck the Pi Durable queue", { threadId, cause }),
+      ),
+  );
+
   const resumeQueuedRuns = Effect.gen(function* () {
     for (const threadId of yield* projectionStore.getRecoveryThreadIds("runtime-mode-changes")) {
       yield* threadDispatch.withLock(threadId, reconcileRuntimeModeChange(threadId));
+    }
+    for (const { threadId } of yield* eventSink.pendingPiDurableQueueRechecks()) {
+      yield* recheckPiDurableQueue(threadId);
     }
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
@@ -6910,6 +7327,93 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  const nextQueuePosition = Effect.fn("Orchestrator.nextQueuePosition")(function* (
+    threadId: ThreadId,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs">,
+  ) {
+    const slots = yield* eventSink.pendingPiDurableProtectedSteerSlots(threadId);
+    return (
+      Math.max(
+        0,
+        ...projection.runs
+          .filter((run) => run.status === "queued")
+          .map((run) => run.queuePosition ?? run.ordinal),
+        ...slots.map((slot) => slot.queueOrdinal),
+      ) + 1
+    );
+  });
+
+  const reserveProtectedSteer = Effect.fn("Orchestrator.reserveProtectedSteer")(function* (
+    input: Parameters<typeof withMessageSenderNote>[0] & {
+      readonly command: Extract<
+        OrchestrationV2Command,
+        { type: "message.dispatch" | "queued-message.promote-to-steer" }
+      >;
+      readonly effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>;
+      readonly projection: Pick<OrchestrationV2ThreadProjection, "runs">;
+      readonly start: NonNullable<
+        Effect.Success<ReturnType<EventSinkV2Shape["getPiDurableAdmittedStart"]>>
+      >;
+      readonly providerThreadId: OrchestrationV2ProviderThread["id"];
+      readonly messageId: MessageId;
+      readonly text: string;
+      readonly context?: OrchestrationV2ConversationMessage["context"];
+      readonly promotion?: {
+        readonly runId: RunId;
+        readonly attemptId: OrchestrationV2RunAttempt["id"];
+        readonly rootNodeId: NodeId;
+        readonly queueOrdinal: number;
+      };
+    },
+  ) {
+    const { command, start, messageId } = input;
+    if (start.envelope?.currentRunOnly !== true) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The original start has no protected steering binding.",
+      });
+    }
+    const providerTurnId = ProviderTurnId.make(start.envelope.input.identity.providerTurnId);
+    const id = `effect:${command.commandId}:provider-turn.steer:${providerTurnId}`;
+    const runId = RunId.make(`run:${id}:follow-up`);
+    const followUp = input.promotion ?? {
+      runId,
+      attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+      rootNodeId: idAllocator.derive.rootNode({ runId }),
+      queueOrdinal: yield* nextQueuePosition(command.threadId, input.projection).pipe(
+        mapDispatchError(command),
+      ),
+    };
+    yield* Ref.update(input.effects, (pending) => [
+      ...pending,
+      {
+        id,
+        commandId: command.commandId,
+        threadId: command.threadId,
+        request: {
+          type: "provider-turn.steer" as const,
+          providerThreadId: input.providerThreadId,
+          providerTurnId,
+          messageId,
+        },
+        piDurableProtectedSteer: {
+          sourceEffectId: start.effectId,
+          text: withMessageSenderNote(
+            input,
+            projectComposerContextForProvider({
+              text: input.text,
+              records: input.context?.records ?? [],
+            }),
+          ),
+          followUp,
+          promoted: input.promotion !== undefined,
+        },
+      },
+    ]);
+    return providerTurnId;
+  });
+
   const dispatchSteerIntoRun = Effect.fn("Orchestrator.dispatchSteerIntoRun")(function* (input: {
     readonly command: Extract<
       OrchestrationV2Command,
@@ -6996,6 +7500,150 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Target run ${targetRun.id} has no root node.`,
       });
     }
+    const now = yield* DateTime.now;
+    const emitEvent = emit(input.events, input.command);
+    const appendSteeringMessage = Effect.fn("Orchestrator.appendSteeringMessage")(
+      function* (messageInput: {
+        readonly runId: OrchestrationV2Run["id"];
+        readonly nodeId: OrchestrationV2ExecutionNode["id"];
+        readonly providerTurnId: ProviderTurnId | null;
+        readonly providerThreadId: OrchestrationV2ProviderThread["id"];
+        readonly providerInstanceId: ProviderInstanceId;
+        readonly modelSwitch?: OrchestrationV2ModelSwitch | undefined;
+        readonly ordinal?: number;
+        readonly pending?: boolean;
+      }) {
+        const message: OrchestrationV2ConversationMessage = {
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+          ...(input.delegatedCompletion === undefined
+            ? {}
+            : { delegatedCompletion: input.delegatedCompletion }),
+          ...(input.notification === undefined ? {} : { notification: input.notification }),
+          ...(input.scheduledTaskId === undefined
+            ? {}
+            : { scheduledTaskId: input.scheduledTaskId }),
+          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+          ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
+          ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          id: input.messageId,
+          threadId: input.command.threadId,
+          runId: messageInput.runId,
+          nodeId: messageInput.nodeId,
+          role: "user",
+          text: input.text,
+          attachments: input.attachments,
+          ...(input.context ? { context: input.context } : {}),
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const turnItem: OrchestrationV2TurnItem = {
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+          ...(input.scheduledTaskId === undefined
+            ? {}
+            : { scheduledTaskId: input.scheduledTaskId }),
+          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+          ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
+          ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          id: idAllocator.derive.userTurnItem({ messageId: input.messageId }),
+          threadId: input.command.threadId,
+          runId: messageInput.runId,
+          nodeId: messageInput.nodeId,
+          providerThreadId: messageInput.providerThreadId,
+          providerTurnId: messageInput.providerTurnId,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: messageInput.ordinal ?? (yield* nextTurnItemOrdinal(input.projection)),
+          status: messageInput.pending === true ? "pending" : "completed",
+          title: null,
+          startedAt: now,
+          completedAt: messageInput.pending === true ? null : now,
+          updatedAt: now,
+          type: "user_message",
+          messageId: input.messageId,
+          inputIntent:
+            input.command.type === "queued-message.promote-to-steer"
+              ? "promoted_queued_to_steer"
+              : "steer",
+          text: input.text,
+          attachments: input.attachments,
+          ...(input.context ? { context: input.context } : {}),
+          ...(messageInput.modelSwitch === undefined
+            ? {}
+            : { modelSwitch: messageInput.modelSwitch }),
+        };
+        yield* emitEvent({
+          type: "message.updated",
+          threadId: input.command.threadId,
+          runId: messageInput.runId,
+          nodeId: messageInput.nodeId,
+          providerInstanceId: messageInput.providerInstanceId,
+          occurredAt: now,
+          payload: message,
+        });
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: input.command.threadId,
+          runId: messageInput.runId,
+          nodeId: messageInput.nodeId,
+          providerInstanceId: messageInput.providerInstanceId,
+          occurredAt: now,
+          payload: notificationTurnItem(
+            turnItem,
+            message,
+            yield* notificationTasks(input.command.threadId, message, input.projection.subagents),
+          ),
+        });
+      },
+    );
+
+    if (
+      input.command.type === "message.dispatch" &&
+      !input.forceRestart &&
+      input.attachments.length === 0 &&
+      modelSelectionsEqual(targetRun.modelSelection, input.modelSelection) &&
+      targetRun.activeAttemptId !== null &&
+      (targetRun.status === "running" || targetRun.status === "waiting")
+    ) {
+      const thread = input.projection.providerThreads.find(
+        (candidate) =>
+          candidate.id === targetRun.providerThreadId && isPiDurableDriver(candidate.driver),
+      );
+      const start =
+        thread === undefined
+          ? undefined
+          : yield* eventSink
+              .getPiDurableAdmittedStart(
+                input.command.threadId,
+                targetRun.id,
+                targetRun.activeAttemptId,
+              )
+              .pipe(mapDispatchError(input.command));
+      if (
+        thread !== undefined &&
+        start?.envelope?.currentRunOnly === true &&
+        !(yield* stopReachedRun(input.command, input.command.threadId, targetRun.id))
+      ) {
+        const providerTurnId = yield* reserveProtectedSteer({
+          ...input,
+          start,
+          providerThreadId: thread.id,
+          senderThreadId: input.senderThreadId,
+          linkedSender: input.linkedSender,
+        });
+        yield* appendSteeringMessage({
+          runId: targetRun.id,
+          nodeId: rootNodeId,
+          providerThreadId: thread.id,
+          providerTurnId,
+          providerInstanceId: targetRun.providerInstanceId,
+          pending: true,
+        });
+        return;
+      }
+    }
     if (targetRun.status !== "running") {
       return yield* new OrchestratorDispatchError({
         commandId: input.command.commandId,
@@ -7053,8 +7701,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     const session = sessionOption.value;
-    const now = yield* DateTime.now;
-    const emitEvent = emit(input.events, input.command);
     const selectionChanged = !modelSelectionsEqual(targetRun.modelSelection, input.modelSelection);
     const providerInstanceChanged =
       targetRun.providerInstanceId !== input.modelSelection.instanceId;
@@ -7085,102 +7731,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: selectionTransition.reason,
       });
     }
-    const appendSteeringMessage = Effect.fn("Orchestrator.appendSteeringMessage")(
-      function* (messageInput: {
-        readonly runId: OrchestrationV2Run["id"];
-        readonly nodeId: OrchestrationV2ExecutionNode["id"];
-        readonly providerTurnId: typeof providerTurn.id | null;
-        readonly providerThreadId: OrchestrationV2ProviderThread["id"];
-        readonly providerInstanceId: ProviderInstanceId;
-        readonly modelSwitch?: OrchestrationV2ModelSwitch | undefined;
-        readonly ordinal?: number;
-      }) {
-        const message: OrchestrationV2ConversationMessage = {
-          createdBy: input.createdBy,
-          creationSource: input.creationSource,
-          ...(input.delegatedCompletion === undefined
-            ? {}
-            : { delegatedCompletion: input.delegatedCompletion }),
-          ...(input.notification === undefined ? {} : { notification: input.notification }),
-          ...(input.scheduledTaskId === undefined
-            ? {}
-            : { scheduledTaskId: input.scheduledTaskId }),
-          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-          ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
-          ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
-          id: input.messageId,
-          threadId: input.command.threadId,
-          runId: messageInput.runId,
-          nodeId: messageInput.nodeId,
-          role: "user",
-          text: input.text,
-          attachments: input.attachments,
-          ...(input.context ? { context: input.context } : {}),
-          streaming: false,
-          createdAt: now,
-          updatedAt: now,
-        };
-        const turnItem: OrchestrationV2TurnItem = {
-          createdBy: input.createdBy,
-          creationSource: input.creationSource,
-          ...(input.scheduledTaskId === undefined
-            ? {}
-            : { scheduledTaskId: input.scheduledTaskId }),
-          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-          ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
-          ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
-          id: idAllocator.derive.userTurnItem({ messageId: input.messageId }),
-          threadId: input.command.threadId,
-          runId: messageInput.runId,
-          nodeId: messageInput.nodeId,
-          providerThreadId: messageInput.providerThreadId,
-          providerTurnId: messageInput.providerTurnId,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: messageInput.ordinal ?? (yield* nextTurnItemOrdinal(input.projection)),
-          status: "completed",
-          title: null,
-          startedAt: now,
-          completedAt: now,
-          updatedAt: now,
-          type: "user_message",
-          messageId: input.messageId,
-          inputIntent:
-            input.command.type === "queued-message.promote-to-steer"
-              ? "promoted_queued_to_steer"
-              : "steer",
-          text: input.text,
-          attachments: input.attachments,
-          ...(input.context ? { context: input.context } : {}),
-          ...(messageInput.modelSwitch === undefined
-            ? {}
-            : { modelSwitch: messageInput.modelSwitch }),
-        };
-        yield* emitEvent({
-          type: "message.updated",
-          threadId: input.command.threadId,
-          runId: messageInput.runId,
-          nodeId: messageInput.nodeId,
-          providerInstanceId: messageInput.providerInstanceId,
-          occurredAt: now,
-          payload: message,
-        });
-        yield* emitEvent({
-          type: "turn-item.updated",
-          threadId: input.command.threadId,
-          runId: messageInput.runId,
-          nodeId: messageInput.nodeId,
-          providerInstanceId: messageInput.providerInstanceId,
-          occurredAt: now,
-          payload: notificationTurnItem(
-            turnItem,
-            message,
-            yield* notificationTasks(input.command.threadId, message, input.projection.subagents),
-          ),
-        });
-      },
-    );
-
     // A selection the provider applies on its next turn joins the running
     // turn as a steer and waits for the next turn. Restarting the turn for it
     // would end the turn's native subagents, which a steer must never do.
@@ -7862,6 +8412,94 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : { ...incoming, modelSelection: continuation.modelSelection };
     const continuationFields =
       continuation === undefined ? {} : { providerContinuation: continuation.binding };
+    const recordedMessage = projection.messages.find(({ id }) => id === command.messageId);
+    if (recordedMessage !== undefined) {
+      const originalEffect = Option.getOrUndefined(
+        yield* effectOutbox
+          .firstSteer(command.threadId, command.messageId)
+          .pipe(mapDispatchError(command)),
+      );
+      const reserved =
+        originalEffect === undefined
+          ? undefined
+          : yield* eventSink
+              .getPiDurableProtectedSteer(originalEffect.id)
+              .pipe(mapDispatchError(command));
+      const original =
+        reserved?.delivery ??
+        (originalEffect === undefined
+          ? undefined
+          : yield* eventSink
+              .getPiDurableDelivery(originalEffect.id)
+              .pipe(mapDispatchError(command)));
+      const seal = original?.proof;
+      if (
+        original !== undefined &&
+        (reserved !== undefined ||
+          (seal?.kind === "steer-seal" && seal.reason === "never-authorized"))
+      ) {
+        const offer = recordedMessage.delegatedCompletion;
+        const replayText = withMessageSenderNote(
+          command,
+          projectComposerContextForProvider({
+            text:
+              offer === undefined
+                ? command.text
+                : delegatedCompletionWakeDetail(offer.taskIds, projection.subagents),
+            records: command.context?.records ?? [],
+          }),
+        );
+        const source =
+          reserved !== undefined
+            ? reserved.source
+            : yield* eventSink
+                .getPiDurableAdmittedStart(command.threadId, original.runId, original.attemptId)
+                .pipe(mapDispatchError(command));
+        const matchesInput =
+          reserved !== undefined
+            ? replayText === reserved.request.text
+            : seal?.kind === "steer-seal" &&
+              source?.envelope !== undefined &&
+              protectedSteerFingerprint(source.instanceId, seal.binding, {
+                version: 1,
+                identity: seal.identity,
+                text: replayText,
+                target: { deliveryId: source.effectId, fingerprint: source.envelope.fingerprint },
+              }) === seal.fingerprint;
+        if (
+          (command.dispatchMode.type !== "steer_active" &&
+            command.deliveryIntent !== "steer" &&
+            command.deliveryIntent !== "auto" &&
+            command.delegatedCompletion === undefined) ||
+          (command.dispatchMode.type === "steer_active" &&
+            command.dispatchMode.targetRunId !== original.runId) ||
+          (command.modelSelection !== undefined &&
+            command.modelSelection.instanceId !== original.instanceId) ||
+          command.freshContext === true ||
+          command.outputSchema !== undefined ||
+          command.attachments.length > 0 ||
+          command.delegatedCompletion?.parentRunId !== offer?.parentRunId ||
+          command.delegatedCompletion?.generation !== offer?.generation ||
+          !matchesInput
+        ) {
+          return yield* new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "This message ID already belongs to a different protected steer.",
+          });
+        }
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "thread.metadata-updated",
+          threadId: command.threadId,
+          occurredAt: yield* DateTime.now,
+          payload: projection.thread,
+        });
+        return;
+      }
+    }
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
       if (
@@ -8212,6 +8850,73 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       goalCommand === null
         ? resolveMessageDispatch(projection, command)
         : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
+    const explicitlySteering =
+      command.dispatchMode.type === "steer_active" || command.deliveryIntent === "steer";
+    const explicitSteerTarget =
+      command.dispatchMode.type === "steer_active"
+        ? command.dispatchMode.targetRunId
+        : dispatchMode.type === "steer_active" &&
+            (explicitlySteering || !isClientUserMessage(command))
+          ? dispatchMode.targetRunId
+          : command.deliveryIntent === "steer" &&
+              dispatchMode.type === "start_immediately" &&
+              !isSlashCommand(command)
+            ? latestExecutedRun(projection.runs)?.id
+            : undefined;
+    const protectedSourceRun =
+      goalCommand === null &&
+      explicitSteerTarget !== undefined &&
+      command.attachments.length === 0 &&
+      command.freshContext !== true &&
+      command.outputSchema === undefined
+        ? projection.runs.find(
+            (run) =>
+              run.id === explicitSteerTarget &&
+              (command.modelSelection === undefined ||
+                run.providerInstanceId === command.modelSelection.instanceId),
+          )
+        : undefined;
+    const protectedSourceThread = projection.providerThreads.find(
+      (thread) =>
+        thread.id === protectedSourceRun?.providerThreadId && isPiDurableDriver(thread.driver),
+    );
+    const protectedStart =
+      protectedSourceThread !== undefined && protectedSourceRun?.activeAttemptId != null
+        ? yield* eventSink
+            .getPiDurableAdmittedStart(
+              command.threadId,
+              protectedSourceRun.id,
+              protectedSourceRun.activeAttemptId,
+            )
+            .pipe(mapDispatchError(command))
+        : undefined;
+    const protectedSteerStopped =
+      protectedStart?.envelope?.currentRunOnly === true &&
+      protectedSourceRun !== undefined &&
+      (yield* stopReachedRun(command, command.threadId, protectedSourceRun.id));
+    const localSteer =
+      protectedStart?.envelope?.currentRunOnly === true &&
+      protectedSourceRun !== undefined &&
+      protectedSourceThread !== undefined &&
+      (protectedSteerStopped ||
+        ["completed", "failed", "interrupted", "cancelled"].includes(protectedSourceRun.status) ||
+        (yield* providerHostQueueHold(protectedSourceRun.providerInstanceId).pipe(
+          mapDispatchError(command),
+        )) !== undefined)
+        ? {
+            start: protectedStart,
+            envelope: protectedStart.envelope,
+            run: protectedSourceRun,
+            ownerThread: protectedSourceThread,
+          }
+        : undefined;
+    if (localSteer !== undefined) {
+      yield* ensureSteeringMessage(command, command);
+      if (modelSelection.instanceId !== localSteer.run.providerInstanceId) {
+        modelSelection = localSteer.run.modelSelection;
+      }
+      dispatchMode = { type: "queue_after_active" };
+    }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
@@ -8223,6 +8928,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // projected. Preserve the submission as a new turn when steering is too late.
       if (
         target !== undefined &&
+        !(
+          dispatchMode.type === "steer_active" &&
+          target.id === protectedSourceRun?.id &&
+          protectedStart?.envelope?.currentRunOnly === true &&
+          modelSelectionsEqual(target.modelSelection, modelSelection)
+        ) &&
         (target.status === "completed" ||
           (dispatchMode.type === "restart_active" && !isActiveRun(target)) ||
           ((target.status === "running" || target.status === "waiting") &&
@@ -8460,6 +9171,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // goal run, they are never seen. Never interrupt/restart a turn for one.
     const noticeKind = command.notification?.source.kind;
     const commandNotice = noticeKind === "command" && command.creationSource === "server";
+    let protectedWakeStopped = false;
     if (
       !freshContext &&
       // Steering refuses a command, so a notice that reads like one stays queued.
@@ -8481,7 +9193,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const activeMessage = projection.messages.find(
         (message) => message.id === active?.userMessageId,
       );
-      if (
+      const protectedWake =
+        delegatedCompletion !== undefined &&
+        active?.activeAttemptId != null &&
+        providerThread !== undefined &&
+        isPiDurableDriver(providerThread.driver) &&
+        (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage)) &&
+        (yield* eventSink
+          .getPiDurableAdmittedStart(command.threadId, active.id, active.activeAttemptId)
+          .pipe(mapDispatchError(command)))?.envelope?.currentRunOnly === true;
+      if (protectedWake && active !== undefined) {
+        protectedWakeStopped = yield* stopReachedRun(command, command.threadId, active.id);
+        dispatchMode = protectedWakeStopped
+          ? { type: "queue_after_active" }
+          : { type: "steer_active", targetRunId: active.id };
+      } else if (
         active !== undefined &&
         activeTurn !== undefined &&
         providerThread?.providerSessionId != null &&
@@ -8572,7 +9298,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.runtimeModeChange != null &&
       projection.thread.runtimeModeChange.status !== "applied";
     if (runtimeModePending) dispatchMode = { type: "queue_after_active" };
-    const sentByUserFromClient = isClientUserMessage(command);
+    const sentByUserFromClient =
+      localSteer === undefined &&
+      isClientUserMessage(command) &&
+      !(explicitlySteering && protectedStart?.envelope?.currentRunOnly === true);
     const managedQueueBarrier = sentByUserFromClient
       ? undefined
       : yield* heldManagedRun(projection, modelSelection.instanceId);
@@ -8593,7 +9322,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (dispatchMode.type === "steer_active") {
       const targetRunId = dispatchMode.targetRunId;
       const target = projection.runs.find((run) => run.id === targetRunId);
+      const admitted =
+        target?.id === protectedSourceRun?.id && protectedStart !== undefined
+          ? protectedStart
+          : target?.activeAttemptId != null && runUsesPiDurable(target, projection.providerThreads)
+            ? yield* eventSink
+                .getPiDurableAdmittedStart(command.threadId, target.id, target.activeAttemptId)
+                .pipe(mapDispatchError(command))
+            : undefined;
       if (
+        !(
+          admitted?.envelope?.currentRunOnly === true &&
+          target !== undefined &&
+          command.attachments.length === 0 &&
+          modelSelectionsEqual(target.modelSelection, modelSelection)
+        ) &&
         (target?.status === "preparing" ||
           target?.status === "starting" ||
           (target?.status === "running" &&
@@ -8653,6 +9396,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     const activeProviderThread =
+      localSteer?.ownerThread ??
       continuation?.thread ??
       dispatchProviderThread(projection, { ...command, delegatedCompletion }, freshContext);
     const admittedContextPolicy =
@@ -8687,7 +9431,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
     const queueBehindRun =
-      activeRun ?? worktreeMissingRun ?? steerFollowUpSource ?? managedQueueBarrier;
+      activeRun ??
+      worktreeMissingRun ??
+      localSteer?.run ??
+      steerFollowUpSource ??
+      managedQueueBarrier;
     const pendingMergeBackTransfers =
       continuation === undefined ? pendingMergeBackTransfersForThread(projection) : [];
     const startsOrQueuesRun =
@@ -8784,6 +9532,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const queueProviderThread =
+        localSteer?.ownerThread ??
         activeProviderThread ??
         projection.providerThreads.find(
           (candidate) => candidate.id === queueBehindRun?.providerThreadId,
@@ -8929,6 +9678,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
+        protectedWakeStopped ||
+        (localSteer !== undefined &&
+          (protectedSteerStopped || localSteer.run.status === "failed")) ||
         steerFollowUpSource?.status === "cancelled" ||
         selectedHostHoldsQueue ||
         managedQueueBarrier !== undefined ||
@@ -8942,12 +9694,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queuedRunStop !== undefined
             ? 1
             : (steerFollowUpQueuePosition ??
-              Math.max(
-                0,
-                ...projection.runs
-                  .filter((candidate) => candidate.status === "queued")
-                  .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
-              ) + 1),
+              (yield* nextQueuePosition(command.threadId, projection).pipe(
+                mapDispatchError(command),
+              ))),
         requestedAt: now,
         startedAt: null,
         completedAt: null,
@@ -9097,6 +9846,68 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: message,
       });
+      if (localSteer !== undefined) {
+        const { identity: original } = localSteer.envelope.input;
+        const providerTurnId = ProviderTurnId.make(original.providerTurnId);
+        const effectId = `effect:${command.commandId}:provider-turn.steer:${providerTurnId}`;
+        const linkedStartKey = piDurableLinkedStartKey(effectId);
+        const identity = { ...original, deliveryId: effectId, messageId: message.id };
+        const binding = localSteer.start.binding;
+        const fingerprint = protectedSteerFingerprint(run.providerInstanceId, binding, {
+          version: 1,
+          identity,
+          text: withMessageSenderNote(
+            message,
+            projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            }),
+          ),
+          target: {
+            deliveryId: localSteer.start.effectId,
+            fingerprint: localSteer.envelope.fingerprint,
+          },
+        });
+        yield* Ref.update(effects, (pending) => [
+          ...pending,
+          {
+            id: effectId,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "provider-turn.steer",
+              providerThreadId: localSteer.ownerThread.id,
+              providerTurnId,
+              messageId: message.id,
+            },
+            piDurableLocalHandoff: {
+              sourceEffectId: localSteer.start.effectId,
+              proof: {
+                version: 1,
+                kind: "steer-seal",
+                revision: 1,
+                reason: "never-authorized",
+                identity,
+                binding,
+                fingerprint,
+                linkedStartKey,
+              },
+              handoff: {
+                version: 1,
+                steerEffectId: effectId,
+                linkedStartKey,
+                binding,
+                runId,
+                attemptId,
+                rootNodeId,
+                messageId: message.id,
+                queueOrdinal: run.queuePosition ?? run.ordinal,
+                held: run.queueHeld === true,
+              },
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+      }
       const existingItem = projection.turnItems.find(
         (item) => item.type === "user_message" && item.messageId === command.messageId,
       );
@@ -12154,6 +12965,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Runtime request ${command.requestId} was not found.`,
         });
       }
+      const durableWait =
+        runtimeRequest.nativeRequestRef?.driver === "piDurable"
+          ? yield* eventSink
+              .getPiDurableWait(command.threadId, command.requestId)
+              .pipe(mapDispatchError(command))
+          : undefined;
+      const piDurableDecision =
+        command.decision === "accept"
+          ? ("approve" as const)
+          : command.decision === "decline"
+            ? ("deny" as const)
+            : undefined;
+      if (
+        durableWait !== undefined &&
+        (piDurableDecision === undefined ||
+          command.feedback !== undefined ||
+          command.answers !== undefined ||
+          runtimeRequest.responseCapability.type !== "live")
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Invalid recorded approval response.",
+        });
+      }
       if (runtimeRequest.status !== "pending") {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -12187,7 +13023,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? runtimeRequest.responseCapability.providerSessionId
           : null;
       const providerSession = context.session;
-      if (providerSessionId !== null && providerSession === undefined) {
+      if (
+        providerSessionId !== null &&
+        providerSession === undefined &&
+        durableWait === undefined
+      ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -12534,6 +13374,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           id: `effect:${command.commandId}:runtime-request.respond:${command.requestId}`,
           commandId: command.commandId,
           threadId: command.threadId,
+          ...(durableWait === undefined || piDurableDecision === undefined
+            ? {}
+            : { piDurableDecision }),
           request: {
             type: "runtime-request.respond",
             providerSessionId,
@@ -12653,6 +13496,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "queued-message.promote-to-steer" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    recordQueueRecheckSource: (effectId: string) => void,
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -12685,6 +13529,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
+    }
+    const slots = yield* eventSink
+      .pendingPiDurableProtectedSteerSlots(command.threadId)
+      .pipe(mapDispatchError(command));
+    if (slots.some((slot) => slot.runId === queuedRun.id)) {
+      const effect = Option.getOrUndefined(
+        yield* effectOutbox
+          .firstSteer(command.threadId, queuedRun.userMessageId)
+          .pipe(mapDispatchError(command)),
+      );
+      const pending =
+        effect === undefined
+          ? undefined
+          : yield* eventSink.getPiDurableProtectedSteer(effect.id).pipe(mapDispatchError(command));
+      if (pending?.delivery.runId !== command.targetRunId) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This queued message already has a protected steer pending.",
+        });
+      }
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        occurredAt: yield* DateTime.now,
+        payload: projection.thread,
+      });
+      return;
     }
     const queuedRootNode =
       queuedRun.rootNodeId === null
@@ -12779,6 +13654,128 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: "A message that asks for a result can't steer the current turn.",
       });
+    }
+    const linked = yield* eventSink
+      .getPiDurableLinkedSteerSeal(queuedRun.id, queuedAttempt.id)
+      .pipe(mapDispatchError(command));
+    const targetThread = projection.providerThreads.find(
+      (thread) => thread.id === target?.providerThreadId && isPiDurableDriver(thread.driver),
+    );
+    const protectedStart =
+      targetThread !== undefined && target?.activeAttemptId != null
+        ? yield* eventSink
+            .getPiDurableAdmittedStart(command.threadId, target.id, target.activeAttemptId)
+            .pipe(mapDispatchError(command))
+        : undefined;
+    if (
+      linked !== undefined ||
+      (protectedStart?.envelope?.currentRunOnly === true && target !== undefined)
+    ) {
+      const held =
+        queuedRun.queueHeld === true ||
+        (yield* heldManagedRun(projection, modelSelection.instanceId)) !== undefined ||
+        target?.status === "failed" ||
+        (yield* providerHostHoldsQueue(
+          projection.thread.providerInstanceId,
+          modelSelection.instanceId,
+        ).pipe(mapDispatchError(command))) ||
+        (target !== undefined && (yield* stopReachedRun(command, command.threadId, target.id)));
+      if (linked !== undefined || held || (target !== undefined && !isActiveRun(target))) {
+        yield* ensureSteeringMessage(command, queuedMessage);
+        const { steerWhenReadyRunId: _deferred, ...keepSlot } = queuedRun;
+        yield* emitEvent({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: queuedRun.id,
+          nodeId: queuedRootNode.id,
+          providerInstanceId: queuedRun.providerInstanceId,
+          occurredAt: now,
+          payload: { ...keepSlot, ...(held ? { queueHeld: true } : {}) },
+        });
+        if (!held) {
+          const effectId = linked?.identity.deliveryId ?? protectedStart?.effectId;
+          if (effectId !== undefined) recordQueueRecheckSource(effectId);
+        }
+        return;
+      }
+      if (
+        target !== undefined &&
+        targetThread !== undefined &&
+        protectedStart?.envelope?.currentRunOnly === true &&
+        (target.status === "running" || target.status === "waiting") &&
+        modelSelectionsEqual(target.modelSelection, modelSelection) &&
+        queuedMessage.attachments.length === 0 &&
+        goalCommand === null &&
+        !isSlashCommand(queuedMessage)
+      ) {
+        yield* ensureSteeringMessage(command, queuedMessage);
+        if (
+          !messageMayJoinRun(target, projection.thread.interactionMode, queuedRun.interactionMode)
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "This message is in a different interaction mode from the active turn.",
+          });
+        }
+        const item = projection.turnItems.find(
+          (item) => item.type === "user_message" && item.messageId === queuedMessage.id,
+        );
+        const userItem =
+          item?.type === "user_message"
+            ? item
+            : {
+                id: idAllocator.derive.userTurnItem({ messageId: queuedMessage.id }),
+                threadId: command.threadId,
+                runId: queuedRun.id,
+                nodeId: queuedRootNode.id,
+                providerThreadId: queuedRun.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: yield* nextTurnItemOrdinal(projection),
+                title: null,
+                startedAt: now,
+                type: "user_message" as const,
+                messageId: queuedMessage.id,
+                text: queuedMessage.text,
+                attachments: queuedMessage.attachments,
+                createdBy: queuedMessage.createdBy,
+                creationSource: queuedMessage.creationSource,
+                ...(queuedMessage.context === undefined ? {} : { context: queuedMessage.context }),
+              };
+        yield* reserveProtectedSteer({
+          ...queuedMessage,
+          command,
+          effects,
+          projection,
+          start: protectedStart,
+          providerThreadId: targetThread.id,
+          messageId: queuedMessage.id,
+          promotion: {
+            runId: queuedRun.id,
+            attemptId: queuedAttempt.id,
+            rootNodeId: queuedRootNode.id,
+            queueOrdinal: queuedRun.queuePosition ?? queuedRun.ordinal,
+          },
+        });
+        yield* emitEvent({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          runId: queuedRun.id,
+          nodeId: queuedRootNode.id,
+          providerInstanceId: queuedRun.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...userItem,
+            status: "pending",
+            completedAt: null,
+            inputIntent: "promoted_queued_to_steer",
+            updatedAt: now,
+          },
+        });
+        return;
+      }
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
     if (goalCommand !== null || isSlashCommand(queuedMessage)) {
@@ -12919,10 +13916,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
+  const ensureQueueSlotAvailable = Effect.fn("Orchestrator.ensureQueueSlotAvailable")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      { type: "queued-run.edit" | "queued-run.cancel" | "queued-run.start" | "queued-run.reorder" }
+    >,
+  ) {
+    const slots = yield* eventSink
+      .pendingPiDurableProtectedSteerSlots(command.threadId)
+      .pipe(mapDispatchError(command));
+    if (
+      command.type === "queued-run.reorder"
+        ? slots.length > 0
+        : slots.some(({ runId }) => runId === command.runId)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Wait for the protected steer to settle before changing its queue slot.",
+      });
+    }
+  });
+
   const dispatchQueuedRunReorder = Effect.fn("Orchestrator.dispatchQueuedRunReorder")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "queued-run.reorder" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
+    yield* ensureQueueSlotAvailable(command);
     const projection = yield* loadProjectionForCommand(command, ["runs", "messages"], {
       messageRoles: ["user"],
     });
@@ -13011,6 +14031,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Settling disposes a cancelled wake's whole cohort, so a sibling's late result cannot unsettle it.
     disposes: "wake" | "cohort" = "wake",
   ) {
+    yield* ensureQueueSlotAvailable(command);
     const projection = yield* loadProjectionForCommand(
       command,
       ["runs", "messages", "nodes", "attempts", "subagents", "turnItems"],
@@ -13023,7 +14044,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     );
     const queuedRun = projection.runs.find((candidate) => candidate.id === command.runId);
-    if (queuedRun === undefined || queuedRun.status !== "queued") {
+    const linked =
+      queuedRun?.activeAttemptId == null
+        ? undefined
+        : yield* eventSink
+            .getPiDurableLinkedSteerSeal(queuedRun.id, queuedRun.activeAttemptId)
+            .pipe(mapDispatchError(command));
+    if (
+      queuedRun === undefined ||
+      (queuedRun.status !== "queued" && (linked === undefined || queuedRun.status !== "starting"))
+    ) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -13034,7 +14064,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
     const now = yield* DateTime.now;
-    if (queuedMessage?.delegatedCompletion !== undefined) {
+    if (linked !== undefined && queuedMessage?.delegatedCompletion !== undefined) {
+      const ownership = queuedMessage.delegatedCompletion;
+      for (const event of planProtectedMailboxSettlement({
+        projection,
+        message: queuedMessage,
+        disposition: "disposed",
+        now,
+        nextMessageId: (generation) =>
+          MessageId.make(`message:mailbox:${ownership.parentRunId}:${generation}`),
+      }))
+        yield* emit(events, command)(event);
+    } else if (queuedMessage?.delegatedCompletion !== undefined) {
       yield* disposeDelegatedCompletionCohort({
         command,
         events,
@@ -13063,6 +14104,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
+    return linked === undefined || queuedRun.activeAttemptId === null
+      ? undefined
+      : {
+          runId: queuedRun.id,
+          attemptId: queuedRun.activeAttemptId,
+        };
   });
 
   const dispatchRunOutputSubmit = Effect.fn("Orchestrator.dispatchRunOutputSubmit")(function* (
@@ -13128,6 +14175,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.runId} cannot be edited to an empty message.`,
       });
     }
+    yield* ensureQueueSlotAvailable(command);
     const projection = yield* loadProjectionForCommand(command, ["runs", "messages", "turnItems"], {
       turnItemTypes: ["user_message"],
       messageRoles: ["user"],
@@ -14271,10 +15319,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Each disposal reads the events the ones before it wrote.
     for (const parentRunId of cohortRunIds) {
+      const current = yield* getProjectionWithPendingEvents(thread.id, input.events);
+      const offer = current.runs.find((run) => run.id === parentRunId)?.delegatedCompletion
+        ?.delivery;
+      if (offer != null && (yield* isProtectedMailboxDelivery(thread.id, offer.messageId)))
+        continue;
       yield* disposeDelegatedCompletionCohort({
         command: input.command,
         events: input.events,
-        projection: yield* getProjectionWithPendingEvents(thread.id, input.events),
+        projection: current,
         parentRunId,
         disposition: "stopped",
         now: input.now,
@@ -16348,6 +17401,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // before loading the cohort state needed to settle an actual delivery.
     const message = yield* projectionStore.getRunMessage(threadId, runId);
     if (message?.delegatedCompletion === undefined) return;
+    if (yield* isProtectedMailboxDelivery(threadId, message.id)) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "messages", "subagents"],
@@ -16534,6 +17588,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
       readonly providerHostQueueResume?: ProviderHostQueueResume;
+      readonly piDurableQueueRecheckSource?: string;
+      readonly piDurableCancelLinkedStart?: Parameters<
+        EventSinkV2Shape["commitCommand"]
+      >[0]["piDurableCancelLinkedStart"];
     },
     OrchestratorV2Error
   > {
@@ -16553,6 +17611,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
     let providerHostQueueResume: ProviderHostQueueResume | undefined;
+    let piDurableQueueRecheckSource: string | undefined;
+    let piDurableCancelLinkedStart: Parameters<
+      EventSinkV2Shape["commitCommand"]
+    >[0]["piDurableCancelLinkedStart"];
     const recordHostQueueResume = (resume: ProviderHostQueueResume) => {
       providerHostQueueResume = resume;
     };
@@ -16904,6 +17966,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command,
           events,
           effects,
+          (effectId) => {
+            piDurableQueueRecheckSource = effectId;
+          },
         );
         break;
       case "queued-run.start":
@@ -16920,6 +17985,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} is not active.`,
           });
         }
+        if (command.type === "queued-run.start") yield* ensureQueueSlotAvailable(command);
         const selectedRunId = command.type === "queued-run.start" ? command.runId : undefined;
         const selectedRun =
           selectedRunId === undefined
@@ -17007,7 +18073,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchQueuedRunReorder(command, events);
         break;
       case "queued-run.cancel":
-        yield* dispatchQueuedRunCancel(command, events);
+        piDurableCancelLinkedStart = yield* dispatchQueuedRunCancel(command, events);
         break;
       case "queued-run.edit":
         yield* dispatchQueuedRunEdit(command, events, effects);
@@ -17079,6 +18145,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
       ...(providerHostQueueResume === undefined ? {} : { providerHostQueueResume }),
+      ...(piDurableQueueRecheckSource === undefined ? {} : { piDurableQueueRecheckSource }),
+      ...(piDurableCancelLinkedStart === undefined ? {} : { piDurableCancelLinkedStart }),
     };
   });
 
@@ -17119,7 +18187,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
           userStarted: true,
-          ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
+          ...(command.type === "queued-run.start"
+            ? { queuedRunId: command.runId, selectionCommandId: command.commandId }
+            : {}),
         }),
       );
     }
@@ -17346,6 +18416,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.providerHostQueueResume === undefined
           ? {}
           : { providerHostQueueResume: plan.providerHostQueueResume }),
+        ...(plan.piDurableCancelLinkedStart === undefined
+          ? {}
+          : { piDurableCancelLinkedStart: plan.piDurableCancelLinkedStart }),
+        ...(plan.piDurableQueueRecheckSource === undefined
+          ? {}
+          : { piDurableQueueRecheckSource: plan.piDurableQueueRecheckSource }),
+        ...(command.type === "queue.resume" ||
+        command.type === "queued-run.start" ||
+        (command.type === "message.dispatch" &&
+          isClientUserMessage(command) &&
+          command.deliveryIntent !== "steer" &&
+          command.dispatchMode.type !== "steer_active" &&
+          command.dispatchMode.type !== "restart_active")
+          ? { resetPiDurableAllowance: true as const }
+          : {}),
+        ...(command.type === "queued-run.start" ? { selectedPiDurableRunId: command.runId } : {}),
       })
       .pipe(
         Effect.mapError(
@@ -17386,7 +18472,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           userStarted:
             command.type !== "thread.runtime-mode.set" &&
             command.type !== "thread.runtime-mode.complete",
-          ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
+          ...(command.type === "queued-run.start"
+            ? { queuedRunId: command.runId, selectionCommandId: command.commandId }
+            : {}),
         }),
       );
     }
@@ -17394,6 +18482,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(reconcileRuntimeModeChange(command.threadId));
     if (
       command.type === "notification.delivery.accept" ||
+      (command.type === "queued-run.cancel" && plan.piDurableCancelLinkedStart !== undefined) ||
       // A steer restart that settled a wake can reserve the next one for its siblings.
       ((command.type === "message.dispatch" ||
         command.type === "queued-message.promote-to-steer") &&
@@ -17628,6 +18717,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
   // Filter run updates before buffering so blocked queue promotion does not retain unrelated tool bodies.
+  yield* eventSink.piDurableQueueRechecks.pipe(
+    Stream.runForEach(recheckPiDurableQueue),
+    Effect.forkScoped,
+  );
+
   yield* eventSink
     .stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" })
     .pipe(
@@ -17710,6 +18804,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
           (effect, stored) => threadReactions.run(stored.event.threadId, effect),
         ),
+      ),
+      Effect.forkScoped,
+    );
+
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" })
+    .pipe(
+      Stream.runForEach(({ event, commandId }) =>
+        event.type === "run.updated" &&
+        event.payload.delegatedCompletion?.delivery != null &&
+        (commandId?.startsWith("command:mailbox-accepted:") === true ||
+          commandId?.startsWith("command:mailbox-disposed:") === true)
+          ? offerDelegatedCompletionDelivery(event.threadId, event.payload.id).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Could not offer the next delegated result", {
+                  threadId: event.threadId,
+                  cause,
+                }),
+              ),
+            )
+          : Effect.void,
       ),
       Effect.forkScoped,
     );
@@ -18145,6 +19260,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   return OrchestratorV2.of({
+    commitProtectedSteer,
+    sealUnsentProtectedSteer,
     resumeQueuedRuns,
     withProviderQueuesHeld,
     recoverDelegatedTasks,

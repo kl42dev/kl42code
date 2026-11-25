@@ -165,6 +165,7 @@ function layerProjectionStore(
       hasRunInterruptRequest: () => Effect.die("unused stop read"),
       getRunProviderRecords: () => Effect.die("unused run provider read"),
       getRunCardRecords: () => Effect.die("unused run card read"),
+      getProtectedAttachmentIds: () => Effect.succeed([]),
       getThreadAttachmentIds: () => Effect.die("Unused attachment lookup"),
       getRollbackToolImageAttachmentIds: () => Effect.die("Unused rollback attachment lookup"),
       searchThread: () => Effect.die("unused"),
@@ -468,5 +469,62 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
     assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
       { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
     ]);
+  }),
+);
+
+it.effect("resolves a protected target without a projected provider turn or live session", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("protected-control-thread");
+    const runId = RunId.make("protected-control-run");
+    const attemptId = RunAttemptId.make("protected-control-attempt");
+    const effectId = "effect:protected-control";
+    const binding = { storageId: "00000000-0000-4000-8000-000000000001", conversationId: 1 };
+    const layer = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          McpAppModelContext.layerEmpty,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+          Layer.mock(EventSink.EventSinkV2)({
+            getPiDurableDelivery: (id) =>
+              Effect.succeed(
+                id === effectId
+                  ? {
+                      effectId,
+                      operation: "start",
+                      threadId,
+                      instanceId: ProviderInstanceId.make("piDurable"),
+                      runId,
+                      attemptId,
+                      messageId: null,
+                      binding,
+                      phase: "may-have-sent",
+                      fence: "recovery",
+                      creation: undefined,
+                      owner: undefined,
+                      envelope: undefined,
+                      proof: undefined,
+                    }
+                  : undefined,
+              ),
+          }),
+        ),
+      ),
+    );
+    const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2.pipe(
+      Effect.provide(layer),
+    );
+    assert.deepEqual(
+      (yield* control.resolvePiDurableTarget({ effectId, threadId, runId, attemptId }))?.binding,
+      binding,
+    );
+    assert.isUndefined(
+      yield* control.resolvePiDurableTarget({
+        effectId,
+        threadId,
+        runId,
+        attemptId: "later-attempt",
+      }),
+    );
   }),
 );

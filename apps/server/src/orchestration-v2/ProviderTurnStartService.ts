@@ -1,4 +1,5 @@
-import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
+import type { PiDurablePreparedDelivery } from "@t3tools/contracts/piDurableHost";
+import { isHostError, PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
@@ -53,6 +54,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
+import type { PiDurableClaim, PiDurableLinkedReadinessReason } from "./PiDurableDeliveryStore.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -268,6 +270,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly runId: RunId;
     readonly willRetry?: boolean;
     readonly deliveryRequestId?: string;
+    readonly piDurableClaim?: PiDurableClaim;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -546,12 +549,168 @@ export const layer: Layer.Layer<
       },
     );
 
+    const linkedReadinessRefusal = (claim: PiDurableClaim) =>
+      ({
+        parkOnReadinessRefusal: (reason, absence) =>
+          eventSink
+            .parkPiDurableLinkedStart(claim, reason, absence)
+            .pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not park Pi Durable linked start", { cause }).pipe(
+                  Effect.as(false),
+                ),
+              ),
+            ),
+      }) satisfies Pick<
+        ProviderAdapter.ProviderAdapterV2PiDurableDelivery,
+        "parkOnReadinessRefusal"
+      >;
+
+    const startFrozenPiDurableTurn = Effect.fn("ProviderTurnStartService.startFrozenPiDurableTurn")(
+      function* (input: {
+        readonly claim: PiDurableClaim;
+        readonly envelope: PiDurablePreparedDelivery;
+        readonly projection: Effect.Success<ReturnType<typeof projectionStore.getTurnStartContext>>;
+        readonly run: OrchestrationV2Run;
+        readonly linkedSteerSeal?: NonNullable<
+          ProviderAdapter.ProviderAdapterV2PiDurableDelivery["linkedSteerSeal"]
+        >;
+      }) {
+        const { claim, envelope, projection, run, linkedSteerSeal } = input;
+        const attempt = projection.attempts.find((item) => item.id === run.activeAttemptId);
+        const rootNode = projection.nodes.find((item) => item.id === run.rootNodeId);
+        const providerThread = projection.providerThreads.find(
+          (item) => item.id === run.providerThreadId,
+        );
+        const message = projection.messages.find((item) => item.id === run.userMessageId);
+        const checkpointScope = projection.checkpointScopes.find(
+          (item) => item.id === envelope.checkpointScopeId,
+        );
+        if (
+          attempt === undefined ||
+          rootNode === undefined ||
+          providerThread?.driver !== PI_DURABLE_DRIVER ||
+          providerThread.providerSessionId === null ||
+          providerThread.status === "error" ||
+          providerThread.nativeThreadRef?.nativeId !==
+            `${envelope.binding.storageId}#${envelope.binding.conversationId}` ||
+          message === undefined ||
+          checkpointScope === undefined ||
+          rootNode.checkpointScopeId !== checkpointScope.id ||
+          envelope.instructionRevision !== undefined ||
+          (yield* projectionStore.getProviderHostQueueHold(run.providerInstanceId)) !== undefined
+        )
+          return;
+        const policy = yield* runtimePolicy.resolve({
+          thread:
+            run.interactionMode === undefined
+              ? projection.thread
+              : { ...projection.thread, interactionMode: run.interactionMode },
+          modelSelection: run.modelSelection,
+        });
+        if (policy.cwd !== envelope.workspace) return;
+        const providerSessionId = providerThread.providerSessionId;
+        const session = yield* providerSessions.open({
+          threadId: run.threadId,
+          providerSessionId,
+          modelSelection: run.modelSelection,
+          runtimePolicy: policy,
+          initialNativeThreadId: providerThread.nativeThreadRef.nativeId,
+        });
+        const bound = yield* session.ensureThread({
+          threadId: run.threadId,
+          modelSelection: run.modelSelection,
+          runtimePolicy: policy,
+          existingProviderThread: providerThread,
+          piDurableReservation: { binding: envelope.binding, replayEffectId: claim.effectId },
+        });
+        if (bound.nativeThreadRef?.nativeId !== providerThread.nativeThreadRef.nativeId) return;
+        const controls = makeRunControls({
+          threadId: run.threadId,
+          runId: run.id,
+          attemptId: attempt.id,
+          providerThreadId: providerThread.id,
+          runOrdinal: run.ordinal,
+          worktreePath: projection.thread.worktreePath,
+          inheritedBackgroundTurnItems: [],
+        });
+        return runExecution.startRootRun({
+          commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
+          deliveryRequestId: claim.effectId,
+          appThread: projection.thread,
+          run,
+          rootNode,
+          attempt,
+          checkpointScope,
+          providerSessionId,
+          providerThread,
+          session,
+          baseline: Effect.void,
+          attemptId: attempt.id,
+          providerTurnOrdinal:
+            1 +
+            Math.max(
+              0,
+              ...projection.providerTurns
+                .filter((turn) => turn.providerThreadId === providerThread.id)
+                .map(({ ordinal }) => ordinal),
+            ),
+          modelSelection: run.modelSelection,
+          runtimePolicy: policy,
+          shouldStartProviderTurn: controls.shouldStartProviderTurn,
+          shouldFinalizeRun: controls.shouldFinalizeRun,
+          hasUnpairedRunInterruptRequest: controls.hasUnpairedRunInterruptRequest,
+          loadRunInterruptReason: controls.loadRunInterruptReason,
+          loadUnsettledWork: controls.loadUnsettledWork,
+          message: {
+            messageId: message.id,
+            text: envelope.input.text,
+            attachments: message.attachments,
+            createdBy: message.createdBy,
+            creationSource: message.creationSource,
+          },
+          piDurableDelivery: {
+            frozen: envelope,
+            ...(linkedSteerSeal === undefined
+              ? {}
+              : { linkedSteerSeal, ...linkedReadinessRefusal(claim) }),
+            authorize: (owner, prepared) =>
+              eventSink
+                .writeIfRunCurrent({
+                  threadId: run.threadId,
+                  runId: run.id,
+                  expectedStatus: "running",
+                  activeAttemptId: attempt.id,
+                  unlessProviderHostQueueHeld: run.providerInstanceId,
+                  piDurableSend: { claim, owner, envelope: prepared },
+                  events: [],
+                })
+                .pipe(
+                  Effect.filterOrFail(
+                    ({ committed }) => committed,
+                    () => "replay authorization changed",
+                  ),
+                  Effect.asVoid,
+                  Effect.mapError(
+                    () =>
+                      new ProviderAdapter.ProviderAdapterDeliveryUnknownError({
+                        driver: providerThread.driver,
+                        providerThreadId: providerThread.id,
+                      }),
+                  ),
+                ),
+          },
+        });
+      },
+    );
+
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
       input: {
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
         readonly deliveryRequestId?: string;
+        readonly piDurableClaim?: PiDurableClaim;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -561,9 +720,57 @@ export const layer: Layer.Layer<
       if (run === undefined) {
         return yield* new ProviderTurnStartError({ runId, cause: `Run ${runId} was not found.` });
       }
-      if (run.status !== "starting") {
+      const piDurableClaim = input.piDurableClaim;
+      const durable =
+        piDurableClaim === undefined
+          ? undefined
+          : yield* eventSink.getPiDurableDelivery(piDurableClaim.effectId);
+      if (
+        piDurableClaim !== undefined &&
+        (durable === undefined ||
+          durable.runId !== run.id ||
+          durable.attemptId !== run.activeAttemptId ||
+          durable.threadId !== run.threadId ||
+          durable.fence !== null ||
+          durable.phase !== "reserved")
+      ) {
         return;
       }
+      const linkedSteerSeal =
+        durable === undefined
+          ? undefined
+          : yield* eventSink.getPiDurableLinkedSteerSeal(run.id, durable.attemptId);
+      const rewindAutomaticStart =
+        linkedSteerSeal === undefined || piDurableClaim === undefined
+          ? Effect.succeed(false)
+          : holdStartingProviderHostRun(run, projection.turnItems, piDurableClaim).pipe(
+              Effect.provideService(EventSink.EventSinkV2, eventSink),
+              Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+            );
+      if (yield* rewindAutomaticStart) return;
+      if (
+        run.status === "running" &&
+        piDurableClaim !== undefined &&
+        durable?.envelope !== undefined
+      ) {
+        return yield* startFrozenPiDurableTurn({
+          claim: piDurableClaim,
+          envelope: durable.envelope,
+          projection,
+          run,
+          ...(linkedSteerSeal === undefined ? {} : { linkedSteerSeal }),
+        });
+      }
+      if (run.status !== "starting") return;
+      const piDurableReservation =
+        durable === undefined
+          ? {}
+          : {
+              piDurableReservation: {
+                binding: durable.binding,
+                ...(durable.creation === undefined ? {} : { creation: durable.creation }),
+              },
+            };
       captureStartingRun(run);
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
@@ -572,6 +779,37 @@ export const layer: Layer.Layer<
       );
       const continuation = run.providerContinuation;
       const managedHost = providerThread?.driver === PI_DURABLE_DRIVER;
+      const parkLinkedStart = (reason: PiDurableLinkedReadinessReason) =>
+        piDurableClaim === undefined
+          ? Effect.void
+          : eventSink.parkPiDurableLinkedStart(piDurableClaim, reason).pipe(Effect.asVoid);
+      if (linkedSteerSeal !== undefined) {
+        const worktreePath = projection.thread.worktreePath;
+        if (worktreePath !== null) {
+          const worktree = yield* fileSystem.stat(worktreePath).pipe(Effect.option);
+          if (Option.isNone(worktree) || worktree.value.type !== "Directory")
+            return yield* parkLinkedStart("workspace-unavailable");
+        }
+        const { binding } = linkedSteerSeal;
+        if (
+          !managedHost ||
+          providerThread.nativeThreadRef?.nativeId !==
+            `${binding.storageId}#${binding.conversationId}` ||
+          providerThread.status === "error" ||
+          providerThread.status === "closed"
+        )
+          return yield* parkLinkedStart("binding-unverified");
+        const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        if (
+          Object.hasOwn(settings.providerInstances, run.providerInstanceId) &&
+          !resolveProjectProviderInstanceEnabled(
+            settings,
+            projection.thread.projectId,
+            run.providerInstanceId,
+          )
+        )
+          return yield* parkLinkedStart("provider-disabled");
+      }
       const requeueIfHostHeld = Effect.fn("ProviderTurnStartService.requeueIfHostHeld")(
         function* () {
           if (
@@ -579,6 +817,7 @@ export const layer: Layer.Layer<
             (yield* projectionStore.getProviderHostQueueHold(run.providerInstanceId)) === undefined
           )
             return false;
+          if (durable !== undefined) return true;
           yield* holdStartingProviderHostRun(run, projection.turnItems).pipe(
             Effect.provideService(EventSink.EventSinkV2, eventSink),
             Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
@@ -963,6 +1202,7 @@ export const layer: Layer.Layer<
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
+        if (linkedSteerSeal !== undefined) return yield* parkLinkedStart("policy-unavailable");
         const error = resolvedPolicy.failure;
         if (error._tag !== "RuntimePolicyAboveCeilingError") return yield* error;
         yield* settleStartFailure({
@@ -1054,6 +1294,13 @@ export const layer: Layer.Layer<
         run,
         checkpointScope,
       });
+      if (
+        durable !== undefined &&
+        durable.creation === undefined &&
+        providerThread.status === "error"
+      ) {
+        return;
+      }
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
@@ -1603,6 +1850,7 @@ export const layer: Layer.Layer<
           });
           const loaded = yield* loadFromProvider(
             session.ensureThread({
+              ...piDurableReservation,
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: run.modelSelection,
@@ -1693,6 +1941,7 @@ export const layer: Layer.Layer<
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
           return yield* loadFromProvider(
             session.ensureThread({
+              ...piDurableReservation,
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: run.modelSelection,
@@ -1874,6 +2123,7 @@ export const layer: Layer.Layer<
         });
         const replacement = yield* loadFromProvider(
           session.ensureThread({
+            ...piDurableReservation,
             threadId: projection.thread.id,
             title: projection.thread.title,
             modelSelection: run.modelSelection,
@@ -2182,18 +2432,51 @@ export const layer: Layer.Layer<
           payload: runningRootNode,
         },
       ];
-      const runningWrite = yield* eventSink.writeIfRunCurrent({
+      const runningWrite = {
         threadId: projection.thread.id,
         runId: run.id,
         activeAttemptId: attempt.id,
-        expectedStatus: "starting",
+        expectedStatus: "starting" as const,
         ...(managedHost ? { unlessProviderHostQueueHeld: run.providerInstanceId } : {}),
         events,
-      });
-      if (!runningWrite.committed) {
-        if (managedHost) yield* requeueIfHostHeld();
-        return;
+      };
+      const piDurableDelivery: ProviderAdapter.ProviderAdapterV2PiDurableDelivery | undefined =
+        piDurableClaim === undefined
+          ? undefined
+          : {
+              ...(linkedSteerSeal === undefined
+                ? {}
+                : { linkedSteerSeal, ...linkedReadinessRefusal(piDurableClaim) }),
+              authorize: (owner, envelope) =>
+                eventSink
+                  .writeIfRunCurrent({
+                    ...runningWrite,
+                    piDurableSend: { claim: piDurableClaim, owner, envelope },
+                  })
+                  .pipe(
+                    Effect.tap(({ committed }) => (committed ? Effect.void : rewindAutomaticStart)),
+                    Effect.filterOrFail(
+                      ({ committed }) => committed,
+                      () => "send authorization changed",
+                    ),
+                    Effect.asVoid,
+                    Effect.mapError(
+                      () =>
+                        new ProviderAdapter.ProviderAdapterDeliveryUnknownError({
+                          driver: session.driver,
+                          providerThreadId: runningProviderThread.id,
+                        }),
+                    ),
+                  ),
+            };
+      if (piDurableDelivery === undefined) {
+        const { committed } = yield* eventSink.writeIfRunCurrent(runningWrite);
+        if (!committed) {
+          if (managedHost) yield* requeueIfHostHeld();
+          return;
+        }
       }
+      const preSendStatus = piDurableDelivery === undefined ? "running" : "starting";
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
       const routableSubagents = projection.subagents.filter(
         (subagent) =>
@@ -2250,7 +2533,7 @@ export const layer: Layer.Layer<
           let preparedInput = inputWithAttachments;
           if (needsImagePreparation && prepareStartTurn !== undefined) {
             preparedInput = yield* prepareStartTurn(inputWithAttachments);
-            if (!(yield* isCurrentAttemptInStatus("running"))) return;
+            if (!(yield* isCurrentAttemptInStatus(preSendStatus))) return;
           }
           const delivery = yield* deliverContextHandoffs({
             handoffs,
@@ -2271,7 +2554,7 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (!(yield* isCurrentAttemptInStatus(preSendStatus))) return;
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
@@ -2364,6 +2647,32 @@ export const layer: Layer.Layer<
         !noteContinuation
           ? session
           : makeDeliverySession(session, startWithHandoffs);
+      const linkedDeliverySession: ProviderAdapter.ProviderAdapterV2SessionRuntime =
+        linkedSteerSeal === undefined
+          ? deliverySession
+          : {
+              ...deliverySession,
+              startTurn: (input) =>
+                deliverySession.startTurn(input).pipe(
+                  Effect.tapError((error) => {
+                    if (error._tag !== "ProviderAdapterTurnStartError" || !isHostError(error.cause))
+                      return Effect.void;
+                    switch (error.cause.code) {
+                      case "credential-unavailable":
+                        return parkLinkedStart("credential-unavailable").pipe(
+                          Effect.ignore({ log: true }),
+                        );
+                      case "model-unavailable":
+                      case "stale-model-config":
+                        return parkLinkedStart("model-unavailable").pipe(
+                          Effect.ignore({ log: true }),
+                        );
+                      default:
+                        return Effect.void;
+                    }
+                  }),
+                ),
+            };
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2371,7 +2680,8 @@ export const layer: Layer.Layer<
           ? {}
           : { deliveryRequestId: input.deliveryRequestId }),
         providerSessionId,
-        session: deliverySession,
+        session: linkedDeliverySession,
+        ...(piDurableDelivery === undefined ? {} : { piDurableDelivery }),
         run: runningRun,
         rootNode: runningRootNode,
         checkpointScope,
@@ -2400,6 +2710,9 @@ export const layer: Layer.Layer<
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
+        ...(piDurableDelivery === undefined
+          ? {}
+          : { shouldPreparePiDurableTurn: () => isCurrentAttemptInStatus("starting") }),
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,
         loadRunInterruptReason: runControls.loadRunInterruptReason,

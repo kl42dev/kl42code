@@ -1,6 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  MessageId,
+  RunAttemptId,
   EventId,
   NodeId,
   ProjectId,
@@ -13,12 +15,14 @@ import {
   TurnItemId,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderSession,
+  type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -28,7 +32,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
-  Layer.provide(Sqlite.layerMemory),
+  Layer.provideMerge(Sqlite.layerMemory),
 );
 
 it.effect("rejects a planned fork whose source was deleted before it committed", () =>
@@ -279,6 +283,201 @@ it.effect("persists caller-normalized session and error events and user prose ve
     assert.equal(
       projectedNotice?.type === "system_notice" ? projectedNotice.message : null,
       userSteerNotice.message,
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("rolls back an interrupted durable unit and skips replay of a committed boundary", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("durable-unit");
+    const runId = RunId.make("durable-unit-run");
+    const attemptId = RunAttemptId.make("durable-unit-attempt");
+    const providerInstanceId = ProviderInstanceId.make("private-pi");
+    const effectId = "effect:durable-unit:start";
+    const owner = { epoch: "10000000-0000-4000-8000-000000000001", controllerGeneration: 1 };
+    const binding = { storageId: "20000000-0000-4000-8000-000000000001", conversationId: 1 };
+    const thread: OrchestrationV2AppThread = {
+      id: threadId,
+      projectId: ProjectId.make("project"),
+      title: "Initial",
+      createdBy: "user",
+      creationSource: "web",
+      providerInstanceId,
+      modelSelection: { instanceId: providerInstanceId, model: "fixture" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      lastVisitedAt: null,
+    };
+    const run: OrchestrationV2Run = {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId,
+      modelSelection: thread.modelSelection,
+      userMessageId: MessageId.make("durable-unit-message"),
+      activeAttemptId: attemptId,
+      providerThreadId: null,
+      rootNodeId: NodeId.make("durable-unit-root"),
+      status: "running",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("create-durable-unit"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: thread,
+        },
+        {
+          id: EventId.make("start-durable-unit"),
+          type: "run.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: run,
+        },
+      ],
+    });
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_deliveries
+        (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id,
+          conversation_id, phase, owner_epoch, controller_generation)
+      VALUES (${effectId}, 'start', ${threadId}, ${providerInstanceId}, ${runId}, ${attemptId},
+        ${binding.storageId}, ${binding.conversationId}, 'admitted', ${owner.epoch}, ${owner.controllerGeneration})
+    `;
+    const input = {
+      version: 1,
+      effectId,
+      binding,
+      owner,
+      sourceId: "fixture-page:1",
+      digest: "a".repeat(64),
+      from: null,
+      to: { token: "barrier:1", rawEntry: 18, revision: 1 },
+      nativeCursor: { epoch: owner.epoch, sequence: 12 },
+    } as const;
+    const write = sink.writeWithEffects({
+      events: [
+        {
+          id: EventId.make("durable-unit-update"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...thread, title: "Committed" },
+        },
+      ],
+      effects: [
+        {
+          id: "durable-unit-cleanup",
+          commandId: CommandId.make("durable-unit-cleanup"),
+          threadId,
+          request: { type: "preview.cleanup" },
+        },
+      ],
+    });
+    const before = yield* sink.latestSequence({ threadId });
+    const cut = yield* sink
+      .commitPiDurableUnit(
+        { boundary: input },
+        write.pipe(Effect.andThen(Effect.fail("fixture cut"))),
+      )
+      .pipe(Effect.flip);
+    assert.equal(cut, "fixture cut");
+    assert.equal((yield* projections.getThread(threadId)).title, "Initial");
+    assert.equal(yield* sink.latestSequence({ threadId }), before);
+    assert.isNull(yield* sink.getPiDurableCursor(effectId, binding));
+    assert.deepEqual(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`, []);
+
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: input, ownedConversations: [2] }, write),
+      "committed",
+    );
+    assert.equal((yield* projections.getThread(threadId)).title, "Committed");
+    assert.deepInclude(yield* sink.getPiDurableCursor(effectId, binding), {
+      nativeCursor: input.nativeCursor,
+    });
+    assert.deepEqual(yield* sql`SELECT raw_entry FROM orchestration_v2_pi_durable_cursors`, [
+      { raw_entry: 18 },
+    ]);
+    assert.deepEqual(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`, [
+      { effect_id: "durable-unit-cleanup" },
+    ]);
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: input }, Effect.die("Replay rewrote the unit")),
+      "duplicate",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
+        { boundary: { ...input, digest: "c".repeat(64) } },
+        Effect.die("Conflicting replay rewrote the unit"),
+      ),
+      "conflict",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
+        {
+          boundary: { ...input, owner: { ...owner, controllerGeneration: 2 } },
+        },
+        Effect.die("Stale owner rewrote the unit"),
+      ),
+      "conflict",
+    );
+    const { nativeCursor, ...page } = input;
+    const next = {
+      ...page,
+      sourceId: "fixture-page:2",
+      digest: "b".repeat(64),
+      from: input.to,
+      to: { token: "barrier:2", rawEntry: 36, revision: 2 },
+    };
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
+        { boundary: { ...next, nativeCursor: { ...nativeCursor, sequence: 11 } } },
+        Effect.die("An older feed position rewrote the unit"),
+      ),
+      "conflict",
+    );
+    assert.equal(yield* sink.commitPiDurableUnit({ boundary: next }, Effect.void), "committed");
+    assert.deepInclude(yield* sink.getPiDurableCursor(effectId, binding), { nativeCursor });
+    assert.deepEqual(yield* sql`SELECT raw_entry FROM orchestration_v2_pi_durable_cursors`, [
+      { raw_entry: 36 },
+    ]);
+    const child = { ...input, binding: { ...binding, conversationId: 2 } };
+    const grandchild = { ...input, binding: { ...binding, conversationId: 3 } };
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: grandchild }, Effect.void),
+      "conflict",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: child, ownedConversations: [3] }, Effect.void),
+      "committed",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: grandchild }, Effect.void),
+      "committed",
     );
   }).pipe(Effect.provide(layer)),
 );

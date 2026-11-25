@@ -20,10 +20,12 @@ import {
   type PiDurableDeliveryIdentity,
   type PiDurableExecution,
   type PiDurableExecutionPolicy,
+  type PiDurableFeedCursor,
   type PiDurableFeedFrame,
   type PiDurableHistoryEntry,
   type PiDurableSessionCommand,
   type PiDurableSessionResult,
+  type PiDurableSteerSeal,
 } from "@t3tools/contracts/piDurableHost";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { stableStringify } from "@t3tools/shared/relaySigning";
@@ -35,8 +37,14 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import type {
+  PiDurableDeliveryProof,
+  PiDurableRecoveryOwner,
+  PiDurableUnitBoundary,
+} from "@t3tools/contracts/piDurableHost";
+import { CURRENT_RUN_ONLY_FEATURE, DURABLE_DELIVERY_FEATURE } from "../protocol/session.ts";
 import type * as Core from "../../../provider-core/src/server/ProviderAdapter.ts";
-import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
+import { admissionFingerprint, maintenanceFingerprint } from "../protocol/admissionFingerprint.ts";
 import { HostError, isHostError } from "../protocol/management.ts";
 import { MANAGEMENT_TIMEOUT_MS } from "../protocol/peer.ts";
 import type { PiDurablePeer } from "./hostPeer.ts";
@@ -148,14 +156,39 @@ export const piDurableCapabilities = {
 
 type SubmitReply = Extract<PiDurableSessionResult, { method: "submit" }>;
 type SubmitBody = Extract<PiDurableSessionCommand, { method: "submit" }>["body"];
+
+function supportsLinkedStart(
+  peer: PiDurablePeer,
+  binding: PiDurableBinding,
+  seal: PiDurableSteerSeal,
+) {
+  return (
+    supportsProtectedSteer(peer) &&
+    binding.storageId === seal.binding.storageId &&
+    binding.conversationId === seal.binding.conversationId
+  );
+}
+
+function supportsProtectedSteer(peer: PiDurablePeer) {
+  const { data } = peer.agreement;
+  return data.state === "compatible" && data.version.features.includes(CURRENT_RUN_ONLY_FEATURE);
+}
 type AdmissionPolicy = Pick<SubmitBody, "modelRevision" | "policy">;
 type Subscribe = Extract<PiDurableSessionResult, { method: "subscribe"; status: "snapshot" }>;
 type Projector = ReturnType<typeof makeNativeStateProjector>;
+type DurableEvent = Core.ProviderAdapterV2PiDurableUnit["events"][number];
+type DurableTurn = {
+  readonly owner: PiDurableRecoveryOwner;
+  readonly cursor: Map<number, PiDurableUnitBoundary["to"]>;
+  readonly knownChildren: Set<number>;
+  blocked?: true;
+};
 type PendingTurn = {
   readonly projector: Projector;
   readonly input: PiDurableInput;
   readonly turn: Core.ProviderAdapterV2TurnInput;
   readonly compact: boolean;
+  readonly durable?: DurableTurn;
   readonly fingerprint: string;
   readonly settled: Deferred.Deferred<void>;
   readonly drained: Deferred.Deferred<void>;
@@ -171,6 +204,7 @@ type Feed = {
   readonly detach: () => void;
   snapshot?: Subscribe;
   committedEntry: number;
+  nativeSequence?: number;
   dropped: boolean;
 };
 type Incoming = { readonly feed: Feed; readonly frame?: PiDurableFeedFrame };
@@ -207,7 +241,13 @@ interface CodingIntegration {
   ) => Effect.Effect<string, HostError>;
   readonly stageToolImage: (
     peer: PiDurablePeer,
-    input: { threadId: ThreadId; binding: PiDurableBinding; entryId: number; imageIndex: number },
+    input: {
+      threadId: ThreadId;
+      binding: PiDurableBinding;
+      entryId: number;
+      imageIndex: number;
+      beforeStage?: (attachmentId: ChatImageAttachment["id"]) => Promise<void>;
+    },
   ) => Promise<ChatImageAttachment>;
 }
 
@@ -269,6 +309,15 @@ const isIdle = (inspection: Extract<PiDurableSessionResult, { method: "inspect" 
 const hostError = (cause: unknown) =>
   isHostError(cause) ? cause : new HostError({ code: "session-failed" });
 
+function permissionDigest(
+  policy: Core.ProviderAdapterV2RuntimePolicy,
+  execution?: PiDurableExecution,
+) {
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify([policy.runtimeMode, policy.interactionMode, execution?.policy ?? null]))
+    .digest("hex");
+}
+
 function matches(left: PiDurableDeliveryIdentity, right: PiDurableDeliveryIdentity) {
   return (
     left.deliveryId === right.deliveryId &&
@@ -290,7 +339,11 @@ async function scanHistory(
   binding: PiDurableBinding,
   after: number,
   through: number | undefined,
-  visit: (entries: ReadonlyArray<PiDurableHistoryEntry>) => void | Promise<void>,
+  visit: (
+    entries: ReadonlyArray<PiDurableHistoryEntry>,
+    after: number,
+    scannedThrough: number,
+  ) => void | Promise<void>,
 ) {
   let cursor = after;
   for (;;) {
@@ -301,8 +354,14 @@ async function scanHistory(
         query: { order: "ascending", after: cursor, ...(through === undefined ? {} : { through }) },
       },
     });
-    await visit(page.rows.map(({ entry }) => entry));
     through ??= page.barrier;
+    const scannedThrough = Math.min(page.next ?? page.barrier, through);
+    if (scannedThrough < cursor) throw new HostError({ code: "invalid-frame" });
+    await visit(
+      page.rows.map(({ entry }) => entry),
+      cursor,
+      scannedThrough,
+    );
     if (page.next === undefined || page.next >= through) break;
     if (page.next <= cursor) throw new HostError({ code: "invalid-frame" });
     cursor = page.next;
@@ -340,7 +399,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         }
       | undefined;
     let createdStorageId: string | undefined;
+    let pendingAck: { readonly peer: PiDurablePeer; readonly cancel: () => void } | undefined;
     let active: PendingTurn | undefined;
+    const protectedSteers = new Map<string, Core.ProviderAdapterV2PiDurableSteerDelivery>();
     let closing = false;
     let policyRestricted = false;
     const tightenRuntimeMode = Effect.fn("PiDurable.tightenRuntimeMode")(function* (
@@ -374,6 +435,128 @@ export const makePiDurableSessionRuntime = Object.assign(
       for (const row of rows) Queue.offerUnsafe(events, row);
     };
 
+    function recoveryOwner(peer: PiDurablePeer): PiDurableRecoveryOwner | undefined {
+      const { data } = peer.agreement;
+      return peer.generation !== undefined &&
+        data.state === "compatible" &&
+        data.version.features.includes(DURABLE_DELIVERY_FEATURE)
+        ? { epoch: peer.epoch, controllerGeneration: peer.generation }
+        : undefined;
+    }
+
+    async function emitUnit(
+      turn: PendingTurn,
+      feed: Feed,
+      sourceId: string,
+      rawEntry: number,
+      facts: unknown,
+      rows: ReadonlyArray<DurableEvent>,
+      {
+        nativeCursor,
+        ...factsForCommit
+      }: Pick<Core.ProviderAdapterV2PiDurableUnit, "proof" | "waits" | "attachmentIds"> & {
+        nativeCursor?: PiDurableFeedCursor;
+      } = {},
+    ) {
+      const durable = turn.durable;
+      if (durable === undefined) {
+        emit(rows);
+        return;
+      }
+      if (durable.blocked === true) throw new HostError({ code: "resume-required" });
+      if (closing || feed.peer.isClosed()) throw new HostError({ code: "closed" });
+      const owner = recoveryOwner(feed.peer);
+      if (
+        owner?.epoch !== durable.owner.epoch ||
+        owner.controllerGeneration !== durable.owner.controllerGeneration
+      ) {
+        throw new HostError({ code: "resume-required" });
+      }
+      const conversation = feed.binding.conversationId;
+      const from = durable.cursor.get(conversation) ?? null;
+      const to = {
+        token: sourceId,
+        rawEntry: Math.max(from?.rawEntry ?? 0, rawEntry),
+        revision: (from?.revision ?? 0) + 1,
+      };
+      const ownedConversations = turn.projector.childOwners
+        .filter(
+          ({ ownerConversationId, conversationId }) =>
+            ownerConversationId === conversation && !durable.knownChildren.has(conversationId),
+        )
+        .map(({ conversationId }) => conversationId);
+      const ack = Promise.withResolvers<"committed" | "duplicate" | "conflict">();
+      const source = nativeCursor === undefined ? facts : [nativeCursor, rawEntry, facts];
+      const digest = NodeCrypto.createHash("sha256").update(stableStringify(source)).digest("hex");
+      const unit = {
+        type: "pi_durable.unit",
+        threadId: turn.turn.threadId,
+        driver,
+        runId: turn.turn.runId,
+        attemptId: turn.turn.attemptId,
+        boundary: {
+          version: 1,
+          effectId: turn.input.identity.deliveryId,
+          binding: feed.binding,
+          owner,
+          sourceId,
+          digest,
+          from,
+          to,
+          ...(nativeCursor === undefined ? {} : { nativeCursor }),
+        },
+        ...turn.projector.takeDurableAnchors(feed.binding),
+        ...(ownedConversations.length === 0 ? {} : { ownedConversations }),
+        ...factsForCommit,
+        ...(rows.some((row) => row.type === "turn.terminal") ? { terminal: true } : {}),
+        events: rows,
+        acknowledge: ack.resolve,
+      } satisfies Core.ProviderAdapterV2PiDurableUnit;
+      const waiting = { peer: feed.peer, cancel: () => ack.resolve("conflict") };
+      pendingAck = waiting;
+      let committed: Awaited<typeof ack.promise>;
+      try {
+        if (!Queue.offerUnsafe(events, unit)) throw new HostError({ code: "closed" });
+        committed = await ack.promise;
+      } finally {
+        if (pendingAck === waiting) pendingAck = undefined;
+      }
+      if (committed === "conflict") {
+        durable.blocked = true;
+        turn.uncertain = true;
+        throw new HostError({ code: "resume-required" });
+      }
+      if (committed === "duplicate") return;
+      durable.cursor.set(conversation, to);
+      for (const child of ownedConversations) durable.knownChildren.add(child);
+    }
+
+    async function acceptReceipt(
+      turn: PendingTurn,
+      feed: Feed,
+      receipt: SubmitReply["receipt"],
+      now: DateTime.Utc,
+    ) {
+      const proof = {
+        version: 1,
+        kind: "admission",
+        revision: 1,
+        binding: feed.binding,
+        fingerprint: turn.fingerprint,
+        identity: receipt.identity,
+        receipt,
+      } satisfies PiDurableDeliveryProof;
+      await emitUnit(
+        turn,
+        feed,
+        `admission:${receipt.id}`,
+        receipt.afterEntry,
+        proof,
+        turn.projector.admit(receipt, now),
+        { proof },
+      );
+    }
+
     async function stageToolImages(
       turn: PendingTurn,
       feed: Feed,
@@ -403,6 +586,20 @@ export const makePiDurableSessionRuntime = Object.assign(
                 binding: feed.binding,
                 entryId: entry.id,
                 imageIndex,
+                ...(turn.durable === undefined
+                  ? {}
+                  : {
+                      beforeStage: (attachmentId) =>
+                        emitUnit(
+                          turn,
+                          feed,
+                          `stage-image:${entry.id}:${imageIndex}`,
+                          feed.committedEntry,
+                          attachmentId,
+                          [],
+                          { attachmentIds: [attachmentId] },
+                        ),
+                    }),
               }),
             );
           } catch (cause) {
@@ -422,8 +619,20 @@ export const makePiDurableSessionRuntime = Object.assign(
       feed: Feed,
       entries: ReadonlyArray<PiDurableHistoryEntry>,
       now: DateTime.Utc,
+      after: number,
+      through: number,
     ) {
-      emit(
+      if (
+        turn.durable !== undefined &&
+        through <= (turn.durable.cursor.get(feed.binding.conversationId)?.rawEntry ?? 0)
+      )
+        return;
+      await emitUnit(
+        turn,
+        feed,
+        `entries:${after}:${through}`,
+        through,
+        entries,
         turn.projector.entries(
           feed.binding,
           entries,
@@ -431,6 +640,7 @@ export const makePiDurableSessionRuntime = Object.assign(
           await stageToolImages(turn, feed, entries),
         ),
       );
+      feed.committedEntry = Math.max(feed.committedEntry, through);
     }
 
     async function closeFeed(feed: Feed) {
@@ -464,6 +674,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       };
       feeds.set(binding.conversationId, feed);
       void peer.closed.then(() => {
+        if (pendingAck?.peer === peer) pendingAck.cancel();
         if (!closing && feeds.get(binding.conversationId) === feed) enqueue({ feed });
       });
       try {
@@ -492,20 +703,28 @@ export const makePiDurableSessionRuntime = Object.assign(
           feed.binding,
           feed.committedEntry,
           snapshot.committedEntry,
-          (entries) => projectEntries(turn, feed, entries, now),
+          (entries, after, through) => projectEntries(turn, feed, entries, now, after, through),
         );
       }
-      emit(
-        turn.projector.reset(
-          feed.binding,
-          snapshot.cursor,
-          snapshot.view,
-          now,
-          snapshot.receipts,
-          snapshot.graph,
-        ),
+      const rows = turn.projector.reset(
+        feed.binding,
+        snapshot.cursor,
+        snapshot.view,
+        now,
+        snapshot.receipts,
+        snapshot.graph,
       );
-      feed.committedEntry = snapshot.committedEntry;
+      await emitUnit(
+        turn,
+        feed,
+        `snapshot:${snapshot.cursor.epoch}:${snapshot.cursor.sequence}`,
+        snapshot.committedEntry,
+        [snapshot.committedEntry, snapshot.receipts, snapshot.graph],
+        rows,
+        { nativeCursor: snapshot.cursor },
+      );
+      feed.nativeSequence = snapshot.cursor.sequence;
+      feed.committedEntry = Math.max(feed.committedEntry, snapshot.committedEntry);
       delete feed.snapshot;
     }
 
@@ -516,7 +735,17 @@ export const makePiDurableSessionRuntime = Object.assign(
         body: { binding: feed.binding },
       });
       if (!isIdle(inspection)) return;
-      emit(turn.projector.settle(now));
+      const rows = turn.projector.settle(now);
+      if (rows.length > 0) {
+        await emitUnit(
+          turn,
+          feed,
+          "terminal",
+          feed.committedEntry,
+          turn.projector.receipt ?? null,
+          rows,
+        );
+      }
       if (turn.projector.terminal) {
         Deferred.doneUnsafe(turn.settled, Effect.void);
         if (!turn.projector.pendingChildren) Deferred.doneUnsafe(turn.drained, Effect.void);
@@ -570,11 +799,21 @@ export const makePiDurableSessionRuntime = Object.assign(
         )
           continue;
         const childFeed = feed;
-        await scanHistory(peer, childBinding, feed.committedEntry, undefined, (entries) =>
-          projectEntries(turn, childFeed, entries, now),
+        await scanHistory(
+          peer,
+          childBinding,
+          feed.committedEntry,
+          undefined,
+          (entries, after, through) =>
+            projectEntries(turn, childFeed, entries, now, after, through),
         );
         const status = owner.taskOutcome.status;
-        emit(
+        await emitUnit(
+          turn,
+          feed,
+          `child-terminal:${child.owner}`,
+          feed.committedEntry,
+          owner.taskOutcome,
           turn.projector.finishChild(
             child.conversationId,
             status === "completed" ? "completed" : status === "aborted" ? "interrupted" : "failed",
@@ -636,6 +875,42 @@ export const makePiDurableSessionRuntime = Object.assign(
         body: { binding, deliveryId, fingerprint },
       });
 
+    const commitProtectedProof = Effect.fn("PiDurable.commitProtectedProof")(function* (
+      input: Core.ProviderAdapterV2PiDurableSteerDelivery,
+      owner: PiDurableRecoveryOwner,
+      proof: PiDurableDeliveryProof,
+    ) {
+      if (!matches(input.steer.identity, proof.identity) || proof.fingerprint !== input.fingerprint)
+        return yield* new HostError({ code: "invalid-frame" });
+      if (!(yield* input.commit(owner, proof)))
+        return yield* new HostError({ code: "resume-required" });
+      if (proof.kind !== "admission" || proof.receipt.status !== "queued") {
+        protectedSteers.delete(input.steer.identity.deliveryId);
+      }
+    });
+
+    const reconcileProtectedSteers = Effect.fn("PiDurable.reconcileProtectedSteers")(function* (
+      feed: Feed,
+    ) {
+      if (protectedSteers.size === 0 || !supportsProtectedSteer(feed.peer)) return;
+      const owner = recoveryOwner(feed.peer);
+      if (owner === undefined) return;
+      for (const input of protectedSteers.values()) {
+        if (nativeBindingId(input.binding) !== nativeBindingId(feed.binding)) continue;
+        const { proof } = yield* hostRequest(() =>
+          feed.peer.request({
+            method: "lookup-protected-steer",
+            body: {
+              binding: input.binding,
+              deliveryId: input.steer.identity.deliveryId,
+              fingerprint: input.fingerprint,
+            },
+          }),
+        );
+        if (proof !== null) yield* commitProtectedProof(input, owner, proof);
+      }
+    });
+
     async function reconcileFeed(turn: PendingTurn, feed: Feed, now: DateTime.Utc) {
       const root = feed.binding.conversationId === current?.binding.conversationId;
       if (!turn.projector.accepted) {
@@ -650,7 +925,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         if (receipt.mode !== turn.input.mode || !matches(receipt.identity, turn.input.identity)) {
           throw new HostError({ code: "invalid-frame" });
         }
-        emit(turn.projector.admit(receipt, now));
+        await acceptReceipt(turn, feed, receipt, now);
         feed.committedEntry = Math.min(feed.committedEntry, receipt.afterEntry);
       }
       await resetFeed(turn, feed, now);
@@ -671,12 +946,14 @@ export const makePiDurableSessionRuntime = Object.assign(
         feed.dropped ||
         frame.kind === "resync-required";
       const turn = active;
+      if (turn?.durable?.blocked === true) return;
       if (turn === undefined || (turn.projector.terminal && !turn.projector.pendingChildren)) {
         if (invalidated) yield* hostRequest(() => closeFeed(feed));
         return;
       }
       if (invalidated) {
         const replacement = yield* refreshFeed(feed);
+        yield* reconcileProtectedSteers(replacement);
         yield* hostRequest(() => reconcileFeed(turn, replacement, now));
         return;
       }
@@ -686,14 +963,35 @@ export const makePiDurableSessionRuntime = Object.assign(
         frame.binding.storageId !== feed.binding.storageId
       )
         return;
-      if (!turn.projector.accepted) return;
+      if (!turn.projector.accepted || (feed.nativeSequence ?? -1) >= frame.cursor.sequence) return;
       const body = frame.body;
+      if (body.type === "commit" || body.type === "tasks") yield* reconcileProtectedSteers(feed);
       const images =
         coding !== undefined && body.type === "entries"
           ? yield* Effect.promise(() => stageToolImages(turn, feed, body.entries))
           : undefined;
-      emit(turn.projector.apply(frame, now, images));
-      feed.committedEntry = Math.max(feed.committedEntry, frame.committedEntry);
+      const rows =
+        body.type === "fixture-wait" && turn.durable !== undefined
+          ? turn.projector.fixtureWait(body.wait, providerSessionId, now)
+          : turn.projector.apply(frame, now, images);
+      if (turn.durable === undefined || body.type !== "view") {
+        yield* hostRequest(() =>
+          emitUnit(
+            turn,
+            feed,
+            `frame:${frame.cursor.epoch}:${frame.cursor.sequence}`,
+            frame.committedEntry,
+            body,
+            rows,
+            {
+              nativeCursor: frame.cursor,
+              ...(body.type === "fixture-wait" && rows.length > 0 ? { waits: [body.wait] } : {}),
+            },
+          ),
+        );
+        feed.committedEntry = Math.max(feed.committedEntry, frame.committedEntry);
+      }
+      feed.nativeSequence = frame.cursor.sequence;
       if (frame.body.type === "commit" || frame.body.type === "tasks") {
         yield* hostRequest(() => followOwnedChildren(turn, now));
         if (feed.binding.conversationId === current?.binding.conversationId) {
@@ -732,6 +1030,7 @@ export const makePiDurableSessionRuntime = Object.assign(
     );
 
     async function releaseCurrent() {
+      pendingAck?.cancel();
       const resource = current;
       current = undefined;
       await Promise.allSettled(
@@ -751,13 +1050,17 @@ export const makePiDurableSessionRuntime = Object.assign(
       }
     }
     yield* Effect.addFinalizer(() =>
-      lane.withPermits(1)(
-        Effect.sync(() => {
-          closing = true;
-        }).pipe(
-          Effect.andThen(hostRequest(releaseCurrent)),
-          Effect.ignore,
-          Effect.ensuring(Queue.shutdown(events)),
+      Effect.sync(() => {
+        closing = true;
+        pendingAck?.cancel();
+      }).pipe(
+        Effect.andThen(
+          lane.withPermits(1)(
+            hostRequest(releaseCurrent).pipe(
+              Effect.ignore,
+              Effect.ensuring(Queue.shutdown(events)),
+            ),
+          ),
         ),
       ),
     );
@@ -769,19 +1072,28 @@ export const makePiDurableSessionRuntime = Object.assign(
       readonly allowCreate: boolean;
       readonly now: DateTime.Utc;
       readonly runtimePolicy: Core.ProviderAdapterV2RuntimePolicy;
+      readonly reservation?: Core.ProviderAdapterV2EnsureThreadInput["piDurableReservation"];
     }) {
-      const { previous, nativeId, threadId, now } = input;
+      const { previous, nativeId, threadId, now, reservation } = input;
       if (
         threadId !== open.threadId ||
         (previous !== undefined && previous.providerInstanceId !== instanceId)
       )
         return yield* new HostError({ code: "identity-mismatch" });
+      if (
+        reservation !== undefined &&
+        nativeId !== undefined &&
+        nativeId !== nativeBindingId(reservation.binding)
+      ) {
+        return yield* new HostError({ code: "binding-missing" });
+      }
       if (nativeId === undefined && !input.allowCreate)
         return yield* new HostError({ code: "binding-missing" });
       if (
         current !== undefined &&
-        (nativeId ?? (input.allowCreate ? nativeBindingId(current.binding) : null)) ===
-          nativeBindingId(current.binding) &&
+        (reservation === undefined
+          ? (nativeId ?? (input.allowCreate ? nativeBindingId(current.binding) : null))
+          : nativeBindingId(reservation.binding)) === nativeBindingId(current.binding) &&
         !current.peer.isClosed()
       ) {
         if (coding !== undefined) {
@@ -791,7 +1103,12 @@ export const makePiDurableSessionRuntime = Object.assign(
             binding: current.binding,
           });
         }
-        if (active?.uncertain) return yield* new HostError({ code: "resume-required" });
+        if (
+          active?.uncertain &&
+          (active.projector.accepted ||
+            active.input.identity.deliveryId !== reservation?.replayEffectId)
+        )
+          return yield* new HostError({ code: "resume-required" });
         return current.thread;
       }
       if (
@@ -802,7 +1119,17 @@ export const makePiDurableSessionRuntime = Object.assign(
       }
       yield* hostRequest(releaseCurrent);
       const peer = yield* services.peer();
-      const binding = nativeId === undefined ? undefined : parseNativeBindingId(nativeId);
+      if (reservation !== undefined && recoveryOwner(peer) === undefined) {
+        return yield* new HostError({ code: "incompatible-data" });
+      }
+      const binding =
+        reservation === undefined
+          ? nativeId === undefined
+            ? undefined
+            : parseNativeBindingId(nativeId)
+          : reservation.creation === undefined
+            ? reservation.binding
+            : undefined;
       if (nativeId !== undefined && binding === undefined)
         return yield* new HostError({ code: "binding-missing" });
       const execution = yield* (
@@ -814,10 +1141,24 @@ export const makePiDurableSessionRuntime = Object.assign(
         binding === undefined
           ? peer.request({
               method: "create",
-              body: { storageId: (createdStorageId ??= NodeCrypto.randomUUID()), ...executionBody },
+              body: {
+                storageId:
+                  reservation?.creation?.storageId ??
+                  (createdStorageId ??= NodeCrypto.randomUUID()),
+                ...(reservation?.creation === undefined
+                  ? {}
+                  : { creationId: reservation.creation.creationId }),
+                ...executionBody,
+              },
             })
           : peer.request({ method: "open", body: { binding, ...executionBody } }),
       );
+      if (
+        reservation !== undefined &&
+        nativeBindingId(opened.binding) !== nativeBindingId(reservation.binding)
+      ) {
+        return yield* new HostError({ code: "identity-mismatch" });
+      }
       const scope = {
         driver,
         providerInstanceId: instanceId,
@@ -890,6 +1231,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         return yield* useBinding({
           threadId: input.threadId,
           allowCreate: true,
+          ...(input.piDurableReservation === undefined
+            ? {}
+            : { reservation: input.piDurableReservation }),
           runtimePolicy: input.runtimePolicy,
           now: yield* DateTime.now,
           ...(input.existingProviderThread === undefined
@@ -953,12 +1297,30 @@ export const makePiDurableSessionRuntime = Object.assign(
       body: Omit<SubmitBody, "binding">,
       lookupFirst: boolean,
       knownReceipt?: SubmitReply["receipt"],
+      allowResend = true,
+      linkedSteerSeal?: PiDurableSteerSeal,
     ) {
       let feed = original;
       const binding = feed.binding;
       const { input, attachedMessageDigest } = body;
       const submit = () =>
-        hostRequest(() => feed.peer.request({ method: "submit", body: { binding, ...body } }));
+        hostRequest(async () => {
+          if (linkedSteerSeal === undefined) {
+            return feed.peer.request({ method: "submit", body: { binding, ...body } });
+          }
+          if (!supportsLinkedStart(feed.peer, binding, linkedSteerSeal) || input.mode !== "start") {
+            throw new HostError({ code: "incompatible-data" });
+          }
+          return feed.peer.request({
+            method: "submit-linked-start",
+            body: {
+              ...body,
+              binding,
+              input: { ...input, mode: "start" },
+              steerSeal: linkedSteerSeal,
+            },
+          });
+        });
       const lookup = Effect.gen(function* () {
         if (feed.peer.isClosed()) feed = yield* reconnect(feed);
         return yield* hostRequest(() =>
@@ -976,7 +1338,9 @@ export const makePiDurableSessionRuntime = Object.assign(
       );
       const lookupThenSubmit = Effect.gen(function* () {
         const { receipt } = yield* lookup;
-        return receipt ?? (yield* submit()).receipt;
+        if (receipt !== null) return receipt;
+        if (!allowResend) return yield* new HostError({ code: "unreachable" });
+        return (yield* submit()).receipt;
       });
       let receipt: SubmitReply["receipt"];
       if (knownReceipt !== undefined) {
@@ -1000,6 +1364,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       identity: PiDurableDeliveryIdentity,
       model: NonNullable<PiDurableInput["model"]>,
       admissionPolicy?: AdmissionPolicy,
+      protectedDelivery = false,
     ) {
       let feed = original;
       const send = () =>
@@ -1021,7 +1386,22 @@ export const makePiDurableSessionRuntime = Object.assign(
               ? Effect.fail(first.failure)
               : Effect.gen(function* () {
                   if (feed.peer.isClosed()) feed = yield* reconnect(feed);
-                  return yield* send();
+                  if (!protectedDelivery) return yield* send();
+                  const fingerprint = maintenanceFingerprint({ identity, model });
+                  const { receipt } = yield* hostRequest(() =>
+                    feed.peer.request({
+                      method: "lookup-maintenance",
+                      body: { binding: feed.binding, deliveryId: identity.deliveryId, fingerprint },
+                    }),
+                  );
+                  if (
+                    receipt === null ||
+                    receipt.fingerprint !== fingerprint ||
+                    !matches(receipt.identity, identity)
+                  ) {
+                    return yield* new HostError({ code: "unreachable" });
+                  }
+                  return receipt;
                 }).pipe(Effect.mapError(() => new HostError({ code: "unreachable" })));
       if (reply.afterEntry === undefined) return yield* new HostError({ code: "invalid-frame" });
       return { feed, taskId: reply.taskId, afterEntry: reply.afterEntry };
@@ -1034,10 +1414,19 @@ export const makePiDurableSessionRuntime = Object.assign(
         body: { binding: feed.binding, taskId: turn.maintenanceTask },
       });
       if (inspection.taskOutcome === undefined || !isIdle(inspection)) return;
-      await scanHistory(feed.peer, feed.binding, feed.committedEntry, undefined, (entries) =>
-        projectEntries(turn, feed, entries, now),
+      await scanHistory(
+        feed.peer,
+        feed.binding,
+        feed.committedEntry,
+        undefined,
+        (entries, after, through) => projectEntries(turn, feed, entries, now, after, through),
       );
-      emit(
+      await emitUnit(
+        turn,
+        feed,
+        `maintenance-outcome:${turn.maintenanceTask}`,
+        feed.committedEntry,
+        [inspection.taskOutcome, inspection.taskSubmission ?? null],
         turn.projector.reconcileTask(
           feed.binding,
           inspection.taskOutcome,
@@ -1046,6 +1435,71 @@ export const makePiDurableSessionRuntime = Object.assign(
         ),
       );
     }
+
+    const steerProtectedTurn = Effect.fn("PiDurable.steerProtectedTurn")(
+      function* (input: Core.ProviderAdapterV2PiDurableSteerDelivery) {
+        const resource = current;
+        const turn = active;
+        if (
+          resource === undefined ||
+          resource.thread.id !== input.providerThread.id ||
+          nativeBindingId(resource.binding) !== nativeBindingId(input.binding)
+        )
+          return yield* unknown(input.providerThread);
+        const existing = feeds.get(input.binding.conversationId);
+        if (existing === undefined) return yield* unknown(input.providerThread);
+        const operation = Effect.gen(function* () {
+          const feed =
+            existing.peer.isClosed() || existing.dropped ? yield* refreshFeed(existing) : existing;
+          const owner = recoveryOwner(feed.peer);
+          if (owner === undefined || !supportsProtectedSteer(feed.peer))
+            return yield* new HostError({ code: "incompatible-data" });
+          if (input.previouslyAuthorized) {
+            protectedSteers.set(input.steer.identity.deliveryId, input);
+            return yield* reconcileProtectedSteers(feed);
+          }
+          if (policyRestricted) return yield* new HostError({ code: "unsupported-runtime-mode" });
+          const send = Effect.fn("PiDurable.submitProtectedSteer")(function* (
+            modelRevision?: string,
+          ) {
+            if (!(yield* input.authorize(owner))) return;
+            protectedSteers.set(input.steer.identity.deliveryId, input);
+            const result = yield* Effect.result(
+              hostRequest(() =>
+                feed.peer.request({
+                  method: "submit-protected-steer",
+                  body: {
+                    binding: input.binding,
+                    steer: input.steer,
+                    ...turn?.admissionPolicy,
+                    ...(modelRevision === undefined ? {} : { modelRevision }),
+                  },
+                }),
+              ),
+            );
+            if (result._tag === "Success") {
+              yield* commitProtectedProof(input, owner, result.success.proof);
+            } else {
+              const confirmed = feed.peer.isClosed() ? yield* refreshFeed(feed) : feed;
+              yield* reconcileProtectedSteers(confirmed);
+            }
+          });
+          if (coding === undefined) return yield* send();
+          if (turn === undefined) return yield* new HostError({ code: "resume-required" });
+          yield* coding.withModelConfig(
+            feed.peer,
+            {
+              threadId: open.threadId,
+              binding: input.binding,
+              runtimePolicy: turn.turn.runtimePolicy,
+            },
+            send,
+          );
+        });
+        yield* operation.pipe(Effect.mapError(() => unknown(input.providerThread)));
+      },
+      (operation) => lane.withPermits(1)(Effect.uninterruptible(operation)),
+    );
 
     const steerTurn: Core.ProviderAdapterV2SessionRuntime["steerTurn"] = Effect.fn(
       "PiDurable.steerTurn",
@@ -1244,6 +1698,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         const resource = current;
         const deliveryId = turn.deliveryRequestId;
         const model = resolveModel(turn.modelSelection);
+        if (model === undefined && turn.piDurableDelivery?.linkedSteerSeal !== undefined) {
+          return yield* new HostError({ code: "model-unavailable" });
+        }
         if (
           resource === undefined ||
           resource.thread.id !== turn.providerThread.id ||
@@ -1283,15 +1740,30 @@ export const makePiDurableSessionRuntime = Object.assign(
             messageId: turn.message.messageId,
           },
         };
-        const messageDigest = attachedMessageDigest(turn.message);
-        const fingerprint = admissionFingerprint(
-          instanceId,
-          resource.binding,
-          input,
-          messageDigest,
-        );
+        const messageDigest =
+          turn.piDurableDelivery?.frozen?.attachedMessageDigest ??
+          attachedMessageDigest(turn.message);
+        const fingerprint = compact
+          ? maintenanceFingerprint({ identity: input.identity, model })
+          : admissionFingerprint(instanceId, resource.binding, input, messageDigest);
+        const frozen = turn.piDurableDelivery?.frozen;
+        if (
+          frozen !== undefined &&
+          (!matches(frozen.input.identity, input.identity) ||
+            nativeBindingId(frozen.binding) !== nativeBindingId(resource.binding) ||
+            frozen.input.model?.provider !== model.provider ||
+            frozen.input.model?.modelId !== model.modelId ||
+            frozen.operation !== (compact ? "maintenance" : "start"))
+        )
+          return yield* new HostError({ code: "admission-conflict" });
         const previous = active;
-        if (previous?.input.identity.deliveryId === deliveryId) {
+        if (
+          frozen !== undefined &&
+          previous?.input.identity.deliveryId === deliveryId &&
+          !previous.projector.accepted
+        ) {
+          active = undefined;
+        } else if (previous?.input.identity.deliveryId === deliveryId) {
           if (previous.compact !== compact) {
             return yield* new HostError({ code: "admission-conflict" });
           }
@@ -1348,6 +1820,13 @@ export const makePiDurableSessionRuntime = Object.assign(
         let feed = reusable
           ? existing
           : yield* hostRequest(() => subscribe(resource.peer, resource.binding));
+        const linkedSteerSeal = turn.piDurableDelivery?.linkedSteerSeal;
+        if (
+          linkedSteerSeal !== undefined &&
+          (compact || !supportsLinkedStart(feed.peer, resource.binding, linkedSteerSeal))
+        ) {
+          return yield* unknown(turn.providerThread);
+        }
         const knownReceipt =
           coding === undefined || compact
             ? undefined
@@ -1373,7 +1852,7 @@ export const makePiDurableSessionRuntime = Object.assign(
             if (!compact) {
               const prepared = yield* coding.prepareAttachments(turn.message);
               submit = {
-                input: { ...input, ...prepared },
+                input: frozen?.input ?? { ...input, ...prepared },
                 ...admissionPolicy,
                 ...(messageDigest === undefined ? {} : { attachedMessageDigest: messageDigest }),
               };
@@ -1396,7 +1875,39 @@ export const makePiDurableSessionRuntime = Object.assign(
           if (policyRestricted && knownReceipt === undefined) {
             return yield* new HostError({ code: "unsupported-runtime-mode" });
           }
+          const durableOwner =
+            turn.piDurableDelivery === undefined ? undefined : recoveryOwner(feed.peer);
+          if (turn.piDurableDelivery !== undefined) {
+            if (durableOwner === undefined || turn.piDurableCheckpointScopeId === undefined) {
+              return yield* new HostError({ code: "incompatible-data" });
+            }
+            yield* turn.piDurableDelivery
+              .authorize(durableOwner, {
+                version: 1,
+                ...(!compact &&
+                feed.peer.agreement.data.state === "compatible" &&
+                feed.peer.agreement.data.version.features.includes(CURRENT_RUN_ONLY_FEATURE)
+                  ? { currentRunOnly: true as const }
+                  : {}),
+                operation: compact ? "maintenance" : "start",
+                binding: resource.binding,
+                input: submit.input,
+                fingerprint,
+                workspace: execution?.cwd ?? cwd,
+                checkpointScopeId: turn.piDurableCheckpointScopeId,
+                permissionRevision: permissionDigest(turn.runtimePolicy, execution),
+                ...(submit.instructionRevision === undefined
+                  ? {}
+                  : { instructionRevision: submit.instructionRevision }),
+                ...(messageDigest === undefined ? {} : { attachedMessageDigest: messageDigest }),
+                attachmentIds: turn.message.attachments.map(({ id }) => id),
+              })
+              .pipe(Effect.mapError(() => new HostError({ code: "resume-required" })));
+          }
           const pending: PendingTurn = {
+            ...(durableOwner === undefined
+              ? {}
+              : { durable: { owner: durableOwner, cursor: new Map(), knownChildren: new Set() } }),
             input,
             turn,
             compact,
@@ -1424,8 +1935,21 @@ export const makePiDurableSessionRuntime = Object.assign(
           active = pending;
           const delivery = yield* Effect.gen(function* () {
             if (compact)
-              return yield* admitMaintenance(feed, input.identity, model, admissionPolicy);
-            return yield* deliverInput(feed, submit, false, knownReceipt);
+              return yield* admitMaintenance(
+                feed,
+                input.identity,
+                model,
+                admissionPolicy,
+                durableOwner !== undefined,
+              );
+            return yield* deliverInput(
+              feed,
+              submit,
+              false,
+              knownReceipt,
+              durableOwner === undefined,
+              linkedSteerSeal,
+            );
           }).pipe(Effect.result);
           return { pending, delivery };
         });
@@ -1441,7 +1965,52 @@ export const makePiDurableSessionRuntime = Object.assign(
               dispatch,
             );
         if (delivery._tag === "Failure") {
+          const { code } = delivery.failure;
+          if (
+            linkedSteerSeal !== undefined &&
+            pending.durable !== undefined &&
+            (code === "model-unavailable" ||
+              code === "stale-model-config" ||
+              code === "credential-unavailable")
+          ) {
+            const park = turn.piDurableDelivery?.parkOnReadinessRefusal;
+            if (park !== undefined && !feed.peer.isClosed()) {
+              const checked = yield* Effect.result(
+                hostRequest(() =>
+                  lookupAdmission(feed.peer, feed.binding, input.identity.deliveryId, fingerprint),
+                ),
+              );
+              if (
+                checked._tag === "Success" &&
+                checked.success.receipt === null &&
+                (yield* park(code === "credential-unavailable" ? code : "model-unavailable", {
+                  owner: pending.durable.owner,
+                  binding: feed.binding,
+                  fingerprint,
+                }))
+              ) {
+                active = undefined;
+                return yield* delivery.failure;
+              }
+            }
+            pending.uncertain = true;
+            return yield* unknown(turn.providerThread);
+          }
           if (definiteRefusal(delivery.failure)) {
+            if (pending.durable !== undefined) {
+              const proof = {
+                version: 1,
+                kind: "declined",
+                revision: 1,
+                binding: feed.binding,
+                fingerprint,
+                identity: input.identity,
+                reason: delivery.failure.code,
+              } satisfies PiDurableDeliveryProof;
+              yield* hostRequest(() =>
+                emitUnit(pending, feed, "declined", feed.committedEntry, proof, [], { proof }),
+              );
+            }
             active = undefined;
             return yield* delivery.failure;
           }
@@ -1452,10 +2021,30 @@ export const makePiDurableSessionRuntime = Object.assign(
         feed = admitted.feed;
         const afterEntry = admitted.afterEntry;
         if ("receipt" in admitted) {
-          emit(pending.projector.admit(admitted.receipt, now));
+          yield* hostRequest(() => acceptReceipt(pending, feed, admitted.receipt, now));
         } else {
           pending.maintenanceTask = admitted.taskId;
-          emit(pending.projector.admitMaintenance(admitted.taskId, afterEntry, now));
+          const proof = {
+            version: 1,
+            kind: "maintenance",
+            revision: 1,
+            binding: feed.binding,
+            fingerprint,
+            identity: input.identity,
+            taskId: admitted.taskId,
+            afterEntry,
+          } satisfies PiDurableDeliveryProof;
+          yield* hostRequest(() =>
+            emitUnit(
+              pending,
+              feed,
+              `maintenance:${admitted.taskId}`,
+              afterEntry,
+              proof,
+              pending.projector.admitMaintenance(admitted.taskId, afterEntry, now),
+              { proof },
+            ),
+          );
         }
         const caughtUp = yield* Effect.result(
           hostRequest(async () => {
@@ -1588,6 +2177,46 @@ export const makePiDurableSessionRuntime = Object.assign(
             ),
       );
 
+    const deliverPiDurableDecision: NonNullable<
+      Core.ProviderAdapterV2SessionRuntime["deliverPiDurableDecision"]
+    > = Effect.fn("PiDurable.deliverDecision")(function* ({ wait, decision, authorize }) {
+      const resource = current;
+      const owner = resource === undefined ? undefined : recoveryOwner(resource.peer);
+      if (
+        resource === undefined ||
+        owner === undefined ||
+        nativeBindingId(wait.binding) !== nativeBindingId(resource.binding) ||
+        wait.instanceId !== instanceId
+      ) {
+        return yield* new core.ProviderAdapterRuntimeRequestResponseError({
+          driver,
+          requestId: wait.requestId,
+        });
+      }
+      const body = { wait, decision };
+      const lookup = hostRequest(() => resource.peer.request({ method: "lookup-decision", body }));
+      return yield* Effect.gen(function* () {
+        const { outcome: prior } = yield* lookup;
+        if (prior.kind !== "absent" || !(yield* authorize(owner))) return { owner, outcome: prior };
+        const { outcome } = yield* hostRequest(() =>
+          resource.peer.request({
+            method: "deliver-decision",
+            body: { ...body, authorityGeneration: owner.controllerGeneration },
+          }),
+        ).pipe(Effect.catch(() => lookup));
+        return { owner, outcome };
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new core.ProviderAdapterRuntimeRequestResponseError({
+              driver,
+              requestId: wait.requestId,
+              cause,
+            }),
+        ),
+      );
+    });
+
     return {
       instanceId,
       driver,
@@ -1616,8 +2245,10 @@ export const makePiDurableSessionRuntime = Object.assign(
         () => active?.uncertain === true || active?.projector.pendingChildren === true,
       ),
       steerTurn,
+      steerProtectedTurn,
       interruptTurn,
       forceStopTurn,
+      deliverPiDurableDecision,
       respondToRuntimeRequest: ({ requestId }) =>
         Effect.fail(new core.ProviderAdapterRuntimeRequestResponseError({ driver, requestId })),
       rollbackThread: ({ providerThread }) =>

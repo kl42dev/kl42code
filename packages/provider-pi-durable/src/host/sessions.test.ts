@@ -1,33 +1,251 @@
 // @effect-diagnostics nodeBuiltinImport:off -- storage fixtures use local files and a captured child PID.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import {
   CompactionTask,
+  GenerationTask,
+  Harness,
+  InboxDoc,
+  LiveDoc,
+  defineEntry,
+  defineTask,
+  hook,
+  hookTask,
+  type AnyTask,
   type Conversation,
+  type RegistryReader,
   type SubmissionId,
   type TaskId,
 } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { expect, it } from "@effect/vitest";
 import type { PiDurableImageAttachment, PiDurableInput } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
-import { hostSupported } from "../paths.ts";
-import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
+import { hostSupported, resolveSessionPaths, writePrivateFile } from "../paths.ts";
+import { admissionFingerprint, maintenanceFingerprint } from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
   fixtureStorageId,
   nativeFixtureInstanceId,
   nativeHome,
+  nativeStorageOwner,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { acquireHostOwnership } from "./ownership.ts";
+import { streamWithModelCause } from "./models.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
 
+// Host fixtures use private storage and ownership on supported Pi Durable host platforms.
 const live = it.live.skipIf(!hostSupported);
+
+function withGenerationDefinition(
+  registry: RegistryReader,
+  getDefinition: () => AnyTask | undefined,
+) {
+  return {
+    subscribe: (listener) => registry.subscribe(listener),
+    snapshot() {
+      const snapshot = registry.snapshot();
+      const definition = getDefinition();
+      return {
+        installed: () => snapshot.installed(),
+        extension: (name) => snapshot.extension(name),
+        tools: () => snapshot.tools(),
+        sections: () => snapshot.sections(),
+        tasks: () => [
+          ...snapshot
+            .tasks()
+            .filter((task) => task.definition.name !== GenerationTask.definition.name),
+          ...(definition === undefined ? [] : [definition]),
+        ],
+        task: (name) =>
+          name === GenerationTask.definition.name ? definition : snapshot.task(name),
+      };
+    },
+  } satisfies RegistryReader;
+}
+
+it.live.each(["orphaned", "answered restart limit"] as const)(
+  "withdraws a marked steer from SQLite on %s",
+  (outcome) =>
+    Effect.promise(async () => {
+      using directory = NodeFS.mkdtempDisposableSync(
+        NodePath.join(NodeOS.tmpdir(), "pd-boundary-"),
+      );
+      const database = NodePath.join(directory.path, "boundary.sqlite");
+      const interruptedDatabase = NodePath.join(directory.path, "interrupted.sqlite");
+      const modelEntered = Promise.withResolvers<void>();
+      const completeModel = Promise.withResolvers<string>();
+      const yieldEntered = Promise.withResolvers<void>();
+      const closeYield = Promise.withResolvers<void>();
+      const abortEntered = Promise.withResolvers<void>();
+      const closeAbort = Promise.withResolvers<void>();
+      const answered = outcome === "answered restart limit";
+      const runtime = await offlineRuntime([
+        () => {
+          modelEntered.resolve();
+          return completeModel.promise;
+        },
+      ]);
+      const { context, options } = runtime;
+      const registry = options.registry;
+      const yieldTask = defineTask<null, { phase: "finish" }, Record<string, never>>({
+        name: "fixture.yield",
+        version: 1,
+        initial: () => ({ phase: "finish" as const }),
+        phases: {
+          finish: async (_task, task, context) => {
+            await task.commit(
+              () => ({ status: "terminal", outcome: { status: "completed", result: {} } }),
+              context,
+            );
+          },
+        },
+        abort: async (_task, task, context) => {
+          await task.commit(
+            () => ({ status: "terminal", outcome: { status: "aborted" } }),
+            context,
+          );
+        },
+      });
+      if (answered) {
+        registry.install({
+          name: "fixture-yield",
+          tasks: [yieldTask],
+          hooks: [
+            hook(GenerationTask, { onYield: () => ({ tasks: [hookTask(yieldTask, null)] }) }),
+          ],
+        });
+      }
+      const stoppedGeneration = {
+        definition: {
+          ...GenerationTask.definition,
+          phases: {
+            ...GenerationTask.definition.phases,
+            yield: async (_task, _runtime, context) => {
+              context.abortSignal?.addEventListener("abort", () => closeYield.resolve(), {
+                once: true,
+              });
+              yieldEntered.resolve();
+              await closeYield.promise;
+            },
+          },
+          abort: async () => {
+            abortEntered.resolve();
+            await closeAbort.promise;
+          },
+        },
+      } satisfies typeof GenerationTask;
+      const first = await Harness.open(
+        await openNodeSqliteStorage(database),
+        {
+          ...options,
+          registry: answered
+            ? withGenerationDefinition(registry, () => stoppedGeneration)
+            : registry,
+        },
+        context,
+      );
+      let fixture;
+      try {
+        const root = await first.root(context);
+        await root.configure({ model: runtime.model }, context);
+        const initial = await root.submit({ type: "input", content: "Initial request." }, context);
+        await modelEntered.promise;
+        const steer = await root.commit(async (tx) => {
+          const placed = await tx.submission(initial.id);
+          if (placed?.entry === undefined) throw new Error("Expected the placed original input");
+          return root.submit(tx, {
+            type: "input",
+            whenBusy: "steer",
+            content: "Current run only.",
+            currentRunOnly: placed.entry,
+          });
+        }, context);
+        if (answered) {
+          completeModel.resolve("The answer was committed.");
+          await yieldEntered.promise;
+        }
+        const live = await first.snapshot(LiveDoc, root.id, context);
+        if (live?.run === undefined) throw new Error("Expected a running native task");
+        expect(live.run.yield?.answer !== undefined).toBe(answered);
+        const taskId = live.run.taskId;
+        if (answered) {
+          expect(await first.abortTask(taskId, context)).toBe("marked");
+          await abortEntered.promise;
+        }
+        const running = await first.getTask(taskId, context);
+        expect(running?.state).toMatchObject({
+          status: "running",
+          checkpoint: { phase: answered ? "yield" : "request" },
+        });
+        // Capture the committed running task before graceful close rewinds it.
+        using source = new NodeSqlite.DatabaseSync(database, { readOnly: true });
+        await NodeSqlite.backup(source, interruptedDatabase);
+        fixture = { taskId, steer, start: initial.id };
+      } finally {
+        const closing = first.close(context);
+        closeYield.resolve();
+        closeAbort.resolve();
+        completeModel.resolve("Fixture closed.");
+        await closing;
+      }
+      let omitGeneration = false;
+      const reopened = await Harness.open(
+        await openNodeSqliteStorage(interruptedDatabase),
+        {
+          ...options,
+          settings: { ...options.settings, restartLimit: 1 },
+          registry: withGenerationDefinition(registry, () =>
+            omitGeneration ? undefined : GenerationTask,
+          ),
+        },
+        context,
+      );
+      try {
+        omitGeneration = !answered;
+        const root = await reopened.root(context);
+        expect(await reopened.getTask(fixture.taskId, context)).toMatchObject({
+          restarts: 1,
+          state: { status: "pending" },
+        });
+        if (!answered) expect(await reopened.abortTask(fixture.taskId, context)).toBe("marked");
+        const settled = await reopened.waitForTask(fixture.taskId, context);
+        expect(settled.state.outcome).toMatchObject(
+          answered
+            ? { status: "faulted", error: { detail: { reason: "restart_limit" } } }
+            : { status: "orphaned" },
+        );
+        const { marked, original } = await root.commit(
+          async (tx) => ({
+            marked: await tx.submission(fixture.steer),
+            original: await tx.submission(fixture.start),
+          }),
+          context,
+        );
+        expect(marked).toMatchObject({
+          status: "unanswered",
+          reason: answered ? "aborted" : "t3_follow_up",
+        });
+        expect(marked?.entry).toBeUndefined();
+        expect(original).toMatchObject(
+          answered
+            ? { status: "done", answer: expect.any(Number) }
+            : { status: "unanswered", reason: "missing_task" },
+        );
+        expect(runtime.calls()).toBe(1);
+      } finally {
+        await reopened.close(context);
+      }
+    }),
+);
 
 it("fingerprints a native image independently of property order", () => {
   const binding = { storageId: fixtureStorageId, conversationId: 1 };
@@ -55,6 +273,105 @@ async function waitForAnswer(
   await conversation.waitForIdle(context);
   return receipt;
 }
+
+live("recovers an interrupted reserved creation and refuses a different or used root", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const owner = nativeStorageOwner(home.input);
+    const sessions = makeNativeSessions(owner, runtime);
+    const creationId = "c".repeat(64);
+    const create = (identity: string) =>
+      sessions.create(fixtureStorageId, undefined, undefined, identity);
+    try {
+      const created = await create(creationId);
+      expect(await create(creationId)).toEqual(created);
+      await expect(create("d".repeat(64))).rejects.toMatchObject({ code: "identity-mismatch" });
+      await sessions.release(created.binding);
+      const { metadata } = resolveSessionPaths(owner.paths, fixtureStorageId, false);
+      writePrivateFile(
+        metadata,
+        JSON.stringify({
+          version: 1,
+          state: "creating",
+          instanceId: owner.record.instanceId,
+          storageId: fixtureStorageId,
+          writer: owner.record.runtime,
+          creationId,
+        }),
+      );
+      await expect(create("d".repeat(64))).rejects.toMatchObject({ code: "identity-mismatch" });
+      expect(await create(creationId)).toEqual(created);
+      const Marker = defineEntry<{ value: string }>("fixture.creation-used");
+      await sessions.withSession(created.binding, ({ conversation, context }) =>
+        conversation.commit(
+          (tx) => tx.appendEntry(Marker, conversation.id, { data: { value: "used" } }),
+          context,
+        ),
+      );
+      await expect(create(creationId)).rejects.toMatchObject({ code: "resume-required" });
+      expect(runtime.calls()).toBe(0);
+    } finally {
+      await sessions.interruptAndClose();
+    }
+  }),
+);
+
+live("refuses an unverified current-run-only writer before creating storage", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const owner = nativeStorageOwner({
+      ...home.input,
+      runtime: {
+        ...home.input.runtime,
+        piDurableVersion: "1.6.1",
+        storage: { format: 2, writer: "1.6.0-t3-current-run-only.1" },
+      },
+    });
+    const runtime = await offlineRuntime([]);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      await expect(sessions.create(fixtureStorageId)).rejects.toMatchObject({
+        code: "incompatible-storage",
+      });
+      expect(NodeFS.readdirSync(owner.paths.storageRoot)).not.toContain(fixtureStorageId);
+    } finally {
+      await sessions.interruptAndClose();
+    }
+  }),
+);
+
+live("looks up the same maintenance receipt after reopening the native store", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const owner = nativeStorageOwner(home.input);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const input = { identity: fixtureInput.identity, model: runtime.model };
+      const fingerprint = maintenanceFingerprint(input);
+      const lookup = (digest: string) =>
+        sessions.lookupMaintenance(binding, input.identity.deliveryId, digest);
+      expect(await lookup(fingerprint)).toBeNull();
+      const receipt = await sessions.admitCompaction(binding, input);
+      await sessions.withSession(binding, ({ conversation, context }) =>
+        conversation.waitForIdle(context),
+      );
+      await sessions.release(binding);
+      await sessions.open(binding);
+      expect(await lookup(fingerprint)).toEqual({
+        ...receipt,
+        identity: input.identity,
+        fingerprint,
+      });
+      await expect(lookup("0".repeat(64))).rejects.toMatchObject({ code: "admission-conflict" });
+      expect(await sessions.admitCompaction(binding, input)).toEqual(receipt);
+    } finally {
+      await sessions.interruptAndClose();
+    }
+  }),
+);
 
 live("finds a withdrawn steer by delivery identity after reopening its storage", () =>
   Effect.promise(async () => {
@@ -653,6 +970,206 @@ live("keeps a steer accepted at the answer boundary in the original delivery cha
     }
   }),
 );
+
+for (const { boundary, reason, requests } of [
+  { boundary: "final answer", reason: "t3_follow_up", requests: 2 },
+  { boundary: "post-tools", reason: undefined, requests: 2 },
+  { boundary: "queued reset", reason: "t3_follow_up", requests: 1 },
+  { boundary: "turn limit", reason: "t3_follow_up", requests: 1 },
+  { boundary: "model error", reason: "t3_follow_up", requests: 1 },
+  { boundary: "unclassified model error", reason: "t3_follow_up", requests: 1 },
+  { boundary: "scheduler fault", reason: "t3_follow_up", requests: 1 },
+  { boundary: "abort before placement", reason: "aborted", requests: 1 },
+  { boundary: "abort after placement", reason: "aborted", requests: 2 },
+]) {
+  live(`settles a current-run-only steer at ${boundary}`, () =>
+    Effect.promise(async () => {
+      using home = nativeHome();
+      const entered = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<string>();
+      const placed = Promise.withResolvers<void>();
+      const afterPlacement = Promise.withResolvers<string>();
+      const modelError = boundary === "model error" || boundary === "unclassified model error";
+      let fault = false;
+      const runtime = await offlineRuntime([
+        (_context, helpers) => {
+          entered.resolve();
+          if (boundary === "final answer" || boundary === "abort before placement") {
+            return answer.promise;
+          }
+          return answer.promise.then(() => {
+            fault = boundary === "scheduler fault";
+            if (!modelError && !fault) {
+              return helpers.reply(helpers.call("unoffered_test_tool", {}));
+            }
+            const result = {
+              ...helpers.reply(""),
+              stopReason: "error" as const,
+              errorMessage: "This model’s maximum context length was exceeded.",
+            };
+            return result;
+          });
+        },
+        boundary === "abort after placement"
+          ? () => {
+              placed.resolve();
+              return afterPlacement.promise;
+            }
+          : "Successor model response.",
+      ]);
+      if (boundary === "model error") {
+        const { models } = runtime.options;
+        const streamSimple = models.streamSimple.bind(models);
+        vi.spyOn(models, "streamSimple").mockImplementation((...args) =>
+          streamWithModelCause(
+            async () => new Response(null, { status: 429 }),
+            (request) => {
+              const output = streamSimple(...args);
+              const response = request("https://fixture.invalid/model");
+              const result = output.result.bind(output);
+              output.result = async () => {
+                await response;
+                return result();
+              };
+              return output;
+            },
+          ),
+        );
+      }
+      if (boundary === "abort after placement") {
+        const { models } = runtime.options;
+        const streamSimple = models.streamSimple.bind(models);
+        vi.spyOn(models, "streamSimple").mockImplementation((...args) => {
+          if (runtime.calls() === 1) {
+            args[2]?.signal?.addEventListener(
+              "abort",
+              () => afterPlacement.resolve("Aborted fixture response."),
+              { once: true },
+            );
+          }
+          return streamSimple(...args);
+        });
+      }
+      const sessions = makeNativeSessions(nativeStorageOwner(home.input), {
+        ...runtime,
+        options: {
+          ...runtime.options,
+          settings() {
+            if (fault) throw new Error("Fixture scheduler fault");
+            return runtime.options.settings;
+          },
+        },
+      });
+      try {
+        const { binding } = await sessions.create(fixtureStorageId);
+        if (boundary === "turn limit") {
+          await sessions.withSession(binding, ({ conversation, context }) =>
+            conversation.configure({ maxTurns: 1 }, context),
+          );
+        }
+        const root = await sessions.submit(binding, { ...fixtureInput, model: runtime.model });
+        await entered.promise;
+        const [steer, ordinary] = await sessions.withSession(
+          binding,
+          async ({ conversation, context }) => {
+            const steer = await conversation.commit(async (tx) => {
+              const owner = await tx.submission(root.id as SubmissionId);
+              if (owner?.entry === undefined) throw new Error("Expected a placed root");
+              const input = {
+                type: "input",
+                whenBusy: "steer",
+                currentRunOnly: owner.entry,
+                content: "Protected steer",
+              } as const;
+              return conversation.submit(tx, input);
+            }, context);
+            if (boundary === "queued reset") await conversation.reset(undefined, context);
+            const ordinary =
+              boundary === "final answer"
+                ? await conversation.submit(
+                    { type: "input", whenBusy: "followUp", content: "Ordinary queued input" },
+                    context,
+                  )
+                : undefined;
+            return [steer, ordinary?.id] as const;
+          },
+        );
+        await sessions.withSession(binding, async (session) => {
+          const { context, conversation } = session;
+          let placedEntry: number | undefined;
+          if (boundary === "abort before placement") {
+            const aborted = conversation.abort(context);
+            try {
+              const submission = await session.harness.submission(steer, context);
+              expect(await submission?.wait(context)).toMatchObject({
+                status: "unanswered",
+                reason: "aborted",
+              });
+            } finally {
+              answer.resolve("Root answer.");
+              await aborted;
+            }
+          } else {
+            answer.resolve("Root answer.");
+          }
+          if (boundary === "abort after placement") {
+            await placed.promise;
+            const admission = await conversation.commit((tx) => tx.submission(steer), context);
+            expect(admission).toMatchObject({ status: "placed" });
+            placedEntry = admission?.entry;
+            expect(placedEntry).toBeDefined();
+            await conversation.abort(context);
+          }
+          const receipt = await waitForAnswer(session, steer);
+          if (reason === undefined) {
+            const rootReceipt = await waitForAnswer(session, root.id);
+            expect(receipt).toMatchObject({ status: "done", answer: rootReceipt?.answer });
+            expect(receipt?.entry).toBeGreaterThan(rootReceipt?.entry ?? 0);
+          } else {
+            expect(receipt).toMatchObject({ status: "unanswered", reason });
+            expect(receipt?.entry).toBe(placedEntry);
+          }
+          if (ordinary !== undefined) {
+            expect(await waitForAnswer(session, ordinary)).toMatchObject({ status: "done" });
+          }
+          if (boundary === "scheduler fault") {
+            expect(await waitForAnswer(session, root.id)).toMatchObject({
+              status: "unanswered",
+              reason: "faulted",
+            });
+          }
+          expect(
+            await conversation.commit(
+              async (tx) => (await tx.doc(InboxDoc, conversation.id)).items.length,
+              context,
+            ),
+          ).toBe(0);
+        });
+        if (modelError) {
+          await sessions.release(binding);
+          await sessions.open(binding);
+          const observed = await sessions.observe(binding);
+          try {
+            const snapshot = observed.feed.subscribe();
+            if (snapshot.status !== "snapshot") throw new Error("Expected a replay snapshot");
+            expect(snapshot.view.failure?.reason).toBe("model_error");
+            expect(snapshot.view.failure?.modelCause).toEqual(
+              boundary === "model error" ? { version: 1, attempt: 1, httpStatus: 429 } : undefined,
+            );
+          } finally {
+            await observed.release();
+          }
+        }
+        expect(runtime.calls()).toBe(requests);
+      } finally {
+        fault = false;
+        answer.resolve("Fixture cleanup.");
+        afterPlacement.resolve("Fixture cleanup.");
+        await sessions.interruptAndClose();
+      }
+    }),
+  );
+}
 
 live("does not abort a replacement turn when Stop names a settled delivery", () =>
   Effect.promise(async () => {
