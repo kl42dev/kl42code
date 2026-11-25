@@ -33,7 +33,6 @@ import {
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import * as SchemaTransformation from "effect/SchemaTransformation";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -41,6 +40,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import { AdvertisedPropertySchemas } from "../../advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
@@ -222,27 +222,6 @@ export const ThreadConfigureContextPolicyResult = Schema.Struct({
     }),
   ]),
 });
-// Advertise the compact point objects in the tool catalog while decoding with the full ThreadContextPolicy rules.
-const AdvertisedContextPoint = Schema.Record(Schema.String, Schema.Unknown);
-const AdvertisedThreadContextPolicy = Schema.Struct({
-  mode: Schema.Literals(["off", "threshold", "providerDefaults"]),
-  at: Schema.optional(AdvertisedContextPoint),
-  backgroundAt: Schema.optional(AdvertisedContextPoint),
-});
-const ThreadConfigureContextPolicyInput = AdvertisedThreadContextPolicy.pipe(
-  Schema.decodeTo(
-    Schema.Unknown,
-    SchemaTransformation.transform({
-      decode: ({ mode, at, backgroundAt }): unknown => ({
-        mode,
-        ...(at === undefined ? {} : { at }),
-        ...(backgroundAt === undefined ? {} : { backgroundAt }),
-      }),
-      encode: (value) => value as typeof AdvertisedThreadContextPolicy.Type,
-    }),
-  ),
-  Schema.decodeTo(ThreadContextPolicy, SchemaTransformation.passthrough({ strict: false })),
-);
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
@@ -256,7 +235,7 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
         Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
       ),
     ),
-    contextPolicy: Schema.optional(Schema.NullOr(ThreadConfigureContextPolicyInput)),
+    contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
   }),
   success: Schema.Union([
     threadConfiguration,
@@ -268,7 +247,20 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
     ServerSettings.ServerSettingsService,
     ProviderAdapterRegistry.ProviderAdapterRegistryV2,
   ],
-}).annotate(Tool.Destructive, true);
+})
+  .annotate(Tool.Destructive, true)
+  // Advertise the compact point shape in the tool catalog while decoding with ThreadContextPolicy directly.
+  .annotate(AdvertisedPropertySchemas, {
+    contextPolicy: {
+      type: "object",
+      properties: {
+        mode: { type: "string", enum: ["off", "threshold", "providerDefaults"] },
+        at: { type: "object" },
+        backgroundAt: { type: "object" },
+      },
+      required: ["mode"],
+    },
+  });
 
 const ThreadTransferTool = Tool.make("t3_thread_transfer", {
   ...commandTool,
