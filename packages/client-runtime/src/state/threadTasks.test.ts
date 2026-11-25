@@ -84,6 +84,7 @@ import {
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
   threadTaskStopAllPendingKey,
+  type ThreadTasksAccessSnapshot,
   type ThreadTasksSocketSessionState,
   type ThreadTasksState,
 } from "./threadTasks.ts";
@@ -1027,10 +1028,20 @@ describe("Thread Tasks cuts", () => {
       const nextId = () =>
         ThreadTaskRequestId.make(`00000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`);
       const sentIds: string[] = [];
+      const accessSnapshotAtom = Atom.make<ThreadTasksAccessSnapshot>({
+        kind: "ready",
+        routeKey: "fixture",
+        grantKey: "fixture-grants",
+        accessKey: "fixture-session",
+        actionsSupported: true,
+        socket: {} as RpcSession,
+      });
+      const authority = { accessSnapshotAtom, expectedAccessKey: "fixture-session" };
       let releaseFirst!: (value: { readonly _tag: "Failure"; readonly error: unknown }) => void;
       const firstRun = executeThreadTaskAction({
         registry,
         pendingStore: store,
+        ...authority,
         environmentId: envA,
         threadId: threadA,
         selection: selection1,
@@ -1047,6 +1058,7 @@ describe("Thread Tasks cuts", () => {
         await executeThreadTaskAction({
           registry,
           pendingStore: store,
+          ...authority,
           environmentId: envA,
           threadId: threadA,
           selection: selection1,
@@ -1095,6 +1107,7 @@ describe("Thread Tasks cuts", () => {
       const replayOutcome = await executeThreadTaskAction({
         registry,
         pendingStore: store,
+        ...authority,
         environmentId: envA,
         threadId: threadA,
         selection: selection1,
@@ -1114,6 +1127,7 @@ describe("Thread Tasks cuts", () => {
       const definiteRetry = await executeThreadTaskAction({
         registry,
         pendingStore: store,
+        ...authority,
         environmentId: envA,
         threadId: threadA,
         selection: selection1,
@@ -1131,6 +1145,7 @@ describe("Thread Tasks cuts", () => {
       const freshRetry = await executeThreadTaskAction({
         registry,
         pendingStore: store,
+        ...authority,
         environmentId: envA,
         threadId: threadA,
         selection: selection1,
@@ -2557,6 +2572,10 @@ describe("Thread Tasks environment atoms", () => {
   }
 
   function makeScopedAccessRuntime(options: {
+    readonly initialPrepared?: PreparedConnection;
+    readonly applyThreadTaskAction?: NonNullable<
+      Parameters<typeof makeSession>[1]
+    >["applyThreadTaskAction"];
     readonly onDirectSubscribe: (
       payload: unknown,
       call: number,
@@ -2584,10 +2603,14 @@ describe("Thread Tasks environment atoms", () => {
             return options.onDirectSubscribe(payload, directCalls);
           },
           ...(options.getThreadTaskStop ? { getThreadTaskStop: options.getThreadTaskStop } : {}),
+          ...(options.applyThreadTaskAction
+            ? { applyThreadTaskAction: options.applyThreadTaskAction }
+            : {}),
         });
 
       const initialSocket = makeScopedSession();
-      const initialPrepared = makePreparedBearer(local.owner.environmentId);
+      const initialPrepared =
+        options.initialPrepared ?? makePreparedBearer(local.owner.environmentId);
       const sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
       const preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
       const stateRef = yield* SubscriptionRef.make({
@@ -2649,6 +2672,84 @@ describe("Thread Tasks environment atoms", () => {
       };
     });
   }
+
+  it.effect("rejects a ready cut from the previous session and an unscoped retained action", () =>
+    Effect.gen(function* () {
+      const nextCut = yield* Deferred.make<void>();
+      const action = vi.fn(() =>
+        Effect.succeed({
+          version: 1 as const,
+          receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+        }),
+      );
+      const h = yield* makeScopedAccessRuntime({
+        initialPrepared: makePreparedTeamHost({
+          environmentId: local.owner.environmentId,
+          profile: "trusted-operator",
+        }),
+        onDirectSubscribe: (_payload, count) =>
+          (count === 1
+            ? Stream.empty
+            : Stream.fromEffect(Deferred.await(nextCut)).pipe(Stream.drain)
+          ).pipe(Stream.concat(Stream.fromIterable(local.frames)), Stream.concat(Stream.never)),
+        applyThreadTaskAction: action,
+      });
+      const direct = h.atoms.directTasksAtom(local.owner);
+      const accessAtom = h.atoms.readAccessAtom(local.owner.environmentId);
+      h.registry.mount(direct);
+      const a = yield* awaitAtom(h.registry, direct, (state) => state.sync.kind === "ready");
+      const accessA = h.registry.get(accessAtom).accessKey;
+      const replacement = h.makeScopedSession();
+      const published = yield* Deferred.make<ThreadTasksState>();
+      const stopWatching = h.registry.subscribe(accessAtom, (access) => {
+        if (access.accessKey !== null && access.accessKey !== accessA) {
+          Deferred.doneUnsafe(published, Effect.succeed(h.registry.get(direct)));
+        }
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(stopWatching));
+      yield* SubscriptionRef.set(h.sessionRef, Option.some(replacement));
+      const b = yield* Deferred.await(published);
+      expect(b.sync.kind).toBe("ready");
+      expect(b.cut).toBe(a.cut);
+      const selected = selectThreadTaskAction(b, keys.held)!;
+      expect(selected.expectedAccessKey).toBe(accessA);
+      expect(selectThreadTasks(b).stopAllAction?.expectedAccessKey).toBe(accessA);
+      const input = {
+        registry: h.registry,
+        pendingStore: createThreadTaskPendingStore(),
+        ...selected,
+        accessSnapshotAtom: h.atoms.accessSnapshotAtom(local.owner.environmentId),
+        createRequestId: () => ThreadTaskRequestId.make("99999999-1111-4111-8111-111111111111"),
+        run: async (
+          payload: Parameters<Parameters<typeof executeThreadTaskAction>[0]["run"]>[0],
+          session: RpcSession,
+        ) => {
+          const result = await runAtomCommand(
+            h.registry,
+            h.atoms.applyAction,
+            {
+              environmentId: local.owner.environmentId,
+              input: { ...payload, session },
+            },
+            { reportFailure: false },
+          );
+          return result._tag === "Success" ? result : { _tag: "Failure" as const, error: result };
+        },
+      };
+      const panel = yield* Effect.promise(() => executeThreadTaskAction(input));
+      const retainedInput = { ...input };
+      Reflect.deleteProperty(retainedInput, "expectedAccessKey");
+      const retained = yield* Effect.promise(() => executeThreadTaskAction(retainedInput));
+      expect(action).toHaveBeenCalledTimes(0);
+      expect([panel.kind, retained.kind]).toEqual(["discarded", "discarded"]);
+      yield* Deferred.succeed(nextCut, undefined);
+      yield* awaitAtom(
+        h.registry,
+        direct,
+        (state) => state.sync.kind === "ready" && state.cut !== a.cut,
+      );
+    }),
+  );
 
   it.effect(
     "discards old cuts on role/grant change or revocation, keeps stale cuts across same-session reconnect and SWR, and rejects mismatched fetchReceiptPage access",
@@ -3070,8 +3171,8 @@ describe("Thread Tasks environment atoms", () => {
         const inFlight = executeThreadTaskAction({
           registry: h1.registry,
           pendingStore,
-          ...local.owner,
-          selection,
+          ...selectThreadTaskAction(cut1, keys.held)!,
+          accessSnapshotAtom: h1.atoms.accessSnapshotAtom(local.owner.environmentId),
           createRequestId: () => actionId,
           run: () =>
             new Promise((resolve) => {
@@ -3413,7 +3514,7 @@ describe("Thread Tasks environment atoms", () => {
         const h4 = yield* makeRouteRuntime();
         const direct4 = h4.atoms.directTasksAtom(local.owner);
         const unmount4 = h4.registry.mount(direct4);
-        yield* awaitAtom(h4.registry, direct4, (s) => s.sync.kind === "ready");
+        const cut4 = yield* awaitAtom(h4.registry, direct4, (s) => s.sync.kind === "ready");
         let resolveClosedWrite!: (value: {
           readonly _tag: "Success";
           readonly value: ApplyThreadTaskActionResultV1;
@@ -3421,8 +3522,7 @@ describe("Thread Tasks environment atoms", () => {
         const closedInFlight = executeThreadTaskAction({
           registry: h4.registry,
           pendingStore,
-          ...local.owner,
-          selection,
+          ...selectThreadTaskAction(cut4, keys.held)!,
           accessSnapshotAtom: h4.atoms.accessSnapshotAtom(local.owner.environmentId),
           createRequestId: () => actionId,
           run: () =>
@@ -3470,8 +3570,7 @@ describe("Thread Tasks environment atoms", () => {
           executeThreadTaskAction({
             registry: h5.registry,
             pendingStore: unverifiedStore,
-            ...local.owner,
-            selection,
+            ...selectThreadTaskAction(state5, keys.held)!,
             accessSnapshotAtom: h5.atoms.accessSnapshotAtom(local.owner.environmentId),
             createRequestId: () => actionId,
             run: async () => ({ _tag: "Interrupted" }),
@@ -3969,6 +4068,7 @@ describe("Thread Tasks environment atoms", () => {
               pendingStore: createThreadTaskPendingStore(),
               ...local.owner,
               selection: rowSelection,
+              expectedAccessKey: "fixture-session",
               accessSnapshotAtom: loadingAtom,
               createRequestId: () => actionId,
               run: async () => {
@@ -4008,6 +4108,7 @@ describe("Thread Tasks environment atoms", () => {
             pendingStore: throwStore,
             ...local.owner,
             selection: rowSelection,
+            expectedAccessKey: throwReg.get(readyAtom).accessKey,
             accessSnapshotAtom: readyAtom,
             createRequestId: () => actionId,
             run: async () => {
@@ -4550,6 +4651,7 @@ describe("Thread Tasks environment atoms", () => {
             threadId: local.owner.threadId,
             selection,
             expectedAccessKey: accessKey,
+            accessSnapshotAtom: atoms.accessSnapshotAtom(local.owner.environmentId),
             createRequestId: () => opId,
             run: async () => ({
               _tag: "Success",

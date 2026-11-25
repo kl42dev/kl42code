@@ -2,7 +2,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   initialThreadTasksState,
   reduceThreadTasks,
-  reduceThreadTasksFixture,
+  reduceThreadTasksFixture as reduceFixture,
   selectThreadTasks,
   threadTaskSelectionPendingKey,
   type ThreadTaskActionFeedback,
@@ -31,6 +31,11 @@ import { Atom, AtomRegistry } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const reduceThreadTasksFixture = (
+  fixture: Parameters<typeof reduceFixture>[0],
+  connectionId?: string,
+) => reduceFixture(fixture, connectionId, "test-session-access");
 
 const { renderSlot, mocks } = vi.hoisted(() => ({
   renderSlot: ({ children }: { children?: ReactNode }) => children,

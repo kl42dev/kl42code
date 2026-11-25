@@ -460,54 +460,58 @@ beforeEach(() => {
   mocks.alert.mockReset();
   mocks.confirm.mockReset();
   mocks.runStop = null;
-  mocks.tasksState = reduceThreadTasksFixture({
-    owner: {
-      environmentId: EnvironmentId.make("env-local"),
-      threadId: ThreadId.make("thread"),
-    },
-    mode: "targeted",
-    frames: [
-      {
-        version: 1,
-        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
-        revision: 1,
-        kind: "reset",
-        ownerAvailability: "complete",
-        totalCount: 1,
+  mocks.tasksState = reduceThreadTasksFixture(
+    {
+      owner: {
+        environmentId: EnvironmentId.make("env-local"),
+        threadId: ThreadId.make("thread"),
       },
-      {
-        version: 1,
-        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
-        revision: 1,
-        kind: "rows",
-        index: 0,
-        entries: [
-          {
-            kind: "row",
-            row: {
-              key: "1".repeat(64),
-              kind: "run",
-              status: "unresponsive",
-              control: {
-                kind: "row",
-                action: "forceStop",
-                locator: { kind: "run", runId: RunId.make("run-live") },
-                expectedGeneration: "2".repeat(64),
+      mode: "targeted",
+      frames: [
+        {
+          version: 1,
+          epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+          revision: 1,
+          kind: "reset",
+          ownerAvailability: "complete",
+          totalCount: 1,
+        },
+        {
+          version: 1,
+          epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+          revision: 1,
+          kind: "rows",
+          index: 0,
+          entries: [
+            {
+              kind: "row",
+              row: {
+                key: "1".repeat(64),
+                kind: "run",
+                status: "unresponsive",
+                control: {
+                  kind: "row",
+                  action: "forceStop",
+                  locator: { kind: "run", runId: RunId.make("run-live") },
+                  expectedGeneration: "2".repeat(64),
+                },
               },
             },
-          },
-        ],
-      },
-      {
-        version: 1,
-        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
-        revision: 1,
-        kind: "ready",
-        totalCount: 1,
-        finalChunkIndex: 0,
-      },
-    ],
-  });
+          ],
+        },
+        {
+          version: 1,
+          epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+          revision: 1,
+          kind: "ready",
+          totalCount: 1,
+          finalChunkIndex: 0,
+        },
+      ],
+    },
+    "fixture",
+    "test-session-access",
+  );
   mocks.targetedCalls.length = 0;
   mocks.canForceStopTasks = true;
   mocks.forceTaskPending = false;
@@ -610,6 +614,7 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     expect(mocks.confirm).not.toHaveBeenCalled();
     expect(mocks.applyTaskAction).toHaveBeenCalledExactlyOnceWith({
       environmentId: EnvironmentId.make("env-local"),
+      expectedAccessKey: "test-session-access",
       threadId: ThreadId.make("thread"),
       selection: expect.objectContaining({
         kind: "row",

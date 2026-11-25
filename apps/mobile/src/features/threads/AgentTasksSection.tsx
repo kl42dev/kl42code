@@ -296,7 +296,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const lastRowSubmissionSeqRef = useRef(0);
-  const cutReady = view.status === "ready";
+  const cutReady =
+    view.status === "ready" &&
+    (props.mode === "linked" || (view.accessKey !== null && view.accessKey === sessionAccessKey));
   const stopAllCapturedSelection =
     currentStopAllFeedback !== null
       ? (stopAllAction?.selection ?? null)
@@ -335,7 +337,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
-      expectedAccessKey: sessionAccessKey,
+      expectedAccessKey: stopAllAction.expectedAccessKey,
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
@@ -363,7 +365,12 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly requestId?: ThreadTaskRequestId;
     readonly freshRequestId?: boolean;
   }) => {
-    if (props.mode !== "direct" || scopeAuthorityKey === null || sessionAccessKey === null) {
+    if (
+      props.mode !== "direct" ||
+      !cutReady ||
+      scopeAuthorityKey === null ||
+      sessionAccessKey === null
+    ) {
       return { kind: "discarded" as const };
     }
     const seq = ++lastRowSubmissionSeqRef.current;
@@ -378,7 +385,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: input.selection,
-      expectedAccessKey: sessionAccessKey,
+      expectedAccessKey: view.accessKey,
       ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId ? { freshRequestId: true } : {}),
@@ -545,7 +552,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllRetry.selection,
-      expectedAccessKey: sessionAccessKey,
+      expectedAccessKey: view.accessKey,
       ...(stopAllRetry.mode === "replay"
         ? { requestId: stopAllRetry.requestId }
         : { freshRequestId: true }),

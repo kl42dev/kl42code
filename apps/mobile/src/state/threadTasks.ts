@@ -161,7 +161,7 @@ export function useApplyThreadTaskAction() {
     readonly threadId: ThreadId;
     readonly selection: ThreadTaskSelectionV1;
     readonly sourceKey?: ThreadTaskKey;
-    readonly expectedAccessKey?: string | null;
+    readonly expectedAccessKey: string | null;
     readonly requestId?: ThreadTaskRequestId;
     readonly freshRequestId?: boolean;
   }): Promise<ApplyThreadTaskActionOutcome> =>
@@ -171,9 +171,7 @@ export function useApplyThreadTaskAction() {
       threadId: input.threadId,
       selection: input.selection,
       ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
-      ...(input.expectedAccessKey === undefined
-        ? {}
-        : { expectedAccessKey: input.expectedAccessKey }),
+      expectedAccessKey: input.expectedAccessKey,
       accessSnapshotAtom: threadTasksEnvironment.accessSnapshotAtom(input.environmentId),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
@@ -181,7 +179,7 @@ export function useApplyThreadTaskAction() {
       run: async (payload, session) => {
         const result = await applyAction({
           environmentId: input.environmentId,
-          input: session === null ? payload : { ...payload, session },
+          input: { ...payload, session },
         });
         if (result._tag === "Success") {
           return { _tag: "Success", value: result.value };

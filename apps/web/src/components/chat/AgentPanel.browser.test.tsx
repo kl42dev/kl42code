@@ -143,7 +143,7 @@ const threadId = ThreadId.make("thread");
 const threadRef = scopeThreadRef(environmentId, threadId);
 
 const buildStateFromFixture = (fixture: Parameters<typeof reduceThreadTasksFixture>[0]) =>
-  reduceThreadTasksFixture(fixture, "fixture-conn");
+  reduceThreadTasksFixture(fixture, "fixture-conn", `override:${fixture.owner.environmentId}`);
 
 function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
@@ -943,7 +943,10 @@ it("resets Recent stops history, target details, and Stop all feedback on access
     <AppAtomRegistryProvider>
       <ThreadTasksOverrideProvider
         value={{
-          getDirectState: () => tasksState,
+          getDirectState: () =>
+            tasksState.cut === null || access.accessKey === null
+              ? tasksState
+              : { ...tasksState, cut: { ...tasksState.cut, accessKey: access.accessKey } },
           getReadAccess: () => access,
           isActionAllowed: () => access.actionsSupported,
           dispatchAction: async ({ selection }) => {

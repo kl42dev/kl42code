@@ -680,6 +680,7 @@ function ThreadDetailBody(
         environmentId: props.environmentId,
         threadId: props.selectedThread.id,
         selection: forceSelection,
+        expectedAccessKey: forceTaskAction?.expectedAccessKey ?? null,
         ...(forceTaskAction?.row.sourceKey === undefined
           ? {}
           : { sourceKey: forceTaskAction.row.sourceKey }),

@@ -82,6 +82,7 @@ type Entry = Rows["entries"][number];
 type Removal = Patch["removes"][number];
 
 type Cut = {
+  readonly accessKey?: string;
   readonly epoch: string;
   readonly revision: number;
   readonly ownerAvailability: ThreadTasksAvailability;
@@ -373,6 +374,7 @@ export function selectThreadTasks(state: ThreadTasksState) {
   const stopAll = ready && cut?.ownerAvailability === "complete" ? cut.stopAll : null;
   return {
     status: sync.kind,
+    accessKey: cut?.accessKey ?? null,
     stale: cut !== null && !ready,
     reason: sync.kind === "unavailable" ? sync.reason : null,
     ownerAvailability: cut?.ownerAvailability ?? null,
@@ -390,6 +392,7 @@ export function selectThreadTasks(state: ThreadTasksState) {
         : {
             ...state.owner,
             selection: { kind: "all" as const, actionSetStamp: stopAll.actionSetStamp },
+            expectedAccessKey: cut?.accessKey ?? null,
           },
   };
 }
@@ -397,7 +400,12 @@ export function selectThreadTasks(state: ThreadTasksState) {
 export function selectThreadTaskAction(
   state: ThreadTasksState,
   key: ThreadTaskKey,
-): (Owner & { readonly selection: ThreadTaskRowSelectionV1 }) | null {
+):
+  | (Owner & {
+      readonly selection: ThreadTaskRowSelectionV1;
+      readonly expectedAccessKey: string | null;
+    })
+  | null {
   const { cut, owner, mode, sync } = state;
   if (
     mode === "linked" ||
@@ -409,7 +417,7 @@ export function selectThreadTaskAction(
   const row = cut.rows.get(key);
   return row?.control.kind === "row" &&
     (row.sourceKey === undefined || cut.sources.get(row.sourceKey)?.availability === "complete")
-    ? { ...owner, selection: row.control }
+    ? { ...owner, selection: row.control, expectedAccessKey: cut.accessKey ?? null }
     : null;
 }
 
@@ -1207,16 +1215,14 @@ export async function executeThreadTaskAction(input: {
   readonly threadId: ThreadId;
   readonly selection: ThreadTaskSelectionV1;
   readonly sourceKey?: ThreadTaskKey;
-  readonly authorityKey?: string | null;
-  readonly expectedAccessKey?: string | null;
-  readonly accessSnapshotAtom?: Atom.Atom<ThreadTasksAccessSnapshot>;
-  readonly isAuthorityCurrent?: () => boolean;
+  readonly expectedAccessKey: string | null;
+  readonly accessSnapshotAtom: Atom.Atom<ThreadTasksAccessSnapshot>;
   readonly requestId?: ThreadTaskRequestId;
   readonly freshRequestId?: boolean;
   readonly createRequestId: () => ThreadTaskRequestId;
   readonly run: (
     payload: ApplyThreadTaskActionInputV1,
-    session: RpcSession | null,
+    session: RpcSession,
   ) => Promise<
     | { readonly _tag: "Success"; readonly value: ApplyThreadTaskActionResultV1 }
     | { readonly _tag: "Interrupted" }
@@ -1225,48 +1231,25 @@ export async function executeThreadTaskAction(input: {
 }): Promise<ExecuteThreadTaskActionOutcome> {
   const store = input.pendingStore ?? sharedThreadTaskPendingStore;
   const key = threadTaskSelectionPendingKey(input.environmentId, input.threadId, input.selection);
-  const unmountAccess =
-    input.accessSnapshotAtom !== undefined ? input.registry.mount(input.accessSnapshotAtom) : null;
+  const unmountAccess = input.registry.mount(input.accessSnapshotAtom);
   let unsubscribeAccess: (() => void) | null = null;
   let activeTicket: ThreadTaskOperationTicket | null = null;
   let ticketFinalized = false;
   try {
-    if (input.isAuthorityCurrent !== undefined && !input.isAuthorityCurrent()) {
+    const initialSnapshot = input.registry.get(input.accessSnapshotAtom);
+    if (
+      initialSnapshot.kind !== "ready" ||
+      initialSnapshot.accessKey !== input.expectedAccessKey ||
+      !initialSnapshot.actionsSupported
+    ) {
       return { kind: "discarded" };
     }
-    let authorityKey: string | null = null;
-    let grantKey: string | null = null;
-    let admittedRouteKey: string | null = null;
-    let pinnedSocket: RpcSession | null = null;
-    if (input.accessSnapshotAtom !== undefined) {
-      const initialSnapshot = input.registry.get(input.accessSnapshotAtom);
-      // Admit writes ONLY on a ready access snapshot that matches the view.
-      if (initialSnapshot.kind !== "ready") {
-        return { kind: "discarded" };
-      }
-      if (
-        input.expectedAccessKey !== undefined &&
-        (input.expectedAccessKey === null || initialSnapshot.accessKey !== input.expectedAccessKey)
-      ) {
-        return { kind: "discarded" };
-      }
-      authorityKey = initialSnapshot.accessKey;
-      grantKey = initialSnapshot.grantKey;
-      admittedRouteKey = initialSnapshot.routeKey;
-      pinnedSocket = initialSnapshot.socket;
-    } else {
-      if (input.authorityKey === null || input.expectedAccessKey === null) {
-        return { kind: "discarded" };
-      }
-      if (
-        input.authorityKey !== undefined &&
-        input.expectedAccessKey !== undefined &&
-        input.authorityKey !== input.expectedAccessKey
-      ) {
-        return { kind: "discarded" };
-      }
-      authorityKey = input.authorityKey ?? input.expectedAccessKey ?? null;
-    }
+    const {
+      accessKey: authorityKey,
+      grantKey,
+      routeKey: admittedRouteKey,
+      socket: pinnedSocket,
+    } = initialSnapshot;
 
     const requestId =
       input.requestId ??
@@ -1302,19 +1285,17 @@ export async function executeThreadTaskAction(input: {
       snapshot.kind === "denied" ||
       snapshot.kind === "unsupported" ||
       (snapshot.kind === "ready" &&
-        (snapshot.accessKey !== authorityKey || snapshot.socket !== pinnedSocket)) ||
-      (admittedRouteKey !== null &&
-        snapshot.routeKey !== null &&
-        snapshot.routeKey !== admittedRouteKey);
+        (snapshot.accessKey !== authorityKey ||
+          snapshot.socket !== pinnedSocket ||
+          !snapshot.actionsSupported)) ||
+      (snapshot.routeKey !== null && snapshot.routeKey !== admittedRouteKey);
     let authorityLost = false;
-    if (input.accessSnapshotAtom !== undefined && authorityKey !== null) {
-      unsubscribeAccess = input.registry.subscribe(input.accessSnapshotAtom, (snapshot) => {
-        if (snapshotLostAuthority(snapshot)) {
-          authorityLost = true;
-          store.cancel(input.registry, ticket);
-        }
-      });
-    }
+    unsubscribeAccess = input.registry.subscribe(input.accessSnapshotAtom, (snapshot) => {
+      if (snapshotLostAuthority(snapshot)) {
+        authorityLost = true;
+        store.cancel(input.registry, ticket);
+      }
+    });
     const result = await input.run(
       {
         threadId: input.threadId,
@@ -1323,19 +1304,14 @@ export async function executeThreadTaskAction(input: {
       },
       pinnedSocket,
     );
-    const afterSnapshot =
-      input.accessSnapshotAtom !== undefined ? input.registry.get(input.accessSnapshotAtom) : null;
-    if (
-      authorityLost ||
-      (input.isAuthorityCurrent !== undefined && !input.isAuthorityCurrent()) ||
-      (afterSnapshot !== null && snapshotLostAuthority(afterSnapshot))
-    ) {
+    const afterSnapshot = input.registry.get(input.accessSnapshotAtom);
+    if (authorityLost || snapshotLostAuthority(afterSnapshot)) {
       store.cancel(input.registry, ticket);
       ticketFinalized = true;
       return { kind: "discarded" };
     }
     if (result._tag === "Success") {
-      if (afterSnapshot !== null && afterSnapshot.kind !== "ready") {
+      if (afterSnapshot.kind !== "ready") {
         store.cancel(input.registry, ticket);
         ticketFinalized = true;
         return { kind: "discarded" };
@@ -1433,7 +1409,7 @@ export async function executeThreadTaskAction(input: {
       store.cancel(input.registry, activeTicket);
     }
     unsubscribeAccess?.();
-    unmountAccess?.();
+    unmountAccess();
   }
 }
 
@@ -1658,6 +1634,7 @@ export function findThreadTaskRowForForceStop(
 export type ThreadTaskExactActionResolution = Owner & {
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1;
+  readonly expectedAccessKey: string | null;
   readonly disposesNestedWork: boolean;
 };
 
@@ -1853,6 +1830,7 @@ export function reduceThreadTasksFixture(
     readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
   },
   connectionId = "fixture",
+  accessKey?: string,
 ): ThreadTasksState {
   const connected = reduceThreadTasks(initialThreadTasksState, {
     kind: "connect",
@@ -1860,10 +1838,13 @@ export function reduceThreadTasksFixture(
     owner: fixture.owner,
     mode: fixture.mode,
   });
-  return fixture.frames.reduce(
+  const state = fixture.frames.reduce(
     (state, frame) => reduceThreadTasks(state, { kind: "frame", connectionId, frame }),
     connected,
   );
+  return accessKey === undefined || state.cut === null
+    ? state
+    : { ...state, cut: { ...state.cut, accessKey } };
 }
 
 /** @public */
@@ -2128,8 +2109,12 @@ function reduceTasksStream(input: {
       let currentState = initialThreadTasksState;
       let terminalStreamFailure = false;
 
-      const apply = (event: ThreadTasksEvent): ThreadTasksState => {
-        currentState = reduceThreadTasks(currentState, event);
+      const apply = (event: ThreadTasksEvent, accessKey?: string): ThreadTasksState => {
+        const next = reduceThreadTasks(currentState, event);
+        currentState =
+          accessKey !== undefined && next.cut !== null && next.cut !== currentState.cut
+            ? { ...next, cut: { ...next.cut, accessKey } }
+            : next;
         return currentState;
       };
       const syncAuthority = (accessKey: string, grantKey: string) =>
@@ -2168,7 +2153,7 @@ function reduceTasksStream(input: {
           );
 
           const framesStep = input.openSessionStream(session).pipe(
-            Stream.map((frame) => apply({ kind: "frame", connectionId, frame })),
+            Stream.map((frame) => apply({ kind: "frame", connectionId, frame }, access.accessKey)),
             Stream.tap((next) =>
               next.connectionId === connectionId &&
               next.sync.kind === "ready" &&
@@ -2440,7 +2425,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
     R,
     E,
     typeof ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
-    ApplyThreadTaskActionInputV1 & { readonly session?: RpcSession }
+    ApplyThreadTaskActionInputV1 & { readonly session: RpcSession }
   >(runtime, {
     label: "threadTasks.applyAction",
     tag: ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,

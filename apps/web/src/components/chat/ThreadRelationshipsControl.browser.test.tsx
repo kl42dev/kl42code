@@ -1,8 +1,7 @@
 import "~/index.css";
 import * as DateTime from "effect/DateTime";
 import {
-  initialThreadTasksState,
-  reduceThreadTasks,
+  reduceThreadTasksFixture,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -591,16 +590,11 @@ function buildTasksFixtureState(fixture: {
   readonly mode: "direct" | "linked" | "targeted";
   readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
 }): ThreadTasksState {
-  let next = reduceThreadTasks(initialThreadTasksState, {
-    kind: "connect",
-    connectionId: "fixture-conn",
-    owner: fixture.owner,
-    mode: fixture.mode,
-  });
-  for (const frame of fixture.frames) {
-    next = reduceThreadTasks(next, { kind: "frame", connectionId: "fixture-conn", frame });
-  }
-  return next;
+  return reduceThreadTasksFixture(
+    fixture,
+    "fixture-conn",
+    `override:${fixture.owner.environmentId}`,
+  );
 }
 
 it("dispatches NativeChildWorkDialog base Stop immediately without confirmation and stays usable while steering", async () => {

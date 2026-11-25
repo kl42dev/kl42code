@@ -156,6 +156,7 @@ export function SubagentStopButton(props: {
         environmentId: props.environmentId,
         threadId: props.subagent.threadId,
         selection: taskSelection,
+        expectedAccessKey: taskAction?.expectedAccessKey ?? null,
         ...(taskAction?.row.sourceKey === undefined ? {} : { sourceKey: taskAction.row.sourceKey }),
       });
       if (outcome.kind === "ambiguous") {

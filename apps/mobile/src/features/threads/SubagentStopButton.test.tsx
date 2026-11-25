@@ -1,6 +1,6 @@
 import {
   initialThreadTasksState,
-  reduceThreadTasksFixture,
+  reduceThreadTasksFixture as reduceFixture,
   resolveThreadTaskReceiptOutcome,
   selectThreadTasks,
   type ThreadTasksState,
@@ -20,6 +20,11 @@ import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const reduceThreadTasksFixture = (
+  fixture: Parameters<typeof reduceFixture>[0],
+  connectionId?: string,
+) => reduceFixture(fixture, connectionId, "test-session-access");
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
@@ -303,6 +308,7 @@ describe("SubagentStopButton", () => {
     expect(mocks.confirm).not.toHaveBeenCalled();
     expect(mocks.applyTaskAction).toHaveBeenCalledExactlyOnceWith({
       environmentId: localOwner,
+      expectedAccessKey: "test-session-access",
       threadId: ThreadId.make("thread"),
       selection: expect.objectContaining({
         kind: "row",

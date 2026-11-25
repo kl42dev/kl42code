@@ -5,8 +5,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
 import {
-  initialThreadTasksState,
-  reduceThreadTasks,
+  reduceThreadTasksFixture,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -346,16 +345,11 @@ function buildTasksState(input: {
   readonly threadId: ThreadId;
   readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
 }): ThreadTasksState {
-  let acc = reduceThreadTasks(initialThreadTasksState, {
-    kind: "connect",
-    connectionId: "force-conn",
-    owner: { environmentId, threadId: input.threadId },
-    mode: "targeted",
-  });
-  for (const frame of input.frames) {
-    acc = reduceThreadTasks(acc, { kind: "frame", connectionId: "force-conn", frame });
-  }
-  return acc;
+  return reduceThreadTasksFixture(
+    { owner: { environmentId, threadId: input.threadId }, mode: "targeted", frames: input.frames },
+    "force-conn",
+    `override:${environmentId}`,
+  );
 }
 
 it("dispatches exact Force stop from the unresponsive run banner, surfaces stale refusal reasons, hides Force stop without an exact handle, and preserves legacy Force stop without threadTaskActionsV1 (P2-5)", async () => {

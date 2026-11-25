@@ -374,6 +374,7 @@ function RemoteSubagentRow(props: {
       environmentId: props.parentRef.environmentId,
       threadId: props.parentRef.threadId,
       selection: capturedSelection,
+      expectedAccessKey: taskAction?.expectedAccessKey ?? null,
       ...(taskAction?.row.sourceKey === undefined ? {} : { sourceKey: taskAction.row.sourceKey }),
     });
     if (result.kind === "skipped" || result.kind === "discarded") return;
@@ -753,6 +754,7 @@ function ThreadRelationshipListRow(props: {
       environmentId: props.environmentId,
       threadId: props.currentThreadId,
       selection: capturedSelection,
+      expectedAccessKey: taskAction?.expectedAccessKey ?? null,
       ...(taskAction?.row.sourceKey === undefined ? {} : { sourceKey: taskAction.row.sourceKey }),
     });
     if (result.kind === "skipped" || result.kind === "discarded") return;

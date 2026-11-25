@@ -1211,7 +1211,10 @@ function AgentTasksSectionBody(props: {
     readonly operationId?: ThreadTaskRequestId;
   } | null>(null);
   const selected = selectThreadTasks(props.state);
-  const cutReady = selected.status === "ready";
+  const cutReady =
+    selected.status === "ready" &&
+    (props.state.mode === "linked" ||
+      (selected.accessKey !== null && selected.accessKey === props.readAccess.accessKey));
   const stopAllSelection = selected.stopAllAction?.selection ?? null;
   const lastStopAllSelection = lastStopAll?.scopeKey === scopeKey ? lastStopAll.selection : null;
   const lastStopAllOperationId =
@@ -1465,6 +1468,7 @@ function AgentTasksSectionBody(props: {
   const emptyState = selectedTasksEmptyState(selected);
   const showStopAll =
     props.state.mode !== "linked" &&
+    cutReady &&
     selected.stopAll !== null &&
     stopAllSelection !== null &&
     canStopAll;
@@ -1479,7 +1483,7 @@ function AgentTasksSectionBody(props: {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllSelection,
-      expectedAccessKey: authorityKey,
+      expectedAccessKey: selected.stopAllAction?.expectedAccessKey ?? null,
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.scopeKey === capturedScopeKey ? null : current));
@@ -1516,7 +1520,7 @@ function AgentTasksSectionBody(props: {
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: retrySelection,
-      expectedAccessKey: authorityKey,
+      expectedAccessKey: selected.accessKey,
       ...(stopAllRetry.mode === "replay"
         ? { requestId: stopAllRetry.requestId }
         : { freshRequestId: true }),
@@ -1571,7 +1575,7 @@ function AgentTasksSectionBody(props: {
     scopeKey,
     ready: cutReady,
     readable: props.readAccess.readable,
-    accessKey: props.readAccess.accessKey,
+    accessKey: selected.accessKey,
     mode: props.state.mode,
     receipts: selected.receipts,
     canEditSchedules,
@@ -1689,7 +1693,7 @@ function AgentTasksSectionBody(props: {
           environmentId={props.environmentId}
           threadId={props.threadId}
           mode={props.state.mode}
-          accessKey={props.readAccess.accessKey}
+          accessKey={selected.accessKey}
           receipts={receiptsList}
         />
       ) : null}
@@ -1813,7 +1817,7 @@ function AgentTasksSectionBody(props: {
                 scopeKey={scopeKey}
                 ready={cutReady}
                 readable={props.readAccess.readable}
-                accessKey={props.readAccess.accessKey}
+                accessKey={selected.accessKey}
                 mode={props.state.mode}
                 row={item.row}
                 selection={item.selection}

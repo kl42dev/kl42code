@@ -13,6 +13,7 @@ import {
   threadTaskSelectionPendingKey,
   type ExecuteThreadTaskActionOutcome,
   type ThreadTaskActionFeedback,
+  type ThreadTasksAccessSnapshot,
   type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -372,55 +373,54 @@ export function useDispatchThreadTaskAction() {
     override?.transport?.applyAction ??
     threadTasksEnvironment.applyAction;
   const runCommand = useAtomCommand(actionCmd, { reportFailure: false });
-  const hasMockAccess =
-    override?.getReadAccess !== undefined ||
-    override?.getDirectState !== undefined ||
-    override?.fetchStopPage !== undefined ||
-    override?.dispatchAction !== undefined;
-  const readMockAccess = (environmentId: EnvironmentId): ThreadTasksReadAccess =>
-    override?.getReadAccess !== undefined
-      ? override.getReadAccess(environmentId)
-      : {
-          readable: true,
-          accessKey: `override:${environmentId}`,
-          actionsSupported: override?.supportsActions ?? true,
-        };
   return async (input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly selection: ThreadTaskSelectionV1;
     readonly sourceKey?: ThreadTaskKey;
-    readonly expectedAccessKey?: string | null;
+    readonly expectedAccessKey: string | null;
     readonly requestId?: ThreadTaskRequestId;
     readonly freshRequestId?: boolean;
   }): Promise<ThreadTaskDispatchOutcome> => {
-    const mockAccess = hasMockAccess ? readMockAccess(input.environmentId) : null;
+    const mockDispatch = override?.dispatchAction;
+    const mockAccess =
+      mockDispatch === undefined
+        ? null
+        : (override?.getReadAccess?.(input.environmentId) ?? {
+            readable: true,
+            accessKey: `override:${input.environmentId}`,
+            actionsSupported: override?.supportsActions ?? true,
+          });
+    const accessSnapshotAtom =
+      mockAccess === null
+        ? transport.accessSnapshotAtom(input.environmentId)
+        : Atom.make<ThreadTasksAccessSnapshot>(
+            mockAccess.readable && mockAccess.accessKey !== null
+              ? {
+                  kind: "ready",
+                  routeKey: mockAccess.accessKey,
+                  grantKey: mockAccess.accessKey,
+                  accessKey: mockAccess.accessKey,
+                  actionsSupported: mockAccess.actionsSupported,
+                  // A fixture dispatch consumes the payload without using a socket.
+                  socket: {} as Extract<ThreadTasksAccessSnapshot, { kind: "ready" }>["socket"],
+                }
+              : { kind: "denied", routeKey: `override:${input.environmentId}` },
+          );
     return executeThreadTaskAction({
       registry,
       environmentId: input.environmentId,
       threadId: input.threadId,
       selection: input.selection,
       ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
-      ...(input.expectedAccessKey === undefined
-        ? {}
-        : { expectedAccessKey: input.expectedAccessKey }),
-      ...(mockAccess !== null
-        ? {
-            authorityKey: mockAccess.readable ? mockAccess.accessKey : null,
-            isAuthorityCurrent: () => {
-              const current = readMockAccess(input.environmentId);
-              return current.readable && current.accessKey === mockAccess.accessKey;
-            },
-          }
-        : {
-            accessSnapshotAtom: transport.accessSnapshotAtom(input.environmentId),
-          }),
+      expectedAccessKey: input.expectedAccessKey,
+      accessSnapshotAtom,
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
       createRequestId: () => ThreadTaskRequestId.make(randomUUID()),
       run: async (payload, session) => {
-        if (override?.dispatchAction !== undefined) {
-          return override.dispatchAction({
+        if (mockDispatch !== undefined) {
+          return mockDispatch({
             environmentId: input.environmentId,
             threadId: payload.threadId,
             requestId: payload.requestId,
@@ -429,7 +429,7 @@ export function useDispatchThreadTaskAction() {
         }
         const result = await runCommand({
           environmentId: input.environmentId,
-          input: session === null ? payload : { ...payload, session },
+          input: { ...payload, session },
         });
         if (result._tag === "Success") {
           return { _tag: "Success", value: result.value };
@@ -463,7 +463,7 @@ export function useFetchThreadTaskStopPage() {
           : {
               readable: true,
               accessKey: `override:${input.environmentId}`,
-              actionsSupported: override.supportsActions ?? true,
+              actionsSupported: override?.supportsActions ?? true,
             };
       const before = readAccess();
       if (
