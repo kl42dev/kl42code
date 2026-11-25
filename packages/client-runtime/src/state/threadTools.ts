@@ -549,8 +549,6 @@ type AttachmentProjectionSlice = {
           }
         | null
         | undefined;
-      readonly status?: ThreadStructure["providerThreads"][number]["status"] | undefined;
-      readonly updatedAt?: ThreadStructure["providerThreads"][number]["updatedAt"] | undefined;
     }
   >;
   readonly providerSessions: ReadonlyArray<
@@ -656,12 +654,7 @@ export function deriveThreadToolsAttachmentSignature(
     nativeThreadRef == null
       ? ""
       : `${nativeThreadRef.driver ?? ""}:${nativeThreadRef.nativeId ?? ""}:${nativeThreadRef.fingerprint ?? ""}`;
-  const providerThreadStatus = activeProviderThread?.status ?? "";
-  const providerThreadUpdatedAt =
-    activeProviderThread?.updatedAt === undefined
-      ? ""
-      : String(DateTime.toEpochMillis(activeProviderThread.updatedAt));
-  return `detail:${instanceId}|${activeThreadId ?? "none"}|${activeProviderThread?.providerSessionId ?? "none"}|${sessions}|${nativeThreadKey}|${providerThreadStatus}|${providerThreadUpdatedAt}`;
+  return `detail:${instanceId}|${activeThreadId ?? "none"}|${activeProviderThread?.providerSessionId ?? "none"}|${sessions}|${nativeThreadKey}`;
 }
 
 function selectThreadAttachmentGeneration(
@@ -775,7 +768,6 @@ interface DestinationSlot<E> {
   lastSummaryVersionKey: string;
   reconciledRevision: number | undefined;
   reconciledAttachmentGeneration: number | undefined;
-  highestAttachmentGeneration: number | undefined;
   currentContext: ThreadToolsDirectContext | undefined;
   lastSnapshot: ThreadToolsSnapshot | undefined;
   state: ThreadToolsReadState;
@@ -800,7 +792,6 @@ function makeFreshSlot<E>(): DestinationSlot<E> {
     lastSummaryVersionKey: EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION.versionKey,
     reconciledRevision: undefined,
     reconciledAttachmentGeneration: undefined,
-    highestAttachmentGeneration: undefined,
     currentContext: undefined,
     lastSnapshot: undefined,
     state: COLLAPSED_STATE,
@@ -829,6 +820,42 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
     context: ThreadToolsDirectContext | undefined,
   ) => void;
 }) {
+  // Tracks the newest attachmentGeneration seen by this client per target thread within a grant/session
+  // generation so an older reply cannot become live ready even after collapse/re-expand.
+  const seenAttachmentGenerations = new Map<
+    string,
+    { readonly grantGeneration: number; readonly highest: number }
+  >();
+  const seenGenerationKey = (envId: EnvironmentId, targetId: ThreadId) =>
+    `${envId}\u0000${targetId}`;
+  const readHighestAttachmentGeneration = (
+    envId: EnvironmentId,
+    targetId: ThreadId,
+    grantGeneration: number,
+  ): number | undefined => {
+    const entry = seenAttachmentGenerations.get(seenGenerationKey(envId, targetId));
+    return entry !== undefined && entry.grantGeneration === grantGeneration
+      ? entry.highest
+      : undefined;
+  };
+  const recordHighestAttachmentGeneration = (
+    envId: EnvironmentId,
+    targetId: ThreadId,
+    grantGeneration: number,
+    generation: number,
+  ): void => {
+    const key = seenGenerationKey(envId, targetId);
+    const previous = seenAttachmentGenerations.get(key);
+    const highest =
+      previous !== undefined && previous.grantGeneration === grantGeneration
+        ? Math.max(previous.highest, generation)
+        : generation;
+    seenAttachmentGenerations.set(key, { grantGeneration, highest });
+  };
+  const clearHighestAttachmentGeneration = (envId: EnvironmentId, targetId: ThreadId): void => {
+    seenAttachmentGenerations.delete(seenGenerationKey(envId, targetId));
+  };
+
   const destinationFamily = Atom.family((destinationKey: string) => {
     const separator = destinationKey.indexOf("\u0000");
     const environmentId = destinationKey.slice(0, separator) as EnvironmentId;
@@ -935,14 +962,14 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
           const failureError = Option.getOrNull(Cause.findErrorOption(exit.cause));
           if (isTeamHostToolsUnsupportedError(failureError)) {
             slot.lastSnapshot = undefined;
-            slot.highestAttachmentGeneration = undefined;
+            clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
             slot.state = { status: "unsupported" };
             bumpVersion();
             return;
           }
           if (isAuthErrorCause(exit.cause)) {
             slot.lastSnapshot = undefined;
-            slot.highestAttachmentGeneration = undefined;
+            clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
             slot.state = { status: "forbidden" };
             bumpVersion();
             return;
@@ -975,37 +1002,21 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         }
 
         const expectedAttachmentGeneration = liveContext.attachmentGeneration;
+        const observedHighGeneration = readHighestAttachmentGeneration(
+          environmentId,
+          effectiveThreadId,
+          capturedGrantGeneration,
+        );
+        const requiredAttachmentGeneration =
+          expectedAttachmentGeneration !== undefined && observedHighGeneration !== undefined
+            ? Math.max(expectedAttachmentGeneration, observedHighGeneration)
+            : (expectedAttachmentGeneration ?? observedHighGeneration);
         if (
-          expectedAttachmentGeneration !== undefined &&
-          snapshot.attachmentGeneration !== expectedAttachmentGeneration
+          requiredAttachmentGeneration !== undefined &&
+          snapshot.attachmentGeneration < requiredAttachmentGeneration
         ) {
-          if (slot.reconciledAttachmentGeneration !== expectedAttachmentGeneration) {
-            slot.reconciledAttachmentGeneration = expectedAttachmentGeneration;
-            startFetch(registry, liveContext, slot.lastManualRefresh, true);
-            bumpVersion();
-            return;
-          }
-          const retained =
-            slot.lastSnapshot !== undefined &&
-            slot.lastSnapshot.attachmentGeneration > snapshot.attachmentGeneration
-              ? slot.lastSnapshot
-              : snapshot;
-          slot.lastSnapshot = retained;
-          slot.state = withAttribution(
-            { status: "stale" as const, snapshot: retained },
-            liveAttribution,
-          );
-          bumpVersion();
-          return;
-        }
-
-        const observedHighGeneration = slot.highestAttachmentGeneration;
-        if (
-          observedHighGeneration !== undefined &&
-          snapshot.attachmentGeneration < observedHighGeneration
-        ) {
-          if (slot.reconciledAttachmentGeneration !== observedHighGeneration) {
-            slot.reconciledAttachmentGeneration = observedHighGeneration;
+          if (slot.reconciledAttachmentGeneration !== requiredAttachmentGeneration) {
+            slot.reconciledAttachmentGeneration = requiredAttachmentGeneration;
             startFetch(registry, liveContext, slot.lastManualRefresh, true);
             bumpVersion();
             return;
@@ -1062,10 +1073,14 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
 
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
-        slot.highestAttachmentGeneration =
-          slot.highestAttachmentGeneration === undefined
+        recordHighestAttachmentGeneration(
+          environmentId,
+          effectiveThreadId,
+          capturedGrantGeneration,
+          requiredAttachmentGeneration === undefined
             ? snapshot.attachmentGeneration
-            : Math.max(slot.highestAttachmentGeneration, snapshot.attachmentGeneration);
+            : Math.max(requiredAttachmentGeneration, snapshot.attachmentGeneration),
+        );
         slot.lastSnapshot = snapshot;
         slot.state = withAttribution({ status: "ready" as const, snapshot }, liveAttribution);
         bumpVersion();
@@ -1093,7 +1108,6 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         slot.lastSummaryVersionKey = EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION.versionKey;
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
-        slot.highestAttachmentGeneration = undefined;
         slot.currentContext = undefined;
         slot.lastSnapshot = undefined;
         slot.state = COLLAPSED_STATE;
@@ -1111,7 +1125,6 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (context.target?.kind === "unattributable") {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
-        slot.highestAttachmentGeneration = undefined;
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
         slot.hasStartedFetch = false;
@@ -1127,7 +1140,6 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (targetChanged) {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
-        slot.highestAttachmentGeneration = undefined;
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
         slot.hasStartedFetch = false;
@@ -1139,7 +1151,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (grantChanged) {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
-        slot.highestAttachmentGeneration = undefined;
+        clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
         slot.hasStartedFetch = false;
@@ -1149,7 +1161,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (context.capability === "unsupported") {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
-        slot.highestAttachmentGeneration = undefined;
+        clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
         slot.hasStartedFetch = false;
         slot.state = { status: "unsupported" };
         return slot.state;
@@ -1157,7 +1169,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (context.grant === "forbidden") {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
-        slot.highestAttachmentGeneration = undefined;
+        clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
         slot.hasStartedFetch = false;
         slot.state = { status: "forbidden" };
         return slot.state;
@@ -1195,7 +1207,6 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (context.capability === "unknown") {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
-        slot.highestAttachmentGeneration = undefined;
         slot.hasStartedFetch = false;
         slot.state = withAttribution({ status: "loading" as const }, attribution);
         return slot.state;

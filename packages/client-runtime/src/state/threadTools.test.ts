@@ -46,6 +46,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -750,6 +751,20 @@ describe("threadTools state", () => {
       null,
     );
     expect(reattachedNewTimeSig).not.toBe(readySig);
+
+    // Ordinary provider-thread status/updatedAt ticks with unchanged attachment -> identical signature.
+    const baseProjection = makeProjection("ready");
+    const turnStartProjection = {
+      ...baseProjection,
+      providerThreads: [
+        {
+          ...baseProjection.providerThreads[0]!,
+          status: "active" as const,
+          updatedAt: t2,
+        },
+      ],
+    };
+    expect(deriveThreadToolsAttachmentSignature(turnStartProjection, null)).toBe(readySig);
   });
 
   it("checks read capability independently of grants and derives settings signature with project overrides", () => {
@@ -1950,7 +1965,7 @@ describe("threadTools state", () => {
   );
 
   it.effect(
-    "invalidates on same-session same-id provider-thread replacement, drops in-flight retired incarnation replies, preserves cache-hit resumes, and guards generation regressions",
+    "avoids over-fetching on ordinary provider-thread updates, orders replies deterministically by attachmentGeneration, and supersedes in-flight reads on structural changes",
     () =>
       Effect.gen(function* () {
         const registry = yield* makeRegistry;
@@ -1976,11 +1991,13 @@ describe("threadTools state", () => {
         const nativeRowId = ProviderThreadId.make("same-native-row");
         const instanceId = ProviderInstanceId.make("claudeAgent");
         const sameSessionId = ProviderSessionId.make("same-session");
-        const sessionCreatedAt = DateTime.makeUnsafe("2026-11-24T10:00:00.000Z");
-        const makeSameIdStructure = (
-          sessionStatus: "ready" | "running" | "waiting",
-          providerThreadUpdatedAt: string,
-        ) =>
+        const makeStructure = (input: {
+          readonly sessionStatus?: "ready" | "running" | "waiting";
+          readonly sessionCreatedAt?: string;
+          readonly providerThreadStatus?: "idle" | "active";
+          readonly providerThreadUpdatedAt?: string;
+          readonly nativeId?: string;
+        }) =>
           ({
             thread: {
               id: THREAD_ID,
@@ -2002,32 +2019,40 @@ describe("threadTools state", () => {
                 providerSessionId: sameSessionId,
                 nativeThreadRef: {
                   driver: ProviderDriverKind.make("claudeAgent"),
-                  nativeId: "same-native-id",
+                  nativeId: input.nativeId ?? "same-native-id",
                   strength: "strong",
                 },
-                status: sessionStatus === "running" ? "active" : "idle",
-                createdAt: sessionCreatedAt,
-                updatedAt: DateTime.makeUnsafe(providerThreadUpdatedAt),
+                status: input.providerThreadStatus ?? "idle",
+                createdAt: DateTime.makeUnsafe("2026-11-24T10:00:00.000Z"),
+                updatedAt: DateTime.makeUnsafe(
+                  input.providerThreadUpdatedAt ?? "2026-11-24T10:00:00.000Z",
+                ),
               },
             ],
             providerSessions: [
               {
                 id: sameSessionId,
                 providerInstanceId: instanceId,
-                status: sessionStatus,
-                createdAt: sessionCreatedAt,
+                status: input.sessionStatus ?? "ready",
+                createdAt: DateTime.makeUnsafe(
+                  input.sessionCreatedAt ?? "2026-11-24T10:00:00.000Z",
+                ),
               },
             ],
           }) as unknown as ThreadStructure;
 
-        // 1. Settled gen 4 sample: same-session same-ID reload (updatedAt changes while IDs stay identical)
-        //    must invalidate and refetch gen 5 automatically, keep cache-hit resumes ready, and guard gen regressions.
+        // 1. Ordinary turn starts (providerThread.status and updatedAt ticks with unchanged attachment)
+        //    must cause zero extra reads; deterministic attachmentGeneration ordering rejects older replies
+        //    both on Refresh and across collapse/re-expand on the same session grant.
         {
-          const structureAtom = Atom.make<ThreadStructure | null>(
-            makeSameIdStructure("ready", "2026-11-24T10:00:00.000Z"),
-          );
+          const structureAtom = Atom.make<ThreadStructure | null>(makeStructure({}));
           let calls = 0;
-          let reply: ThreadToolsSnapshot = { ...ownerWarmSnapshot, attachmentGeneration: 4 };
+          const gen5Snapshot: ThreadToolsSnapshot = {
+            ...ownerWarmSnapshot,
+            sampledAt: ownerWarmSnapshot.sampledAt + 1_000,
+            attachmentGeneration: 5,
+          };
+          let reply: ThreadToolsSnapshot = gen5Snapshot;
           const tools = createEnvironmentThreadToolsAtoms(makeEmptyRuntime(), {
             serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
             sessionStateAtom: () => Atom.make(allowedSession),
@@ -2046,45 +2071,84 @@ describe("threadTools state", () => {
           });
           const unmount = registry.mount(atom);
           expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
-            Option.some({ status: "ready", snapshot: reply }),
+            Option.some({ status: "ready", snapshot: gen5Snapshot }),
           );
           expect(calls).toBe(1);
 
-          // Same-session/same-ID reload: providerThread.updatedAt advances while IDs and session.createdAt stay identical.
-          const gen5Snapshot: ThreadToolsSnapshot = {
-            ...ownerWarmSnapshot,
-            sampledAt: ownerWarmSnapshot.sampledAt + 1_000,
-            attachmentGeneration: 5,
-          };
-          reply = gen5Snapshot;
-          registry.set(structureAtom, makeSameIdStructure("running", "2026-11-24T10:01:00.000Z"));
+          // Two ordinary provider-thread updates (turn start/tick changing status + updatedAt only) -> 0 extra reads.
+          registry.set(
+            structureAtom,
+            makeStructure({
+              sessionStatus: "running",
+              providerThreadStatus: "active",
+              providerThreadUpdatedAt: "2026-11-24T10:01:00.000Z",
+            }),
+          );
           expect(registry.get(atom)).toEqual({ status: "ready", snapshot: gen5Snapshot });
-          expect(calls).toBe(2);
+          registry.set(
+            structureAtom,
+            makeStructure({
+              sessionStatus: "ready",
+              providerThreadStatus: "idle",
+              providerThreadUpdatedAt: "2026-11-24T10:02:00.000Z",
+            }),
+          );
+          expect(registry.get(atom)).toEqual({ status: "ready", snapshot: gen5Snapshot });
+          expect(calls).toBe(1);
 
-          // Cache-hit resume keeps attachmentGeneration 5 -> settles to ready, not stale.
+          // Cache-hit Refresh keeping attachmentGeneration 5 settles ready, not stale.
           const gen5CacheHit: ThreadToolsSnapshot = {
             ...gen5Snapshot,
             sampledAt: ownerWarmSnapshot.sampledAt + 2_000,
             attachmentGeneration: 5,
           };
           reply = gen5CacheHit;
-          registry.set(structureAtom, makeSameIdStructure("ready", "2026-11-24T10:02:00.000Z"));
+          registry.refresh(atom);
           expect(registry.get(atom)).toEqual({ status: "ready", snapshot: gen5CacheHit });
-          expect(calls).toBe(3);
+          expect(calls).toBe(2);
 
-          // Regressed reply (gen 4 arriving after gen 5 was observed) reconciles once, then settles stale retaining gen 5.
-          reply = { ...ownerWarmSnapshot, attachmentGeneration: 4 };
+          // Regressed Refresh reply (gen 4 < seen gen 5) reconciles once, then settles stale retaining gen 5.
+          const regressedGen4: ThreadToolsSnapshot = {
+            ...ownerWarmSnapshot,
+            attachmentGeneration: 4,
+          };
+          reply = regressedGen4;
           registry.refresh(atom);
           expect(registry.get(atom)).toEqual({ status: "stale", snapshot: gen5CacheHit });
-          expect(calls).toBe(5);
+          expect(calls).toBe(4);
+          const unmounted = yield* Deferred.make<void>();
+          const prevOnNodeRemoved = registry.onNodeRemoved;
+          registry.onNodeRemoved = (node) => {
+            prevOnNodeRemoved?.(node);
+            if (node.atom === atom) Deferred.doneUnsafe(unmounted, Exit.void);
+          };
           unmount();
+          yield* Deferred.await(unmounted);
+          registry.onNodeRemoved = prevOnNodeRemoved;
+
+          // Collapse and re-expand on the same grant still remembers gen 5 for this thread:
+          // an older gen 4 reply cannot become live ready.
+          const remount = registry.mount(atom);
+          expect(registry.get(atom)).toEqual({ status: "stale", snapshot: regressedGen4 });
+          expect(calls).toBe(6);
+
+          // A reply at or above gen 5 (gen 6) settles back to ready.
+          const gen6Snapshot: ThreadToolsSnapshot = {
+            ...gen5Snapshot,
+            sampledAt: ownerWarmSnapshot.sampledAt + 3_000,
+            attachmentGeneration: 6,
+          };
+          reply = gen6Snapshot;
+          registry.refresh(atom);
+          expect(registry.get(atom)).toEqual({ status: "ready", snapshot: gen6Snapshot });
+          expect(calls).toBe(7);
+          remount();
         }
 
-        // 2. In-flight reply from retired incarnation (gen 4) must be dropped when same-ID replacement arrives mid-read.
+        // 2. A structural change arriving while a read is in flight supersedes that read
+        //    and drops its retired reply even when it completes before the replacement read.
         {
-          const structureAtom = Atom.make<ThreadStructure | null>(
-            makeSameIdStructure("ready", "2026-11-24T10:00:00.000Z"),
-          );
+          const structureAtom = Atom.make<ThreadStructure | null>(makeStructure({}));
           const firstReply = yield* Deferred.make<ThreadToolsSnapshot>();
           const secondReply = yield* Deferred.make<ThreadToolsSnapshot>();
           const firstStarted = yield* Deferred.make<void>();
@@ -2116,8 +2180,11 @@ describe("threadTools state", () => {
           yield* Deferred.await(firstStarted);
           expect(calls).toBe(1);
 
-          // Reload occurs while read #1 is still in flight.
-          registry.set(structureAtom, makeSameIdStructure("running", "2026-11-24T10:01:00.000Z"));
+          // Structural session incarnation change arrives while read #1 is in flight.
+          registry.set(
+            structureAtom,
+            makeStructure({ sessionCreatedAt: "2026-11-24T10:05:00.000Z" }),
+          );
           expect(registry.get(atom)).toEqual({ status: "loading" });
           expect(calls).toBe(2);
           yield* Deferred.await(secondStarted);

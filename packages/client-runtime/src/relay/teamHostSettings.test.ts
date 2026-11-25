@@ -1767,7 +1767,7 @@ describe("team host settings", () => {
   );
 
   it.effect(
-    "invalidates Team Host Tools on same-session same-id provider-thread replacement and drops in-flight retired replies",
+    "stays quiet on ordinary Team Host provider-thread ticks and supersedes in-flight reads on structural attachment changes",
     () =>
       Effect.gen(function* () {
         const nativeRowId = ProviderThreadId.make("team-native-row");
@@ -1777,6 +1777,7 @@ describe("team host settings", () => {
         const makeProviderThread = (
           status: OrchestrationV2ProviderThread["status"],
           updatedAtIso: string,
+          nativeId = "same-native-id",
         ): OrchestrationV2ProviderThread => ({
           id: nativeRowId,
           driver: ProviderDriverKind.make("claudeAgent"),
@@ -1786,7 +1787,7 @@ describe("team host settings", () => {
           ownerNodeId: null,
           nativeThreadRef: {
             driver: ProviderDriverKind.make("claudeAgent"),
-            nativeId: "same-native-id",
+            nativeId,
             strength: "strong",
           },
           nativeConversationHeadRef: null,
@@ -1799,6 +1800,18 @@ describe("team host settings", () => {
           createdAt,
           updatedAt: DateTime.makeUnsafe(updatedAtIso),
         });
+        const makeSession = (sessionCreatedAtIso: string): OrchestrationV2ProviderSession =>
+          ({
+            id: sameSessionId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: instanceId,
+            status: "ready" as const,
+            cwd: "/workspace/project",
+            model: null,
+            createdAt: DateTime.makeUnsafe(sessionCreatedAtIso),
+            updatedAt: DateTime.makeUnsafe(sessionCreatedAtIso),
+            lastError: null,
+          }) as unknown as OrchestrationV2ProviderSession;
         const initialProviderThread = makeProviderThread("idle", "2026-11-24T10:00:00.000Z");
         const initialProjection = {
           ...v2Projection,
@@ -1808,19 +1821,7 @@ describe("team host settings", () => {
             providerInstanceId: instanceId,
           },
           providerThreads: [initialProviderThread],
-          providerSessions: [
-            {
-              id: sameSessionId,
-              driver: ProviderDriverKind.make("claudeAgent"),
-              providerInstanceId: instanceId,
-              status: "ready" as const,
-              cwd: "/workspace/project",
-              model: null,
-              createdAt,
-              updatedAt: createdAt,
-              lastError: null,
-            } as unknown as OrchestrationV2ProviderSession,
-          ],
+          providerSessions: [makeSession("2026-11-24T10:00:00.000Z")],
         };
 
         const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
@@ -1878,7 +1879,6 @@ describe("team host settings", () => {
         });
         yield* AtomRegistry.mount(registry, workspace.shell);
         yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
-        // Wait for detail snapshot to hydrate before mounting Tools so read #1 observes gen 4 baseline.
         yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
           Stream.filter(
             (result) =>
@@ -1896,18 +1896,18 @@ describe("team host settings", () => {
         );
         expect(reads).toBe(1);
 
-        // Same-session, same-ID replacement #1 starts read #2 (gen 5, held in flight).
-        const replace1Time = DateTime.makeUnsafe("2026-11-24T10:01:00.000Z");
+        // Ordinary turn-start status/updatedAt tick with unchanged attachment causes ZERO extra reads.
+        const turnTickTime = DateTime.makeUnsafe("2026-11-24T10:01:00.000Z");
         yield* Queue.offer(threadItems, {
           kind: "event",
           sequence: 11,
           event: {
-            id: EventId.make("evt-team-replace-11"),
+            id: EventId.make("evt-team-turn-tick-11"),
             type: "provider-thread.updated",
             threadId: v2ThreadId,
             driver: ProviderDriverKind.make("claudeAgent"),
             providerInstanceId: instanceId,
-            occurredAt: replace1Time,
+            occurredAt: turnTickTime,
             payload: makeProviderThread("active", "2026-11-24T10:01:00.000Z"),
           },
         });
@@ -1917,26 +1917,47 @@ describe("team host settings", () => {
               result._tag === "Success" &&
               result.value?.providerThreads[0] !== undefined &&
               DateTime.toEpochMillis(result.value.providerThreads[0].updatedAt) ===
-                DateTime.toEpochMillis(replace1Time),
+                DateTime.toEpochMillis(turnTickTime),
           ),
           Stream.runHead,
         );
-        expect(registry.get(toolsAtom).status).toBe("loading");
-        yield* Deferred.await(secondReadStarted);
-        expect(reads).toBe(2);
+        expect(registry.get(toolsAtom).status).toBe("ready");
+        expect(reads).toBe(1);
 
-        // While read #2 (gen 5) is still in flight, replacement #2 arrives -> cancels read #2, runs read #3 (gen 6).
+        // Structural replacement #1 (fresh session createdAt) starts read #2 (gen 5, held in flight).
+        const replace1Time = DateTime.makeUnsafe("2026-11-24T10:02:00.000Z");
         yield* Queue.offer(threadItems, {
           kind: "event",
           sequence: 12,
           event: {
             id: EventId.make("evt-team-replace-12"),
-            type: "provider-thread.updated",
+            type: "provider-session.updated",
             threadId: v2ThreadId,
             driver: ProviderDriverKind.make("claudeAgent"),
             providerInstanceId: instanceId,
-            occurredAt: DateTime.makeUnsafe("2026-11-24T10:02:00.000Z"),
-            payload: makeProviderThread("active", "2026-11-24T10:02:00.000Z"),
+            occurredAt: replace1Time,
+            payload: makeSession("2026-11-24T10:02:00.000Z"),
+          },
+        });
+        yield* Deferred.await(secondReadStarted);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "loading"),
+          Stream.runHead,
+        );
+        expect(reads).toBe(2);
+
+        // Structural replacement #2 arrives mid-read -> cancels read #2, runs read #3 (gen 6).
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 13,
+          event: {
+            id: EventId.make("evt-team-replace-13"),
+            type: "provider-session.updated",
+            threadId: v2ThreadId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: instanceId,
+            occurredAt: DateTime.makeUnsafe("2026-11-24T10:03:00.000Z"),
+            payload: makeSession("2026-11-24T10:03:00.000Z"),
           },
         });
         yield* Deferred.succeed(secondReplyGate, undefined);
