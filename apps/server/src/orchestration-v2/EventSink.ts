@@ -664,6 +664,7 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
     readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
+    readonly guardQueueSlots?: boolean;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2078,6 +2079,7 @@ const layerBase: Layer.Layer<
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
       readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
+      readonly guardQueueSlots?: boolean;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2088,7 +2090,7 @@ const layerBase: Layer.Layer<
           const queueMutations = input.queueMutations ?? [];
           const queueRunIds = queueMutations.map(({ runId }) => runId);
           const occupiedSlot =
-            queueRunIds.length === 0
+            input.guardQueueSlots === false || queueRunIds.length === 0
               ? sql`0`
               : sql`EXISTS (${PiDurableDeliveryStore.protectedSteerSlotsQuery(sql, input.threadId, queueRunIds)})`;
           const [thread] = yield* sql<{
@@ -2767,7 +2769,7 @@ const layerBase: Layer.Layer<
               proof,
             ).pipe(Effect.mapError(protectedSteerWriterError));
             if (typeof checked === "string") return checked;
-            const { disposition, state, held } = checked;
+            const { disposition, state, held, preserveWithdrawal } = checked;
             const handoff = yield* work(state, disposition, held).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
@@ -2784,7 +2786,7 @@ const layerBase: Layer.Layer<
               proof,
               disposition,
             }).pipe(Effect.mapError(protectedSteerWriterError));
-            if (disposition === "placed" || disposition === "withdrawn") {
+            if (disposition === "placed" || (disposition === "withdrawn" && !preserveWithdrawal)) {
               yield* settleProtectedMailbox({
                 threadId: state.delivery.threadId,
                 messageId: MessageId.make(state.request.identity.messageId),

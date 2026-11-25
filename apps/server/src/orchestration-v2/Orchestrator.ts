@@ -2562,6 +2562,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let providerTurnId: ProviderTurnId | null = ProviderTurnId.make(
         state.request.identity.providerTurnId,
       );
+      const preserveWithdrawal =
+        disposition === "withdrawn" && restored !== undefined && isExplicitQueueHold(restored);
+      const remainsQueued = disposition === "follow-up" || preserveWithdrawal;
       if (disposition === "follow-up") {
         if (seal === undefined) return yield* conflict;
         const held =
@@ -2667,6 +2670,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId,
           held,
         };
+      } else if (preserveWithdrawal && restored !== undefined) {
+        runId = restored.id;
+        nodeId = followUp.rootNodeId;
+        providerTurnId = null;
       } else if (restored !== undefined) {
         events.push(...queuedRunCancellationEvents(projection, restored, now));
       }
@@ -2684,16 +2691,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             nodeId,
             providerThreadId: sourceAttempt.providerThreadId,
             providerTurnId,
-            ...(item.type === "user_message" && disposition === "follow-up"
+            ...(item.type === "user_message" && remainsQueued
               ? { inputIntent: "queued_turn" as const }
               : {}),
-            status:
-              disposition === "follow-up"
-                ? "pending"
-                : disposition === "placed"
-                  ? "completed"
-                  : "cancelled",
-            completedAt: disposition === "follow-up" ? null : now,
+            status: remainsQueued
+              ? "pending"
+              : disposition === "placed"
+                ? "completed"
+                : "cancelled",
+            completedAt: remainsQueued ? null : now,
             updatedAt: now,
           },
         },
@@ -4463,6 +4469,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const isExplicitQueueHold = (run: OrchestrationV2Run): boolean =>
     run.queueHeld === true && !isAutomaticQueueHold(run);
+
+  const hasProtectedTasksHold = Effect.fn("Orchestrator.hasProtectedTasksHold")(function* (
+    command: Extract<OrchestrationV2Command, { type: "queue.resume" | "message.dispatch" }>,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const held = runs.filter((run) => run.status === "queued" && isExplicitQueueHold(run));
+    const instances = new Set(held.map(({ providerInstanceId }) => providerInstanceId));
+    for (const instanceId of instances) {
+      const adapter = yield* providerAdapters.get(instanceId).pipe(Effect.option);
+      if (Option.isSome(adapter) && !isPiDurableDriver(adapter.value.driver)) continue;
+      const slots = yield* eventSink
+        .pendingPiDurableProtectedSteerSlots(command.threadId)
+        .pipe(mapDispatchError(command));
+      return slots.some((slot) => held.some((run) => run.id === slot.runId));
+    }
+    return false;
+  });
 
   const withQueueHoldCleared = (run: OrchestrationV2Run): OrchestrationV2Run => {
     const { queueHoldReason: _queueHoldReason, ...rest } = run;
@@ -9730,7 +9753,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       sentByUserFromClient &&
       startsOrQueuesRun &&
       !worktreeSetupUnresolved &&
-      !selectedHostHoldsQueue
+      !selectedHostHoldsQueue &&
+      !(yield* hasProtectedTasksHold(command, projection.runs))
         ? yield* Effect.filter(
             projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true),
             (run) => {
@@ -18285,6 +18309,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         if (command.type === "queued-run.start") yield* ensureQueueSlotAvailable(command);
+        if (
+          command.type === "queue.resume" &&
+          (yield* hasProtectedTasksHold(command, projection.runs))
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Wait for the protected steer to settle before resuming its queue.",
+          });
+        }
         const selectedRunId = command.type === "queued-run.start" ? command.runId : undefined;
         const selectedRun =
           selectedRunId === undefined
@@ -20307,6 +20341,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { status: "thread_deleted" } as const;
         });
 
+        const protectedSlots =
+          decision.selectionKind === "all" &&
+          liveThread.hasPiDurableSteers &&
+          decision.targets.some(
+            ({ disposition, fence }) =>
+              (fence.kind === "queue" && disposition === "apply") ||
+              fence.kind === "completionCohort",
+          )
+            ? yield* eventSink
+                .pendingPiDurableProtectedSteerSlots(input.threadId)
+                .pipe(mapDispatchError(syntheticCommand))
+            : [];
+        const protectedRunIds = new Set(protectedSlots.map(({ runId }) => runId));
+        const holdQueuedRun = Effect.fn("Orchestrator.holdQueuedRunForTasks")(function* (
+          run: OrchestrationV2Run,
+        ) {
+          if (isExplicitQueueHold(run) && run.steerWhenReadyRunId === undefined) return;
+          const { steerWhenReadyRunId: _deferred, ...queuedRun } = run;
+          yield* emitEvent({
+            type: "run.updated",
+            threadId: input.threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...queuedRun, queueHeld: true, queueHoldReason: "tasks_stop" },
+          });
+          yield* syncProjectionFromPending();
+        });
+
         for (const target of decision.targets) {
           const fence = target.fence;
           switch (fence.kind) {
@@ -20402,34 +20465,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 break;
               }
 
+              const disposition = protectedRunIds.has(run.id) ? "hold" : target.disposition;
               const mutation = yield* planThreadTaskQueueMutation(
                 run,
                 liveThread.hasPiDurableSteers,
-                target.disposition,
+                disposition,
               );
               queueMutations.set(run.id, mutation);
-              if (target.disposition === "hold") {
-                if (
-                  run.queueHeld !== true ||
-                  run.queueHoldReason !== "tasks_stop" ||
-                  run.steerWhenReadyRunId !== undefined
-                ) {
-                  const { steerWhenReadyRunId: _steerWhenReadyRunId, ...runWithoutDeferredSteer } =
-                    run;
-                  yield* emitEvent({
-                    type: "run.updated",
-                    threadId: input.threadId,
-                    runId: run.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: now,
-                    payload: {
-                      ...runWithoutDeferredSteer,
-                      queueHeld: true,
-                      queueHoldReason: "tasks_stop",
-                    },
-                  });
-                  yield* syncProjectionFromPending();
-                }
+              if (disposition === "hold") {
+                yield* holdQueuedRun(run);
                 outcomes.push({
                   ordinal: target.ordinal,
                   rowKey: target.rowKey,
@@ -20549,6 +20593,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     );
               let cancelQueuedDelivery =
                 deliveryRun === undefined || !cancelledRunIds.has(deliveryRun.id);
+              if (deliveryRun?.status === "queued" && protectedRunIds.has(deliveryRun.id)) {
+                yield* holdQueuedRun(deliveryRun);
+                queueMutations.set(
+                  deliveryRun.id,
+                  yield* planThreadTaskQueueMutation(
+                    deliveryRun,
+                    liveThread.hasPiDurableSteers,
+                    "hold",
+                  ),
+                );
+                cancelQueuedDelivery = false;
+              }
               if (cancelQueuedDelivery && deliveryRun?.status === "queued") {
                 const mutation = yield* planThreadTaskQueueMutation(
                   deliveryRun,
@@ -20828,6 +20884,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             events: emittedEvents,
             cancelPendingStarts,
             queueMutations: [...queueMutations.values()],
+            guardQueueSlots: decision.selectionKind === "row",
             writeReceipt: input.writeReceipt({ outcomes }),
             ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
           })

@@ -1913,7 +1913,9 @@ export const checkProtectedSteerProof = Effect.fn(
     disposition === "follow-up" &&
     (yield* queueStopSequence(state.delivery.threadId, state.delivery.instanceId)) !==
       state.stopSequence;
-  return { state, disposition, held };
+  const preserveWithdrawal =
+    disposition === "withdrawn" && (yield* promotedFollowUpState(state)) === "held";
+  return { state, disposition, held, preserveWithdrawal };
 });
 
 export const recordProtectedSteerProof = Effect.fn(
