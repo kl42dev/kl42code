@@ -389,6 +389,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly threadId: ThreadId;
   readonly scopeKey: string;
   readonly readable: boolean;
+  readonly accessKey: string | null;
   readonly mode: "direct" | "linked" | "targeted";
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
@@ -403,13 +404,15 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const gt = useGT();
   const resolve = useMessages();
   const navigate = useNavigate();
-  const { environmentId, threadId, scopeKey, readable, row, selection } = props;
+  const { environmentId, threadId, scopeKey, readable, accessKey, row, selection } = props;
+  const authorityKey = props.mode !== "linked" && readable ? accessKey : null;
   const actionAllowed = useThreadTaskActionPermission(environmentId, selection);
-  const pending = useIsThreadTaskActionPending(environmentId, threadId, selection);
+  const pending = useIsThreadTaskActionPending(environmentId, threadId, selection, authorityKey);
   const storeFeedback = useThreadTaskActionFeedback(
     environmentId,
     threadId,
     props.mode !== "linked" && readable ? selection : null,
+    authorityKey,
   );
   const dispatchAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
@@ -461,20 +464,21 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       ...(freshRequestId ? { freshRequestId: true } : {}),
     });
     if (result.kind !== "receipt") return;
-    const resolvedOutcome = await resolveReceiptOutcome({
+    const resolved = await resolveReceiptOutcome({
       environmentId,
       threadId,
       receipt: result.receipt,
       row,
       selection: capturedSelection,
+      expectedAccessKey: result.authorityKey,
       sourceLabel: props.sourceLabel,
       resolve,
     });
-    if (resolvedOutcome !== null) {
+    if (resolved.kind === "outcome") {
       setResolvedTargetOutcome({
         scopeKey: capturedScopeKey,
         operationId: result.receipt.operationId,
-        outcome: resolvedOutcome,
+        outcome: resolved.outcome,
       });
     }
   };
@@ -658,14 +662,15 @@ function AgentTasksSectionBody(props: {
   const selected = selectThreadTasks(props.state);
   const stopAllSelection = selected.stopAllAction?.selection ?? null;
   const lastStopAllSelection = lastStopAll?.scopeKey === scopeKey ? lastStopAll.selection : null;
+  const authorityKey =
+    props.readAccess.readable && props.state.mode !== "linked" ? props.readAccess.accessKey : null;
   const activeStopAllFeedbackSelection =
-    props.readAccess.readable && props.state.mode !== "linked"
-      ? (stopAllSelection ?? lastStopAllSelection)
-      : null;
+    authorityKey !== null ? (stopAllSelection ?? lastStopAllSelection) : null;
   const stopAllStoreFeedback = useThreadTaskActionFeedback(
     props.environmentId,
     props.threadId,
     activeStopAllFeedbackSelection,
+    authorityKey,
   );
   const stopAllReceipt = resolveThreadTaskFeedbackReceipt(props.state, stopAllStoreFeedback);
   const stopAllError =
@@ -679,6 +684,7 @@ function AgentTasksSectionBody(props: {
     props.environmentId,
     props.threadId,
     stopAllSelection ?? lastStopAllSelection,
+    authorityKey,
   );
   const dispatchAction = useDispatchThreadTaskAction();
   const canEditSchedules = useAtomValue(
@@ -780,6 +786,7 @@ function AgentTasksSectionBody(props: {
     threadId: props.threadId,
     scopeKey,
     readable: props.readAccess.readable,
+    accessKey: props.readAccess.accessKey,
     mode: props.state.mode,
     canEditSchedules,
     onOpenThread: props.onOpenThread,
@@ -972,6 +979,7 @@ function AgentTasksSectionBody(props: {
                 threadId={props.threadId}
                 scopeKey={scopeKey}
                 readable={props.readAccess.readable}
+                accessKey={props.readAccess.accessKey}
                 mode={props.state.mode}
                 row={item.row}
                 selection={item.selection}

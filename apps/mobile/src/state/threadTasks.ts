@@ -90,12 +90,18 @@ export function useThreadTaskActionPermission(
   );
 }
 
-export function useThreadTaskActionPending(key: string | null): boolean {
-  return useAtomValue(sharedThreadTaskPendingStore.isPendingAtom(key));
+export function useThreadTaskActionPending(
+  key: string | null,
+  authorityKey?: string | null,
+): boolean {
+  return useAtomValue(sharedThreadTaskPendingStore.isPendingAtom(key, authorityKey));
 }
 
-export function useThreadTaskActionFeedback(key: string | null): ThreadTaskActionFeedback | null {
-  return useAtomValue(sharedThreadTaskPendingStore.feedbackAtom(key));
+export function useThreadTaskActionFeedback(
+  key: string | null,
+  authorityKey?: string | null,
+): ThreadTaskActionFeedback | null {
+  return useAtomValue(sharedThreadTaskPendingStore.feedbackAtom(key, authorityKey));
 }
 
 export type ApplyThreadTaskActionOutcome = ExecuteThreadTaskActionOutcome;
@@ -118,6 +124,7 @@ export function useApplyThreadTaskAction() {
       environmentId: input.environmentId,
       threadId: input.threadId,
       selection: input.selection,
+      accessSnapshotAtom: threadTasksEnvironment.accessSnapshotAtom(input.environmentId),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
       createRequestId: () => ThreadTaskRequestId.make(uuidv4()),

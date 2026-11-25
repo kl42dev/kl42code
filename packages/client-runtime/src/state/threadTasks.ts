@@ -422,6 +422,15 @@ export interface ThreadTaskCapturedRequest {
   readonly threadId: ThreadId;
   readonly selection: ThreadTaskSelectionV1;
   readonly requestId: ThreadTaskRequestId;
+  readonly authorityKey?: string | null;
+  readonly replayable?: boolean;
+}
+
+/** @public Monotonic ticket fencing one in-flight Tasks operation against authority changes or supersession. */
+export interface ThreadTaskOperationTicket {
+  readonly id: number;
+  readonly key: string;
+  readonly authorityKey: string | null;
 }
 
 /** @public */
@@ -430,12 +439,14 @@ export type ThreadTaskActionFeedback =
       readonly kind: "receipt";
       readonly receipt: ThreadTaskStopSummaryV1;
       readonly selection?: ThreadTaskSelectionV1;
+      readonly authorityKey?: string | null;
     }
   | {
       readonly kind: "ambiguous";
       readonly request: ThreadTaskCapturedRequest;
       readonly reason: string | null;
       readonly errorMessage?: string | undefined;
+      readonly authorityKey?: string | null;
     }
   | {
       readonly kind: "error";
@@ -443,6 +454,7 @@ export type ThreadTaskActionFeedback =
       readonly retryable?: boolean;
       readonly selection?: ThreadTaskSelectionV1;
       readonly errorMessage?: string | undefined;
+      readonly authorityKey?: string | null;
     };
 
 /** @public Classification of an action RPC error into ambiguous transport loss vs definite server failure. */
@@ -582,127 +594,276 @@ const NO_FEEDBACK_ATOM = Atom.make<ThreadTaskActionFeedback | null>(null).pipe(
   Atom.withLabel("thread-tasks:feedback:none"),
 );
 
+interface StoredThreadTaskFeedback {
+  readonly authorityKey: string | null;
+  readonly feedback: ThreadTaskActionFeedback;
+}
+
+function environmentMatchesPendingKey(key: string, environmentId: EnvironmentId): boolean {
+  const rowPrefix = `["row",${JSON.stringify(environmentId)},`;
+  const allPrefix = `["all",${JSON.stringify(environmentId)},`;
+  return key.startsWith(rowPrefix) || key.startsWith(allPrefix);
+}
+
 /** @public */
 export function createThreadTaskPendingStore() {
-  const pendingKeysAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(
-    Atom.keepAlive,
-    Atom.withLabel("thread-tasks:pending-keys"),
-  );
-  const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskActionFeedback>>(
-    new Map<string, ThreadTaskActionFeedback>(),
+  let nextTicketId = 0;
+  const pendingByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskOperationTicket>>(
+    new Map<string, ThreadTaskOperationTicket>(),
+  ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:pending-keys"));
+  const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, StoredThreadTaskFeedback>>(
+    new Map<string, StoredThreadTaskFeedback>(),
   ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:feedback-by-key"));
+  const lastAuthorityByEnvAtom = Atom.make<ReadonlyMap<EnvironmentId, string>>(
+    new Map<EnvironmentId, string>(),
+  ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:last-authority-by-env"));
 
   const pendingForKey = Atom.family((key: string) =>
-    Atom.make((get) => get(pendingKeysAtom).has(key)).pipe(
+    Atom.make((get) => get(pendingByKeyAtom).has(key)).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`thread-tasks:pending:${key}`),
     ),
   );
+  const pendingForKeyAndAuthority = Atom.family((composite: string) => {
+    const [key, authorityKey] = JSON.parse(composite) as [string, string];
+    return Atom.make((get) => get(pendingByKeyAtom).get(key)?.authorityKey === authorityKey).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`thread-tasks:pending:${composite}`),
+    );
+  });
   const feedbackForKey = Atom.family((key: string) =>
-    Atom.make((get) => get(feedbackByKeyAtom).get(key) ?? null).pipe(
+    Atom.make((get) => get(feedbackByKeyAtom).get(key)?.feedback ?? null).pipe(
       Atom.setIdleTTL(0),
       Atom.withLabel(`thread-tasks:feedback:${key}`),
     ),
   );
+  const feedbackForKeyAndAuthority = Atom.family((composite: string) => {
+    const [key, authorityKey] = JSON.parse(composite) as [string, string];
+    return Atom.make((get) => {
+      const entry = get(feedbackByKeyAtom).get(key);
+      return entry !== undefined && entry.authorityKey === authorityKey ? entry.feedback : null;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:feedback:${composite}`));
+  });
 
   return {
-    isPendingAtom: (key: string | null): Atom.Atom<boolean> =>
-      key === null ? NO_PENDING_ATOM : pendingForKey(key),
-    feedbackAtom: (key: string | null): Atom.Atom<ThreadTaskActionFeedback | null> =>
-      key === null ? NO_FEEDBACK_ATOM : feedbackForKey(key),
-    begin: (registry: AtomRegistry.AtomRegistry, key: string) => {
-      const current = registry.get(pendingKeysAtom);
-      if (!current.has(key)) {
-        const next = new Set(current);
-        next.add(key);
-        registry.set(pendingKeysAtom, next);
-      }
+    isPendingAtom: (key: string | null, authorityKey?: string | null): Atom.Atom<boolean> => {
+      if (key === null || authorityKey === null) return NO_PENDING_ATOM;
+      return authorityKey === undefined
+        ? pendingForKey(key)
+        : pendingForKeyAndAuthority(JSON.stringify([key, authorityKey]));
+    },
+    feedbackAtom: (
+      key: string | null,
+      authorityKey?: string | null,
+    ): Atom.Atom<ThreadTaskActionFeedback | null> => {
+      if (key === null || authorityKey === null) return NO_FEEDBACK_ATOM;
+      return authorityKey === undefined
+        ? feedbackForKey(key)
+        : feedbackForKeyAndAuthority(JSON.stringify([key, authorityKey]));
+    },
+    begin: (
+      registry: AtomRegistry.AtomRegistry,
+      key: string,
+      options?: { readonly authorityKey?: string | null },
+    ): ThreadTaskOperationTicket | null => {
+      const current = registry.get(pendingByKeyAtom);
+      if (current.has(key)) return null;
+      const ticket: ThreadTaskOperationTicket = {
+        id: ++nextTicketId,
+        key,
+        authorityKey: options?.authorityKey ?? null,
+      };
+      const nextPending = new Map(current);
+      nextPending.set(key, ticket);
+      registry.set(pendingByKeyAtom, nextPending);
       const feedback = registry.get(feedbackByKeyAtom);
       if (feedback.has(key)) {
-        const next = new Map(feedback);
-        next.delete(key);
-        registry.set(feedbackByKeyAtom, next);
+        const nextFeedback = new Map(feedback);
+        nextFeedback.delete(key);
+        registry.set(feedbackByKeyAtom, nextFeedback);
       }
+      return ticket;
     },
     finish: (
       registry: AtomRegistry.AtomRegistry,
-      key: string,
+      ticket: ThreadTaskOperationTicket,
       feedback?: ThreadTaskActionFeedback,
-    ) => {
-      const current = registry.get(pendingKeysAtom);
-      if (current.has(key)) {
-        const next = new Set(current);
-        next.delete(key);
-        registry.set(pendingKeysAtom, next);
+    ): boolean => {
+      const current = registry.get(pendingByKeyAtom);
+      const active = current.get(ticket.key);
+      if (active === undefined || active.id !== ticket.id) {
+        return false;
       }
+      const nextPending = new Map(current);
+      nextPending.delete(ticket.key);
+      registry.set(pendingByKeyAtom, nextPending);
       if (feedback !== undefined) {
-        const next = new Map(registry.get(feedbackByKeyAtom));
-        next.set(key, feedback);
-        registry.set(feedbackByKeyAtom, next);
+        const nextFeedback = new Map(registry.get(feedbackByKeyAtom));
+        nextFeedback.set(ticket.key, {
+          authorityKey: ticket.authorityKey,
+          feedback:
+            feedback.authorityKey === undefined
+              ? { ...feedback, authorityKey: ticket.authorityKey }
+              : feedback,
+        });
+        registry.set(feedbackByKeyAtom, nextFeedback);
       }
+      return true;
+    },
+    cancel: (registry: AtomRegistry.AtomRegistry, ticket: ThreadTaskOperationTicket): boolean => {
+      const current = registry.get(pendingByKeyAtom);
+      const active = current.get(ticket.key);
+      if (active === undefined || active.id !== ticket.id) {
+        return false;
+      }
+      const nextPending = new Map(current);
+      nextPending.delete(ticket.key);
+      registry.set(pendingByKeyAtom, nextPending);
+      return true;
+    },
+    reconcileAmbiguousReceipt: (
+      registry: AtomRegistry.AtomRegistry,
+      key: string,
+      authorityKey: string,
+      requestId: ThreadTaskRequestId,
+      feedback: ThreadTaskActionFeedback,
+    ): boolean => {
+      if (registry.get(pendingByKeyAtom).has(key)) return false;
+      const current = registry.get(feedbackByKeyAtom);
+      const existing = current.get(key);
+      if (
+        existing === undefined ||
+        existing.authorityKey !== authorityKey ||
+        existing.feedback.kind !== "ambiguous" ||
+        existing.feedback.request.requestId !== requestId
+      ) {
+        return false;
+      }
+      const next = new Map(current);
+      next.set(key, {
+        authorityKey,
+        feedback: feedback.authorityKey === undefined ? { ...feedback, authorityKey } : feedback,
+      });
+      registry.set(feedbackByKeyAtom, next);
+      return true;
     },
     clear: (registry: AtomRegistry.AtomRegistry, key: string) => {
-      const current = registry.get(pendingKeysAtom);
+      const current = registry.get(pendingByKeyAtom);
       if (current.has(key)) {
-        const next = new Set(current);
+        const next = new Map(current);
         next.delete(key);
-        registry.set(pendingKeysAtom, next);
+        registry.set(pendingByKeyAtom, next);
       }
       const feedback = registry.get(feedbackByKeyAtom);
       if (feedback.has(key)) {
         const next = new Map(feedback);
         next.delete(key);
         registry.set(feedbackByKeyAtom, next);
+      }
+    },
+    syncAuthority: (
+      registry: AtomRegistry.AtomRegistry,
+      environmentId: EnvironmentId,
+      authorityKey: string,
+    ) => {
+      const currentPending = registry.get(pendingByKeyAtom);
+      let nextPending: Map<string, ThreadTaskOperationTicket> | null = null;
+      for (const [key, ticket] of currentPending.entries()) {
+        if (
+          environmentMatchesPendingKey(key, environmentId) &&
+          ticket.authorityKey !== authorityKey
+        ) {
+          nextPending ??= new Map(currentPending);
+          nextPending.delete(key);
+        }
+      }
+      if (nextPending !== null) {
+        registry.set(pendingByKeyAtom, nextPending);
+      }
+      const currentFeedback = registry.get(feedbackByKeyAtom);
+      let nextFeedback: Map<string, StoredThreadTaskFeedback> | null = null;
+      for (const [key, entry] of currentFeedback.entries()) {
+        if (
+          environmentMatchesPendingKey(key, environmentId) &&
+          entry.authorityKey !== authorityKey
+        ) {
+          nextFeedback ??= new Map(currentFeedback);
+          nextFeedback.delete(key);
+        }
+      }
+      if (nextFeedback !== null) {
+        registry.set(feedbackByKeyAtom, nextFeedback);
+      }
+      const currentAuthority = registry.get(lastAuthorityByEnvAtom);
+      if (currentAuthority.get(environmentId) !== authorityKey) {
+        const nextAuthority = new Map(currentAuthority);
+        nextAuthority.set(environmentId, authorityKey);
+        registry.set(lastAuthorityByEnvAtom, nextAuthority);
       }
     },
     clearEnvironment: (
       registry: AtomRegistry.AtomRegistry,
       environmentId: EnvironmentId,
-      options?: { readonly preserveAmbiguous?: boolean },
+      options?: { readonly preserveAmbiguousForAuthority?: string | null },
     ) => {
-      const preserveAmbiguous = options?.preserveAmbiguous === true;
-      const rowPrefix = `["row",${JSON.stringify(environmentId)},`;
-      const allPrefix = `["all",${JSON.stringify(environmentId)},`;
-      const matches = (key: string) => key.startsWith(rowPrefix) || key.startsWith(allPrefix);
-      const current = registry.get(pendingKeysAtom);
-      if ([...current].some(matches)) {
-        const next = new Set(current);
-        for (const key of current) {
-          if (matches(key)) next.delete(key);
+      const preserveAuth = options?.preserveAmbiguousForAuthority ?? null;
+      const current = registry.get(pendingByKeyAtom);
+      let nextPending: Map<string, ThreadTaskOperationTicket> | null = null;
+      for (const [key, ticket] of current.entries()) {
+        if (
+          environmentMatchesPendingKey(key, environmentId) &&
+          (preserveAuth === null || ticket.authorityKey !== preserveAuth)
+        ) {
+          nextPending ??= new Map(current);
+          nextPending.delete(key);
         }
-        registry.set(pendingKeysAtom, next);
+      }
+      if (nextPending !== null) {
+        registry.set(pendingByKeyAtom, nextPending);
       }
       const feedback = registry.get(feedbackByKeyAtom);
-      if (
-        [...feedback.entries()].some(
-          ([key, entry]) => matches(key) && (!preserveAmbiguous || entry.kind !== "ambiguous"),
-        )
-      ) {
-        const next = new Map(feedback);
-        for (const [key, entry] of feedback.entries()) {
-          if (matches(key) && (!preserveAmbiguous || entry.kind !== "ambiguous")) {
-            next.delete(key);
-          }
+      let nextFeedback: Map<string, StoredThreadTaskFeedback> | null = null;
+      for (const [key, entry] of feedback.entries()) {
+        const keep =
+          preserveAuth !== null &&
+          entry.authorityKey === preserveAuth &&
+          entry.feedback.kind === "ambiguous";
+        if (environmentMatchesPendingKey(key, environmentId) && !keep) {
+          nextFeedback ??= new Map(feedback);
+          nextFeedback.delete(key);
         }
-        registry.set(feedbackByKeyAtom, next);
+      }
+      if (nextFeedback !== null) {
+        registry.set(feedbackByKeyAtom, nextFeedback);
+      }
+      if (preserveAuth === null) {
+        const currentAuthority = registry.get(lastAuthorityByEnvAtom);
+        if (currentAuthority.has(environmentId)) {
+          const nextAuthority = new Map(currentAuthority);
+          nextAuthority.delete(environmentId);
+          registry.set(lastAuthorityByEnvAtom, nextAuthority);
+        }
       }
     },
     ambiguousForThread: (
       registry: AtomRegistry.AtomRegistry,
       environmentId: EnvironmentId,
       threadId: ThreadId,
+      authorityKey: string,
     ): ReadonlyArray<{ readonly key: string; readonly request: ThreadTaskCapturedRequest }> => {
-      const pending = registry.get(pendingKeysAtom);
+      const pending = registry.get(pendingByKeyAtom);
       const result: Array<{ readonly key: string; readonly request: ThreadTaskCapturedRequest }> =
         [];
       for (const [key, entry] of registry.get(feedbackByKeyAtom).entries()) {
         if (
-          entry.kind === "ambiguous" &&
+          entry.authorityKey === authorityKey &&
+          entry.feedback.kind === "ambiguous" &&
           !pending.has(key) &&
-          entry.request.environmentId === environmentId &&
-          entry.request.threadId === threadId
+          entry.feedback.request.environmentId === environmentId &&
+          entry.feedback.request.threadId === threadId &&
+          entry.feedback.request.authorityKey === authorityKey
         ) {
-          result.push({ key, request: entry.request });
+          result.push({ key, request: entry.feedback.request });
         }
       }
       return result;
@@ -714,25 +875,30 @@ export function createThreadTaskPendingStore() {
         readonly environmentId: EnvironmentId;
         readonly threadId: ThreadId;
         readonly selection: ThreadTaskSelectionV1;
+        readonly authorityKey?: string | null;
         readonly freshRequestId?: boolean;
       },
       createId: () => ThreadTaskRequestId,
     ): ThreadTaskRequestId => {
       const existing = registry.get(feedbackByKeyAtom).get(key);
+      const targetAuthority = target.authorityKey ?? null;
       if (
         target.freshRequestId !== true &&
-        existing?.kind === "ambiguous" &&
-        existing.request.environmentId === target.environmentId &&
-        existing.request.threadId === target.threadId &&
-        JSON.stringify(existing.request.selection) === JSON.stringify(target.selection)
+        existing !== undefined &&
+        existing.authorityKey === targetAuthority &&
+        existing.feedback.kind === "ambiguous" &&
+        existing.feedback.request.environmentId === target.environmentId &&
+        existing.feedback.request.threadId === target.threadId &&
+        JSON.stringify(existing.feedback.request.selection) === JSON.stringify(target.selection)
       ) {
-        return existing.request.requestId;
+        return existing.feedback.request.requestId;
       }
       return createId();
     },
     reset: (registry: AtomRegistry.AtomRegistry) => {
-      registry.set(pendingKeysAtom, new Set());
+      registry.set(pendingByKeyAtom, new Map());
       registry.set(feedbackByKeyAtom, new Map());
+      registry.set(lastAuthorityByEnvAtom, new Map());
     },
   };
 }
@@ -785,10 +951,13 @@ export const sharedThreadTaskPendingStore = createThreadTaskPendingStore();
 /** @public Outcome of executing an exact Tasks action through the shared pending/feedback/replay store. */
 export type ExecuteThreadTaskActionOutcome =
   | { readonly kind: "skipped" }
+  | { readonly kind: "discarded" }
   | {
       readonly kind: "receipt";
       readonly requestId: ThreadTaskRequestId;
       readonly receipt: ThreadTaskStopSummaryV1;
+      readonly authorityKey: string | null;
+      readonly ticket: ThreadTaskOperationTicket;
     }
   | {
       readonly kind: "ambiguous";
@@ -796,6 +965,8 @@ export type ExecuteThreadTaskActionOutcome =
       readonly reason: string | null;
       readonly errorMessage?: string | undefined;
       readonly error?: unknown;
+      readonly authorityKey: string | null;
+      readonly ticket: ThreadTaskOperationTicket;
     }
   | {
       readonly kind: "error";
@@ -804,11 +975,14 @@ export type ExecuteThreadTaskActionOutcome =
       readonly retryable: boolean;
       readonly errorMessage?: string | undefined;
       readonly error: unknown;
+      readonly authorityKey: string | null;
+      readonly ticket: ThreadTaskOperationTicket;
     };
 
 /**
- * @public Executes one exact Tasks action with per-registry deduplication, lost-reply request-ID
- * replay, and definite-failure fresh-ID retry against the original captured selection.
+ * @public Executes one exact Tasks action with per-registry deduplication, admitting-authority and
+ * ticket fencing, lost-reply request-ID replay, and definite-failure fresh-ID retry against the
+ * original captured selection.
  */
 export async function executeThreadTaskAction(input: {
   readonly registry: AtomRegistry.AtomRegistry;
@@ -816,6 +990,10 @@ export async function executeThreadTaskAction(input: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly selection: ThreadTaskSelectionV1;
+  readonly authorityKey?: string | null;
+  readonly replayable?: boolean;
+  readonly accessSnapshotAtom?: Atom.Atom<ThreadTasksAccessSnapshot>;
+  readonly isAuthorityCurrent?: () => boolean;
   readonly requestId?: ThreadTaskRequestId;
   readonly freshRequestId?: boolean;
   readonly createRequestId: () => ThreadTaskRequestId;
@@ -829,83 +1007,154 @@ export async function executeThreadTaskAction(input: {
 }): Promise<ExecuteThreadTaskActionOutcome> {
   const store = input.pendingStore ?? sharedThreadTaskPendingStore;
   const key = threadTaskSelectionPendingKey(input.environmentId, input.threadId, input.selection);
-  if (input.registry.get(store.isPendingAtom(key))) {
-    return { kind: "skipped" };
-  }
-  const requestId =
-    input.requestId ??
-    store.resolveRequestId(
-      input.registry,
-      key,
-      {
-        environmentId: input.environmentId,
-        threadId: input.threadId,
-        selection: input.selection,
-        ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
-      },
-      input.createRequestId,
-    );
-  const request: ThreadTaskCapturedRequest = {
-    environmentId: input.environmentId,
-    threadId: input.threadId,
-    selection: input.selection,
-    requestId,
-  };
-  store.begin(input.registry, key);
-  const result = await input.run({
-    threadId: input.threadId,
-    requestId,
-    selection: input.selection,
-  });
-  if (result._tag === "Success") {
-    const receipt = result.value.receipt;
-    store.finish(input.registry, key, {
-      kind: "receipt",
-      receipt,
+  const unmountAccess =
+    input.accessSnapshotAtom !== undefined ? input.registry.mount(input.accessSnapshotAtom) : null;
+  let unsubscribeAccess: (() => void) | null = null;
+  try {
+    if (input.isAuthorityCurrent !== undefined && !input.isAuthorityCurrent()) {
+      return { kind: "discarded" };
+    }
+    const initialSnapshot =
+      input.accessSnapshotAtom !== undefined ? input.registry.get(input.accessSnapshotAtom) : null;
+    if (
+      initialSnapshot !== null &&
+      (initialSnapshot.kind === "denied" || initialSnapshot.kind === "unsupported")
+    ) {
+      return { kind: "discarded" };
+    }
+    const authorityKey =
+      input.authorityKey !== undefined
+        ? input.authorityKey
+        : initialSnapshot?.kind === "ready"
+          ? initialSnapshot.accessKey
+          : null;
+    const admittedRouteKey = initialSnapshot?.kind === "ready" ? initialSnapshot.routeKey : null;
+    const replayable =
+      authorityKey !== null &&
+      (input.replayable !== undefined
+        ? input.replayable
+        : initialSnapshot?.kind === "ready" && initialSnapshot.identityVerified);
+
+    const requestId =
+      input.requestId ??
+      store.resolveRequestId(
+        input.registry,
+        key,
+        {
+          environmentId: input.environmentId,
+          threadId: input.threadId,
+          selection: input.selection,
+          authorityKey,
+          ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
+        },
+        input.createRequestId,
+      );
+    const request: ThreadTaskCapturedRequest = {
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      selection: input.selection,
+      requestId,
+      authorityKey,
+      replayable,
+    };
+    const ticket = store.begin(input.registry, key, { authorityKey });
+    if (ticket === null) {
+      return { kind: "skipped" };
+    }
+    let authorityLost = false;
+    if (input.accessSnapshotAtom !== undefined && authorityKey !== null) {
+      unsubscribeAccess = input.registry.subscribe(input.accessSnapshotAtom, (snapshot) => {
+        if (
+          snapshot.kind === "denied" ||
+          snapshot.kind === "unsupported" ||
+          (snapshot.kind === "ready" && snapshot.accessKey !== authorityKey) ||
+          (admittedRouteKey !== null &&
+            snapshot.routeKey !== null &&
+            snapshot.routeKey !== admittedRouteKey)
+        ) {
+          authorityLost = true;
+          store.cancel(input.registry, ticket);
+        }
+      });
+    }
+    const result = await input.run({
+      threadId: input.threadId,
+      requestId,
       selection: input.selection,
     });
-    return { kind: "receipt", requestId, receipt };
-  }
-  if (result._tag === "Interrupted") {
-    store.finish(input.registry, key, {
-      kind: "ambiguous",
-      request,
-      reason: "unavailable",
-    });
-    return { kind: "ambiguous", request, reason: "unavailable" };
-  }
-  const classified = classifyThreadTaskActionError(result.error);
-  const errorMessage = formatThreadTaskActionErrorMessage(result.error);
-  if (classified.kind === "ambiguous") {
-    store.finish(input.registry, key, {
-      kind: "ambiguous",
-      request,
+    if (authorityLost || (input.isAuthorityCurrent !== undefined && !input.isAuthorityCurrent())) {
+      store.cancel(input.registry, ticket);
+      return { kind: "discarded" };
+    }
+    if (result._tag === "Success") {
+      const receipt = result.value.receipt;
+      const committed = store.finish(input.registry, ticket, {
+        kind: "receipt",
+        receipt,
+        selection: input.selection,
+        authorityKey,
+      });
+      return committed
+        ? { kind: "receipt", requestId, receipt, authorityKey, ticket }
+        : { kind: "discarded" };
+    }
+    if (result._tag === "Interrupted") {
+      const committed = store.finish(input.registry, ticket, {
+        kind: "ambiguous",
+        request,
+        reason: "unavailable",
+        authorityKey,
+      });
+      return committed
+        ? { kind: "ambiguous", request, reason: "unavailable", authorityKey, ticket }
+        : { kind: "discarded" };
+    }
+    const classified = classifyThreadTaskActionError(result.error);
+    const errorMessage = formatThreadTaskActionErrorMessage(result.error);
+    if (classified.kind === "ambiguous") {
+      const committed = store.finish(input.registry, ticket, {
+        kind: "ambiguous",
+        request,
+        reason: classified.reason,
+        authorityKey,
+        ...(errorMessage === undefined ? {} : { errorMessage }),
+      });
+      return committed
+        ? {
+            kind: "ambiguous",
+            request,
+            reason: classified.reason,
+            authorityKey,
+            ticket,
+            ...(errorMessage === undefined ? {} : { errorMessage }),
+            error: result.error,
+          }
+        : { kind: "discarded" };
+    }
+    const committed = store.finish(input.registry, ticket, {
+      kind: "error",
       reason: classified.reason,
+      retryable: classified.retryable,
+      selection: input.selection,
+      authorityKey,
       ...(errorMessage === undefined ? {} : { errorMessage }),
     });
-    return {
-      kind: "ambiguous",
-      request,
-      reason: classified.reason,
-      ...(errorMessage === undefined ? {} : { errorMessage }),
-      error: result.error,
-    };
+    return committed
+      ? {
+          kind: "error",
+          requestId,
+          reason: classified.reason,
+          retryable: classified.retryable,
+          authorityKey,
+          ticket,
+          ...(errorMessage === undefined ? {} : { errorMessage }),
+          error: result.error,
+        }
+      : { kind: "discarded" };
+  } finally {
+    unsubscribeAccess?.();
+    unmountAccess?.();
   }
-  store.finish(input.registry, key, {
-    kind: "error",
-    reason: classified.reason,
-    retryable: classified.retryable,
-    selection: input.selection,
-    ...(errorMessage === undefined ? {} : { errorMessage }),
-  });
-  return {
-    kind: "error",
-    requestId,
-    reason: classified.reason,
-    retryable: classified.retryable,
-    ...(errorMessage === undefined ? {} : { errorMessage }),
-    error: result.error,
-  };
 }
 
 const EMPTY_RECEIPTS_MAP: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1> = new Map();
@@ -1323,7 +1572,8 @@ const isSessionHttpClientUnavailable = Schema.is(SessionHttpClientUnavailable);
 
 type TasksCapability = "threadTasksV1" | "peerThreadTasksRelayV1";
 
-type TasksAccessSnapshot =
+/** @public Live read-access snapshot for a Tasks destination. */
+export type ThreadTasksAccessSnapshot =
   | { readonly kind: "loading"; readonly routeKey: string | null }
   | { readonly kind: "offline"; readonly routeKey: string | null }
   | { readonly kind: "unsupported"; readonly routeKey: string }
@@ -1334,13 +1584,17 @@ type TasksAccessSnapshot =
       readonly accessKey: string;
       readonly socket: RpcSession;
       readonly actionsSupported: boolean;
+      readonly identityVerified: boolean;
     };
+
+type TasksAccessSnapshot = ThreadTasksAccessSnapshot;
 
 /** @public Authenticated read-access identity and action support for a Tasks destination. */
 export interface ThreadTasksReadAccess {
   readonly readable: boolean;
   readonly accessKey: string | null;
   readonly actionsSupported: boolean;
+  readonly identityVerified?: boolean;
 }
 
 /** @public Session lookup value consumed by Tasks read-access scoping. */
@@ -1351,10 +1605,22 @@ export type ThreadTasksSocketSessionState =
 const LOADING_ACCESS: TasksAccessSnapshot = { kind: "loading", routeKey: null };
 const OFFLINE_ACCESS: TasksAccessSnapshot = { kind: "offline", routeKey: null };
 
+const targetIdentityIds = new WeakMap<object, number>();
+let nextTargetIdentityId = 0;
+
+function objectIdentityId(value: object): number {
+  let id = targetIdentityIds.get(value);
+  if (id === undefined) {
+    id = ++nextTargetIdentityId;
+    targetIdentityIds.set(value, id);
+  }
+  return id;
+}
+
 function preparedRouteKey(prepared: PreparedConnection): string {
   switch (prepared.target._tag) {
     case "TeamHostConnectionTarget":
-      return `team-host:${prepared.target.origin}`;
+      return `team-host:${prepared.target.origin}:t${objectIdentityId(prepared.target)}`;
     case "PrimaryConnectionTarget":
       return `primary:${prepared.httpBaseUrl}`;
     case "BearerConnectionTarget":
@@ -1384,7 +1650,8 @@ function sameAccessSnapshot(left: TasksAccessSnapshot, right: TasksAccessSnapsho
     return (
       left.accessKey === right.accessKey &&
       left.socket === right.socket &&
-      left.actionsSupported === right.actionsSupported
+      left.actionsSupported === right.actionsSupported &&
+      left.identityVerified === right.identityVerified
     );
   }
   return true;
@@ -1494,11 +1761,12 @@ function reduceTasksStream(input: {
   readonly openSessionStream: (
     session: RpcSession,
   ) => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
-  readonly onSessionChange?: () => Effect.Effect<void>;
+  readonly onSessionChange?: (accessKey: string) => Effect.Effect<void>;
+  readonly onAuthoritySync?: (accessKey: string) => Effect.Effect<void>;
   readonly onAuthorityReset?: () => Effect.Effect<void>;
   readonly onReadyCut?: (
     cut: Cut,
-    session: RpcSession,
+    access: Extract<TasksAccessSnapshot, { readonly kind: "ready" }>,
   ) => Effect.Effect<void, never, EnvironmentSupervisor>;
 }): Stream.Stream<ThreadTasksState, never, EnvironmentRegistry> {
   const states: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> = Stream.suspend(
@@ -1514,16 +1782,21 @@ function reduceTasksStream(input: {
         currentState = reduceThreadTasks(currentState, event);
         return currentState;
       };
-      const resetSession = () =>
-        (input.onSessionChange ?? input.onAuthorityReset)?.() ?? Effect.void;
+      const resetSession = (accessKey: string) =>
+        input.onSessionChange !== undefined
+          ? input.onSessionChange(accessKey)
+          : (input.onAuthorityReset?.() ?? Effect.void);
+      const syncAuthority = (accessKey: string) =>
+        input.onAuthoritySync?.(accessKey) ?? Effect.void;
       const resetAuthority = () => input.onAuthorityReset?.() ?? Effect.void;
 
       const runAttempt = (
-        session: RpcSession,
+        access: Extract<TasksAccessSnapshot, { readonly kind: "ready" }>,
         attempt: number,
         initialRetainCut: boolean,
       ): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
         Stream.suspend(() => {
+          const session = access.socket;
           const connectionId = `${input.mode}:${++connectionSeq}`;
           lastConnectionId = connectionId;
           let retryReason: Unavailable | null = null;
@@ -1547,7 +1820,7 @@ function reduceTasksStream(input: {
               next.cut !== null &&
               next.cut.ownerAvailability === "complete" &&
               input.onReadyCut !== undefined
-                ? input.onReadyCut(next.cut, session)
+                ? input.onReadyCut(next.cut, access)
                 : Effect.void,
             ),
             Stream.takeUntil((next) => {
@@ -1619,7 +1892,7 @@ function reduceTasksStream(input: {
               Stream.concat(
                 Stream.fromEffect(Effect.sleep(delay)).pipe(
                   Stream.drain,
-                  Stream.concat(runAttempt(session, attempt + 1, currentState.cut !== null)),
+                  Stream.concat(runAttempt(access, attempt + 1, currentState.cut !== null)),
                 ),
               ),
             );
@@ -1745,20 +2018,15 @@ function reduceTasksStream(input: {
                 lastRouteKey = access.routeKey;
                 lastSocket = access.socket;
                 const retainCut = sameAccess && currentState.cut !== null;
-                const attemptStream = runAttempt(access.socket, 0, retainCut);
-                if (authorityChanged) {
-                  return Stream.fromEffect(resetAuthority()).pipe(
-                    Stream.drain,
-                    Stream.concat(attemptStream),
-                  );
-                }
-                if (socketChanged) {
-                  return Stream.fromEffect(resetSession()).pipe(
-                    Stream.drain,
-                    Stream.concat(attemptStream),
-                  );
-                }
-                return attemptStream;
+                const attemptStream = runAttempt(access, 0, retainCut);
+                const prelude = authorityChanged
+                  ? resetAuthority().pipe(Effect.andThen(syncAuthority(access.accessKey)))
+                  : socketChanged
+                    ? resetSession(access.accessKey).pipe(
+                        Effect.andThen(syncAuthority(access.accessKey)),
+                      )
+                    : syncAuthority(access.accessKey);
+                return Stream.fromEffect(prelude).pipe(Stream.drain, Stream.concat(attemptStream));
               }
             }
           },
@@ -1872,7 +2140,11 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           }
           const currentSocket = socketOpt.value;
 
-          const fromConfig = (config: ServerConfig, accessKey: string): TasksAccessSnapshot => {
+          const fromConfig = (
+            config: ServerConfig,
+            accessKey: string,
+            identityVerified: boolean,
+          ): TasksAccessSnapshot => {
             if (config.environment.capabilities[capability] !== true) {
               return { kind: "unsupported", routeKey };
             }
@@ -1882,18 +2154,22 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
               accessKey,
               socket: currentSocket,
               actionsSupported: config.environment.capabilities.threadTaskActionsV1 === true,
+              identityVerified,
             };
           };
 
-          const resolveCapabilities = (accessKey: string): Effect.Effect<TasksAccessSnapshot> => {
+          const resolveCapabilities = (
+            accessKey: string,
+            identityVerified: boolean,
+          ): Effect.Effect<TasksAccessSnapshot> => {
             const cached = configBySocket.get(currentSocket);
             if (cached !== undefined) {
-              return Effect.succeed(fromConfig(cached, accessKey));
+              return Effect.succeed(fromConfig(cached, accessKey, identityVerified));
             }
             return currentSocket.initialConfig.pipe(
               Effect.map((config) => {
                 configBySocket.set(currentSocket, config);
-                return fromConfig(config, accessKey);
+                return fromConfig(config, accessKey, identityVerified);
               }),
               Effect.catchCause((cause) => {
                 const reason = unavailableReasonFromCause(cause);
@@ -1919,7 +2195,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
             }
             const accessKey = `${routeKey}:${profile}:${[...lease.permissions].sort().join(",")}`;
             return lease.valid.pipe(
-              Effect.andThen(resolveCapabilities(accessKey)),
+              Effect.andThen(resolveCapabilities(accessKey, true)),
               Effect.catch((error) =>
                 Effect.succeed<TasksAccessSnapshot>(
                   isConnectionBlockedError(error) &&
@@ -1932,7 +2208,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           }
 
           if (!hasPreparedRef && !hasExplicitSessionState) {
-            return resolveCapabilities(routeKey);
+            return resolveCapabilities(routeKey, false);
           }
 
           const sessionResult = get(socketSessionStateAtom(environmentId));
@@ -1943,7 +2219,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
             sessionResult._tag === "Failure" &&
             isSessionHttpClientUnavailable(Cause.squash(sessionResult.cause))
           ) {
-            return resolveCapabilities(routeKey);
+            return resolveCapabilities(routeKey, false);
           }
           const checked = AsyncResult.getOrElse(sessionResult, () => null);
           if (checked === null) {
@@ -1967,7 +2243,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           if (!session.authenticated || !sessionGrantsScope(session, AuthOrchestrationReadScope)) {
             return Effect.succeed({ kind: "denied", routeKey });
           }
-          return resolveCapabilities(sessionAccessIdentityKey(routeKey, session));
+          return resolveCapabilities(sessionAccessIdentityKey(routeKey, session), route !== null);
         })
         .pipe(
           Atom.setIdleTTL(0),
@@ -2001,12 +2277,14 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           readable: true,
           accessKey: snapshot.accessKey,
           actionsSupported: snapshot.actionsSupported,
+          identityVerified: snapshot.identityVerified,
         };
       }
       return {
         readable: false,
         accessKey: null,
         actionsSupported: false,
+        identityVerified: false,
       };
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:read-access:${environmentId}`)),
   );
@@ -2016,18 +2294,39 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
     ownerEnvId: EnvironmentId,
     ownerThreadId: ThreadId,
     cut: Cut,
-    session: RpcSession,
+    access: Extract<TasksAccessSnapshot, { readonly kind: "ready" }>,
   ) {
-    const pending = pendingStore.ambiguousForThread(registry, ownerEnvId, ownerThreadId);
+    const session = access.socket;
+    pendingStore.syncAuthority(registry, ownerEnvId, access.accessKey);
+    const pending = pendingStore.ambiguousForThread(
+      registry,
+      ownerEnvId,
+      ownerThreadId,
+      access.accessKey,
+    );
     if (pending.length === 0) return;
+    const isCurrentAuthority = () => {
+      const snapshot = registry.get(accessAtom(ownerEnvId)("threadTasksV1"));
+      return (
+        snapshot.kind === "ready" &&
+        snapshot.identityVerified &&
+        snapshot.accessKey === access.accessKey &&
+        snapshot.socket === session
+      );
+    };
     for (const { key, request } of pending) {
       const existingReceipt = cut.receipts.get(request.requestId);
       if (existingReceipt !== undefined) {
-        pendingStore.finish(registry, key, {
+        pendingStore.reconcileAmbiguousReceipt(registry, key, access.accessKey, request.requestId, {
           kind: "receipt",
           receipt: existingReceipt,
           selection: request.selection,
+          authorityKey: access.accessKey,
         });
+        continue;
+      }
+      // Automatic replay requires the same verified route and identity at admission and reconnect.
+      if (!access.identityVerified || request.replayable !== true) {
         continue;
       }
       const replayInput: ApplyThreadTaskActionInputV1 = {
@@ -2036,56 +2335,62 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
         selection: request.selection,
       };
       yield* Effect.gen(function* () {
+        if (!isCurrentAuthority()) return;
         const config = yield* session.initialConfig;
         if (config.environment.capabilities.threadTaskActionsV1 !== true) {
           return;
         }
-        pendingStore.begin(registry, key);
-        const result = yield* executeReplay(
-          registry,
-          { environmentId: ownerEnvId, input: replayInput },
-          session,
+        if (!isCurrentAuthority()) return;
+        const ticket = pendingStore.begin(registry, key, { authorityKey: access.accessKey });
+        if (ticket === null) return;
+        const exit = yield* Effect.exit(
+          executeReplay(registry, { environmentId: ownerEnvId, input: replayInput }, session),
         );
-        pendingStore.finish(registry, key, {
-          kind: "receipt",
-          receipt: result.receipt,
-          selection: request.selection,
-        });
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.sync(() => {
-            if (Cause.hasInterruptsOnly(cause)) {
-              pendingStore.finish(registry, key, {
-                kind: "ambiguous",
-                request,
-                reason: "unavailable",
-              });
-              return;
-            }
-            const error = Cause.squash(cause);
-            const classified = classifyThreadTaskActionError(error);
-            const errorMessage = formatThreadTaskActionErrorMessage(error);
-            if (classified.kind === "ambiguous") {
-              pendingStore.finish(registry, key, {
-                kind: "ambiguous",
-                request,
-                reason: classified.reason,
-                ...(errorMessage === undefined ? {} : { errorMessage }),
-              });
-            } else {
-              pendingStore.finish(registry, key, {
-                kind: "error",
-                reason: classified.reason,
-                retryable: classified.retryable,
-                selection: request.selection,
-                ...(errorMessage === undefined ? {} : { errorMessage }),
-              });
-            }
-          }),
-        ),
-        Effect.forkChild,
-        Effect.asVoid,
-      );
+        if (!isCurrentAuthority()) {
+          pendingStore.cancel(registry, ticket);
+          return;
+        }
+        if (exit._tag === "Success") {
+          pendingStore.finish(registry, ticket, {
+            kind: "receipt",
+            receipt: exit.value.receipt,
+            selection: request.selection,
+            authorityKey: access.accessKey,
+          });
+          return;
+        }
+        const cause = exit.cause;
+        if (Cause.hasInterruptsOnly(cause)) {
+          pendingStore.finish(registry, ticket, {
+            kind: "ambiguous",
+            request,
+            reason: "unavailable",
+            authorityKey: access.accessKey,
+          });
+          return;
+        }
+        const error = Cause.squash(cause);
+        const classified = classifyThreadTaskActionError(error);
+        const errorMessage = formatThreadTaskActionErrorMessage(error);
+        if (classified.kind === "ambiguous") {
+          pendingStore.finish(registry, ticket, {
+            kind: "ambiguous",
+            request,
+            reason: classified.reason,
+            authorityKey: access.accessKey,
+            ...(errorMessage === undefined ? {} : { errorMessage }),
+          });
+        } else {
+          pendingStore.finish(registry, ticket, {
+            kind: "error",
+            reason: classified.reason,
+            retryable: classified.retryable,
+            selection: request.selection,
+            authorityKey: access.accessKey,
+            ...(errorMessage === undefined ? {} : { errorMessage }),
+          });
+        }
+      }).pipe(Effect.forkChild, Effect.asVoid);
     }
   });
   const directOpenAtom = Atom.family((key: string) =>
@@ -2131,12 +2436,20 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                 ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
                 rpcInput,
               ),
-            onSessionChange: () =>
+            onSessionChange: (accessKey) =>
               Effect.sync(() => {
                 try {
                   pendingStore.clearEnvironment(get.registry, ownerEnvId, {
-                    preserveAmbiguous: true,
+                    preserveAmbiguousForAuthority: accessKey,
                   });
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+            onAuthoritySync: (accessKey) =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.syncAuthority(get.registry, ownerEnvId, accessKey);
                 } catch {
                   // Registry disposal already cleared atoms.
                 }
@@ -2149,8 +2462,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                   // Registry disposal already cleared atoms.
                 }
               }),
-            onReadyCut: (cut, session) =>
-              reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, session).pipe(
+            onReadyCut: (cut, access) =>
+              reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, access).pipe(
                 Effect.ignoreCause,
               ),
           }),
@@ -2191,12 +2504,20 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                 ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
                 rpcInput,
               ),
-            onSessionChange: () =>
+            onSessionChange: (accessKey) =>
               Effect.sync(() => {
                 try {
                   pendingStore.clearEnvironment(get.registry, ownerEnvId, {
-                    preserveAmbiguous: true,
+                    preserveAmbiguousForAuthority: accessKey,
                   });
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+            onAuthoritySync: (accessKey) =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.syncAuthority(get.registry, ownerEnvId, accessKey);
                 } catch {
                   // Registry disposal already cleared atoms.
                 }
@@ -2209,8 +2530,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                   // Registry disposal already cleared atoms.
                 }
               }),
-            onReadyCut: (cut, session) =>
-              reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, session).pipe(
+            onReadyCut: (cut, access) =>
+              reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, access).pipe(
                 Effect.ignoreCause,
               ),
           }),
@@ -2352,56 +2673,75 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       readonly revision?: number;
     },
   ): Promise<AtomCommandResult<ThreadTaskStopPageV1, unknown>> => {
-    const beforeSnapshot = registry.get(accessAtom(target.environmentId)("threadTasksV1"));
-    const accessDenied = (message: string): AtomCommandResult<ThreadTaskStopPageV1, unknown> =>
-      AsyncResult.failure<ThreadTaskStopPageV1, EnvironmentAuthorizationError>(
-        Cause.fail(
-          new EnvironmentAuthorizationError({
-            ...authScopeRequiredResponse(AuthOrchestrationReadScope),
-            message,
-          }),
-        ),
-      );
-    if (target.expectedAccessKey !== undefined) {
-      if (
-        beforeSnapshot.kind !== "ready" ||
-        beforeSnapshot.accessKey !== target.expectedAccessKey
-      ) {
-        return accessDenied("This connection cannot read Tasks here.");
-      }
-    } else if (beforeSnapshot.kind === "denied" || beforeSnapshot.kind === "unsupported") {
-      return accessDenied("This connection cannot read Tasks here.");
-    }
-    const authorityKey =
-      target.expectedAccessKey ??
-      (beforeSnapshot.kind === "ready" ? beforeSnapshot.accessKey : undefined);
-    const result = await executeAtomQuery(
-      registry,
-      receiptPage({
-        environmentId: target.environmentId,
-        input: target.input,
-        ...(authorityKey === undefined ? {} : { authorityKey }),
-        ...(target.revision === undefined ? {} : { revision: target.revision }),
-      }),
-      { reportFailure: false },
-    );
-    if (AsyncResult.isSuccess(result)) {
-      const afterSnapshot = registry.get(accessAtom(target.environmentId)("threadTasksV1"));
+    const accessAtomForEnv = accessAtom(target.environmentId)("threadTasksV1");
+    const unmountAccess = registry.mount(accessAtomForEnv);
+    let authorityBroken = false;
+    let unsubscribeAccess: (() => void) | null = null;
+    try {
+      const beforeSnapshot = registry.get(accessAtomForEnv);
+      const accessDenied = (message: string): AtomCommandResult<ThreadTaskStopPageV1, unknown> =>
+        AsyncResult.failure<ThreadTaskStopPageV1, EnvironmentAuthorizationError>(
+          Cause.fail(
+            new EnvironmentAuthorizationError({
+              ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+              message,
+            }),
+          ),
+        );
       if (target.expectedAccessKey !== undefined) {
         if (
-          afterSnapshot.kind !== "ready" ||
-          afterSnapshot.accessKey !== target.expectedAccessKey
+          beforeSnapshot.kind !== "ready" ||
+          beforeSnapshot.accessKey !== target.expectedAccessKey
+        ) {
+          return accessDenied("This connection cannot read Tasks here.");
+        }
+      } else if (beforeSnapshot.kind === "denied" || beforeSnapshot.kind === "unsupported") {
+        return accessDenied("This connection cannot read Tasks here.");
+      }
+      const authorityKey =
+        target.expectedAccessKey ??
+        (beforeSnapshot.kind === "ready" ? beforeSnapshot.accessKey : undefined);
+      if (authorityKey !== undefined && authorityKey !== null) {
+        unsubscribeAccess = registry.subscribe(accessAtomForEnv, (snapshot) => {
+          if (snapshot.kind !== "ready" || snapshot.accessKey !== authorityKey) {
+            authorityBroken = true;
+          }
+        });
+      }
+      const result = await executeAtomQuery(
+        registry,
+        receiptPage({
+          environmentId: target.environmentId,
+          input: target.input,
+          ...(authorityKey === undefined || authorityKey === null ? {} : { authorityKey }),
+          ...(target.revision === undefined ? {} : { revision: target.revision }),
+        }),
+        { reportFailure: false },
+      );
+      if (AsyncResult.isSuccess(result)) {
+        const afterSnapshot = registry.get(accessAtomForEnv);
+        if (authorityBroken) {
+          return accessDenied("This connection can no longer read Tasks here.");
+        }
+        if (target.expectedAccessKey !== undefined) {
+          if (
+            afterSnapshot.kind !== "ready" ||
+            afterSnapshot.accessKey !== target.expectedAccessKey
+          ) {
+            return accessDenied("This connection can no longer read Tasks here.");
+          }
+        } else if (
+          beforeSnapshot.kind === "ready" &&
+          (afterSnapshot.kind !== "ready" || afterSnapshot.accessKey !== beforeSnapshot.accessKey)
         ) {
           return accessDenied("This connection can no longer read Tasks here.");
         }
-      } else if (
-        beforeSnapshot.kind === "ready" &&
-        (afterSnapshot.kind !== "ready" || afterSnapshot.accessKey !== beforeSnapshot.accessKey)
-      ) {
-        return accessDenied("This connection can no longer read Tasks here.");
       }
+      return result;
+    } finally {
+      unsubscribeAccess?.();
+      unmountAccess();
     }
-    return result;
   };
 
   return {
@@ -2417,6 +2757,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       ),
     linkedTasksAtom: (target: Owner & { readonly viaEnvironmentId: EnvironmentId }) =>
       linkedAtom(JSON.stringify([target.viaEnvironmentId, target.environmentId, target.threadId])),
+    accessSnapshotAtom: (environmentId: EnvironmentId) =>
+      accessAtom(environmentId)("threadTasksV1"),
     readAccessAtom,
     receiptPage,
     fetchReceiptPage,

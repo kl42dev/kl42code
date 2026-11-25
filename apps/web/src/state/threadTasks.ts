@@ -121,24 +121,26 @@ export function useIsThreadTaskActionPending(
   environmentId: EnvironmentId,
   threadId: ThreadId | null,
   selection: ThreadTaskSelectionV1 | null,
+  authorityKey?: string | null,
 ): boolean {
   const key =
     threadId === null || selection === null
       ? null
       : threadTaskSelectionPendingKey(environmentId, threadId, selection);
-  return useAtomValue(sharedThreadTaskPendingStore.isPendingAtom(key)) === true;
+  return useAtomValue(sharedThreadTaskPendingStore.isPendingAtom(key, authorityKey)) === true;
 }
 
 export function useThreadTaskActionFeedback(
   environmentId: EnvironmentId,
   threadId: ThreadId | null,
   selection: ThreadTaskSelectionV1 | null,
+  authorityKey?: string | null,
 ): ThreadTaskActionFeedback | null {
   const key =
     threadId === null || selection === null
       ? null
       : threadTaskSelectionPendingKey(environmentId, threadId, selection);
-  const value = useAtomValue(sharedThreadTaskPendingStore.feedbackAtom(key));
+  const value = useAtomValue(sharedThreadTaskPendingStore.feedbackAtom(key, authorityKey));
   return isThreadTaskActionFeedback(value) ? value : null;
 }
 
@@ -300,23 +302,51 @@ export function useThreadTaskActionPermission(
 export function useDispatchThreadTaskAction() {
   const override = useContext(ThreadTasksContext);
   const registry = useContext(RegistryContext) ?? appAtomRegistry;
+  const transport = override?.transport ?? threadTasksEnvironment;
   const actionCmd =
     override?.actionCommand ??
     override?.transport?.applyAction ??
     threadTasksEnvironment.applyAction;
   const runCommand = useAtomCommand(actionCmd, { reportFailure: false });
+  const hasMockAccess =
+    override?.getReadAccess !== undefined ||
+    override?.getDirectState !== undefined ||
+    override?.fetchStopPage !== undefined ||
+    override?.dispatchAction !== undefined;
+  const readMockAccess = (environmentId: EnvironmentId): ThreadTasksReadAccess =>
+    override?.getReadAccess !== undefined
+      ? override.getReadAccess(environmentId)
+      : {
+          readable: true,
+          accessKey: `override:${environmentId}`,
+          actionsSupported: override?.supportsActions ?? true,
+          identityVerified: false,
+        };
   return async (input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly selection: ThreadTaskSelectionV1;
     readonly requestId?: ThreadTaskRequestId;
     readonly freshRequestId?: boolean;
-  }): Promise<ThreadTaskDispatchOutcome> =>
-    executeThreadTaskAction({
+  }): Promise<ThreadTaskDispatchOutcome> => {
+    const mockAccess = hasMockAccess ? readMockAccess(input.environmentId) : null;
+    return executeThreadTaskAction({
       registry,
       environmentId: input.environmentId,
       threadId: input.threadId,
       selection: input.selection,
+      ...(mockAccess !== null
+        ? {
+            authorityKey: mockAccess.readable ? mockAccess.accessKey : null,
+            replayable: false,
+            isAuthorityCurrent: () => {
+              const current = readMockAccess(input.environmentId);
+              return current.readable && current.accessKey === mockAccess.accessKey;
+            },
+          }
+        : {
+            accessSnapshotAtom: transport.accessSnapshotAtom(input.environmentId),
+          }),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
       createRequestId: () => ThreadTaskRequestId.make(randomUUID()),
@@ -342,6 +372,7 @@ export function useDispatchThreadTaskAction() {
         return { _tag: "Failure", error: squashAtomCommandFailure(result) };
       },
     });
+  };
 }
 
 export function useFetchThreadTaskStopPage() {
@@ -357,7 +388,7 @@ export function useFetchThreadTaskStopPage() {
     | { readonly _tag: "Failure"; readonly message: string }
   > => {
     if (override?.fetchStopPage !== undefined) {
-      const readAccess =
+      const readAccess = () =>
         override.getReadAccess !== undefined
           ? override.getReadAccess(input.environmentId)
           : {
@@ -365,9 +396,10 @@ export function useFetchThreadTaskStopPage() {
               accessKey: `override:${input.environmentId}`,
               actionsSupported: override.supportsActions ?? true,
             };
+      const before = readAccess();
       if (
-        !readAccess.readable ||
-        (input.expectedAccessKey !== undefined && readAccess.accessKey !== input.expectedAccessKey)
+        !before.readable ||
+        (input.expectedAccessKey !== undefined && before.accessKey !== input.expectedAccessKey)
       ) {
         return {
           _tag: "Failure",
@@ -375,7 +407,21 @@ export function useFetchThreadTaskStopPage() {
         };
       }
       const result = await override.fetchStopPage(input);
-      if (result._tag === "Success") return result;
+      if (result._tag === "Success") {
+        const after = readAccess();
+        if (
+          !after.readable ||
+          (input.expectedAccessKey !== undefined
+            ? after.accessKey !== input.expectedAccessKey
+            : after.accessKey !== before.accessKey)
+        ) {
+          return {
+            _tag: "Failure",
+            message: m(msg("You do not have permission to view Tasks on this connection.")),
+          };
+        }
+        return result;
+      }
       return {
         _tag: "Failure",
         message: result.error instanceof Error ? result.error.message : String(result.error),
@@ -397,47 +443,94 @@ export function useFetchThreadTaskStopPage() {
   };
 }
 
+export type ResolvedThreadTaskReceiptOutcome =
+  | {
+      readonly kind: "outcome";
+      readonly outcome: {
+        readonly text: string;
+        readonly tone: "neutral" | "success" | "warning" | "error";
+        readonly retryable: boolean;
+      };
+    }
+  | { readonly kind: "none" }
+  | { readonly kind: "discarded" };
+
 /**
  * Resolves a typed refusal/ended/failed/outstanding outcome from the current cut or the direct
  * receipt target page so controls never lose generation-specific reasons when a row disappears.
  */
 export function useResolveThreadTaskReceiptOutcome() {
+  const override = useContext(ThreadTasksContext);
+  const registry = useContext(RegistryContext) ?? appAtomRegistry;
+  const transport = override?.transport ?? threadTasksEnvironment;
   const fetchStopPage = useFetchThreadTaskStopPage();
+  const matchesAuthority = (
+    environmentId: EnvironmentId,
+    expectedAccessKey: string | null | undefined,
+  ): boolean => {
+    if (expectedAccessKey === undefined) return true;
+    if (expectedAccessKey === null) return false;
+    if (override?.getReadAccess !== undefined) {
+      const current = override.getReadAccess(environmentId);
+      return current.readable && current.accessKey === expectedAccessKey;
+    }
+    if (
+      override?.getDirectState !== undefined ||
+      override?.fetchStopPage !== undefined ||
+      override?.dispatchAction !== undefined
+    ) {
+      return expectedAccessKey === `override:${environmentId}`;
+    }
+    const current = registry.get(transport.readAccessAtom(environmentId));
+    return current.readable && current.accessKey === expectedAccessKey;
+  };
   return async (input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly receipt: ThreadTaskStopSummaryV1;
     readonly row: ThreadTasksRowV1 | null;
     readonly selection?: ThreadTaskSelectionV1 | null;
+    readonly expectedAccessKey?: string | null;
     readonly sourceLabel?: string | undefined;
     readonly resolve: MessageResolver;
-  }): Promise<{
-    readonly text: string;
-    readonly tone: "neutral" | "success" | "warning" | "error";
-    readonly retryable: boolean;
-  } | null> => {
+  }): Promise<ResolvedThreadTaskReceiptOutcome> => {
+    if (!matchesAuthority(input.environmentId, input.expectedAccessKey)) {
+      return { kind: "discarded" };
+    }
     if (input.row?.stop) {
-      return presentThreadTaskOutcome(input.row.stop.outcome, input.resolve, input.sourceLabel);
+      return {
+        kind: "outcome",
+        outcome: presentThreadTaskOutcome(input.row.stop.outcome, input.resolve, input.sourceLabel),
+      };
     }
     if (!receiptNeedsTargetDetail(input.receipt)) {
-      return null;
+      return { kind: "none" };
     }
     const page = await fetchStopPage({
       environmentId: input.environmentId,
+      ...(input.expectedAccessKey === undefined
+        ? {}
+        : { expectedAccessKey: input.expectedAccessKey }),
       request: {
         threadId: input.threadId,
         page: { kind: "targets", operationId: input.receipt.operationId },
       },
     });
+    if (!matchesAuthority(input.environmentId, input.expectedAccessKey)) {
+      return { kind: "discarded" };
+    }
     if (page._tag !== "Success" || page.value.kind !== "targets") {
-      return null;
+      return { kind: "none" };
     }
     const targetOutcome = selectThreadTaskReceiptTargetOutcome({
       targets: page.value.targets,
       ...(input.selection === undefined ? {} : { selection: input.selection }),
     });
     return targetOutcome === null
-      ? null
-      : presentThreadTaskOutcome(targetOutcome, input.resolve, input.sourceLabel);
+      ? { kind: "none" }
+      : {
+          kind: "outcome",
+          outcome: presentThreadTaskOutcome(targetOutcome, input.resolve, input.sourceLabel),
+        };
   };
 }

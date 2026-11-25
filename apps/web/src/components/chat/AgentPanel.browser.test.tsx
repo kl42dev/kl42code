@@ -872,6 +872,17 @@ it("resets Recent stops history, target details, and Stop all feedback on access
       | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
       | { readonly _tag: "Failure"; readonly error: unknown },
   ) => void;
+  let resolveLateRowStop!: (
+    value:
+      | {
+          readonly _tag: "Success";
+          readonly value: {
+            readonly version: 1;
+            readonly receipt: (typeof threadTaskStopReceiptFixtures.history.receipts)[number];
+          };
+        }
+      | { readonly _tag: "Failure"; readonly error: unknown },
+  ) => void;
   let historyCall = 0;
 
   const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({ request }) => {
@@ -926,13 +937,20 @@ it("resets Recent stops history, target details, and Stop all feedback on access
           getDirectState: () => tasksState,
           getReadAccess: () => access,
           isActionAllowed: () => access.actionsSupported,
-          dispatchAction: async () => ({
-            _tag: "Success",
-            value: {
-              version: 1,
-              receipt: threadTaskStopReceiptFixtures.history.receipts[0],
-            },
-          }),
+          dispatchAction: async ({ selection }) => {
+            if (selection.kind === "row") {
+              return new Promise((resolve) => {
+                resolveLateRowStop = resolve;
+              });
+            }
+            return {
+              _tag: "Success",
+              value: {
+                version: 1,
+                receipt: threadTaskStopReceiptFixtures.history.receipts[0],
+              },
+            };
+          },
           fetchStopPage,
         }}
       >
@@ -968,9 +986,10 @@ it("resets Recent stops history, target details, and Stop all feedback on access
     .element(screen.getByText("Task changed before stopping. Refresh and try again."))
     .toBeVisible();
 
-  // Start loading page 2 and leave it in flight.
+  // Start loading page 2 and a row Stop and leave both in flight across revocation.
   await screen.getByRole("button", { name: "Load earlier stops", exact: true }).click();
   expect(historyCall).toBe(2);
+  await screen.getByRole("button", { name: "Remove", exact: true }).click();
 
   // Revoke read access while the panel stays open.
   await screen.rerender(
@@ -985,7 +1004,27 @@ it("resets Recent stops history, target details, and Stop all feedback on access
   expect(screen.getByText(/1 refused/).query()).toBeNull();
   expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
 
-  // Resolve the late in-flight history page from the old operator identity after revocation.
+  // Resolve the late in-flight row Stop and history page from the old operator identity after revocation.
+  resolveLateRowStop({
+    _tag: "Success",
+    value: {
+      version: 1,
+      receipt: {
+        ...threadTaskStopReceiptFixtures.history.receipts[0],
+        operationId: "33333333-3333-4333-8333-333333333333",
+        selectionKind: "row",
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 9,
+          ended: 0,
+          refused: 0,
+          unsupported: 0,
+          failed: 0,
+        },
+      },
+    },
+  });
   resolveLateHistory({
     _tag: "Success",
     value: {
@@ -1024,6 +1063,7 @@ it("resets Recent stops history, target details, and Stop all feedback on access
   await expect.element(screen.getByText("No recent stops recorded.")).toBeVisible();
   expect(screen.getByText(/7 confirmed/).query()).toBeNull();
   expect(screen.getByText(/5 confirmed/).query()).toBeNull();
+  expect(screen.getByText(/9 confirmed/).query()).toBeNull();
 });
 
 it("windows large Tasks inventories instead of mounting every row into the DOM (P2-3)", async () => {

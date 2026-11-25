@@ -255,16 +255,24 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     )
       return;
     const selection = stopAllAction.selection;
+    const submittedKey = threadTaskSelectionPendingKey(
+      props.environmentId,
+      props.threadId,
+      selection,
+    );
     setLastStopAll({
       authorityKey: readAuthorityKey,
-      pendingKey: threadTaskSelectionPendingKey(props.environmentId, props.threadId, selection),
+      pendingKey: submittedKey,
       selection,
     });
-    await applyTaskAction({
+    const outcome = await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
     });
+    if (outcome.kind === "discarded") {
+      setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
+    }
   };
 
   const handleRetryStopAll = async () => {
@@ -950,6 +958,10 @@ function TaskRow(props: {
       threadId: props.threadId,
       selection,
     });
+    if (result.kind === "discarded") {
+      setLastSubmitted((current) => (current?.pendingKey === submittedKey ? null : current));
+      return;
+    }
     if (result.kind === "receipt") {
       props.onRowReceipt?.({
         title,

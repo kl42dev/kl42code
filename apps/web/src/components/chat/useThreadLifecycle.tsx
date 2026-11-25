@@ -685,7 +685,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       threadId: activeThread.id,
       selection: capturedSelection,
     });
-    if (result.kind === "skipped") return;
+    if (result.kind === "skipped" || result.kind === "discarded") return;
     if (result.kind === "ambiguous" || result.kind === "error") {
       toastManager.add({
         type: "error",
@@ -696,18 +696,20 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     }
     if (receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, messages);
-      const outcome = await resolveReceiptOutcome({
+      const resolved = await resolveReceiptOutcome({
         environmentId,
         threadId: activeThread.id,
         receipt: result.receipt,
         row: exactForce?.row ?? null,
         selection: capturedSelection,
+        expectedAccessKey: result.authorityKey,
         resolve: messages,
       });
+      if (resolved.kind === "discarded") return;
       toastManager.add({
         type: "info",
         title: summary.title,
-        description: outcome?.text ?? summary.counts,
+        description: resolved.kind === "outcome" ? resolved.outcome.text : summary.counts,
       });
     }
   };

@@ -11,6 +11,7 @@ import type {
   OrchestrationV2NativeChildWork,
   ThreadId,
   ThreadTaskGeneration,
+  ThreadTaskRequestId,
   ThreadTaskRowSelectionV1,
   ThreadTasksRowV1,
 } from "@t3tools/contracts";
@@ -29,6 +30,7 @@ import {
   useTargetedThreadTasks,
   useThreadTaskActionFeedback,
   useThreadTaskActionPermission,
+  useThreadTasksReadAccess,
 } from "../../state/threadTasks";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
@@ -396,37 +398,55 @@ function NativeChildStopControl(props: {
 }) {
   const gt = useGT();
   const resolve = useMessages();
+  const readAccess = useThreadTasksReadAccess(props.environmentId);
+  const authorityKey = readAccess.readable ? readAccess.accessKey : null;
   const allowed = useThreadTaskActionPermission(props.environmentId, props.selection);
   const pending = useIsThreadTaskActionPending(
     props.environmentId,
     props.threadId,
     props.selection,
+    authorityKey,
   );
   const storeFeedback = useThreadTaskActionFeedback(
     props.environmentId,
     props.threadId,
     props.selection,
+    authorityKey,
   );
   const dispatchAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
-  const [resolvedOutcome, setResolvedOutcome] = useState<ReturnType<
-    typeof presentThreadTaskOutcome
-  > | null>(null);
+  const [resolvedOutcome, setResolvedOutcome] = useState<{
+    readonly authorityKey: string | null;
+    readonly operationId: ThreadTaskRequestId;
+    readonly outcome: ReturnType<typeof presentThreadTaskOutcome>;
+  } | null>(null);
 
   const selection = props.selection;
-  const effectiveReceipt = resolveThreadTaskFeedbackReceipt(props.tasksState, storeFeedback);
+  const effectiveReceipt =
+    readAccess.readable && authorityKey !== null
+      ? resolveThreadTaskFeedbackReceipt(props.tasksState, storeFeedback)
+      : null;
   const effectiveError =
-    effectiveReceipt !== null
+    effectiveReceipt !== null || !readAccess.readable
       ? null
       : storeFeedback?.kind === "ambiguous" || storeFeedback?.kind === "error"
         ? (storeFeedback.errorMessage ?? gt("Could not stop the subagent."))
         : null;
   const canStop = selection !== null && allowed;
+  const scopedResolvedOutcome =
+    readAccess.readable &&
+    authorityKey !== null &&
+    resolvedOutcome !== null &&
+    resolvedOutcome.authorityKey === authorityKey &&
+    effectiveReceipt !== null &&
+    resolvedOutcome.operationId === effectiveReceipt.operationId
+      ? resolvedOutcome.outcome
+      : null;
   const outcomeView = props.row?.stop
     ? presentThreadTaskOutcome(props.row.stop.outcome, resolve, props.sourceLabel)
     : effectiveError !== null
       ? null
-      : resolvedOutcome;
+      : scopedResolvedOutcome;
 
   if (
     !canStop &&
@@ -446,17 +466,23 @@ function NativeChildStopControl(props: {
       selection: capturedSelection,
     });
     if (result.kind !== "receipt") return;
-    const outcome = await resolveReceiptOutcome({
+    const resolved = await resolveReceiptOutcome({
       environmentId: props.environmentId,
       threadId: props.threadId,
       receipt: result.receipt,
       row: props.row,
       selection: capturedSelection,
+      expectedAccessKey: result.authorityKey,
       sourceLabel: props.sourceLabel,
       resolve,
     });
-    if (outcome !== null) {
-      setResolvedOutcome(outcome);
+    if (resolved.kind === "discarded") return;
+    if (resolved.kind === "outcome") {
+      setResolvedOutcome({
+        authorityKey: result.authorityKey,
+        operationId: result.receipt.operationId,
+        outcome: resolved.outcome,
+      });
     }
     props.onStopped();
   };

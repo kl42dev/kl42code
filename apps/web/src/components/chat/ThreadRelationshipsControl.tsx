@@ -375,7 +375,7 @@ function RemoteSubagentRow(props: {
       threadId: props.parentRef.threadId,
       selection: capturedSelection,
     });
-    if (result.kind === "skipped") return;
+    if (result.kind === "skipped" || result.kind === "discarded") return;
     if (result.kind === "ambiguous" || result.kind === "error") {
       toastManager.add({
         type: "error",
@@ -386,19 +386,21 @@ function RemoteSubagentRow(props: {
     }
     if (receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, m);
-      const outcome = await resolveReceiptOutcome({
+      const resolved = await resolveReceiptOutcome({
         environmentId: props.parentRef.environmentId,
         threadId: props.parentRef.threadId,
         receipt: result.receipt,
         row: taskAction?.row ?? null,
         selection: capturedSelection,
+        expectedAccessKey: result.authorityKey,
         sourceLabel: remoteChild.label,
         resolve: m,
       });
+      if (resolved.kind === "discarded") return;
       toastManager.add({
         type: "info",
         title: summary.title,
-        description: outcome?.text ?? summary.counts,
+        description: resolved.kind === "outcome" ? resolved.outcome.text : summary.counts,
       });
     }
   };
@@ -751,7 +753,7 @@ function ThreadRelationshipListRow(props: {
       threadId: props.currentThreadId,
       selection: capturedSelection,
     });
-    if (result.kind === "skipped") return;
+    if (result.kind === "skipped" || result.kind === "discarded") return;
     if (result.kind === "ambiguous" || result.kind === "error") {
       toastManager.add({
         type: "error",
@@ -762,18 +764,20 @@ function ThreadRelationshipListRow(props: {
     }
     if (receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, m);
-      const outcome = await resolveReceiptOutcome({
+      const resolved = await resolveReceiptOutcome({
         environmentId: props.environmentId,
         threadId: props.currentThreadId,
         receipt: result.receipt,
         row: taskAction?.row ?? null,
         selection: capturedSelection,
+        expectedAccessKey: result.authorityKey,
         resolve: m,
       });
+      if (resolved.kind === "discarded") return;
       toastManager.add({
         type: "info",
         title: summary.title,
-        description: outcome?.text ?? summary.counts,
+        description: resolved.kind === "outcome" ? resolved.outcome.text : summary.counts,
       });
     }
   };

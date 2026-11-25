@@ -935,7 +935,8 @@ describe("Thread Tasks cuts", () => {
     expect(stopAllKey).toBe(threadTaskStopAllPendingKey(envA, threadA, gen1));
 
     try {
-      store.begin(registry, key1);
+      const ticket1 = store.begin(registry, key1)!;
+      expect(ticket1).not.toBeNull();
       expect(registry.get(store.isPendingAtom(key1))).toBe(true);
       expect(registry.get(store.isPendingAtom(otherThreadKey))).toBe(false);
       expect(registry.get(store.isPendingAtom(replacementKey))).toBe(false);
@@ -960,19 +961,28 @@ describe("Thread Tasks cuts", () => {
           failed: 0,
         },
       };
-      store.finish(registry, key1, { kind: "receipt", receipt });
+      expect(store.finish(registry, ticket1, { kind: "receipt", receipt })).toBe(true);
       expect(registry.get(store.isPendingAtom(key1))).toBe(false);
-      expect(registry.get(store.feedbackAtom(key1))).toEqual({ kind: "receipt", receipt });
+      expect(registry.get(store.feedbackAtom(key1))).toEqual({
+        kind: "receipt",
+        receipt,
+        authorityKey: null,
+      });
       expect(registry.get(store.feedbackAtom(otherThreadKey))).toBeNull();
       expect(registry.get(store.feedbackAtom(replacementKey))).toBeNull();
       expect(otherRegistry.get(store.feedbackAtom(key1))).toBeNull();
       expect(classifyThreadTaskStopSummary(receipt)).toBe("refused");
 
       // clearEnvironment only clears matching environmentId even when IDs contain colons.
-      store.finish(registry, otherEnvKey, { kind: "receipt", receipt });
+      const otherEnvTicket = store.begin(registry, otherEnvKey)!;
+      store.finish(registry, otherEnvTicket, { kind: "receipt", receipt });
       store.clearEnvironment(registry, envA);
       expect(registry.get(store.feedbackAtom(key1))).toBeNull();
-      expect(registry.get(store.feedbackAtom(otherEnvKey))).toEqual({ kind: "receipt", receipt });
+      expect(registry.get(store.feedbackAtom(otherEnvKey))).toEqual({
+        kind: "receipt",
+        receipt,
+        authorityKey: null,
+      });
 
       // Error classification distinguishes lost transport replies from definite server rejections.
       expect(
@@ -2034,12 +2044,6 @@ describe("Thread Tasks environment atoms", () => {
             actionSetStamp: "1".repeat(64),
           },
         );
-        pendingStore.finish(registry, feedbackKey, { kind: "error", reason: "unavailable" });
-        expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toEqual({
-          kind: "error",
-          reason: "unavailable",
-        });
-
         const directAtom = atoms.directTasksAtom(local.owner);
         const unmountDirect = registry.mount(directAtom);
         const state1 = yield* awaitAtom(
@@ -2047,6 +2051,18 @@ describe("Thread Tasks environment atoms", () => {
           directAtom,
           (state) => state.sync.kind === "ready",
         );
+        const sessionAccessKey = registry.get(
+          atoms.readAccessAtom(local.owner.environmentId),
+        ).accessKey;
+        const feedbackTicket = pendingStore.begin(registry, feedbackKey, {
+          authorityKey: sessionAccessKey,
+        })!;
+        pendingStore.finish(registry, feedbackTicket, { kind: "error", reason: "unavailable" });
+        expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toEqual({
+          kind: "error",
+          reason: "unavailable",
+          authorityKey: sessionAccessKey,
+        });
         const authKey1 = threadTasksReadAuthorityKey(state1);
         expect(hasThreadTasksReadAccess(state1)).toBe(true);
         expect(canPageThreadTaskReceipts(state1)).toBe(true);
@@ -2173,15 +2189,50 @@ describe("Thread Tasks environment atoms", () => {
           },
         };
 
-        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+        const initialPrepared = makePreparedBearer(local.owner.environmentId, "conn-replay");
+        const initialSocket = makeSession(
           { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
-          {
-            directFrames: local.frames,
-            pendingStore,
-            replayAction: (_reg, target, session) =>
-              session.client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction](target.input),
-          },
+          { directFrames: local.frames },
         );
+        const sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
+        const preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
+        const supervisor = {
+          target: initialPrepared.target,
+          session: sessionRef,
+          prepared: preparedRef,
+        } as unknown as EnvironmentSupervisor["Service"];
+        const socketSessions = Atom.family((_env: EnvironmentId) =>
+          Atom.make<AsyncResult.AsyncResult<ThreadTasksSocketSessionState, unknown>>(
+            AsyncResult.initial(),
+          ),
+        );
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+        registry.mount(socketSessions(local.owner.environmentId));
+        const authorizedSession = makeAuthSession({
+          permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        });
+        registry.set(
+          socketSessions(local.owner.environmentId),
+          AsyncResult.success({ socket: initialSocket, session: authorizedSession }),
+        );
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(Clock.Clock, yield* Clock.Clock),
+            Layer.succeed(EnvironmentRegistry, {
+              followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+                stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+              run: <A, E, R>(_id: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+                effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
+            } as unknown as EnvironmentRegistry["Service"]),
+          ),
+        );
+        const atoms = createThreadTasksEnvironmentAtoms(runtime, {
+          pendingStore,
+          socketSessionStateAtom: socketSessions,
+          replayAction: (_reg, target, session) =>
+            session.client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction](target.input),
+        });
         const directAtom = atoms.directTasksAtom(local.owner);
         const unmount = registry.mount(directAtom);
         const state1 = yield* awaitAtom(
@@ -2189,15 +2240,21 @@ describe("Thread Tasks environment atoms", () => {
           directAtom,
           (state) => state.sync.kind === "ready",
         );
+        const access1 = registry.get(atoms.readAccessAtom(local.owner.environmentId));
+        expect(access1.readable).toBe(true);
+        expect(access1.identityVerified).toBe(true);
 
-        // Record an ambiguous request (simulating a lost transport response for selectionA + requestIdA).
-        pendingStore.finish(registry, keyA, {
+        // Record an ambiguous request admitted under the verified route and authority.
+        const ticketA = pendingStore.begin(registry, keyA, { authorityKey: access1.accessKey })!;
+        pendingStore.finish(registry, ticketA, {
           kind: "ambiguous",
           request: {
             environmentId: local.owner.environmentId,
             threadId: local.owner.threadId,
             selection: selectionA,
             requestId: requestIdA,
+            authorityKey: access1.accessKey,
+            replayable: true,
           },
           reason: "unavailable",
         });
@@ -2252,7 +2309,7 @@ describe("Thread Tasks environment atoms", () => {
           }),
         ).toBeNull();
 
-        // Authorized reconnect replays the exact same requestId, threadId, and selection.
+        // Authorized reconnect on the SAME route and identity replays the exact same requestId and selection.
         const session2 = makeSession(
           { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
           {
@@ -2266,6 +2323,10 @@ describe("Thread Tasks environment atoms", () => {
           },
         );
         yield* SubscriptionRef.set(sessionRef, Option.some(session2));
+        registry.set(
+          socketSessions(local.owner.environmentId),
+          AsyncResult.success({ socket: session2, session: authorizedSession }),
+        );
         yield* awaitAtom(
           registry,
           directAtom,
@@ -2288,6 +2349,7 @@ describe("Thread Tasks environment atoms", () => {
           kind: "receipt",
           receipt: confirmedReceipt,
           selection: selectionA,
+          authorityKey: access1.accessKey,
         });
 
         // If the reconnected cut already contains the receipt for an ambiguous requestId, reconcile without re-sending.
@@ -2303,13 +2365,16 @@ describe("Thread Tasks environment atoms", () => {
           local.owner.threadId,
           selectionB,
         );
-        pendingStore.finish(registry, keyB, {
+        const ticketB = pendingStore.begin(registry, keyB, { authorityKey: access1.accessKey })!;
+        pendingStore.finish(registry, ticketB, {
           kind: "ambiguous",
           request: {
             environmentId: local.owner.environmentId,
             threadId: local.owner.threadId,
             selection: selectionB,
             requestId: existingReceiptId,
+            authorityKey: access1.accessKey,
+            replayable: true,
           },
           reason: "unavailable",
         });
@@ -2325,6 +2390,10 @@ describe("Thread Tasks environment atoms", () => {
           },
         );
         yield* SubscriptionRef.set(sessionRef, Option.some(session3));
+        registry.set(
+          socketSessions(local.owner.environmentId),
+          AsyncResult.success({ socket: session3, session: authorizedSession }),
+        );
         const reconciledFromCut = yield* awaitAtom(
           registry,
           pendingStore.feedbackAtom(keyB),
@@ -2852,6 +2921,366 @@ describe("Thread Tasks environment atoms", () => {
         expect(h.registry.get(targetedA)).toBe(readyA);
         unsubscribeA();
         unmountA();
+      }),
+  );
+
+  it.effect(
+    "fences late write completions across read denial and blocks automatic replay after route or identity change with all readers closed",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const replayedCalls: Array<{ readonly input: unknown; readonly socket: RpcSession }> = [];
+        const replayDone = yield* Deferred.make<void>();
+        const actionId = ThreadTaskRequestId.make("55555555-5555-4555-8555-555555555554");
+        const settledReceipt = {
+          ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+          operationId: actionId,
+          selectionKind: "row" as const,
+          settled: true,
+        };
+
+        const makeRouteRuntime = () =>
+          Effect.gen(function* () {
+            const makeSocket = () =>
+              makeSession(
+                {
+                  repositoryIdentity: false,
+                  threadTasksV1: true,
+                  threadTaskActionsV1: true,
+                },
+                { directFrames: local.frames },
+              );
+            const initialSocket = makeSocket();
+            const initialPrepared = makePreparedBearer(local.owner.environmentId, "conn-a");
+            const sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
+            const preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
+            const supervisor = {
+              target: initialPrepared.target,
+              session: sessionRef,
+              prepared: preparedRef,
+            } as unknown as EnvironmentSupervisor["Service"];
+            const socketSessions = Atom.family((_env: EnvironmentId) =>
+              Atom.make<AsyncResult.AsyncResult<ThreadTasksSocketSessionState, unknown>>(
+                AsyncResult.initial(),
+              ),
+            );
+            const registry = AtomRegistry.make();
+            yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+            registry.mount(socketSessions(local.owner.environmentId));
+            registry.set(
+              socketSessions(local.owner.environmentId),
+              AsyncResult.success({
+                socket: initialSocket,
+                session: makeAuthSession({
+                  permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                }),
+              }),
+            );
+            const runtime = Atom.runtime(
+              Layer.mergeAll(
+                Layer.succeed(Clock.Clock, yield* Clock.Clock),
+                Layer.succeed(EnvironmentRegistry, {
+                  followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+                    stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+                  run: <A, E, R>(_id: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+                    effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
+                } as unknown as EnvironmentRegistry["Service"]),
+              ),
+            );
+            const atoms = createThreadTasksEnvironmentAtoms(runtime, {
+              pendingStore,
+              socketSessionStateAtom: socketSessions,
+              replayAction: (_reg, target, socket) => {
+                replayedCalls.push({ input: target.input, socket });
+                return Deferred.succeed(replayDone, undefined).pipe(
+                  Effect.as({ version: 1 as const, receipt: settledReceipt }),
+                );
+              },
+            });
+            return {
+              registry,
+              atoms,
+              socketSessions,
+              sessionRef,
+              preparedRef,
+              initialSocket,
+              makeSocket,
+            };
+          });
+
+        // Case 1: Read denial arrives while a Stop write is in flight. Late reply must be dropped,
+        // must not repopulate feedback, and must remain absent after read access is restored.
+        const h1 = yield* makeRouteRuntime();
+        const direct1 = h1.atoms.directTasksAtom(local.owner);
+        const unmount1 = h1.registry.mount(direct1);
+        const cut1 = yield* awaitAtom(h1.registry, direct1, (s) => s.sync.kind === "ready");
+        const selection = selectThreadTaskAction(cut1, keys.held)!.selection;
+        const pendingKey = threadTaskSelectionPendingKey(
+          local.owner.environmentId,
+          local.owner.threadId,
+          selection,
+        );
+        let resolveWrite!: (value: {
+          readonly _tag: "Success";
+          readonly value: ApplyThreadTaskActionResultV1;
+        }) => void;
+        const inFlight = executeThreadTaskAction({
+          registry: h1.registry,
+          pendingStore,
+          ...local.owner,
+          selection,
+          createRequestId: () => actionId,
+          run: () =>
+            new Promise((resolve) => {
+              resolveWrite = resolve;
+            }),
+        });
+        expect(h1.registry.get(pendingStore.isPendingAtom(pendingKey))).toBe(true);
+
+        // Revoke read access while write is still awaiting response.
+        h1.registry.set(
+          h1.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: h1.initialSocket,
+            rejection: new EnvironmentAuthorizationError({
+              requiredScope: AuthOrchestrationReadScope,
+              message: "Revoked",
+            }),
+          }),
+        );
+        yield* awaitAtom(
+          h1.registry,
+          direct1,
+          (s) => s.sync.kind === "unavailable" && s.sync.reason === "permission_denied",
+        );
+        expect(h1.registry.get(pendingStore.isPendingAtom(pendingKey))).toBe(false);
+        expect(h1.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
+
+        // Late success from the pre-denial write arrives and must be discarded.
+        resolveWrite({ _tag: "Success", value: { version: 1, receipt: settledReceipt } });
+        const lateOutcome = yield* Effect.promise(() => inFlight);
+        expect(lateOutcome.kind).toBe("discarded");
+        expect(h1.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
+
+        // Restoring read access must still show no leaked feedback from the pre-denial write.
+        h1.registry.set(
+          h1.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: h1.initialSocket,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+          }),
+        );
+        yield* awaitAtom(h1.registry, direct1, (s) => s.sync.kind === "ready");
+        expect(h1.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
+        unmount1();
+
+        // Case 2: Ambiguous Stop recorded on route A; all readers close; route swaps to bearer B;
+        // reopening Tasks MUST NOT replay A's UUID onto route B.
+        const h2 = yield* makeRouteRuntime();
+        const direct2 = h2.atoms.directTasksAtom(local.owner);
+        const unmount2 = h2.registry.mount(direct2);
+        yield* awaitAtom(h2.registry, direct2, (s) => s.sync.kind === "ready");
+        const accessA = h2.registry.get(h2.atoms.readAccessAtom(local.owner.environmentId));
+        expect(accessA.readable).toBe(true);
+
+        const ambiguousOutcome = yield* Effect.promise(() =>
+          executeThreadTaskAction({
+            registry: h2.registry,
+            pendingStore,
+            ...local.owner,
+            selection,
+            createRequestId: () => actionId,
+            run: async () => ({ _tag: "Interrupted" }),
+          }),
+        );
+        expect(ambiguousOutcome.kind).toBe("ambiguous");
+
+        // Close the last Tasks reader and wait for AtomRegistry to dispose it completely.
+        const waitAtomRemoved = (reg: AtomRegistry.AtomRegistry, targetAtom: Atom.Atom<unknown>) =>
+          Effect.gen(function* () {
+            const removed = yield* Deferred.make<void>();
+            const previous = reg.onNodeRemoved;
+            reg.onNodeRemoved = (node) => {
+              previous?.(node);
+              if (node.atom === targetAtom) {
+                Deferred.doneUnsafe(removed, Effect.void);
+              }
+            };
+            return removed;
+          });
+
+        const direct2Removed = yield* waitAtomRemoved(h2.registry, direct2);
+        unmount2();
+        yield* Deferred.await(direct2Removed);
+
+        // Swap saved bearer route and socket while no Tasks reader is mounted.
+        const socketB = h2.makeSocket();
+        yield* SubscriptionRef.set(
+          h2.preparedRef,
+          Option.some(makePreparedBearer(local.owner.environmentId, "conn-b")),
+        );
+        yield* SubscriptionRef.set(h2.sessionRef, Option.some(socketB));
+        h2.registry.set(
+          h2.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: socketB,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+          }),
+        );
+
+        const reopen2 = h2.registry.mount(direct2);
+        yield* awaitAtom(h2.registry, direct2, (s) => s.sync.kind === "ready");
+        const accessB = h2.registry.get(h2.atoms.readAccessAtom(local.owner.environmentId));
+        expect(accessB.accessKey).not.toBe(accessA.accessKey);
+        yield* Effect.yieldNow;
+        expect(replayedCalls).toEqual([]);
+        expect(h2.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
+        reopen2();
+
+        // Case 3: Ambiguous Stop admitted with explicit route+authority on Team Host account 1;
+        // all drawers close; Team Host account 2 connects to the same origin -> no replay.
+        const h3 = yield* makeRouteRuntime();
+        yield* SubscriptionRef.set(
+          h3.preparedRef,
+          Option.some(
+            makePreparedTeamHost({
+              environmentId: local.owner.environmentId,
+              profile: "trusted-operator",
+            }),
+          ),
+        );
+        const direct3 = h3.atoms.directTasksAtom(local.owner);
+        const unmount3 = h3.registry.mount(direct3);
+        yield* awaitAtom(h3.registry, direct3, (s) => s.sync.kind === "ready");
+        const teamAccess1 = h3.registry.get(h3.atoms.readAccessAtom(local.owner.environmentId));
+        expect(teamAccess1.identityVerified).toBe(true);
+        const teamAmbiguous = yield* Effect.promise(() =>
+          executeThreadTaskAction({
+            registry: h3.registry,
+            pendingStore,
+            ...local.owner,
+            selection,
+            accessSnapshotAtom: h3.atoms.accessSnapshotAtom(local.owner.environmentId),
+            createRequestId: () => actionId,
+            run: async () => ({ _tag: "Interrupted" }),
+          }),
+        );
+        expect(teamAmbiguous.kind).toBe("ambiguous");
+        const direct3Removed = yield* waitAtomRemoved(h3.registry, direct3);
+        unmount3();
+        yield* Deferred.await(direct3Removed);
+        // Distinct TeamHostConnectionTarget object on the same origin (different account).
+        yield* SubscriptionRef.set(
+          h3.preparedRef,
+          Option.some(
+            makePreparedTeamHost({
+              environmentId: local.owner.environmentId,
+              profile: "trusted-operator",
+            }),
+          ),
+        );
+        const socketTeam2 = h3.makeSocket();
+        yield* SubscriptionRef.set(h3.sessionRef, Option.some(socketTeam2));
+        const reopen3 = h3.registry.mount(direct3);
+        yield* awaitAtom(h3.registry, direct3, (s) => s.sync.kind === "ready");
+        const teamAccess2 = h3.registry.get(h3.atoms.readAccessAtom(local.owner.environmentId));
+        expect(teamAccess2.accessKey).not.toBe(teamAccess1.accessKey);
+        yield* Effect.yieldNow;
+        expect(replayedCalls).toEqual([]);
+        expect(h3.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
+        reopen3();
+
+        // Case 4: Write in flight via accessSnapshotAtom with all drawers closed when read denial arrives.
+        const h4 = yield* makeRouteRuntime();
+        const direct4 = h4.atoms.directTasksAtom(local.owner);
+        const unmount4 = h4.registry.mount(direct4);
+        yield* awaitAtom(h4.registry, direct4, (s) => s.sync.kind === "ready");
+        let resolveClosedWrite!: (value: {
+          readonly _tag: "Success";
+          readonly value: ApplyThreadTaskActionResultV1;
+        }) => void;
+        const closedInFlight = executeThreadTaskAction({
+          registry: h4.registry,
+          pendingStore,
+          ...local.owner,
+          selection,
+          accessSnapshotAtom: h4.atoms.accessSnapshotAtom(local.owner.environmentId),
+          createRequestId: () => actionId,
+          run: () =>
+            new Promise((resolve) => {
+              resolveClosedWrite = resolve;
+            }),
+        });
+        const direct4Removed = yield* waitAtomRemoved(h4.registry, direct4);
+        unmount4();
+        yield* Deferred.await(direct4Removed);
+        h4.registry.set(
+          h4.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: h4.initialSocket,
+            rejection: new EnvironmentAuthorizationError({
+              requiredScope: AuthOrchestrationReadScope,
+              message: "Denied while closed",
+            }),
+          }),
+        );
+        resolveClosedWrite({ _tag: "Success", value: { version: 1, receipt: settledReceipt } });
+        const closedOutcome = yield* Effect.promise(() => closedInFlight);
+        expect(closedOutcome.kind).toBe("discarded");
+        expect(h4.registry.get(pendingStore.feedbackAtom(pendingKey))).toBeNull();
+
+        // Case 5: When route/identity cannot be established (unverified session), reconnect MUST NOT
+        // auto-replay; the ambiguous outcome stays visible so the person can press again.
+        const unverifiedReplays: Array<unknown> = [];
+        const unverifiedStore = createThreadTaskPendingStore();
+        const h5 = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            pendingStore: unverifiedStore,
+            replayAction: (_reg, target) => {
+              unverifiedReplays.push(target.input);
+              return Effect.succeed({ version: 1 as const, receipt: settledReceipt });
+            },
+          },
+        );
+        const direct5 = h5.atoms.directTasksAtom(local.owner);
+        const unmount5 = h5.registry.mount(direct5);
+        const state5 = yield* awaitAtom(h5.registry, direct5, (s) => s.sync.kind === "ready");
+        const unverifiedAccess = h5.registry.get(
+          h5.atoms.readAccessAtom(local.owner.environmentId),
+        );
+        expect(unverifiedAccess.identityVerified).toBe(false);
+        const unverifiedAmb = yield* Effect.promise(() =>
+          executeThreadTaskAction({
+            registry: h5.registry,
+            pendingStore: unverifiedStore,
+            ...local.owner,
+            selection,
+            accessSnapshotAtom: h5.atoms.accessSnapshotAtom(local.owner.environmentId),
+            createRequestId: () => actionId,
+            run: async () => ({ _tag: "Interrupted" }),
+          }),
+        );
+        expect(unverifiedAmb.kind).toBe("ambiguous");
+        const socket5b = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          { directFrames: local.frames },
+        );
+        yield* SubscriptionRef.set(h5.sessionRef, Option.some(socket5b));
+        yield* awaitAtom(
+          h5.registry,
+          direct5,
+          (s) => s.sync.kind === "ready" && s.connectionId !== state5.connectionId,
+        );
+        yield* Effect.yieldNow;
+        expect(unverifiedReplays).toEqual([]);
+        expect(h5.registry.get(unverifiedStore.feedbackAtom(pendingKey))?.kind).toBe("ambiguous");
+        unmount5();
       }),
   );
 });
