@@ -849,7 +849,7 @@ describe("selectAgentPanel", () => {
       expect(panel.context.policy?.canBypassToProviderDefaults).toBe(true);
       expect(panel.context.policy?.editable.canWriteAnyAction).toBe(true);
       expect(panel.context.meterMarkers).toEqual([
-        { percent: 85, tokens: 170_000, kinds: ["observed"] },
+        { percent: 85, tokens: 170_000, kind: "observed" },
       ]);
       const presented = presentAgentPanel(panel, "en", mFallback);
       expect(presented.contextPolicy?.badgeLabel).toBe("Saved, not applied");
@@ -957,11 +957,55 @@ describe("selectAgentPanel", () => {
         backgroundPointInactive: false,
       });
       expect(appliedTwo.context.meterMarkers).toEqual([
-        { percent: 60, tokens: 120_000, kinds: ["appliedBackground"] },
-        { percent: 80, tokens: 160_000, kinds: ["applied"] },
+        { percent: 60, tokens: 120_000, kind: "appliedBackground" },
+        { percent: 80, tokens: 160_000, kind: "applied" },
       ]);
-      expect(presentAgentPanel(appliedTwo, "en", mFallback).contextPolicy?.badgeLabel).toBe(
-        "Applied",
+      const presentedAppliedTwo = presentAgentPanel(appliedTwo, "en", mFallback);
+      expect(presentedAppliedTwo.contextPolicy?.badgeLabel).toBe("Applied");
+      // Applied native threshold replaces the earlier provider estimate row as well as the tick.
+      expect(presentedAppliedTwo.contextRows.find((row) => row.id === "threshold")).toBeUndefined();
+
+      // Near-coincident distinct counts keep exact per-kind provenance without merging into one count.
+      const nearCoincident = select(
+        policyProjection({
+          maxTokens: 200_000,
+          observedThreshold: 159_500,
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 160_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 160_000 } },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: {
+                status: "applied",
+                target: { mode: "threshold", atTokens: 160_000 },
+              },
+            },
+          },
+        }),
+        policyConfig(acpNegotiatedCap),
+      )!;
+      expect(nearCoincident.context.meterMarkers).toEqual([
+        { percent: 79.75, tokens: 159_500, kind: "observed" },
+        { percent: 80, tokens: 160_000, kind: "applied" },
+      ]);
+      const presentedNear = presentAgentPanel(nearCoincident, "en", mFallback);
+      expect(presentedNear.contextMeter.ticks).toEqual([79.75, 80]);
+      expect(presentedNear.contextMeter.markers[0]?.label).toContain("estimate");
+      expect(presentedNear.contextMeter.markers[0]?.label).toContain("159,500");
+      expect(presentedNear.contextMeter.markers[1]?.label).toContain(
+        "Applied compaction threshold",
+      );
+      expect(presentedNear.contextMeter.markers[1]?.label).toContain("160,000");
+      expect(presentedNear.contextRows.find((row) => row.id === "threshold")?.label).toContain(
+        "estimate",
       );
 
       const coincident = select(
@@ -991,16 +1035,16 @@ describe("selectAgentPanel", () => {
         policyConfig(acpNegotiatedCap),
       )!;
       expect(coincident.context.meterMarkers).toEqual([
-        { percent: 80, tokens: 160_000, kinds: ["applied", "observed"] },
+        { percent: 80, tokens: 160_000, kind: "applied" },
+        { percent: 80, tokens: 160_000, kind: "observed" },
       ]);
       const presentedCoincident = presentAgentPanel(coincident, "en", mFallback);
       expect(presentedCoincident.contextMeter.ticks).toEqual([80]);
+      expect(presentedCoincident.contextMeter.markers).toHaveLength(2);
       expect(presentedCoincident.contextMeter.markers[0]?.label).toContain(
         "Applied compaction threshold",
       );
-      expect(presentedCoincident.contextMeter.markers[0]?.label).toContain(
-        "Provider auto-compaction threshold",
-      );
+      expect(presentedCoincident.contextMeter.markers[1]?.label).toContain("estimate");
       expect(presentedCoincident.contextPolicy?.nativeMayCompactEarlierNote).toContain(
         "may still run earlier",
       );
@@ -1073,7 +1117,7 @@ describe("selectAgentPanel", () => {
         atTokens: 160_000,
       });
       expect(pendingEdit.context.meterMarkers).toEqual([
-        { percent: 80, tokens: 160_000, kinds: ["applied"] },
+        { percent: 80, tokens: 160_000, kind: "applied" },
       ]);
       const presentedEdit = presentContextPolicy(pendingEdit.context.policy!, "en", mFallback);
       expect(presentedEdit.activeAppliedNote).toBe(
@@ -1387,8 +1431,7 @@ describe("selectAgentPanel", () => {
         expect(staleCopy.contextPolicy?.activeAppliedNote).toBeNull();
         expect(
           stale.context.meterMarkers.some(
-            (marker) =>
-              marker.kinds.includes("applied") || marker.kinds.includes("appliedBackground"),
+            (marker) => marker.kind === "applied" || marker.kind === "appliedBackground",
           ),
         ).toBe(false);
         expect(staleCopy.contextMeter.ticks).not.toContain(50);
@@ -1676,7 +1719,7 @@ describe("selectAgentPanel", () => {
           observedThreshold: 170_000,
           policy: null,
         }),
-      ).toEqual([{ percent: 85, tokens: 170_000, kinds: ["observed"] }]);
+      ).toEqual([{ percent: 85, tokens: 170_000, kind: "observed" }]);
 
       expect(CUSTOM_THRESHOLD_SWITCH_HELP).toBe(
         "Turning this off returns to the provider's own automatic compaction. Compaction can still happen.",

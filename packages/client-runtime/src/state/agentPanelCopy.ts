@@ -515,20 +515,14 @@ function formatMeterMarkerLabel(
   resolve: MFunctionType,
 ): string {
   const tokens = formatCount(marker.tokens, locale);
-  return marker.kinds
-    .map((kind) => {
-      switch (kind) {
-        case "observed":
-          return resolve(msg("Provider auto-compaction threshold (~{tokens} tokens)", { tokens }));
-        case "applied":
-          return resolve(msg("Applied compaction threshold ({tokens} tokens)", { tokens }));
-        case "appliedBackground":
-          return resolve(
-            msg("Applied background compaction threshold ({tokens} tokens)", { tokens }),
-          );
-      }
-    })
-    .join(" · ");
+  switch (marker.kind) {
+    case "observed":
+      return resolve(msg("Provider auto-compaction estimate (~{tokens} tokens)", { tokens }));
+    case "applied":
+      return resolve(msg("Applied compaction threshold ({tokens} tokens)", { tokens }));
+    case "appliedBackground":
+      return resolve(msg("Applied background compaction threshold ({tokens} tokens)", { tokens }));
+  }
 }
 
 export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MFunctionType) {
@@ -625,6 +619,14 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
       !context.policy.target.divergentFromLive &&
       context.policy.status.target.mode === "off") ||
       context.policy.activeApplied?.target.mode === "off");
+  const nativeAppliedReplacesEstimate =
+    context.policy !== null &&
+    ((context.policy.status.kind === "applied" &&
+      !context.policy.target.divergentFromLive &&
+      context.policy.status.target.mode === "threshold") ||
+      context.policy.activeApplied?.target.mode === "threshold") &&
+    context.policy.capability?.mode === "native" &&
+    context.policy.capability.nativeMayCompactEarlier !== true;
   const contextRows = [
     {
       id: "window",
@@ -640,12 +642,12 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
         resolve,
       ),
     },
-    ...(threshold === null || confirmedOffOnLive
+    ...(threshold === null || confirmedOffOnLive || nativeAppliedReplacesEstimate
       ? []
       : [
           {
             id: "threshold",
-            label: resolve(msg("Auto-compaction threshold")),
+            label: resolve(msg("Provider auto-compaction estimate")),
             value: resolve(msg("About {tokens} tokens", { tokens: formatNumber(threshold) })),
           },
         ]),
@@ -674,7 +676,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
   }));
   const contextMeter = {
     used: context.window.kind === "known" ? context.window.value.usedPercentage : null,
-    ticks: markers.map((marker) => marker.percent),
+    ticks: Array.from(new Set(markers.map((marker) => marker.percent))),
     markers,
   };
   const contextPolicy =

@@ -460,22 +460,36 @@ function AgentInspectorDetails({
           </InspectorSection>
           <InspectorSection title={gt("Context")} action={compactAction}>
             {rows.contextMeter.used === null ? null : (
-              <View
-                accessibilityElementsHidden
-                importantForAccessibility="no-hide-descendants"
-                className="relative h-1 rounded-full bg-subtle-strong"
-              >
+              <View className="gap-1.5">
                 <View
-                  className="h-full rounded-full bg-foreground/65"
-                  style={{ width: `${rows.contextMeter.used}%` }}
-                />
-                {rows.contextMeter.ticks.map((tick) => (
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                  className="relative h-1 rounded-full bg-subtle-strong"
+                >
                   <View
-                    key={tick}
-                    className="absolute -top-0.5 h-2 w-px bg-foreground"
-                    style={{ left: `${tick}%` }}
+                    className="h-full rounded-full bg-foreground/65"
+                    style={{ width: `${rows.contextMeter.used}%` }}
                   />
-                ))}
+                  {rows.contextMeter.ticks.map((tick) => (
+                    <View
+                      key={tick}
+                      className="absolute -top-0.5 h-2 w-px bg-foreground"
+                      style={{ left: `${tick}%` }}
+                    />
+                  ))}
+                </View>
+                {rows.contextMeter.markers.length > 0 ? (
+                  <View className="gap-0.5">
+                    {rows.contextMeter.markers.map((marker) => (
+                      <Text
+                        key={`${marker.kind}:${marker.tokens}`}
+                        className="text-xs text-foreground-muted tabular-nums"
+                      >
+                        {marker.label}
+                      </Text>
+                    ))}
+                  </View>
+                ) : null}
               </View>
             )}
             <InspectorRows rows={rows.contextRows} />

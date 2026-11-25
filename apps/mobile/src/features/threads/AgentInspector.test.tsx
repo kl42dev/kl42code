@@ -2391,4 +2391,29 @@ it("saves explicit providerDefaults bypass on mobile when toggling Custom thresh
   );
   expect(screen.container.textContent).toContain("Thread bypasses project default");
   expect(screen.container.textContent).toContain("Provider defaults");
+  // Observed provider estimate label renders beside the context meter on mobile.
+  mocks.detailStructures.set(threadRefKey(threadRef), {
+    environmentId,
+    projection: {
+      ...baseProjection,
+      providerThreads: [
+        {
+          ...baseProjection.providerThreads[0]!,
+          contextUsage: { usedTokens: 60_000, maxTokens: 200_000, autoCompactThreshold: 170_000 },
+        },
+      ],
+    },
+  });
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+    />,
+  );
+  expect(screen.container.textContent).toContain(
+    "Provider auto-compaction estimate (~170,000 tokens)",
+  );
 });

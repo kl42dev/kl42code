@@ -119,7 +119,7 @@ function DraftMarkerTrack(props: {
   const atPct = pointToPercent(props.at, props.windowTokens);
   const bgPct =
     props.backgroundAt === null ? null : pointToPercent(props.backgroundAt, props.windowTokens);
-  const handlesOverlap = bgPct !== null && Math.abs(atPct - bgPct) < 2;
+  const hasTwoLanes = props.backgroundAt !== null && bgPct !== null;
 
   const stepSize = (multiplier: number): number => {
     if (unit === "windowShare") return 100 * multiplier;
@@ -256,12 +256,15 @@ function DraftMarkerTrack(props: {
                 window: formatCount(props.windowTokens, locale),
               })}
         </span>
-        {handlesOverlap ? <span>{gt("Markers overlap")}</span> : null}
       </div>
       <div
         ref={trackRef}
         data-testid="context-policy-draft-track"
-        className="relative my-2 flex h-5 touch-none items-center select-none"
+        className={
+          hasTwoLanes
+            ? "relative my-2 flex h-11 touch-none items-center select-none"
+            : "relative my-2 flex h-5 touch-none items-center select-none"
+        }
       >
         <div className="relative h-1.5 w-full rounded-full bg-muted-foreground/25">
           {props.usedPercent !== null && props.usedPercent > 0 ? (
@@ -272,7 +275,7 @@ function DraftMarkerTrack(props: {
             />
           ) : null}
         </div>
-        {props.backgroundAt !== null && bgPct !== null && bgValueText !== null ? (
+        {hasTwoLanes && props.backgroundAt !== null && bgValueText !== null ? (
           <button
             type="button"
             role="slider"
@@ -287,8 +290,8 @@ function DraftMarkerTrack(props: {
             onPointerUp={handlePointerEnd}
             onPointerCancel={handlePointerEnd}
             onKeyDown={handleKeyDown("backgroundAt")}
-            className="absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize rounded-full border-2 border-dashed border-foreground bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-            style={{ left: `clamp(7px, ${bgPct}%, calc(100% - 7px))` }}
+            className="absolute top-0.5 size-4 -translate-x-1/2 cursor-ew-resize rounded-full border-2 border-dashed border-foreground bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+            style={{ left: `clamp(8px, ${bgPct}%, calc(100% - 8px))` }}
           />
         ) : null}
         <button
@@ -309,7 +312,11 @@ function DraftMarkerTrack(props: {
           onPointerUp={handlePointerEnd}
           onPointerCancel={handlePointerEnd}
           onKeyDown={handleKeyDown("at")}
-          className="absolute top-1/2 size-4 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize rounded-full border-2 border-foreground bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+          className={
+            hasTwoLanes
+              ? "absolute bottom-0.5 size-4 -translate-x-1/2 cursor-ew-resize rounded-full border-2 border-foreground bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+              : "absolute top-1/2 size-4 -translate-x-1/2 -translate-y-1/2 cursor-ew-resize rounded-full border-2 border-foreground bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+          }
           style={{ left: `clamp(8px, ${atPct}%, calc(100% - 8px))` }}
         />
       </div>

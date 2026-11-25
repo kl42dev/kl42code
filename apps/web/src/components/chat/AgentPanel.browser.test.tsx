@@ -1002,4 +1002,104 @@ describe("AgentPanel Context Policy controls", () => {
     await expect.element(screen.getByText("Thread bypasses project default")).toBeVisible();
     await expect.element(screen.getByText("Provider defaults").first()).toBeVisible();
   });
+
+  it("renders per-kind marker provenance beside the meter and keeps nearly coincident draft handles hit-testable in separate lanes", async () => {
+    const cmdId = CommandId.make("cmd-two-1");
+    const panel = makeContextPolicyPanel({
+      capability: {
+        mode: "native",
+        thresholds: 2,
+        canDisableRoutine: true,
+        scope: "request",
+        applies: "nextRequest",
+        nativeMayCompactEarlier: true,
+        limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+      },
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      observedThreshold: 100_200,
+      threadContextPolicy: {
+        mode: "threshold",
+        at: { unit: "tokens", value: 100_500 },
+        backgroundAt: { unit: "tokens", value: 100_000 },
+      },
+      threadContextPolicyRevision: cmdId,
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: cmdId },
+        policy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 100_500 },
+          backgroundAt: { unit: "tokens", value: 100_000 },
+        },
+      },
+      binding: {
+        key: { source: "thread", revision: cmdId },
+        basis: {
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          windowTokens: 200_000,
+        },
+        attachment: {
+          providerThreadId: ProviderThreadId.make("pt-1"),
+          providerSessionId: ProviderSessionId.make("sess-1"),
+          nativeThreadId: "native-1",
+          generation: "g-1",
+        },
+        result: {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_500, backgroundAtTokens: 100_000 },
+        },
+      },
+    });
+    setup({ panel, canEditContextPolicy: true });
+    const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
+    await using screen = await render(directPanelElement(ref, 320));
+
+    // All three distinct marker counts remain visibly labeled and screen-reader accessible at the meter.
+    await expect
+      .element(screen.getByText("Applied background compaction threshold (100,000 tokens)"))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Provider auto-compaction estimate (~100,200 tokens)"))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Applied compaction threshold (100,500 tokens)"))
+      .toBeVisible();
+
+    // Open editor: background (100,000) and main (100,500) handles are 0.25% apart on X,
+    // yet must occupy separate non-overlapping hit targets so both are directly clickable.
+    await screen.getByRole("button", { name: "Edit policy", exact: true }).click();
+    const bgSlider = screen
+      .getByRole("slider", { name: "Draft background compaction threshold" })
+      .element() as HTMLButtonElement;
+    const mainSlider = screen
+      .getByRole("slider", { name: "Draft main compaction threshold" })
+      .element() as HTMLButtonElement;
+
+    page.getByTestId("context-policy-draft-track").element().scrollIntoView({ block: "center" });
+    const bgRect = bgSlider.getBoundingClientRect();
+    const mainRect = mainSlider.getBoundingClientRect();
+    expect(bgRect.bottom).toBeLessThanOrEqual(mainRect.top);
+    const bgHit = document.elementFromPoint(
+      bgRect.left + bgRect.width / 2,
+      bgRect.top + bgRect.height / 2,
+    );
+    const mainHit = document.elementFromPoint(
+      mainRect.left + mainRect.width / 2,
+      mainRect.top + mainRect.height / 2,
+    );
+    expect(bgHit).toBe(bgSlider);
+    expect(mainHit).toBe(mainSlider);
+
+    // Keyboard adjustment works independently on both handles.
+    bgSlider.focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect
+      .element(screen.getByRole("slider", { name: "Draft background compaction threshold" }))
+      .toHaveAttribute("aria-valuenow", "98000");
+    mainSlider.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await expect
+      .element(screen.getByRole("slider", { name: "Draft main compaction threshold" }))
+      .toHaveAttribute("aria-valuenow", "102500");
+  });
 });

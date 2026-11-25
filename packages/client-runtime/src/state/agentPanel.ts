@@ -442,15 +442,21 @@ export function projectContextPolicyFitPreviews(
 }
 
 export interface ContextMeterMarker {
+  readonly kind: "observed" | "applied" | "appliedBackground";
   readonly percent: number;
   readonly tokens: number;
-  readonly kinds: ReadonlyArray<"observed" | "applied" | "appliedBackground">;
 }
 
+const CONTEXT_METER_MARKER_KIND_ORDER: Record<ContextMeterMarker["kind"], number> = {
+  appliedBackground: 0,
+  applied: 1,
+  observed: 2,
+};
+
 /**
- * Computes confirmed ticks on the active conversation's context meter.
- * Never places an unapplied/pending/parked/failed saved policy on the meter, and merges
- * coincident markers on the same scale into one tick with both kinds.
+ * Computes confirmed markers on the active conversation's context meter.
+ * Never places an unapplied/pending/parked/failed saved policy on the meter, and keeps exact
+ * per-kind token counts without merging distinct values into one.
  */
 export function selectContextMeterMarkers(input: {
   readonly windowMaxTokens: number | null;
@@ -459,14 +465,10 @@ export function selectContextMeterMarkers(input: {
 }): ReadonlyArray<ContextMeterMarker> {
   const { windowMaxTokens, observedThreshold, policy } = input;
   if (windowMaxTokens === null || windowMaxTokens <= 0) return [];
-  const raw: Array<{
-    readonly percent: number;
-    readonly tokens: number;
-    readonly kind: "observed" | "applied" | "appliedBackground";
-  }> = [];
-  const push = (tokens: number, kind: "observed" | "applied" | "appliedBackground") => {
+  const markers: Array<ContextMeterMarker> = [];
+  const push = (tokens: number, kind: ContextMeterMarker["kind"]) => {
     if (!Number.isFinite(tokens) || tokens <= 0 || tokens >= windowMaxTokens) return;
-    raw.push({ percent: (tokens / windowMaxTokens) * 100, tokens, kind });
+    markers.push({ kind, percent: (tokens / windowMaxTokens) * 100, tokens });
   };
   const liveAppliedTarget =
     policy === null
@@ -496,21 +498,12 @@ export function selectContextMeterMarkers(input: {
     push(observedThreshold, "observed");
   }
 
-  raw.sort((left, right) => left.percent - right.percent);
-  const merged: Array<{
-    percent: number;
-    tokens: number;
-    kinds: Array<"observed" | "applied" | "appliedBackground">;
-  }> = [];
-  for (const entry of raw) {
-    const previous = merged.at(-1);
-    if (previous !== undefined && Math.abs(previous.percent - entry.percent) < 0.5) {
-      if (!previous.kinds.includes(entry.kind)) previous.kinds.push(entry.kind);
-    } else {
-      merged.push({ percent: entry.percent, tokens: entry.tokens, kinds: [entry.kind] });
-    }
-  }
-  return merged;
+  markers.sort(
+    (left, right) =>
+      left.percent - right.percent ||
+      CONTEXT_METER_MARKER_KIND_ORDER[left.kind] - CONTEXT_METER_MARKER_KIND_ORDER[right.kind],
+  );
+  return markers;
 }
 
 type PanelShell = Pick<

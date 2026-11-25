@@ -201,8 +201,18 @@ function AgentPanelDetails({
       </AgentPanelSection>
       <AgentPanelSection title={gt("Context")} action={compactAction}>
         {rows.contextMeter.used === null ? null : (
-          <div className="py-1">
+          <div className="space-y-1.5 py-1">
             <UsageMeter fill={rows.contextMeter.used} ticks={rows.contextMeter.ticks} muted />
+            {rows.contextMeter.markers.length > 0 ? (
+              <ul
+                aria-label={gt("Context meter markers")}
+                className="space-y-0.5 text-2xs text-muted-foreground tabular-nums"
+              >
+                {rows.contextMeter.markers.map((marker) => (
+                  <li key={`${marker.kind}:${marker.tokens}`}>{marker.label}</li>
+                ))}
+              </ul>
+            ) : null}
           </div>
         )}
         <AgentPanelRows rows={rows.contextRows} />
