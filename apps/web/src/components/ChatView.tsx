@@ -368,6 +368,7 @@ import {
   deriveLatestContextWindowSnapshot,
   hasDismissedResumeCompaction,
   latestProviderTurnTokenUsage,
+  isLegacyIdleCompactionSuppressedByPolicy,
   shouldOfferResumeCompaction,
 } from "@t3tools/client-runtime/state/context-window";
 import {
@@ -2665,6 +2666,7 @@ export default function ChatView(props: ChatViewProps) {
       settings,
       activeProviderInstanceId ?? ProviderInstanceId.make("claudeAgent"),
     ) !== "off" &&
+    !isLegacyIdleCompactionSuppressedByPolicy(serverProjection, pendingHandoffSelection) &&
     !resumeCompactionPermanentlyDismissed &&
     !nativeResumeCompactionDismissed &&
     !compactDisabled &&
@@ -3451,7 +3453,11 @@ export default function ChatView(props: ChatViewProps) {
         config:
           serverConfig === null
             ? null
-            : { environment: serverConfig.environment, providers: providerStatuses },
+            : {
+                environment: serverConfig.environment,
+                providers: providerStatuses,
+                settings: serverConfig.settings,
+              },
         projectPath: activeProject?.workspaceRoot ?? null,
         environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
         compactDisabled: agentCompactDisabled,

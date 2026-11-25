@@ -1395,17 +1395,29 @@ export function createEnvironmentThreadStateAtoms<R, E>(
 export {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
+  contextPolicyBoundsForScale,
+  convertContextPointUnit,
+  formatContextPointForInput,
+  parseContextPointInput,
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
   selectAgentPanelCompaction,
   selectAgentPanelThreadCosts,
+  validateThreadContextPolicyDraft,
   type AgentPanel,
   type AgentPanelConfig,
+  type AgentPanelContextPolicy,
+  type ContextPolicyScaleBounds,
 } from "./agentPanel.ts";
 export {
+  CUSTOM_THRESHOLD_SWITCH_HELP,
+  describeContextPointParseError,
+  describeContextPolicyValidationError,
   formatAgentPanelCosts,
+  formatContextPoint,
   linkedAgentPanelNote,
   presentAgentPanel,
+  type PresentedContextPolicy,
 } from "./agentPanelCopy.ts";
 export * from "./archivedThreads.ts";
 export * from "./checkpointDiff.ts";
