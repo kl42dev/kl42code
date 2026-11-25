@@ -1437,7 +1437,29 @@ describe("team host settings", () => {
                 : null,
             ).toBe(1_700_000_002_000);
 
-            // Second stream catches up at sequence 20: no duplicate removal or extra read.
+            // Unrelated shell delta at seq 21 between detail removal (20) and target shell catch-up
+            // must keep the badge cleared and issue zero extra reads (D third-review reproduction).
+            if (input.order === "detail-first") {
+              const unrelatedThreadId = ThreadId.make("fixture-unrelated-thread");
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 21,
+                location: "active",
+                thread: { ...v2ThreadShell, id: unrelatedThreadId },
+              });
+              yield* AtomRegistry.toStream(registry, workspace.shell).pipe(
+                Stream.filter(
+                  (result) => result._tag === "Success" && result.value?.snapshotSequence === 21,
+                ),
+                Stream.runHead,
+              );
+              const afterUnrelated = registry.get(summaryAtom);
+              expect(afterUnrelated.versionKey).toBe(removedObs.versionKey);
+              expect(afterUnrelated.present).toBe(false);
+              expect(readCount).toBe(2);
+            }
+
+            // Second stream catches up at sequence 20 (or 22 after seq 21): no duplicate removal or extra read.
             if (input.order === "shell-first") {
               yield* Queue.offer(threadItems, {
                 kind: "event",
@@ -1453,7 +1475,7 @@ describe("team host settings", () => {
             } else {
               yield* Queue.offer(shellItems, {
                 kind: "thread.updated",
-                sequence: 20,
+                sequence: 22,
                 location: "active",
                 thread: shellThreadWithSummary(undefined),
               });
