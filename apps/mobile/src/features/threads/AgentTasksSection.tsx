@@ -136,8 +136,19 @@ function resolveTasksFocusFallback(input: {
   return { kind: "heading" };
 }
 
+function isDisabledNativeTarget(target: unknown): boolean {
+  if (target === null || target === undefined || typeof target !== "object") return true;
+  if ((target as { disabled?: unknown }).disabled === true) return true;
+  if ((target as { props?: { disabled?: unknown } }).props?.disabled === true) return true;
+  const getAttribute = (target as { getAttribute?: (name: string) => string | null }).getAttribute;
+  if (typeof getAttribute === "function" && getAttribute.call(target, "aria-disabled") === "true") {
+    return true;
+  }
+  return false;
+}
+
 function focusNativeElement(target: unknown): boolean {
-  if (target === null || target === undefined) return false;
+  if (isDisabledNativeTarget(target)) return false;
   let focused = false;
   if (typeof (target as { focus?: unknown }).focus === "function") {
     (target as { focus: () => void }).focus();
@@ -614,9 +625,27 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const headingRef = useRef<ComponentRef<typeof View> | null>(null);
   const rowFocusRefs = useRef(new Map<ThreadTaskKey, unknown>());
   const focusedRowKeyRef = useRef<ThreadTaskKey | null>(null);
+  const screenReaderEnabledRef = useRef(false);
   const previousRowKeysRef = useRef<ReadonlyArray<ThreadTaskKey>>([]);
   const taskRowKeysKey = taskListItems.map((item) => item.row.key).join("\n");
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores keyboard and screen-reader focus to the nearest remaining row or Tasks heading only when the focused row disappears
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to platform screen-reader status so VoiceOver/TalkBack activation tracks assistive focus independently of plain touch
+  useEffect(() => {
+    let active = true;
+    const check = AccessibilityInfo.isScreenReaderEnabled?.();
+    if (check !== undefined) {
+      void check.then((enabled) => {
+        if (active) screenReaderEnabledRef.current = enabled;
+      });
+    }
+    const sub = AccessibilityInfo.addEventListener?.("screenReaderChanged", (enabled) => {
+      screenReaderEnabledRef.current = enabled;
+    });
+    return () => {
+      active = false;
+      sub?.remove?.();
+    };
+  }, []);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores keyboard and screen-reader focus to the nearest enabled mounted row or Tasks heading only when the focused row disappears
   useEffect(() => {
     const nextKeys =
       taskRowKeysKey.length === 0 ? [] : (taskRowKeysKey.split("\n") as Array<ThreadTaskKey>);
@@ -626,7 +655,10 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       previousKeys,
       nextKeys,
       focusedKey: focusedRowKeyRef.current,
-      isMounted: (key) => rowFocusRefs.current.has(key),
+      isMounted: (key) => {
+        const target = rowFocusRefs.current.get(key);
+        return target !== undefined && !isDisabledNativeTarget(target);
+      },
     });
     if (fallback.kind === "row") {
       if (focusNativeElement(rowFocusRefs.current.get(fallback.key))) {
@@ -647,6 +679,11 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   };
   const handleRowFocus = (key: ThreadTaskKey) => {
     focusedRowKeyRef.current = key;
+  };
+  const handleRowAssistiveActivate = (key: ThreadTaskKey) => {
+    if (screenReaderEnabledRef.current) {
+      focusedRowKeyRef.current = key;
+    }
   };
   const handleRowBlur = (key: ThreadTaskKey) => {
     if (focusedRowKeyRef.current === key) focusedRowKeyRef.current = null;
@@ -683,7 +720,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   current === scopeAuthorityKey ? null : scopeAuthorityKey,
                 )
               }
-              className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
+              className="min-h-[44px] android:min-h-[48px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-secondary-foreground">
                 {gt("Recent stops")}
@@ -702,7 +739,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               accessibilityState={{ disabled: stopAllPending, busy: stopAllPending }}
               disabled={stopAllPending}
               onPress={() => void handleStopAll()}
-              className={`min-h-[44px] flex-row items-center justify-center rounded-full px-3.5 active:opacity-70 ${
+              className={`min-h-[44px] android:min-h-[48px] flex-row items-center justify-center rounded-full px-3.5 active:opacity-70 ${
                 stopAllPending ? "bg-subtle-strong" : "bg-danger"
               }`}
             >
@@ -751,7 +788,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               accessibilityRole="button"
               accessibilityLabel={gt("Try Stop all again")}
               onPress={() => void handleRetryStopAll()}
-              className="min-h-[44px] justify-center px-2 active:opacity-70"
+              className="min-h-[44px] android:min-h-[48px] justify-center px-2 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-primary-text">{gt("Try again")}</Text>
             </Pressable>
@@ -882,6 +919,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                   onSubmitRowAction={submitRowAction}
                   registerFocusTarget={registerRowFocusTarget}
                   onRowFocus={handleRowFocus}
+                  onRowAssistiveActivate={handleRowAssistiveActivate}
                   onRowBlur={handleRowBlur}
                   closeInspectorSheet={closeInspectorSheet}
                   onInspectSubagent={inspectSubagent}
@@ -1029,6 +1067,7 @@ function TaskRow(props: {
   >;
   readonly registerFocusTarget?: (key: ThreadTaskKey, target: unknown) => void;
   readonly onRowFocus?: (key: ThreadTaskKey) => void;
+  readonly onRowAssistiveActivate?: (key: ThreadTaskKey) => void;
   readonly onRowBlur?: (key: ThreadTaskKey) => void;
   readonly closeInspectorSheet: ((then?: () => void) => void) | null;
   readonly onInspectSubagent?: ((taskId: NodeId) => void) | undefined;
@@ -1455,7 +1494,13 @@ function TaskRow(props: {
       : "danger";
   const showAction = props.mode === "direct" && selection !== null && canAct;
   const primaryFocusControl = showAction
-    ? "action"
+    ? pending
+      ? canRetry
+        ? "retry"
+        : navigationAction !== null
+          ? "navigation"
+          : null
+      : "action"
     : canRetry
       ? "retry"
       : navigationAction !== null
@@ -1465,6 +1510,7 @@ function TaskRow(props: {
     props.registerFocusTarget?.(row.key, node);
   };
   const handleFocus = () => props.onRowFocus?.(row.key);
+  const handleAssistiveActivate = () => props.onRowAssistiveActivate?.(row.key);
   const handleBlur = () => props.onRowBlur?.(row.key);
 
   return (
@@ -1519,8 +1565,11 @@ function TaskRow(props: {
               accessibilityLabel={navigationAction.accessibilityLabel}
               onFocus={handleFocus}
               onBlur={handleBlur}
-              onPress={navigationAction.onPress}
-              className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
+              onPress={() => {
+                handleAssistiveActivate();
+                navigationAction.onPress();
+              }}
+              className="min-h-[44px] android:min-h-[48px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-secondary-foreground">
                 {navigationAction.label}
@@ -1545,8 +1594,11 @@ function TaskRow(props: {
               disabled={pending}
               onFocus={handleFocus}
               onBlur={handleBlur}
-              onPress={() => void runAction()}
-              className={`min-h-[44px] items-center justify-center rounded-full px-3.5 active:opacity-70 ${
+              onPress={() => {
+                handleAssistiveActivate();
+                void runAction();
+              }}
+              className={`min-h-[44px] android:min-h-[48px] items-center justify-center rounded-full px-3.5 active:opacity-70 ${
                 pending
                   ? "bg-subtle-strong"
                   : actionTone === "danger"
@@ -1576,8 +1628,11 @@ function TaskRow(props: {
               accessibilityLabel={gt("Try again for {title}", { title })}
               onFocus={handleFocus}
               onBlur={handleBlur}
-              onPress={() => void runRetry()}
-              className="min-h-[44px] items-center justify-center rounded-full bg-secondary px-3.5 active:opacity-70"
+              onPress={() => {
+                handleAssistiveActivate();
+                void runRetry();
+              }}
+              className="min-h-[44px] android:min-h-[48px] items-center justify-center rounded-full bg-secondary px-3.5 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-secondary-foreground">
                 {gt("Try again")}

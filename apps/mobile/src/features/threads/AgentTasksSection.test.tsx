@@ -67,8 +67,11 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     clockSubCount: 0,
     capabilities: { repositoryIdentity: false, threadStop: true } as Record<string, boolean>,
     platformOS: "ios" as "ios" | "android",
+    screenReaderEnabled: false,
+    screenReaderListeners: new Set<(enabled: boolean) => void>(),
     announceForAccessibility: vi.fn(),
     setAccessibilityFocus: vi.fn(),
+    pendingByKey: new Set<string>(),
     nextNodeHandle: 100,
     nodeHandles: new WeakMap<object, number>(),
   },
@@ -93,6 +96,11 @@ vi.mock("react-native", () => ({
   AccessibilityInfo: {
     announceForAccessibility: (message: string) => mocks.announceForAccessibility(message),
     setAccessibilityFocus: (tag: number) => mocks.setAccessibilityFocus(tag),
+    isScreenReaderEnabled: () => Promise.resolve(mocks.screenReaderEnabled),
+    addEventListener: (_event: string, listener: (enabled: boolean) => void) => {
+      mocks.screenReaderListeners.add(listener);
+      return { remove: () => mocks.screenReaderListeners.delete(listener) };
+    },
   },
   findNodeHandle: (node: unknown) => {
     if (node === null || typeof node !== "object") return null;
@@ -129,6 +137,7 @@ vi.mock("react-native", () => ({
     onBlur,
     disabled,
     accessibilityLabel,
+    className,
   }: {
     children?: ReactNode;
     ref?: React.Ref<HTMLButtonElement>;
@@ -137,11 +146,13 @@ vi.mock("react-native", () => ({
     onBlur?: () => void;
     disabled?: boolean;
     accessibilityLabel?: string;
+    className?: string;
   }) => (
     <button
       ref={ref}
       aria-label={accessibilityLabel}
       disabled={disabled}
+      data-class={className}
       onClick={onPress}
       onFocus={onFocus}
       onBlur={onBlur}
@@ -348,7 +359,8 @@ vi.mock("../../state/threadTasks", () => ({
     accessKey: "test-session-access",
     actionsSupported: true,
   }),
-  useThreadTaskActionPending: () => mocks.pending,
+  useThreadTaskActionPending: (key: string | null) =>
+    mocks.pending || (key !== null && mocks.pendingByKey.has(key)),
   useThreadTaskActionFeedback: (key: string | null) => {
     const byKey = useAtomValue(feedbackByKeyAtom);
     return key === null ? null : (byKey.get(key) ?? mocks.feedback);
@@ -438,6 +450,9 @@ beforeEach(() => {
   mocks.ownConnectedEnvironments.clear();
   mocks.linkedPeerLabels.clear();
   mocks.pending = false;
+  mocks.pendingByKey.clear();
+  mocks.screenReaderEnabled = false;
+  mocks.screenReaderListeners.clear();
   mocks.feedback = null;
   mocks.receiptPages.length = 0;
   mocks.activeReceiptQueries.length = 0;
@@ -2550,5 +2565,124 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
         expectedAccessKey: "test-session-access",
       }),
     );
+  });
+
+  it("tracks assistive focus without coupling touch, skips disabled neighbors on recovery, and enforces 44pt iOS / 48dp Android Tasks pills (R2-8)", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const epoch = "c5d495b8-ed9c-4fda-a43d-dd447a8665d0";
+    const makeRow = (key: string, title: string, ordinal: number): ThreadTasksRowV1 => ({
+      key,
+      kind: "queue",
+      status: "waiting",
+      origin: "human",
+      ordinal,
+      requestedAt: DateTime.makeUnsafe("2026-10-22T00:00:01.000Z"),
+      title,
+      control: {
+        kind: "row",
+        action: "removeQueued",
+        locator: { kind: "run", runId: RunId.make(`r28-run-${ordinal}`) },
+        expectedGeneration: key,
+      },
+    });
+    const makeCut = (rows: ReadonlyArray<ThreadTasksRowV1>, revision: number) =>
+      reduceThreadTasksFixture({
+        owner,
+        mode: "direct",
+        frames: [
+          {
+            version: 1,
+            epoch,
+            revision,
+            kind: "reset",
+            ownerAvailability: "complete",
+            totalCount: rows.length,
+          },
+          ...(rows.length > 0
+            ? [
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision,
+                  kind: "rows" as const,
+                  index: 0,
+                  entries: rows.map((row) => ({ kind: "row" as const, row })),
+                },
+              ]
+            : []),
+          {
+            version: 1,
+            epoch,
+            revision,
+            kind: "ready",
+            totalCount: rows.length,
+            finalChunkIndex: rows.length > 0 ? 0 : null,
+          },
+        ],
+      });
+
+    // 1. Check platform touch sizes on local fixture pills (Recent stops, Stop all, action, navigation).
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    const pillButtons = Array.from(container.querySelectorAll("button[data-class]"));
+    expect(pillButtons.length).toBeGreaterThan(0);
+    for (const btn of pillButtons) {
+      const classes = btn.getAttribute("data-class") ?? "";
+      expect(classes).toContain("min-h-[44px]");
+      expect(classes).toContain("android:min-h-[48px]");
+    }
+
+    // 2. Disabled neighbor MUST NEVER be chosen as recovery target.
+    const rowA = makeRow("a".repeat(64), "Row A", 1);
+    const rowB = makeRow("b".repeat(64), "Row B", 2);
+    const rowC = makeRow("c".repeat(64), "Row C", 3);
+    if (rowB.control.kind !== "row") throw new Error("expected row control");
+    const pendingKeyB = threadTaskSelectionPendingKey(
+      owner.environmentId,
+      owner.threadId,
+      rowB.control,
+    );
+    mocks.pendingByKey.add(pendingKeyB);
+    act(() => registry.set(directStateAtom, makeCut([rowA, rowB, rowC], 1)));
+    const btnA = buttonByLabel("Remove Row A")!;
+    const btnB = buttonByLabel(/Removing.*Row B/)!;
+    const btnC = buttonByLabel("Remove Row C")!;
+    expect(btnB.disabled).toBe(true);
+    act(() => btnA.focus());
+    mocks.setAccessibilityFocus.mockClear();
+    act(() => registry.set(directStateAtom, makeCut([rowB, rowC], 2)));
+    expect(document.activeElement).not.toBe(btnB);
+    expect(document.activeElement).toBe(btnC);
+    expect(mocks.setAccessibilityFocus).toHaveBeenCalledTimes(1);
+
+    // 3. Plain touch (screenReaderEnabled=false) NEVER sets focus or triggers recovery.
+    mocks.pendingByKey.clear();
+    act(() => registry.set(directStateAtom, makeCut([rowA, rowC], 3)));
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    mocks.setAccessibilityFocus.mockClear();
+    await act(async () => buttonByLabel("Remove Row A")!.click());
+    act(() => registry.set(directStateAtom, makeCut([rowC], 4)));
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
+
+    // 4. Assistive focus (screenReaderEnabled=true) recovers to enabled mounted neighbor on row removal even without DOM focus.
+    mocks.screenReaderEnabled = true;
+    act(() => {
+      for (const listener of mocks.screenReaderListeners) listener(true);
+    });
+    act(() => registry.set(directStateAtom, makeCut([rowA, rowC], 5)));
+    mocks.setAccessibilityFocus.mockClear();
+    await act(async () => buttonByLabel("Remove Row A")!.click());
+    act(() => registry.set(directStateAtom, makeCut([rowC], 6)));
+    expect(mocks.setAccessibilityFocus).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(buttonByLabel("Remove Row C"));
   });
 });
