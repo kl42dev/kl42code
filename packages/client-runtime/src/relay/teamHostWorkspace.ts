@@ -4,41 +4,30 @@ import {
   CommandId,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
-  WS_METHODS,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
-  type ServerConfig,
-  type ThreadContextPolicy,
   type ThreadId,
 } from "@t3tools/contracts";
-import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { AsyncResult, Atom } from "effect/reactivity";
-import { mFallback } from "gt-i18n";
 
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { TeamHostConnection } from "../connection/teamHostConnections.ts";
-import { thrownErrorMessage } from "../errors/translatable.ts";
 import {
   EnvironmentRpcRequestObserver,
   currentSession,
   requestInSession,
   subscribe,
 } from "../rpc/client.ts";
-import { classifyContextPolicyCommandError, type AgentPanelConfig } from "../state/agentPanel.ts";
 import {
   applyEffectiveContextPolicyUpdate,
   applyOrchestrationV2ProjectionEvent,
   isAppThreadRowEvent,
 } from "../state/orchestrationV2Projection.ts";
-import {
-  applyServerConfigProjection,
-  type ServerConfigProjection,
-} from "../state/serverConfigProjection.ts";
 import {
   advanceShellThreadSequences,
   applyShellStreamEvent,
@@ -72,15 +61,6 @@ export type TeamHostWorkspacePhase =
 
 type TeamHostSendResult = "sent" | "unavailable" | "unconfirmed";
 
-export type TeamHostContextPolicySaveResult =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly message?: string;
-      readonly outcome?: "rejected" | "unknown" | "unavailable";
-      readonly cancelled?: true;
-    };
-
 export interface TeamHostWorkspaceView {
   readonly key: number;
   readonly label: string;
@@ -88,11 +68,9 @@ export interface TeamHostWorkspaceView {
   readonly phase: TeamHostWorkspacePhase;
   readonly canSend: boolean;
   readonly shell: Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>>;
-  readonly serverConfig?: Atom.Atom<AsyncResult.AsyncResult<AgentPanelConfig | null, unknown>>;
   readonly thread: (
     id: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
-  readonly threadSynchronized?: (id: ThreadId) => Atom.Atom<boolean>;
   readonly tools: (id: ThreadId, expanded: boolean) => Atom.Atom<ThreadToolsReadState>;
   readonly toolsTarget: (id: ThreadId) => Atom.Atom<ThreadToolsTargetResolution>;
   readonly toolsSummary: (id: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
@@ -101,13 +79,6 @@ export interface TeamHostWorkspaceView {
         thread: OrchestrationV2ThreadProjection["thread"],
         message: string,
       ) => Promise<TeamHostSendResult>)
-    | null;
-  readonly setContextPolicy?:
-    | ((
-        threadId: ThreadId,
-        contextPolicy: ThreadContextPolicy | null,
-        commandId: CommandId,
-      ) => Promise<TeamHostContextPolicySaveResult>)
     | null;
 }
 
@@ -189,115 +160,6 @@ export const sendTeamHostMessage = Effect.fn("teamHostWorkspace.sendMessage")(fu
   return outcome;
 });
 
-export const setTeamHostContextPolicy = Effect.fn("teamHostWorkspace.setContextPolicy")(function* (
-  handle: TeamHostConnection,
-  input: {
-    readonly threadId: ThreadId;
-    readonly contextPolicy: ThreadContextPolicy | null;
-    readonly commandId: CommandId;
-    readonly generation: number;
-  },
-) {
-  let outcome: TeamHostContextPolicySaveResult = {
-    ok: false,
-    outcome: "unavailable",
-  };
-  yield* handle
-    .run(
-      Effect.gen(function* () {
-        const supervisor = yield* EnvironmentSupervisor;
-        const session = yield* currentSession();
-        const prepared = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.prepared));
-        const access = prepared?.httpAuthorization;
-        if (
-          supervisor.target._tag !== "TeamHostConnectionTarget" ||
-          access?._tag !== "TeamHost" ||
-          !access.permissions.includes(AuthOrchestrationReadScope) ||
-          !access.permissions.includes(AuthOrchestrationOperateScope)
-        ) {
-          return;
-        }
-        const validExit = yield* Effect.exit(access.valid);
-        if (validExit._tag === "Failure") return;
-
-        const observer = yield* EnvironmentRpcRequestObserver;
-        const isCurrentLease = () => {
-          const state = SubscriptionRef.getUnsafe(supervisor.state);
-          return (
-            state.phase === "connected" &&
-            state.generation === input.generation &&
-            Option.getOrUndefined(SubscriptionRef.getUnsafe(supervisor.session)) === session &&
-            Option.getOrUndefined(SubscriptionRef.getUnsafe(supervisor.prepared)) === prepared
-          );
-        };
-        if (!isCurrentLease()) return;
-
-        let sentToSocket = false;
-        const exit = yield* Effect.exit(
-          requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
-            type: "thread.context-policy.set",
-            commandId: input.commandId,
-            threadId: input.threadId,
-            contextPolicy: input.contextPolicy,
-          }).pipe(
-            Effect.provideService(EnvironmentRpcRequestObserver, {
-              observe: (request) =>
-                observer.observe(request).pipe(
-                  Effect.tap((complete) =>
-                    Effect.suspend(() => {
-                      if (!isCurrentLease()) return complete.pipe(Effect.andThen(Effect.interrupt));
-                      sentToSocket = true;
-                      return Effect.void;
-                    }),
-                  ),
-                ),
-            }),
-            Effect.timeout("60 seconds"),
-          ),
-        );
-        if (exit._tag === "Success") {
-          outcome = { ok: true };
-          return;
-        }
-        if (Cause.hasInterruptsOnly(exit.cause)) {
-          outcome = { ok: false, outcome: "unavailable", cancelled: true };
-          return;
-        }
-        const error = Cause.squash(exit.cause);
-        const errorMessage = thrownErrorMessage(error, mFallback);
-        if (
-          typeof error === "object" &&
-          error !== null &&
-          "_tag" in error &&
-          error._tag === "EnvironmentAuthorizationError"
-        ) {
-          outcome = {
-            ok: false,
-            outcome: "unavailable",
-            ...(errorMessage == null ? {} : { message: errorMessage }),
-          };
-          return;
-        }
-        outcome = {
-          ok: false,
-          outcome: sentToSocket ? classifyContextPolicyCommandError(error) : "rejected",
-          ...(errorMessage == null ? {} : { message: errorMessage }),
-        };
-      }),
-    )
-    .pipe(Effect.exit);
-  return outcome;
-});
-
-export const teamHostServerConfig = subscribe(WS_METHODS.subscribeServerConfig, {}).pipe(
-  Stream.scan(
-    (): Option.Option<ServerConfigProjection> => Option.none(),
-    (current, event) => applyServerConfigProjection(current, event),
-  ),
-  Stream.map((projection): ServerConfig | null => Option.getOrNull(projection)?.config ?? null),
-  Stream.changes,
-);
-
 export interface TeamHostShellState {
   readonly snapshot: OrchestrationV2ShellSnapshot | null;
   readonly threadSequences: ReadonlyMap<ThreadId, number>;
@@ -357,7 +219,6 @@ interface TeamHostThreadState {
   readonly projection: OrchestrationV2ThreadProjection | null;
   readonly sequence: number;
   readonly threadRowSequence: number;
-  readonly synchronized: boolean;
 }
 
 export const teamHostThreadState = (threadId: ThreadId) =>
@@ -367,19 +228,13 @@ export const teamHostThreadState = (threadId: ThreadId) =>
     requestCompletionMarker: true,
   }).pipe(
     Stream.scan(
-      (): TeamHostThreadState => ({
-        projection: null,
-        sequence: 0,
-        threadRowSequence: 0,
-        synchronized: false,
-      }),
+      (): TeamHostThreadState => ({ projection: null, sequence: 0, threadRowSequence: 0 }),
       (current, item) => {
         if (item.kind === "snapshot") {
           return {
             projection: item.projection,
             sequence: Math.max(current.sequence, item.snapshotSequence),
             threadRowSequence: Math.max(current.threadRowSequence, item.snapshotSequence),
-            synchronized: false,
           };
         }
         if (item.kind === "event") {
@@ -399,7 +254,6 @@ export const teamHostThreadState = (threadId: ThreadId) =>
             threadRowSequence: observedThreadRow
               ? Math.max(current.threadRowSequence, item.sequence)
               : current.threadRowSequence,
-            synchronized: current.synchronized,
           };
         }
         if (item.kind === "unknown-event") {
@@ -408,12 +262,9 @@ export const teamHostThreadState = (threadId: ThreadId) =>
             sequence: Math.max(current.sequence, item.sequence),
           };
         }
-        if (current.projection === null) {
-          return current.synchronized ? current : { ...current, synchronized: true };
-        }
+        if (current.projection === null) return current;
         return {
           ...current,
-          synchronized: true,
           projection: applyEffectiveContextPolicyUpdate(
             current.projection,
             item.contextPolicyUpdate,
@@ -425,7 +276,6 @@ export const teamHostThreadState = (threadId: ThreadId) =>
       (left, right) =>
         left.projection === right.projection &&
         left.sequence === right.sequence &&
-        left.threadRowSequence === right.threadRowSequence &&
-        left.synchronized === right.synchronized,
+        left.threadRowSequence === right.threadRowSequence,
     ),
   );

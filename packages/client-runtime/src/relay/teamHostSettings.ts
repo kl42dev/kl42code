@@ -1,9 +1,7 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  type CommandId,
   type OrchestrationV2ThreadProjection,
-  type ThreadContextPolicy,
   type ThreadId,
 } from "@t3tools/contracts";
 import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
@@ -58,18 +56,14 @@ import {
 } from "./wsConnectTeamLabels.ts";
 import {
   sendTeamHostMessage,
-  setTeamHostContextPolicy,
-  teamHostServerConfig,
   teamHostShellState,
   teamHostThreadState,
-  type TeamHostContextPolicySaveResult,
   type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
 } from "./teamHostWorkspace.ts";
 
 export {
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
-  type TeamHostContextPolicySaveResult,
   type TeamHostThreadToolsReadInput,
   type TeamHostThreadToolsReader,
   type TeamHostWorkspaceView,
@@ -223,13 +217,9 @@ export function createTeamHostSettings<R, E>(
         shellStateAtom,
         AsyncResult.map((state) => state.snapshot),
       ).pipe(Atom.withLabel(`team-host-shell:${key}`));
-      const serverConfigAtom = runtime
-        .atom(handle.follow(teamHostServerConfig))
-        .pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-server-config:${key}`));
       interface TeamHostDetailState {
         readonly projection: OrchestrationV2ThreadProjection;
         readonly threadRowSequence: number;
-        readonly synchronized: boolean;
       }
       const ancestorTombstones = new Map<ThreadId, AncestorTombstone>();
       const detailInputs = new Map<
@@ -276,10 +266,7 @@ export function createTeamHostSettings<R, E>(
         const structureUnchanged =
           prev === next ||
           (prev !== null && next !== null && sameThreadStructure(prev.projection, next.projection));
-        const syncUnchanged =
-          prev === next ||
-          (prev !== null && next !== null && prev.synchronized === next.synchronized);
-        if (summaryUnchanged && structureUnchanged && syncUnchanged) return;
+        if (summaryUnchanged && structureUnchanged) return;
         entry.state = next;
         for (const listener of Array.from(entry.listeners)) listener(next);
       };
@@ -293,12 +280,6 @@ export function createTeamHostSettings<R, E>(
           });
           return entry.state;
         }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-state:${key}:${id}`)),
-      );
-      const threadSynchronizedFamily = Atom.family((id: ThreadId) =>
-        Atom.make((get): boolean => get(detailStateFamily(id))?.synchronized === true).pipe(
-          Atom.setIdleTTL(0),
-          Atom.withLabel(`team-host-thread-synchronized:${key}:${id}`),
-        ),
       );
       const detailSummaryInputFamily = Atom.family((id: ThreadId) => {
         let previous: ToolkitPolicySummaryStreamInput | null = null;
@@ -415,9 +396,7 @@ export function createTeamHostSettings<R, E>(
         key,
         profile,
         shell: shellAtom,
-        serverConfig: serverConfigAtom,
         detailProjection: detailProjectionFamily,
-        threadSynchronized: threadSynchronizedFamily,
         thread: Atom.family((id: ThreadId) =>
           runtime.atom(
             handle.follow(
@@ -431,7 +410,6 @@ export function createTeamHostSettings<R, E>(
                         : {
                             projection: state.projection,
                             threadRowSequence: state.threadRowSequence,
-                            synchronized: state.synchronized,
                           },
                     ),
                   ),
@@ -656,34 +634,6 @@ export function createTeamHostSettings<R, E>(
         });
       }),
   });
-  const setContextPolicyCommand = createRuntimeCommand(runtime, {
-    label: "team-host-settings:set-context-policy",
-    execute: (
-      input: {
-        readonly handle: TeamHostConnection;
-        readonly workspace: NonNullable<Row["workspace"]>;
-        readonly generation: number;
-        readonly threadId: ThreadId;
-        readonly contextPolicy: ThreadContextPolicy | null;
-        readonly commandId: CommandId;
-      },
-      registry,
-    ) =>
-      Effect.suspend((): Effect.Effect<TeamHostContextPolicySaveResult> => {
-        if (sendGeneration(registry, input.handle, input.workspace) !== input.generation) {
-          return Effect.succeed({
-            ok: false,
-            outcome: "unavailable",
-          });
-        }
-        return setTeamHostContextPolicy(input.handle, {
-          threadId: input.threadId,
-          contextPolicy: input.contextPolicy,
-          commandId: input.commandId,
-          generation: input.generation,
-        });
-      }),
-  });
 
   const updateRow = (
     registry: AtomRegistry.AtomRegistry,
@@ -768,9 +718,7 @@ export function createTeamHostSettings<R, E>(
         label: row.label,
         teamLabel: row.multiTeam ? formatWsConnectTeamLabel(row.teamLabel) : null,
         shell: workspace.shell,
-        serverConfig: workspace.serverConfig,
         thread: workspace.thread,
-        threadSynchronized: workspace.threadSynchronized,
         toolsTarget: workspace.toolsTarget,
         toolsSummary: workspace.toolsSummary,
         tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
@@ -782,7 +730,6 @@ export function createTeamHostSettings<R, E>(
         phase,
         canSend:
           phase === "connected" &&
-          workspace.profile === "trusted-operator" &&
           (state?.access?.permissions.includes(AuthOrchestrationOperateScope) ?? false),
         send:
           workspace.profile === "trusted-operator"
@@ -801,37 +748,6 @@ export function createTeamHostSettings<R, E>(
                   { reportFailure: false },
                 );
                 return result._tag === "Success" ? result.value : "unavailable";
-              }
-            : null,
-        setContextPolicy:
-          workspace.profile === "trusted-operator"
-            ? async (threadId, contextPolicy, commandId) => {
-                const generation = sendGeneration(registry, handle, workspace);
-                if (generation === null) {
-                  return {
-                    ok: false,
-                    outcome: "unavailable",
-                  };
-                }
-                const result = await runAtomCommand(
-                  registry,
-                  setContextPolicyCommand,
-                  {
-                    handle,
-                    workspace,
-                    generation,
-                    threadId,
-                    contextPolicy,
-                    commandId,
-                  },
-                  { reportFailure: false },
-                );
-                return result._tag === "Success"
-                  ? result.value
-                  : {
-                      ok: false,
-                      outcome: "unavailable",
-                    };
               }
             : null,
       };
