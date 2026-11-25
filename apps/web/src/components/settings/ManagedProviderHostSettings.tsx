@@ -51,6 +51,15 @@ export function ManagedProviderHostSettings({
     m,
   );
   const retryTarget = managedHostRecoveryTarget(host);
+  const showStop = canStopManagedHost(host);
+  const hasDetails = Boolean(
+    display.reason ||
+    display.counts ||
+    display.queue ||
+    display.versions ||
+    error ||
+    display.removal,
+  );
   const run = async () => {
     const expectedEpoch = host.epoch;
     if (!expectedEpoch || stopping || !allowed || readOnly) return;
@@ -74,46 +83,50 @@ export function ManagedProviderHostSettings({
       status={<span role="status">{display.status}</span>}
       description={managedHostSettingsDescription(host, stopping, m) ?? undefined}
       control={
-        <div className="flex flex-wrap justify-end gap-2">
-          {retryTarget === undefined ? null : (
-            <RetryProviderHostRecoveryButton
-              key={retryTarget.attemptId}
-              environmentId={environmentId}
-              target={{ ...retryTarget, instanceId }}
-              disabled={stopping}
-              readOnly={readOnly}
-            />
-          )}
-          {canStopManagedHost(host) ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!allowed || stopping || readOnly}
-              onClick={() => void run()}
-            >
-              {stopping
-                ? gt("Stopping")
-                : error || host.reason === "stop-stalled"
-                  ? gt("Retry stop")
-                  : gt("Stop host")}
-            </Button>
-          ) : null}
-        </div>
+        retryTarget !== undefined || showStop ? (
+          <div className="flex flex-wrap justify-end gap-2">
+            {retryTarget === undefined ? null : (
+              <RetryProviderHostRecoveryButton
+                key={retryTarget.attemptId}
+                environmentId={environmentId}
+                target={{ ...retryTarget, instanceId }}
+                disabled={stopping}
+                readOnly={readOnly}
+              />
+            )}
+            {showStop ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!allowed || stopping || readOnly}
+                onClick={() => void run()}
+              >
+                {stopping
+                  ? gt("Stopping")
+                  : error || host.reason === "stop-stalled"
+                    ? gt("Retry stop")
+                    : gt("Stop host")}
+              </Button>
+            ) : null}
+          </div>
+        ) : undefined
       }
     >
-      <div className="mt-2 grid gap-1 text-xs text-muted-foreground">
-        {display.reason ? <p>{display.reason}</p> : null}
-        {display.counts ? <p>{display.counts}</p> : null}
-        {display.queue ? <p>{display.queue}</p> : null}
-        {display.versions ? <p>{display.versions}</p> : null}
-        {error ? (
-          <p role="alert" className="text-destructive">
-            {error}
-          </p>
-        ) : null}
-        {display.removal ? <p>{display.removal}</p> : null}
-      </div>
+      {hasDetails ? (
+        <div className="mt-2 grid gap-1 text-xs text-muted-foreground">
+          {display.reason ? <p>{display.reason}</p> : null}
+          {display.counts ? <p>{display.counts}</p> : null}
+          {display.queue ? <p>{display.queue}</p> : null}
+          {display.versions ? <p>{display.versions}</p> : null}
+          {error ? (
+            <p role="alert" className="text-destructive">
+              {error}
+            </p>
+          ) : null}
+          {display.removal ? <p>{display.removal}</p> : null}
+        </div>
+      ) : null}
     </SettingsRow>
   );
 }
