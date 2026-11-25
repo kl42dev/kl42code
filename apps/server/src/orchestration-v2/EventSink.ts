@@ -465,6 +465,16 @@ const layerBase: Layer.Layer<
             : [],
         ),
       );
+      let boundProviderThreadIds: Set<ProviderThreadId> | undefined;
+      for (const event of events) {
+        if (
+          event.type === "provider-thread.updated" &&
+          event.payload.contextPolicyBinding !== undefined
+        ) {
+          boundProviderThreadIds ??= new Set();
+          boundProviderThreadIds.add(event.payload.id);
+        }
+      }
       let batchBindingStates:
         | Map<
             ProviderThreadId,
@@ -489,14 +499,25 @@ const layerBase: Layer.Layer<
           if (event.type === "provider-thread.updated") {
             const incomingBinding = event.payload.contextPolicyBinding;
             if (incomingBinding === undefined) {
-              if (batchBindingStates !== undefined && batchBindingStates.has(event.payload.id)) {
-                const previous = batchBindingStates.get(event.payload.id)!;
+              if (boundProviderThreadIds?.has(event.payload.id) !== true) {
+                return Effect.succeed(event);
+              }
+              return Effect.gen(function* () {
+                batchBindingStates ??= new Map();
+                let state = batchBindingStates.get(event.payload.id);
+                if (state === undefined) {
+                  const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
+                  state = {
+                    binding: stored?.thread.contextPolicyBinding,
+                    watermark: stored?.watermark,
+                  };
+                }
                 batchBindingStates.set(event.payload.id, {
                   binding: undefined,
-                  watermark: event.contextPolicyBindingEpoch ?? previous.watermark,
+                  watermark: event.contextPolicyBindingEpoch ?? state.watermark,
                 });
-              }
-              return Effect.succeed(event);
+                return event;
+              });
             }
             return Effect.gen(function* () {
               batchBindingStates ??= new Map();

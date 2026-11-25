@@ -583,6 +583,108 @@ it.effect(
         WHERE provider_thread_id = ${codexProviderThreadId}
       `;
       assert.deepEqual(codexEpochRows, [{ context_policy_binding_epoch_json: null }]);
+
+      // 8. A leading unbound update followed by a stale bound snapshot inside one ordered
+      // EventSink.write batch produces the same unbound state and epoch floor as separate writes.
+      yield* sink.write({
+        events: [
+          snapshot({ id: "evt-batch-rebind-2", epoch: 5, status: "active", lastRunOrdinal: 8 }),
+        ],
+      });
+      const batched = yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-batch-leading-unbound",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 8,
+          }),
+          snapshot({
+            id: "evt-batch-trailing-stale",
+            epoch: 4,
+            status: "idle",
+            lastRunOrdinal: 9,
+          }),
+        ],
+      });
+      assert.isUndefined(
+        batched[0]?.event.type === "provider-thread.updated"
+          ? batched[0].event.payload.contextPolicyBinding
+          : "unexpected",
+      );
+      assert.isUndefined(
+        batched[1]?.event.type === "provider-thread.updated"
+          ? batched[1].event.payload.contextPolicyBinding
+          : "unexpected",
+      );
+      const afterBatchedUnboundAndStale = yield* projected();
+      assert.isUndefined(afterBatchedUnboundAndStale?.contextPolicyBinding);
+      assert.equal(afterBatchedUnboundAndStale?.lastRunOrdinal, 9);
+
+      // The epoch-5 floor remains distinct from the absent binding after the batch.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-after-batch-still-stale",
+            epoch: 4,
+            status: "idle",
+            lastRunOrdinal: 10,
+          }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // Separate writes produce the exact same unbound result.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-rebind-6",
+            epoch: 6,
+            status: "active",
+            lastRunOrdinal: 11,
+          }),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-unbound",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 11,
+          }),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-stale-5",
+            epoch: 5,
+            status: "idle",
+            lastRunOrdinal: 12,
+          }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // A leading unbound update followed by a newer epoch in the same batch still binds.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-batch-unbound-then-fresh-0",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 12,
+          }),
+          snapshot({
+            id: "evt-batch-unbound-then-fresh-7",
+            epoch: 7,
+            status: "active",
+            lastRunOrdinal: 13,
+          }),
+        ],
+      });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 7);
     }).pipe(
       Effect.provide(
         ProjectionReplay.layer.pipe(
