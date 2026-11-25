@@ -6468,7 +6468,7 @@ describe("PiAdapterV2", () => {
   );
 
   it.effect(
-    "qualifies real Pi RPC context stats for policy decisions and excludes display-only estimates",
+    "keeps Pi RPC context stats and compaction estimates display-only without attaching policy measurements",
     () =>
       Effect.gen(function* () {
         const fake = yield* makeFakePi;
@@ -6521,7 +6521,8 @@ describe("PiAdapterV2", () => {
           return compact ? runtime.compactThread!(turnInput) : runtime.startTurn(turnInput);
         };
 
-        // Turn 1: streaming live usage stays display-only; completed RPC stats qualify.
+        // Turn 1: streaming live usage and settled RPC stats stay visible for display only,
+        // even with matching sessionFile, advancing leaf, matching alias, or differing responseModel.
         fake.queueEntries({
           entries: [
             sessionMessage("p-u1", null, "user", 10),
@@ -6557,6 +6558,7 @@ describe("PiAdapterV2", () => {
             role: "assistant",
             provider: "anthropic",
             model: "claude-sonnet",
+            responseModel: "other-effective-model",
             stopReason: "stop",
           },
         });
@@ -6576,87 +6578,27 @@ describe("PiAdapterV2", () => {
 
         assert(turn1Done.type === "provider_turn.updated");
         assert(thread1Done.type === "provider_thread.updated");
-        const measurement1 = turn1Done.providerTurn.tokenUsage?.policyMeasurement;
-        assert.isDefined(measurement1);
-        assert.deepEqual(measurement1, {
-          boundary: {
-            runId: RunId.make(`run:${THREAD_ID}:policy:1`),
-            attemptId: RunAttemptId.make(`run-attempt:run:${THREAD_ID}:policy:1:1`),
-            providerTurnId: turn1Done.providerTurn.id,
-          },
-          attachment,
-          basis: { modelSelection: modelSelection("default"), windowTokens: 200_000 },
-          quality: "exact",
-          source: "session",
-          nativeHeadId: "p-a1",
-          sampleOrdinal: 1,
-        });
-        assert.equal(thread1Done.providerThread.contextUsage?.usedTokens, 120_000);
-        assert.equal(thread1Done.providerThread.contextUsage?.maxTokens, 200_000);
-        assert.deepEqual(thread1Done.providerThread.contextUsage?.policyMeasurement, measurement1);
+        assert.equal(turn1Done.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.equal(turn1Done.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.isUndefined(turn1Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread1Done.providerThread.contextUsage?.policyMeasurement);
 
-        // Turn 2: compactThread uses native compact RPC without writing settings; display-only
-        // estimatedTokensAfter when get_session_stats omits contextUsage.tokens does not qualify.
+        // Turn 2: a second ordinary turn with an advancing leaf and cached previous stats keeps
+        // display usage visible and never stamps exact policy evidence.
         fake.queueEntries({
           entries: [
             sessionMessage("p-u1", null, "user", 10),
             sessionMessage("p-a1", "p-u1", "assistant", 20),
+            sessionMessage("p-u2", "p-a1", "user", 30),
+            sessionMessage("p-a2", "p-u2", "assistant", 40),
           ],
-          leafId: "p-a1",
+          leafId: "p-a2",
         });
         fake.queueStats({
           sessionFile: FAKE_SESSION_FILE,
-          contextUsage: { tokens: null, contextWindow: 200_000 },
+          contextUsage: { tokens: 120_000, contextWindow: 200_000 },
         });
-        yield* runTurn(2, "/compact", true);
-        const compactReq = yield* fake.takeRequest("compact");
-        assert.equal(compactReq["type"], "compact");
-        yield* fake.emit({ type: "compaction_start", reason: "manual" });
-        yield* fake.emit({
-          type: "compaction_end",
-          reason: "manual",
-          result: { summary: "compacted", tokensBefore: 120_000, estimatedTokensAfter: 18_000 },
-          aborted: false,
-          willRetry: false,
-        });
-        yield* fake.emit({ type: "response", command: "compact", success: true });
-        const turn2Done = yield* takeEvent(
-          (event) =>
-            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
-        );
-        const thread2Done = yield* takeEvent(
-          (event) =>
-            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
-        );
-        yield* takeEvent((event) => event.type === "turn.terminal");
-
-        assert(turn2Done.type === "provider_turn.updated");
-        assert(thread2Done.type === "provider_thread.updated");
-        assert.equal(turn2Done.providerTurn.tokenUsage?.usedTokens, 18_000);
-        assert.equal(turn2Done.providerTurn.tokenUsage?.maxTokens, 200_000);
-        assert.isUndefined(turn2Done.providerTurn.tokenUsage?.policyMeasurement);
-        assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
-        assert.isFalse(
-          fake
-            .allRequests()
-            .some((req) => req["type"] === "set_auto_compaction" || req["type"] === "set_setting"),
-        );
-
-        // Turn 3: next ordinary turn with real RPC stats qualifies with an advancing sampleOrdinal.
-        fake.queueEntries({
-          entries: [
-            sessionMessage("p-u1", null, "user", 10),
-            sessionMessage("p-a1", "p-u1", "assistant", 20),
-            sessionMessage("p-u3", "p-a1", "user", 30),
-            sessionMessage("p-a3", "p-u3", "assistant", 40),
-          ],
-          leafId: "p-a3",
-        });
-        fake.queueStats({
-          sessionFile: FAKE_SESSION_FILE,
-          contextUsage: { tokens: 24_000, contextWindow: 200_000 },
-        });
-        yield* runTurn(3, "After compact");
+        yield* runTurn(2, "Second turn with cached previous stats");
         yield* fake.takeRequest("prompt");
         yield* fake.emit({ type: "agent_start" });
         yield* fake.emit({
@@ -6672,6 +6614,50 @@ describe("PiAdapterV2", () => {
           model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
         });
         yield* fake.emit({ type: "agent_settled" });
+        const turn2Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        const thread2Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+
+        assert(turn2Done.type === "provider_turn.updated");
+        assert(thread2Done.type === "provider_thread.updated");
+        assert.equal(turn2Done.providerTurn.tokenUsage?.usedTokens, 120_000);
+        assert.equal(turn2Done.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.isUndefined(turn2Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
+
+        // Turn 3: compactThread uses native compact RPC without writing settings; display-only
+        // estimatedTokensAfter remains visible without policyMeasurement.
+        fake.queueEntries({
+          entries: [
+            sessionMessage("p-u1", null, "user", 10),
+            sessionMessage("p-a1", "p-u1", "assistant", 20),
+            sessionMessage("p-u2", "p-a1", "user", 30),
+            sessionMessage("p-a2", "p-u2", "assistant", 40),
+          ],
+          leafId: "p-a2",
+        });
+        fake.queueStats({
+          sessionFile: FAKE_SESSION_FILE,
+          contextUsage: { tokens: null, contextWindow: 200_000 },
+        });
+        yield* runTurn(3, "/compact", true);
+        const compactReq = yield* fake.takeRequest("compact");
+        assert.equal(compactReq["type"], "compact");
+        yield* fake.emit({ type: "compaction_start", reason: "manual" });
+        yield* fake.emit({
+          type: "compaction_end",
+          reason: "manual",
+          result: { summary: "compacted", tokensBefore: 120_000, estimatedTokensAfter: 18_000 },
+          aborted: false,
+          willRetry: false,
+        });
+        yield* fake.emit({ type: "response", command: "compact", success: true });
         const turn3Done = yield* takeEvent(
           (event) =>
             event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
@@ -6684,13 +6670,64 @@ describe("PiAdapterV2", () => {
 
         assert(turn3Done.type === "provider_turn.updated");
         assert(thread3Done.type === "provider_thread.updated");
-        assert.equal(turn3Done.providerTurn.tokenUsage?.usedTokens, 24_000);
-        assert.equal(turn3Done.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
-        assert.equal(turn3Done.providerTurn.tokenUsage?.policyMeasurement?.nativeHeadId, "p-a3");
-        assert.deepEqual(
-          thread3Done.providerThread.contextUsage?.policyMeasurement,
-          turn3Done.providerTurn.tokenUsage?.policyMeasurement,
+        assert.equal(turn3Done.providerTurn.tokenUsage?.usedTokens, 18_000);
+        assert.equal(turn3Done.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.isUndefined(turn3Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread3Done.providerThread.contextUsage?.policyMeasurement);
+        assert.isFalse(
+          fake
+            .allRequests()
+            .some((req) => req["type"] === "set_auto_compaction" || req["type"] === "set_setting"),
         );
+
+        // Turn 4: ordinary turn after compact keeps display stats without policyMeasurement.
+        fake.queueEntries({
+          entries: [
+            sessionMessage("p-u1", null, "user", 10),
+            sessionMessage("p-a1", "p-u1", "assistant", 20),
+            sessionMessage("p-u2", "p-a1", "user", 30),
+            sessionMessage("p-a2", "p-u2", "assistant", 40),
+            sessionMessage("p-u4", "p-a2", "user", 50),
+            sessionMessage("p-a4", "p-u4", "assistant", 60),
+          ],
+          leafId: "p-a4",
+        });
+        fake.queueStats({
+          sessionFile: FAKE_SESSION_FILE,
+          contextUsage: { tokens: 24_000, contextWindow: 200_000 },
+        });
+        yield* runTurn(4, "After compact");
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            stopReason: "stop",
+          },
+        });
+        fake.queueState({
+          model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+        });
+        yield* fake.emit({ type: "agent_settled" });
+        const turn4Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        const thread4Done = yield* takeEvent(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.status === "idle",
+        );
+        yield* takeEvent((event) => event.type === "turn.terminal");
+
+        assert(turn4Done.type === "provider_turn.updated");
+        assert(thread4Done.type === "provider_thread.updated");
+        assert.equal(turn4Done.providerTurn.tokenUsage?.usedTokens, 24_000);
+        assert.equal(turn4Done.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.isUndefined(turn4Done.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(thread4Done.providerThread.contextUsage?.policyMeasurement);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -7225,11 +7262,42 @@ describe("PiAdapterV2", () => {
       yield* takeEvent((e) => e.type === "turn.terminal");
       assert(turn1.type === "provider_turn.updated");
       assert(thread1.type === "provider_thread.updated");
-      assert.isDefined(thread1.providerThread.contextUsage?.policyMeasurement);
+      const seededThread: OrchestrationV2ProviderThread = {
+        ...providerThread,
+        contextUsage: {
+          usedTokens: 120_000,
+          maxTokens: 200_000,
+          policyMeasurement: {
+            boundary: {
+              runId: RunId.make(`run:${THREAD_ID}:p2-2:seed`),
+              attemptId: RunAttemptId.make(`run-attempt:${THREAD_ID}:p2-2:seed`),
+              providerTurnId: turn1.providerTurn.id,
+            },
+            attachment,
+            basis: {
+              modelSelection: modelSelection("anthropic/claude-sonnet"),
+              windowTokens: 200_000,
+            },
+            quality: "exact",
+            source: "session",
+            nativeHeadId: "p2-a1",
+            sampleOrdinal: 1,
+          },
+        },
+      };
+      // Register with a stale caller-supplied measurement; ensureThread strips it before caching.
+      const registeredThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("anthropic/claude-sonnet"),
+        runtimePolicy,
+        existingProviderThread: seededThread,
+      });
+      assert.equal(registeredThread.contextUsage?.usedTokens, 120_000);
+      assert.isUndefined(registeredThread.contextUsage?.policyMeasurement);
 
       // 1. Passive readThreadSnapshot strips policyMeasurement while preserving display usage.
       const directSnap = yield* runtime.readThreadSnapshot({
-        providerThread: thread1.providerThread,
+        providerThread: registeredThread,
       });
       assert.equal(directSnap.providerThread.contextUsage?.usedTokens, 120_000);
       assert.isUndefined(directSnap.providerThread.contextUsage?.policyMeasurement);
@@ -7249,7 +7317,7 @@ describe("PiAdapterV2", () => {
       });
       fake.queueEntries({ entries: [], leafId: null });
       const rolledBack = yield* runtime.rollbackThread({
-        providerThread: thread1.providerThread,
+        providerThread: registeredThread,
         target: {
           type: "thread_start",
           checkpointId: CheckpointId.make("checkpoint-pi-p2-2"),
