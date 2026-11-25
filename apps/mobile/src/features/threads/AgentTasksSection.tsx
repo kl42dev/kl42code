@@ -37,7 +37,6 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { useAccessibilityAnnouncement } from "../../components/ui/useAccessibilityAnnouncement";
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { NativeTaskFocusScope } from "../../native/NativeTaskFocusScope";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { useConnectLinkedEnvironment } from "../../state/linkedThread";
@@ -594,7 +593,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     headingRef,
   );
 
-  const content = (
+  return (
     <View className="gap-3 border-b border-border py-4">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
         <View className="flex-row items-center gap-2">
@@ -866,11 +865,6 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         />
       ) : null}
     </View>
-  );
-  return (
-    <NativeTaskFocusScope onFocusChanged={focus.onAccessibilityFocusChanged}>
-      {content}
-    </NativeTaskFocusScope>
   );
 }
 
@@ -1411,18 +1405,16 @@ function TaskRow(props: {
   const actionSelection =
     selection ?? (pending && lastSubmittedMatchesAuthority ? lastSubmitted.selection : null);
   const showAction = props.mode === "direct" && actionSelection !== null && (canAct || pending);
-  const containerRef = useRef<ComponentRef<typeof View>>(null);
   const actionRef = useRef<ComponentRef<typeof View>>(null);
   const retryRef = useRef<ComponentRef<typeof View>>(null);
   const navigationRef = useRef<ComponentRef<typeof View>>(null);
   const { mountFocusRow, onKeyboardFocus, onKeyboardBlur } = props;
   const showNavigation = navigationAction !== null;
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the native elements actually mounted for this row and their recovery eligibility
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the mounted controls for this row and their keyboard focus recovery eligibility
   useLayoutEffect(
     () =>
       mountFocusRow(row.key, {
-        container: containerRef.current,
         controls: [
           { element: showAction ? actionRef.current : null, pending },
           { element: canRetry ? retryRef.current : null },
@@ -1434,8 +1426,6 @@ function TaskRow(props: {
 
   return (
     <View
-      ref={containerRef}
-      collapsable={false}
       className={
         props.nested
           ? "gap-1.5 rounded-xl bg-subtle/60 p-2.5"

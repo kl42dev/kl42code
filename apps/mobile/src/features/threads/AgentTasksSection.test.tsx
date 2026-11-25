@@ -76,11 +76,7 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     screenReaderListeners: new Set<(enabled: boolean) => void>(),
     announceForAccessibility: vi.fn(),
     setAccessibilityFocus: vi.fn(),
-    restoreTaskAccessibilityFocus: vi.fn(),
-    nativeAccessibilityFocusChanged: null as ((tags: ReadonlyArray<number>) => void) | null,
     pendingByKey: new Set<string>(),
-    nextNodeHandle: 100,
-    nodeHandles: new WeakMap<object, number>(),
   },
 }));
 
@@ -93,16 +89,6 @@ const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskActionFeedback
 );
 const canEditScheduleAtom = Atom.make(true).pipe(Atom.keepAlive);
 const clockNowAtom = Atom.make<number>(Date.UTC(2026, 0, 1, 10, 5, 0)).pipe(Atom.keepAlive);
-
-function nodeHandle(node: unknown) {
-  if (node === null || typeof node !== "object") return null;
-  let handle = mocks.nodeHandles.get(node);
-  if (handle === undefined) {
-    handle = ++mocks.nextNodeHandle;
-    mocks.nodeHandles.set(node, handle);
-  }
-  return handle;
-}
 
 vi.mock("react-native", () => ({
   Platform: {
@@ -119,7 +105,6 @@ vi.mock("react-native", () => ({
       return { remove: () => mocks.screenReaderListeners.delete(listener) };
     },
   },
-  findNodeHandle: nodeHandle,
   View: ({
     children,
     ref,
@@ -169,20 +154,6 @@ vi.mock("react-native", () => ({
       {children}
     </button>
   ),
-}));
-vi.mock("../../native/NativeTaskFocusScope", () => ({
-  NativeTaskFocusScope: ({
-    children,
-    onFocusChanged,
-  }: {
-    children: ReactNode;
-    onFocusChanged: (tags: ReadonlyArray<number>) => void;
-  }) => {
-    mocks.nativeAccessibilityFocusChanged = onFocusChanged;
-    return children;
-  },
-  restoreTaskAccessibilityFocus: (previous: number, candidates: ReadonlyArray<number>) =>
-    mocks.restoreTaskAccessibilityFocus(previous, candidates),
 }));
 vi.mock("@react-navigation/native", () => ({
   StackActions: { push: (name: string, params: unknown) => ({ type: "PUSH", name, params }) },
@@ -510,8 +481,6 @@ beforeEach(() => {
   mocks.platformOS = "ios";
   mocks.announceForAccessibility.mockReset();
   mocks.setAccessibilityFocus.mockReset();
-  mocks.restoreTaskAccessibilityFocus.mockReset();
-  mocks.nativeAccessibilityFocusChanged = null;
 });
 
 afterEach(() => {
@@ -1601,7 +1570,6 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(mocks.announceForAccessibility).toHaveBeenCalledWith(
       expect.stringContaining("Second task"),
     );
-    expect(mocks.restoreTaskAccessibilityFocus).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(buttonByLabel("Remove First task"));
 
     // Focus last remaining row (First task) and remove it -> empty list falls back to Tasks heading.
@@ -1610,7 +1578,6 @@ describe("AgentTasksSection fixtures and interactions", () => {
     act(() => {
       registry.set(directStateAtom, makeCut([], 6));
     });
-    expect(mocks.restoreTaskAccessibilityFocus).not.toHaveBeenCalled();
     const heading = container.querySelector('[data-a11y-role="header"]');
     expect(heading).not.toBeNull();
     expect(document.activeElement).toBe(heading);
@@ -2057,7 +2024,6 @@ describe("AgentTasksSection fixtures and interactions", () => {
       );
     });
     // Must pick actually mounted neighbor Row A rather than unmounted logical successor Row C.
-    expect(mocks.restoreTaskAccessibilityFocus).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(buttonByLabel("Remove Row A"));
 
     // 2. Now remove Row A while Row C is still outside the mounted window (0 mounted neighbors remain).
@@ -2068,7 +2034,6 @@ describe("AgentTasksSection fixtures and interactions", () => {
     // Must fall back to the Tasks heading rather than calling focusNativeElement(undefined).
     const heading = container.querySelector('[data-a11y-role="header"]');
     expect(heading).not.toBeNull();
-    expect(mocks.restoreTaskAccessibilityFocus).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(heading);
 
     // 3. Touch press (onPress without onFocus) MUST NOT record focus or trigger focus recovery on delayed removal.
@@ -2644,7 +2609,7 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     );
   });
 
-  it("recovers only the actual assistive cursor and keeps the pending control mounted", async () => {
+  it("keeps the pending control mounted and recovers keyboard focus without inferring assistive focus", async () => {
     const owner = threadTasksFixtures.local.owner;
     const epoch = "c5d495b8-ed9c-4fda-a43d-dd447a8665d0";
     const makeRow = (key: string, title: string, ordinal: number): ThreadTasksRowV1 => ({
@@ -2739,7 +2704,6 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     act(() => registry.set(directStateAtom, makeCut([rowB, rowC], 2)));
     expect(document.activeElement).not.toBe(btnB);
     expect(document.activeElement).toBe(btnC);
-    expect(mocks.restoreTaskAccessibilityFocus).not.toHaveBeenCalled();
 
     // 3. Plain touch (screenReaderEnabled=false) NEVER sets focus or triggers recovery.
     mocks.pendingByKey.clear();
@@ -2750,14 +2714,11 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     act(() => registry.set(directStateAtom, makeCut([rowC], 4)));
     expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
 
-    const moveAssistiveCursor = (button: HTMLButtonElement | undefined) => {
-      const tag = nodeHandle(button);
-      act(() => mocks.nativeAccessibilityFocusChanged?.(tag === null ? [] : [tag]));
-    };
     const commitRows = async (rows: ReadonlyArray<ThreadTasksRowV1>, revision: number) =>
       act(async () => registry.set(directStateAtom, makeCut(rows, revision)));
 
-    // Receiving a press doesn't make it the assistive cursor, and a pending action keeps its node.
+    // Receiving a press with a screen reader active never infers focus, the pending button stays mounted,
+    // and moving keyboard focus elsewhere during a deferred reply is never stolen.
     mocks.screenReaderEnabled = true;
     act(() => {
       for (const listener of mocks.screenReaderListeners) listener(true);
@@ -2766,7 +2727,6 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     const deferred = Promise.withResolvers<{ kind: "skipped" }>();
     mocks.applyTaskAction.mockReturnValueOnce(deferred.promise);
     const actionA = buttonByLabel("Remove Row A")!;
-    moveAssistiveCursor(actionA);
     act(() => actionA.click());
     if (rowA.control.kind !== "row") throw new Error("expected row control");
     mocks.pendingByKey.add(
@@ -2774,37 +2734,32 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     );
     await commitRows([rowA, rowB, rowC], 6);
     expect(buttonByLabel(/Removing.*Row A/)).toBe(actionA);
-    moveAssistiveCursor(buttonByLabel("Remove Row C"));
+    const focusC = buttonByLabel("Remove Row C")!;
+    act(() => focusC.focus());
     mocks.setAccessibilityFocus.mockClear();
     await commitRows([rowB, rowC], 7);
     await act(async () => deferred.resolve({ kind: "skipped" }));
-    expect.soft(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
-    expect.soft(mocks.restoreTaskAccessibilityFocus).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(focusC);
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
 
-    // An update from another client removes the focused control without a local press.
+    // An update from another client removes a keyboard-focused control without a local press.
     const actionB = buttonByLabel("Remove Row B")!;
     const actionC = buttonByLabel("Remove Row C")!;
-    const tagB = nodeHandle(actionB);
-    const tagC = nodeHandle(actionC);
-    moveAssistiveCursor(actionB);
+    act(() => actionB.focus());
     await commitRows([rowC], 8);
-    expect
-      .soft(mocks.restoreTaskAccessibilityFocus)
-      .toHaveBeenLastCalledWith(tagB, expect.arrayContaining([tagC]));
+    expect(document.activeElement).toBe(actionC);
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
 
-    // The same row key can remain while the actual control becomes unavailable.
-    mocks.restoreTaskAccessibilityFocus.mockClear();
+    // The same row key can remain while the keyboard-focused control becomes unavailable.
     await commitRows([rowB, rowC], 9);
     const currentB = buttonByLabel("Remove Row B")!;
-    moveAssistiveCursor(currentB);
+    act(() => currentB.focus());
     await commitRows(
       [{ ...rowB, control: { kind: "readOnly", reason: "permission_denied" } }, rowC],
       10,
     );
     expect(buttonByLabel("Remove Row B")).toBeUndefined();
-    expect(mocks.restoreTaskAccessibilityFocus).toHaveBeenLastCalledWith(
-      nodeHandle(currentB),
-      expect.arrayContaining([tagC]),
-    );
+    expect(document.activeElement).toBe(buttonByLabel("Remove Row C"));
+    expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
   });
 });

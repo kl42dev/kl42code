@@ -1,13 +1,10 @@
 import type { ThreadTaskKey } from "@t3tools/contracts";
 import { type ComponentRef, type RefObject, useCallback, useLayoutEffect, useRef } from "react";
-import { findNodeHandle, type View } from "react-native";
-
-import { restoreTaskAccessibilityFocus } from "../../native/NativeTaskFocusScope";
+import type { View } from "react-native";
 
 type FocusElement = ComponentRef<typeof View>;
 
 interface TaskFocusRow {
-  readonly container: FocusElement | null;
   readonly controls: ReadonlyArray<{
     readonly element: FocusElement | null;
     readonly pending?: boolean;
@@ -21,10 +18,8 @@ export function useTaskRowFocus(
   const rows = useRef(new Map<ThreadTaskKey, TaskFocusRow>());
   const order = useRef(rowKeys);
   const cursor = useRef<{
-    readonly mode: "accessibility" | "keyboard";
     readonly rowKey: ThreadTaskKey;
-    readonly tag: number;
-    readonly control: boolean;
+    readonly element: FocusElement;
     index: number;
   } | null>(null);
 
@@ -32,11 +27,7 @@ export function useTaskRowFocus(
     const captured = cursor.current;
     if (captured === null || heading.current === null) return;
     const row = rows.current.get(captured.rowKey);
-    if (
-      row !== undefined &&
-      (!captured.control ||
-        row.controls.some(({ element }) => findNodeHandle(element) === captured.tag))
-    ) {
+    if (row?.controls.some(({ element }) => element === captured.element)) {
       return;
     }
     cursor.current = null;
@@ -53,19 +44,10 @@ export function useTaskRowFocus(
     for (let offset = 0; offset < keys.length && neighbor === null; offset += 1) {
       neighbor = candidate(keys[anchor + offset]) ?? candidate(keys[anchor - 1 - offset]);
     }
-    if (captured.mode === "keyboard") {
-      (neighbor ?? heading.current).focus();
-      return;
-    }
-    const candidates = [neighbor, heading.current]
-      .map((element) => findNodeHandle(element))
-      .filter((tag) => typeof tag === "number");
-    void restoreTaskAccessibilityFocus(captured.tag, candidates)?.catch(() => {
-      // The native target can disappear between the React commit and the main-queue call.
-    });
+    (neighbor ?? heading.current).focus();
   }, [heading]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks the mounted list order for native focus recovery after a React commit
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks the mounted list order for keyboard focus recovery after a React commit
   useLayoutEffect(() => {
     order.current = rowKeys;
     const current = cursor.current;
@@ -88,44 +70,21 @@ export function useTaskRowFocus(
     [recover],
   );
 
-  const onAccessibilityFocusChanged = (tags: ReadonlyArray<number>) => {
-    const tag = tags[0];
-    if (tag !== undefined) {
-      for (const [rowKey, row] of rows.current) {
-        const control = row.controls.some(({ element }) => findNodeHandle(element) === tag);
-        const containerTag = findNodeHandle(row.container);
-        if (control || (typeof containerTag === "number" && tags.includes(containerTag))) {
-          cursor.current = {
-            mode: "accessibility",
-            rowKey,
-            tag,
-            control,
-            index: order.current.indexOf(rowKey),
-          };
-          return;
-        }
-      }
-    }
-    if (cursor.current?.mode === "accessibility") cursor.current = null;
-  };
-
   const onKeyboardFocus = (rowKey: ThreadTaskKey, element: FocusElement | null) => {
-    const tag = findNodeHandle(element);
-    if (typeof tag === "number") {
+    if (element !== null) {
       cursor.current = {
-        mode: "keyboard",
         rowKey,
-        tag,
-        control: true,
+        element,
         index: order.current.indexOf(rowKey),
       };
     }
   };
+
   const onKeyboardBlur = (element: FocusElement | null) => {
-    if (cursor.current?.mode === "keyboard" && cursor.current.tag === findNodeHandle(element)) {
+    if (cursor.current !== null && cursor.current.element === element) {
       cursor.current = null;
     }
   };
 
-  return { mountRow, onAccessibilityFocusChanged, onKeyboardFocus, onKeyboardBlur };
+  return { mountRow, onKeyboardFocus, onKeyboardBlur };
 }
