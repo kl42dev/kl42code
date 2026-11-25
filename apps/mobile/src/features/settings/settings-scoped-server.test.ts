@@ -227,25 +227,27 @@ describe("mobile project context policy defaults", () => {
       [environmentWithPolicyCap(firstId, DEFAULT_SERVER_SETTINGS, true)],
       null,
     );
-    expect(planMobileProjectContextPolicyPatch(envTargets, false, policy)).toEqual([]);
+    expect(planMobileProjectContextPolicyPatch(envTargets, null, policy)).toEqual([]);
 
+    const members = [
+      { environmentId: firstId, id: firstProject },
+      { environmentId: secondId, id: secondProject },
+    ];
+    const scope = { projectKey: "project-1", members };
     const projectTargets = resolveMobileSettingsTargets(
       [
         environmentWithPolicyCap(firstId, DEFAULT_SERVER_SETTINGS, true),
         environmentWithPolicyCap(secondId, DEFAULT_SERVER_SETTINGS, false),
       ],
-      [
-        { environmentId: firstId, id: firstProject },
-        { environmentId: secondId, id: secondProject },
-      ],
+      members,
     );
-    expect(planMobileProjectContextPolicyPatch(projectTargets, true, policy)).toEqual([
+    expect(planMobileProjectContextPolicyPatch(projectTargets, scope, policy)).toEqual([
       {
         environmentId: firstId,
         patch: { projectContextDefaults: { [firstProject]: { contextPolicy: policy } } },
       },
     ]);
-    expect(planMobileProjectContextPolicyPatch(projectTargets, true, null)).toEqual([
+    expect(planMobileProjectContextPolicyPatch(projectTargets, scope, null)).toEqual([
       {
         environmentId: firstId,
         patch: { projectContextDefaults: { [firstProject]: { contextPolicy: null } } },
@@ -254,6 +256,12 @@ describe("mobile project context policy defaults", () => {
   });
 
   it("reads stamped policies, mixed state, partial capability support, and unstamped hand-edited entries", () => {
+    const members = [
+      { environmentId: firstId, id: firstProject },
+      { environmentId: secondId, id: secondProject },
+    ];
+    const aggregateScope = { projectKey: "project-1", members };
+    const secondCheckoutScope = { projectKey: "project-1", members: [members[1]!] };
     const targets = resolveMobileSettingsTargets(
       [
         environmentWithPolicyCap(
@@ -283,13 +291,10 @@ describe("mobile project context policy defaults", () => {
           "Second Box",
         ),
       ],
-      [
-        { environmentId: firstId, id: firstProject },
-        { environmentId: secondId, id: secondProject },
-      ],
+      members,
     );
 
-    expect(readMobileProjectContextPolicyState(targets)).toEqual({
+    expect(readMobileProjectContextPolicyState(targets, aggregateScope)).toEqual({
       supportedCount: 2,
       totalCount: 2,
       isAggregate: true,
@@ -310,13 +315,15 @@ describe("mobile project context policy defaults", () => {
       mode: "threshold" as const,
       at: { unit: "windowShare" as const, basisPoints: 7_000 },
     };
-    expect(planMobileProjectContextPolicyPatch(targets, true, nextPolicy)).toEqual([
+    expect(planMobileProjectContextPolicyPatch(targets, aggregateScope, nextPolicy)).toEqual([
       {
         environmentId: firstId,
         patch: { projectContextDefaults: { [firstProject]: { contextPolicy: nextPolicy } } },
       },
     ]);
-    expect(planMobileProjectContextPolicyPatch(targets.slice(1), true, nextPolicy)).toEqual([
+    expect(
+      planMobileProjectContextPolicyPatch(targets.slice(1), secondCheckoutScope, nextPolicy),
+    ).toEqual([
       {
         environmentId: secondId,
         patch: { projectContextDefaults: { [secondProject]: { contextPolicy: nextPolicy } } },
@@ -341,17 +348,78 @@ describe("mobile project context policy defaults", () => {
           "Second Box",
         ),
       ],
-      [
-        { environmentId: firstId, id: firstProject },
-        { environmentId: secondId, id: secondProject },
-      ],
+      members,
     );
-    expect(readMobileProjectContextPolicyState(emptyPlusUnstamped)).toMatchObject({
+    expect(readMobileProjectContextPolicyState(emptyPlusUnstamped, aggregateScope)).toMatchObject({
       isAggregate: true,
       writableCount: 1,
       mixed: true,
       hasUnstampedRaw: true,
       unstampedCheckoutLabels: ["Second Box"],
     });
+  });
+
+  it("keeps a multi-member project an aggregate when another checkout goes offline and disambiguates same-machine checkouts", () => {
+    const raw = {
+      mode: "threshold" as const,
+      at: { unit: "windowShare" as const, basisPoints: 8_000 },
+    };
+    const first = environmentWithPolicyCap(
+      firstId,
+      {
+        ...DEFAULT_SERVER_SETTINGS,
+        projectSettingsOverrides: { [firstProject]: { contextPolicy: raw } },
+      },
+      true,
+      "QA host",
+    );
+    const members = [
+      { environmentId: firstId, id: firstProject, workspaceRoot: "/work/repo-a" },
+      { environmentId: secondId, id: secondProject, workspaceRoot: "/work/repo-b" },
+    ];
+    const scope = { projectKey: "qa-project", members };
+
+    // Second checkout is offline: only A is in resolved targets, yet scope has two members.
+    const onlyAOnline = resolveMobileSettingsTargets([first], members);
+    const offlineAggregate = readMobileProjectContextPolicyState(onlyAOnline, scope);
+    expect(offlineAggregate).toMatchObject({
+      isAggregate: true,
+      writableCount: 0,
+      hasUnstampedRaw: true,
+      unstampedCheckoutLabels: ["QA host"],
+    });
+    expect(planMobileProjectContextPolicyPatch(onlyAOnline, scope, raw)).toEqual([]);
+    expect(planMobileProjectContextPolicyPatch(onlyAOnline, scope, null)).toEqual([]);
+
+    // Opening the concrete checkout directly allows activation and reset.
+    const concreteScope = { projectKey: "qa-project", members: [members[0]!] };
+    expect(readMobileProjectContextPolicyState(onlyAOnline, concreteScope)).toMatchObject({
+      isAggregate: false,
+      writableCount: 1,
+      hasUnstampedRaw: true,
+    });
+    expect(planMobileProjectContextPolicyPatch(onlyAOnline, concreteScope, raw)).toEqual([
+      {
+        environmentId: firstId,
+        patch: { projectContextDefaults: { [firstProject]: { contextPolicy: raw } } },
+      },
+    ]);
+    expect(planMobileProjectContextPolicyPatch(onlyAOnline, concreteScope, null)).toEqual([
+      {
+        environmentId: firstId,
+        patch: { projectContextDefaults: { [firstProject]: { contextPolicy: null } } },
+      },
+    ]);
+
+    // Two checkouts sharing one environment must include machine and path in unstampedCheckoutLabels.
+    const sameHostMembers = [
+      { environmentId: firstId, id: firstProject, workspaceRoot: "/work/repo-a" },
+      { environmentId: firstId, id: secondProject, workspaceRoot: "/work/repo-b" },
+    ];
+    const sameHostScope = { projectKey: "qa-same-host", members: sameHostMembers };
+    const sameHostTargets = resolveMobileSettingsTargets([first], sameHostMembers);
+    expect(
+      readMobileProjectContextPolicyState(sameHostTargets, sameHostScope).unstampedCheckoutLabels,
+    ).toEqual(["QA host · /work/repo-a"]);
   });
 });

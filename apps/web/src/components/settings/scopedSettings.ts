@@ -557,8 +557,15 @@ export function readScopedProjectContextPolicy(
     if (!environment?.serverConfig || environment.connection.phase !== "connected") continue;
     totalConnectedCount += 1;
     if (environment.serverConfig.environment?.capabilities?.projectContextPolicy !== true) continue;
+    const sharesEnvironment = scope.members.some(
+      (candidate) => candidate.environmentId === member.environmentId && candidate.id !== member.id,
+    );
+    const disambiguator = member.workspaceRoot?.trim() || member.id;
     supportedEntries.push({
-      label: environment.label,
+      label:
+        sharesEnvironment && disambiguator
+          ? `${environment.label} · ${disambiguator}`
+          : environment.label,
       stored: readStoredProjectContextPolicy(
         environment.serverConfig.settings.projectSettingsOverrides[member.id],
       ),

@@ -44,6 +44,7 @@ import {
   readMobileProjectContextPolicyState,
   resolveMobileSettingsTargets,
   uniformMobileSetting,
+  type MobileProjectContextPolicyScope,
   type ScopedMobileSettingsTarget,
 } from "./settings-scoped-server";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
@@ -282,12 +283,30 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       setPendingWrites((count) => count - 1);
     });
   };
-  const projectContextPolicyState = projectSelected
-    ? readMobileProjectContextPolicyState(displayTargets)
-    : null;
+  const projectContextPolicyScope: MobileProjectContextPolicyScope | null =
+    selectedProjectKey !== null
+      ? {
+          projectKey: selectedProjectKey,
+          members: selectedProjectMembers.map((member) => ({
+            environmentId: member.environmentId,
+            id: member.id,
+            workspaceRoot: member.workspaceRoot,
+          })),
+        }
+      : null;
+  const projectContextPolicyScopeMembersKey =
+    projectContextPolicyScope === null
+      ? ""
+      : projectContextPolicyScope.members
+          .map((member) => `${member.environmentId}:${member.id}`)
+          .join(",");
+  const projectContextPolicyState =
+    projectContextPolicyScope !== null
+      ? readMobileProjectContextPolicyState(displayTargets, projectContextPolicyScope)
+      : null;
   const writeProjectContextPolicy = (contextPolicy: ContextPolicy | null) => {
     if (
-      !projectSelected ||
+      projectContextPolicyScope === null ||
       writeInFlight.current ||
       !hasConnectedSelection ||
       !targets.every((target) =>
@@ -296,7 +315,11 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     ) {
       return;
     }
-    const writes = planMobileProjectContextPolicyPatch(targets, projectSelected, contextPolicy);
+    const writes = planMobileProjectContextPolicyPatch(
+      targets,
+      projectContextPolicyScope,
+      contextPolicy,
+    );
     if (writes.length === 0) return;
     writeInFlight.current = true;
     setPendingTargets(targets);
@@ -445,7 +468,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
                 {projectContextPolicyState !== null ? (
                   <ProjectContextPolicySection
-                    scopeKey={`${selectedProjectKey ?? "none"}|${targetsKey}`}
+                    scopeKey={`${selectedProjectKey ?? "none"}|${projectContextPolicyScopeMembersKey}|${targetsKey}`}
                     state={projectContextPolicyState}
                     disabled={disabled}
                     readOnly={!canWriteSettings}

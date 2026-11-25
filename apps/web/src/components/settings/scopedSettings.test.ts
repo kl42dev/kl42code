@@ -1213,5 +1213,43 @@ describe("project context policy defaults", () => {
     expect(singleCheckoutPlan.serverWrites[0]?.patch).toEqual({
       projectContextDefaults: { [projectId]: { contextPolicy: nextPolicy } },
     });
+
+    // Multi-checkout aggregate with the second checkout offline keeps aggregate protection for save and reset.
+    const offlineLaptop = withCapability(environment("Laptop", { connected: false }), true);
+    expect(readScopedProjectContextPolicy(project, [unstampedServer, offlineLaptop])).toMatchObject(
+      {
+        isAggregate: true,
+        writableCount: 0,
+        hasUnstampedRaw: true,
+        unstampedCheckoutLabels: ["Server"],
+      },
+    );
+    expect(
+      planScopedProjectContextPolicyPatch(project, [unstampedServer, offlineLaptop], nextPolicy)
+        .serverWrites,
+    ).toEqual([]);
+    expect(
+      planScopedProjectContextPolicyPatch(project, [unstampedServer, offlineLaptop], null)
+        .serverWrites,
+    ).toEqual([]);
+
+    // Two checkouts sharing one environment label the unstamped checkout unambiguously with machine and path.
+    const sameEnvSecondId = ProjectId.make("project-second-checkout");
+    const sameEnvScope = {
+      ...project,
+      members: [
+        member,
+        {
+          ...member,
+          id: sameEnvSecondId,
+          workspaceRoot: "/repo-b",
+          physicalProjectKey: `${server.environmentId}:/repo-b`,
+        },
+      ],
+      environmentIds: [server.environmentId],
+    };
+    expect(
+      readScopedProjectContextPolicy(sameEnvScope, [unstampedServer]).unstampedCheckoutLabels,
+    ).toEqual(["Server · /repo"]);
   });
 });

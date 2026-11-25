@@ -142,6 +142,17 @@ export function planMobileScopedSettingsClear(
   }));
 }
 
+export interface MobileProjectContextPolicyMember {
+  readonly environmentId: EnvironmentId;
+  readonly id: ProjectId;
+  readonly workspaceRoot?: string | null;
+}
+
+export interface MobileProjectContextPolicyScope {
+  readonly projectKey: string;
+  readonly members: readonly MobileProjectContextPolicyMember[];
+}
+
 export interface MobileProjectContextPolicyState {
   readonly supportedCount: number;
   readonly totalCount: number;
@@ -158,22 +169,83 @@ export interface MobileProjectContextPolicyState {
   readonly unstampedCheckoutLabels: readonly string[];
 }
 
+function formatMobileCheckoutLabel(
+  environmentLabel: string,
+  member: MobileProjectContextPolicyMember,
+  scopeMembers: readonly MobileProjectContextPolicyMember[],
+): string {
+  const sharesEnvironment = scopeMembers.some(
+    (candidate) => candidate.environmentId === member.environmentId && candidate.id !== member.id,
+  );
+  const disambiguator = member.workspaceRoot?.trim() || member.id;
+  return sharesEnvironment && disambiguator
+    ? `${environmentLabel} · ${disambiguator}`
+    : environmentLabel;
+}
+
+function resolveProjectContextPolicyEntries(
+  targets: readonly ScopedMobileSettingsTarget[],
+  scope: MobileProjectContextPolicyScope,
+) {
+  const memberByKey = new Map(
+    scope.members.map((member) => [`${member.environmentId}:${member.id}`, member]),
+  );
+  const projectTargets: Array<{
+    readonly target: ScopedMobileSettingsTarget & { readonly projectId: ProjectId };
+    readonly member: MobileProjectContextPolicyMember;
+  }> = [];
+  for (const target of targets) {
+    if (target.projectId === null) continue;
+    const member = memberByKey.get(`${target.environment.environmentId}:${target.projectId}`);
+    if (member === undefined) continue;
+    projectTargets.push({
+      target: target as ScopedMobileSettingsTarget & { readonly projectId: ProjectId },
+      member,
+    });
+  }
+  return {
+    projectTargets,
+    isAggregate: scope.members.length > 1,
+  };
+}
+
 export function readMobileProjectContextPolicyState(
   targets: readonly ScopedMobileSettingsTarget[],
+  scope: MobileProjectContextPolicyScope | null,
 ): MobileProjectContextPolicyState {
-  const projectTargets = targets.filter((target) => target.projectId !== null);
+  if (scope === null) {
+    return {
+      supportedCount: 0,
+      totalCount: 0,
+      isAggregate: false,
+      writableCount: 0,
+      anySupported: false,
+      allSupported: false,
+      effective: undefined,
+      revision: undefined,
+      mixed: false,
+      hasAnyEffective: false,
+      hasUnstampedRaw: false,
+      unstampedRaw: undefined,
+      unstampedCheckoutLabels: [],
+    };
+  }
+  const { projectTargets, isAggregate } = resolveProjectContextPolicyEntries(targets, scope);
   const supportedEntries = projectTargets
     .filter(
-      (target) =>
+      ({ target }) =>
         target.environment.serverConfig.environment.capabilities.projectContextPolicy === true,
     )
-    .map((target) => ({
-      label: target.environment.label ?? target.environment.environmentId,
+    .map(({ target, member }) => ({
+      label: formatMobileCheckoutLabel(
+        target.environment.label ?? target.environment.environmentId,
+        member,
+        scope.members,
+      ),
       stored: readStoredProjectContextPolicy(
-        target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId!],
+        target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId],
       ),
     }));
-  const isAggregate = projectTargets.length > 1;
   const first = supportedEntries[0]?.stored;
   const mixed =
     first !== undefined &&
@@ -208,33 +280,32 @@ export function readMobileProjectContextPolicyState(
 
 export function planMobileProjectContextPolicyPatch(
   targets: readonly ScopedMobileSettingsTarget[],
-  projectSelected: boolean,
+  scope: MobileProjectContextPolicyScope | null,
   contextPolicy: ContextPolicy | null,
 ): readonly {
   readonly environmentId: EnvironmentId;
   readonly patch: ServerSettingsPatch;
 }[] {
-  if (!projectSelected) return [];
-  const projectTargets = targets.filter((target) => target.projectId !== null);
-  const isAggregate = projectTargets.length > 1;
+  if (scope === null) return [];
+  const { projectTargets, isAggregate } = resolveProjectContextPolicyEntries(targets, scope);
   const writes = new Map<
     EnvironmentId,
     Record<ProjectId, { readonly contextPolicy: ContextPolicy | null }>
   >();
-  for (const target of projectTargets) {
+  for (const { target } of projectTargets) {
     if (target.environment.serverConfig.environment.capabilities.projectContextPolicy !== true) {
       continue;
     }
     if (
       isAggregate &&
       readStoredProjectContextPolicy(
-        target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId!],
+        target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId],
       ).unstampedRaw !== undefined
     ) {
       continue;
     }
     const defaults = writes.get(target.environment.environmentId) ?? {};
-    defaults[target.projectId!] = { contextPolicy };
+    defaults[target.projectId] = { contextPolicy };
     writes.set(target.environment.environmentId, defaults);
   }
   return [...writes].map(([environmentId, projectContextDefaults]) => ({
