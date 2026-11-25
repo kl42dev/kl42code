@@ -34,7 +34,13 @@ import { contextRescueDigest } from "./ContextRescueRecord.ts";
 
 const MAX_RESCUE_RECORDS = 512;
 const MAX_RESCUE_HISTORY_BYTES = 1_048_576;
+const MAX_RESCUE_USER_SCAN = 2_048;
+const MAX_RESCUE_USER_SCAN_BYTES = 2 * MAX_RESCUE_HISTORY_BYTES;
 const MIN_KNOWN_CREDENTIAL_LENGTH = 4;
+
+export const RESCUE_CONSTRAINT_LINE = /^\s*(?:[-*]\s+)?constraints?:\s*(.+)$/iu;
+export const hasRescueConstraint = (text: string) =>
+  text.split("\n").some((line) => Boolean(RESCUE_CONSTRAINT_LINE.exec(line)?.[1]?.trim()));
 
 export const makeRescueRedactor = (knownCredentials: ReadonlyArray<string>) => {
   const escaped = knownCredentials
@@ -67,6 +73,7 @@ const redactRescueText = (text: string) => {
 export interface RescueHistoryWindow {
   readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
   readonly complete: boolean;
+  readonly protectedHistoryFits: boolean;
   readonly omittedBeforeWindow: number;
 }
 
@@ -86,6 +93,7 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       readonly ordinal: number;
       readonly type: "user_message" | "assistant_message";
       readonly total_count: number;
+      readonly user_count: number;
       readonly text: string | null;
     }>`
     WITH eligible_meta AS MATERIALIZED (
@@ -194,54 +202,56 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
         )
         AND length(json_extract(item.payload_json, '$.text')) > 0
     ),
-    latest_user AS (
-      SELECT id FROM eligible_meta
-      WHERE type = 'user_message'
-      ORDER BY ordinal DESC, id DESC
-      LIMIT 1
-    ),
     ranked AS (
       SELECT id, run_id, ordinal, type, raw_bytes,
              row_number() OVER (ORDER BY ordinal DESC, id DESC) AS rn,
-             CASE WHEN id = (SELECT id FROM latest_user) THEN 1 ELSE 0 END AS is_latest_user
+             row_number() OVER (PARTITION BY type ORDER BY ordinal DESC, id DESC) AS type_rn
       FROM eligible_meta
     ),
     candidates AS (
-      SELECT id, run_id, ordinal, type, raw_bytes, is_latest_user
+      SELECT id, run_id, ordinal, type, raw_bytes
       FROM ranked
-      WHERE rn <= ${MAX_RESCUE_RECORDS} OR is_latest_user = 1
+      WHERE (type = 'user_message' AND type_rn <= ${MAX_RESCUE_USER_SCAN})
+         OR (type = 'assistant_message' AND rn <= ${MAX_RESCUE_RECORDS})
     ),
     budgeted AS (
-      SELECT id, run_id, ordinal, type, raw_bytes, is_latest_user,
+      SELECT id, run_id, ordinal, type, raw_bytes,
              sum(CASE WHEN raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES} THEN raw_bytes ELSE 0 END)
-               OVER (ORDER BY is_latest_user DESC, ordinal DESC, id DESC) AS running_bytes
+               OVER (PARTITION BY type ORDER BY ordinal DESC, id DESC) AS running_bytes
       FROM candidates
     )
     SELECT b.id, b.run_id, b.ordinal, b.type,
            (SELECT count(*) FROM eligible_meta) AS total_count,
+           (SELECT count(*) FROM eligible_meta WHERE type = 'user_message') AS user_count,
            CASE WHEN b.raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES}
-                 AND b.running_bytes <= ${MAX_RESCUE_HISTORY_BYTES}
+                 AND b.running_bytes <= CASE WHEN b.type = 'user_message'
+                   THEN ${MAX_RESCUE_USER_SCAN_BYTES} ELSE ${MAX_RESCUE_HISTORY_BYTES} END
                 THEN json_extract(item.payload_json, '$.text')
            END AS text
     FROM budgeted AS b
     JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = b.id
-    ORDER BY b.is_latest_user DESC, b.ordinal DESC, b.id DESC
+    ORDER BY b.ordinal DESC, b.id DESC
   `;
     const totalCount = Number(rows[0]?.total_count ?? 0);
+    const protectedUnavailable = {
+      messages: [],
+      complete: false,
+      protectedHistoryFits: false,
+      omittedBeforeWindow: totalCount,
+    } as const;
+    if ((rows[0]?.user_count ?? 0) > MAX_RESCUE_USER_SCAN) return protectedUnavailable;
+    const goal = rows.find((row) => row.type === "user_message");
+    const required = new Set<string>();
     const kept: Array<{
       readonly ordinal: number;
       readonly message: OrchestrationV2HistoricalMessage;
     }> = [];
     const redact = makeRescueRedactor(input.knownCredentials);
     let remainingBytes = MAX_RESCUE_HISTORY_BYTES;
-    for (const row of rows) {
-      if (row.text === null) continue;
-      if (!row.text.isWellFormed()) return undefined;
-      if (kept.length >= MAX_RESCUE_RECORDS) continue;
-      const text = redact(row.text);
+    const keep = (row: (typeof rows)[number], text: string) => {
       const cost =
         Buffer.byteLength(text) + Buffer.byteLength(row.id) + Buffer.byteLength(row.run_id);
-      if (cost > remainingBytes) continue;
+      if (cost > remainingBytes || kept.length >= MAX_RESCUE_RECORDS) return false;
       remainingBytes -= cost;
       kept.push({
         ordinal: row.ordinal,
@@ -256,6 +266,23 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
           text,
         },
       });
+      return true;
+    };
+    // A missing user body can hide a constraint. Reserve the full protected core before recency.
+    for (const row of rows) {
+      if (row.type !== "user_message") continue;
+      if (row.text === null || !row.text.isWellFormed()) return protectedUnavailable;
+      const constraint = hasRescueConstraint(row.text);
+      if (row !== goal && !constraint) continue;
+      const text = redact(row.text);
+      if ((constraint && !hasRescueConstraint(text)) || !keep(row, text))
+        return protectedUnavailable;
+      required.add(row.id);
+    }
+    for (const row of rows) {
+      if (required.has(row.id) || row.text === null) continue;
+      if (!row.text.isWellFormed()) return undefined;
+      keep(row, redact(row.text));
     }
     kept.sort((left, right) =>
       left.ordinal !== right.ordinal
@@ -267,6 +294,7 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
     return {
       messages,
       complete: omittedBeforeWindow === 0,
+      protectedHistoryFits: true,
       omittedBeforeWindow,
     };
   },

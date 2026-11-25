@@ -1191,6 +1191,9 @@ describe("bounded rescue planning on long and oversized conversations", () => {
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const ingested = yield* ingestRealOmpTurns({ name, turns });
+      expect(ingested.projection.runs.map(({ status }) => status)).toEqual(
+        turns.map(() => "completed"),
+      );
       const ompInstanceId = ingested.instanceId;
       const methods = yield* ContextRescueMethods.pipe(
         Effect.provide(
@@ -1383,6 +1386,57 @@ describe("bounded rescue planning on long and oversized conversations", () => {
         expect(byMethod.get("soft")?.inputText).not.toContain("a1b2");
         expect(byMethod.get("promotion")?.candidate.disposition).toBe("unavailable");
       }),
+  );
+
+  effectIt.effect.each([
+    {
+      ceiling: "record",
+      constraint: "Constraint: keep UTC.",
+      assistant: Array.from({ length: 517 }, () => "ok"),
+    },
+    {
+      ceiling: "byte",
+      constraint: `Constraint: ${"Keep UTC. ".repeat(180)}`,
+      assistant: "A".repeat(1_047_450),
+    },
+  ])(
+    "reserves an earlier constraint before the $ceiling ceiling",
+    ({ ceiling, constraint, assistant }) =>
+      Effect.gen(function* () {
+        const plans = yield* planLongHistory(`protected-${ceiling}`, [
+          { user: constraint, assistant: "Understood." },
+          { user: "Repair the export.", assistant },
+        ]);
+        const byMethod = new Map(plans.map((plan) => [plan.candidate.method, plan]));
+        expect(byMethod.get("shake")?.candidate.disposition).toBe("available");
+        expect(byMethod.get("handoff")?.candidate.coverage?.records).toBe(2);
+        expect(byMethod.get("soft")?.inputText).toContain(constraint);
+        expect(byMethod.get("soft")?.inputText).toContain("Repair the export.");
+        expect(byMethod.get("promotion")?.candidate.disposition).toBe("unavailable");
+      }),
+  );
+
+  effectIt.effect("withholds rescue if the protected history cannot fit", () =>
+    Effect.gen(function* () {
+      const plans = yield* planLongHistory(
+        "protected-history-too-large",
+        [
+          ...Array.from({ length: 16 }, () => ({
+            user: `Constraint: ${"a1b2 ".repeat(6_625)}`,
+            assistant: "Understood.",
+          })),
+          { user: "Repair the export.", assistant: "File: src/export.ts" },
+        ],
+        ["a1b2"],
+      );
+      for (const plan of plans) {
+        expect(plan.candidate).toMatchObject({
+          disposition: "unavailable",
+          reason: "prompt-incompatible",
+        });
+        expect(plan.privateInput).toMatchObject({ detail: "protected-history-does-not-fit" });
+      }
+    }),
   );
 
   effectIt.effect(
