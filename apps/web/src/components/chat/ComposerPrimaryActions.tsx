@@ -73,6 +73,7 @@ interface ComposerPrimaryActionsProps {
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
   canResume?: boolean;
+  resumeBlockedReason?: string | null;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
@@ -274,6 +275,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   isPreparingWorktree,
   hasSendableContent,
   canResume = false,
+  resumeBlockedReason = null,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
   onSubmitMessage,
@@ -383,7 +385,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     );
   }
 
-  const showResume = canResume && !hasSendableContent && !isEditingQueuedMessage;
+  const showResume =
+    (canResume || resumeBlockedReason !== null) && !hasSendableContent && !isEditingQueuedMessage;
+  const resumeDisabledReason = showResume && !canResume ? resumeBlockedReason : null;
   const showDeliveryMenu =
     deliveryState !== undefined &&
     isActiveTurnComposerAction(primaryAction) &&
@@ -422,7 +426,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                 : gt("Submit message");
   const submitStatus = isEnvironmentUnavailable
     ? gt("Environment disconnected")
-    : (sendDisabledReason ??
+    : (resumeDisabledReason ??
+      sendDisabledReason ??
       (isPreparingWorktree
         ? gt("Preparing worktree")
         : isSendBusy
@@ -468,6 +473,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     isSendDisabled ||
     isEnvironmentUnavailable ||
     stopPhase === "pending" ||
+    resumeDisabledReason !== null ||
     (!hasSendableContent && !showResume);
   const sendIcon = isSendBusy ? (
     <Spinner size="sm" aria-hidden="true" />
@@ -625,11 +631,16 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               event.preventDefault();
               return;
             }
-            if (showResume) onResume?.();
-            else onSubmitMessage?.(event);
+            if (showResume) {
+              if (canResume && resumeDisabledReason === null) onResume?.();
+            } else onSubmitMessage?.(event);
           }}
           disabled={sendActionDisabled}
-          aria-label={submitStatus ?? submitLabel}
+          aria-label={
+            resumeDisabledReason !== null
+              ? `${submitLabel}: ${resumeDisabledReason}`
+              : (submitStatus ?? submitLabel)
+          }
         >
           {stageBackdropVariant ? (
             <span className="pointer-events-none absolute inset-0 -z-10" aria-hidden="true">

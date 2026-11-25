@@ -442,6 +442,7 @@ export interface ChatComposerProps {
   canInterrupt: boolean;
   isSendBusy: boolean;
   canResume: boolean;
+  resumeBlockedReason?: string | null;
   isRevertingCheckpoint?: boolean;
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
@@ -580,6 +581,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     canInterrupt,
     isSendBusy,
     canResume,
+    resumeBlockedReason = null,
     isRevertingCheckpoint = false,
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
@@ -1357,8 +1359,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         isComplete: Boolean(activePendingResolvedAnswers),
       }
     : null;
+  const hasDraftContent = composerDraftHasUserContent(composerDraft);
   const showResumeAction =
-    canResume && !composerDraftHasUserContent(composerDraft) && !isEditingQueuedMessage;
+    (canResume || resumeBlockedReason !== null) && !hasDraftContent && !isEditingQueuedMessage;
   const showMobilePendingAnswerActions =
     isMobileViewport && !isComposerCollapsedMobile && pendingPrimaryAction !== null;
 
@@ -2452,7 +2455,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // An empty draft has nothing to send; Enter does what the Resume thread button does.
     if (showResumeAction && !activePendingProgress) {
       event?.preventDefault();
-      if (isSendBusy || environmentUnavailable !== null) return false;
+      if (!canResume || isSendBusy || environmentUnavailable !== null) return false;
       onResume();
       return true;
     }
@@ -3671,7 +3674,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isEnvironmentUnavailable: primaryActionEnvironmentUnavailable,
     isPreparingWorktree,
     hasSendableContent: composerSendState.hasSendableContent || voiceInputActive,
-    canResume: showResumeAction,
+    canResume: canResume && !hasDraftContent && !isEditingQueuedMessage,
+    resumeBlockedReason: showResumeAction && !canResume ? resumeBlockedReason : null,
     preserveComposerFocusOnPointerDown: isMobileViewport,
     isEditingQueuedMessage,
     onResume,

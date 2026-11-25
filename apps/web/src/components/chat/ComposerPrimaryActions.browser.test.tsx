@@ -272,3 +272,33 @@ it("keeps Stop beside Send while running and filters the delivery menu by provid
     .toBeVisible();
   expect(screen.getByRole("menuitemradio", { name: /Steer/ }).query()).toBeNull();
 });
+
+it("keeps Resume visible and disabled with its recovery reason while keeping Stop available", async () => {
+  const props = setup();
+  const reason = "The saved secret reference did not return a usable API key.";
+  await using screen = await render(
+    <ActionsFixture
+      {...props}
+      running={false}
+      canInterrupt={false}
+      canResume={false}
+      resumeBlockedReason={reason}
+    />,
+  );
+
+  const resume = screen.getByRole("button", { name: new RegExp(`Resume thread.*${reason}`) });
+  await expect.element(resume).toBeVisible();
+  await expect.element(resume).toBeDisabled();
+  expect(props.onResume).not.toHaveBeenCalled();
+
+  await screen.rerender(
+    <ActionsFixture
+      {...props}
+      running={false}
+      canInterrupt={true}
+      canResume={false}
+      resumeBlockedReason={reason}
+    />,
+  );
+  await expect.element(screen.getByRole("button", { name: "Stop generation" })).toBeEnabled();
+});

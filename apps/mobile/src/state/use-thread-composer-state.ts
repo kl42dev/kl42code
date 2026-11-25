@@ -19,7 +19,6 @@ import {
   isDetailBehindShell,
 } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import {
-  canResumeThread,
   managedThreadRecovery,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
@@ -28,6 +27,7 @@ import {
   deriveRunlessWorkStartedAt,
   deriveThreadActivityRun,
   deriveThreadRuntime,
+  selectThreadResumeActionState,
   threadRuntimeHasInterruptibleRun,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { useEffect, useRef, useState } from "react";
@@ -462,9 +462,16 @@ export function useThreadComposerState(input: {
   const resumableRunId = selectedThreadProjection
     ? deriveResumableRunId(selectedThreadProjection.projection, selectedThreadRuntime)
     : null;
-  const canResume = selectedThreadProjection
-    ? canResumeThread(selectedThreadProjection.projection, resumableRunId, queueHeld)
-    : queueHeld;
+  const resumeAction = selectedThreadProjection
+    ? selectThreadResumeActionState(
+        selectedThreadProjection.projection,
+        selectedThreadRuntime,
+        queueHeld,
+        resolve,
+      )
+    : { visible: queueHeld, canResume: queueHeld, blockedReason: null };
+  const canResume = resumeAction.canResume;
+  const resumeBlockedReason = resumeAction.blockedReason;
 
   const runlessWorkStartedAt = selectedThreadProjection
     ? deriveRunlessWorkStartedAt(selectedThreadProjection.projection)
@@ -1195,6 +1202,7 @@ export function useThreadComposerState(input: {
     queueHeld,
     resumableRunId,
     canResume,
+    resumeBlockedReason,
     managedHostRecovery: selectedThreadProjection
       ? managedThreadRecovery(selectedThreadProjection.projection)
       : null,

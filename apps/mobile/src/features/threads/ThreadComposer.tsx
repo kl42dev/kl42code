@@ -109,6 +109,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
   resolveComposerSendPresentation,
+  resolveMobileComposerActions,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
@@ -195,6 +196,7 @@ export interface ThreadComposerProps {
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  readonly resumeBlockedReason?: string | null;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
     submission: ComposerDeliverySubmission,
@@ -323,13 +325,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage.trim().length > 0 ||
     hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
-  const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
   const onResumeQueue = props.onResumeQueue;
   const [resumingQueue, setResumingQueue] = useState(false);
-  const showResumeAction =
-    !hasContent && !showStopAction && queuedEdit === null && onResumeQueue !== null;
+  const composerActions = resolveMobileComposerActions({
+    hasContent,
+    canStopThread: props.canStopThread,
+    isEditingQueuedMessage: queuedEdit !== null,
+    canOperateThread: props.canOperateThread,
+    resumingQueue,
+    hasResumeHandler: onResumeQueue !== null,
+    resumeBlockedReason: props.resumeBlockedReason,
+  });
+  const showStopAction = composerActions.showStopAction;
+  const showResumeAction = composerActions.showResumeAction;
   const handleResumeQueue = async () => {
-    if (resumingQueue || onResumeQueue === null) return;
+    if (resumingQueue || onResumeQueue === null || composerActions.resumeDisabled) return;
     setResumingQueue(true);
     await onResumeQueue();
     setResumingQueue(false);
@@ -1137,9 +1147,14 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 ) : showResumeAction ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={gt("Resume thread")}
+                    accessibilityLabel={
+                      composerActions.resumeBlockedReason !== null
+                        ? `${gt("Resume thread")}: ${composerActions.resumeBlockedReason}`
+                        : gt("Resume thread")
+                    }
+                    accessibilityHint={composerActions.resumeBlockedReason ?? undefined}
                     icon="play"
-                    disabled={!props.canOperateThread || resumingQueue}
+                    disabled={composerActions.resumeDisabled}
                     onPress={() => void handleResumeQueue()}
                   />
                 ) : (
@@ -1205,9 +1220,14 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   ) : showResumeAction && voicePresentation.showsSend ? (
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={gt("Resume thread")}
+                      accessibilityLabel={
+                        composerActions.resumeBlockedReason !== null
+                          ? `${gt("Resume thread")}: ${composerActions.resumeBlockedReason}`
+                          : gt("Resume thread")
+                      }
+                      accessibilityHint={composerActions.resumeBlockedReason ?? undefined}
                       icon="play"
-                      disabled={!props.canOperateThread || resumingQueue}
+                      disabled={composerActions.resumeDisabled}
                       onPress={() => void handleResumeQueue()}
                     />
                   ) : voicePresentation.showsSend ? (

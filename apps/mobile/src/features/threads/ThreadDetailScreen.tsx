@@ -320,6 +320,7 @@ export interface ThreadDetailScreenProps {
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  readonly resumeBlockedReason?: string | null;
   readonly offersSideChat: boolean;
   readonly onSendMessage: (
     submission: ComposerDeliverySubmission,
@@ -2056,6 +2057,7 @@ function ThreadDetailBody(
                         onRemoveDraftImage={props.onRemoveDraftImage}
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
+                        resumeBlockedReason={props.resumeBlockedReason}
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}

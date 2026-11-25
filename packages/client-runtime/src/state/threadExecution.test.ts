@@ -34,6 +34,7 @@ import {
   deriveThreadRuntime,
   formatModelSelectionEffort,
   selectThreadQueueActionAvailability,
+  selectThreadResumeActionState,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
   managedThreadRecovery,
@@ -528,6 +529,46 @@ describe("thread execution presentation", () => {
     });
     expect(deriveResumableRunId(projection, null)).toBeNull();
     expect(canResumeThread(projection, null, true)).toBe(false);
+    expect(selectThreadResumeActionState(projection, null, true)).toEqual({
+      visible: true,
+      canResume: false,
+      blockedReason: "The saved secret reference did not return a usable API key.",
+    });
+    // Also keeps Resume visible and disabled when only a held automated wake is blocked by recovery.
+    const heldWakeOnly = {
+      ...projection,
+      runs: [
+        { ...original, status: "completed" as const },
+        {
+          ...queued,
+          managedHostRecovery: {
+            state: "recovering" as const,
+            blocker: "linux-teardown-unverified" as const,
+          },
+        },
+      ],
+    };
+    expect(selectThreadResumeActionState(heldWakeOnly, null, true)).toEqual({
+      visible: true,
+      canResume: false,
+      blockedReason:
+        "Work is held until the previous Linux host's processes are confirmed stopped.",
+    });
+    // Does not show disabled Resume when a pending runtime request also blocks resuming.
+    expect(
+      selectThreadResumeActionState(
+        {
+          ...projection,
+          runtimeRequests: [{ id: RuntimeRequestId.make("req-1"), status: "pending" } as never],
+        },
+        null,
+        true,
+      ),
+    ).toEqual({
+      visible: false,
+      canResume: false,
+      blockedReason: null,
+    });
 
     const reconciled = {
       ...projection,
@@ -535,6 +576,16 @@ describe("thread execution presentation", () => {
     };
     expect(managedThreadRecovery(reconciled)).toBeNull();
     expect(canResumeThread(reconciled, null, true)).toBe(true);
+    expect(selectThreadResumeActionState(reconciled, null, true)).toEqual({
+      visible: true,
+      canResume: true,
+      blockedReason: null,
+    });
+    expect(selectThreadResumeActionState(reconciled, null, false)).toEqual({
+      visible: false,
+      canResume: false,
+      blockedReason: null,
+    });
     expect(
       managedThreadRecovery({
         ...projection,

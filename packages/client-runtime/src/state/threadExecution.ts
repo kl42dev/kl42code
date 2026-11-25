@@ -352,8 +352,7 @@ export function formatProviderSubagentStatus(
     : resolve(msg("{label} in {elapsed}", { label, elapsed }));
 }
 
-/** The run a manual continuation resumes; the server holds the queue until it does. */
-export function deriveResumableRunId(
+function deriveOtherwiseResumableRunId(
   projection: Pick<
     ThreadStructure,
     "runs" | "turnItems" | "attempts" | "providerTurns" | "providerThreads" | "providerSessions"
@@ -361,7 +360,6 @@ export function deriveResumableRunId(
   runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
 ): RunId | null {
   const run = latestExecutedRun(projection.runs);
-  if (run?.managedHostRecovery !== undefined) return null;
   const resumable =
     run?.status === "interrupted" ||
     (run?.status === "failed" &&
@@ -376,6 +374,19 @@ export function deriveResumableRunId(
     return null;
   }
   return run.id;
+}
+
+/** The run a manual continuation resumes; the server holds the queue until it does. */
+export function deriveResumableRunId(
+  projection: Pick<
+    ThreadStructure,
+    "runs" | "turnItems" | "attempts" | "providerTurns" | "providerThreads" | "providerSessions"
+  >,
+  runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
+): RunId | null {
+  const run = latestExecutedRun(projection.runs);
+  if (run?.managedHostRecovery !== undefined) return null;
+  return deriveOtherwiseResumableRunId(projection, runtime);
 }
 
 function runProviderSession(
@@ -409,6 +420,49 @@ export function canResumeThread(
   }
   if (resumableRunId === null) return queueHeld;
   return !projection.runtimeRequests.some((request) => request.status === "pending");
+}
+
+export interface ThreadResumeActionState {
+  readonly visible: boolean;
+  readonly canResume: boolean;
+  readonly blockedReason: string | null;
+}
+
+/**
+ * Keeps the composer's Resume affordance visible and disabled with its localized reason when
+ * unresolved managed-host recovery alone blocks an otherwise resumable run or held queue.
+ */
+export function selectThreadResumeActionState(
+  projection: Pick<
+    ThreadStructure,
+    | "runs"
+    | "turnItems"
+    | "attempts"
+    | "providerTurns"
+    | "providerThreads"
+    | "providerSessions"
+    | "runtimeRequests"
+  >,
+  runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
+  queueHeld: boolean,
+  resolve: MFunctionType = mFallback,
+): ThreadResumeActionState {
+  const resumableRunId = deriveResumableRunId(projection, runtime);
+  const canResume = canResumeThread(projection, resumableRunId, queueHeld);
+  if (canResume) return { visible: true, canResume: true, blockedReason: null };
+  const availability = selectThreadQueueActionAvailability(projection);
+  if (availability.allowed) return { visible: false, canResume: false, blockedReason: null };
+  const hasPendingRequest = projection.runtimeRequests.some(
+    (request) => request.status === "pending",
+  );
+  const otherwiseResumableRunId = deriveOtherwiseResumableRunId(projection, runtime);
+  const otherwiseResumable = otherwiseResumableRunId !== null ? !hasPendingRequest : queueHeld;
+  if (!otherwiseResumable) return { visible: false, canResume: false, blockedReason: null };
+  return {
+    visible: true,
+    canResume: false,
+    blockedReason: threadQueueActionBlockedReason(availability.recovery, resolve),
+  };
 }
 
 const managedHostRecoveryRuns = new WeakMap<

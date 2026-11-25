@@ -91,7 +91,6 @@ import {
   RuntimeMode,
 } from "@t3tools/contracts";
 import {
-  canResumeThread,
   managedThreadRecovery,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
@@ -103,6 +102,7 @@ import {
   deriveLatestThreadRun,
   deriveThreadStructureRuntime,
   limitRecoveryOwnsSnooze,
+  selectThreadResumeActionState,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveWorkflowOpening,
@@ -903,9 +903,11 @@ export default function ChatView(props: ChatViewProps) {
     !isServerThread || serverProjection === null
       ? null
       : deriveResumableRunId(serverProjection, serverRuntime);
-  const canResume =
-    serverProjection !== null &&
-    canResumeThread(serverProjection, resumableRunId, hasHeldQueuedRuns);
+  const resumeAction =
+    serverProjection === null
+      ? { visible: false, canResume: false, blockedReason: null }
+      : selectThreadResumeActionState(serverProjection, serverRuntime, hasHeldQueuedRuns, messages);
+  const canResume = resumeAction.canResume;
   const parentSubagentThreadId =
     activeThread?.lineage.relationshipToParent === "subagent"
       ? activeThread.lineage.parentThreadId
@@ -3904,6 +3906,7 @@ export default function ChatView(props: ChatViewProps) {
                                   isResuming
                                 }
                                 canResume={canResume}
+                                resumeBlockedReason={resumeAction.blockedReason}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
                                   !canOperateThread
