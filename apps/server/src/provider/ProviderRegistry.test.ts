@@ -40,6 +40,7 @@ import {
   ServerSettings,
   ServerSettingsError,
   ServerProvider,
+  type ManagedProviderHost,
   type ServerProviderSlashCommand,
   type ServerProviderUpdateState,
   type ServerProviderVersionAdvisoryStatus,
@@ -90,6 +91,7 @@ import type {
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
+import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -520,15 +522,18 @@ const makeUpdateState = (status: ServerProviderUpdateState["status"]) =>
     output: null,
   }) satisfies ServerProviderUpdateState;
 
-// One Codex instance whose probe returns whatever `snapshot` currently holds.
 const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(function* (
   snapshot: Ref.Ref<ServerProvider>,
+  hosts?: Ref.Ref<ReadonlyMap<ProviderInstanceId, ManagedProviderHost>>,
 ) {
-  const driver = ProviderDriverKind.make("codex");
+  const { instanceId, driver } = yield* Ref.get(snapshot);
   const instance = {
-    instanceId: ProviderInstanceId.make("codex"),
+    instanceId,
     driverKind: driver,
-    continuationIdentity: { driverKind: driver, continuationKey: "codex:instance:codex" },
+    continuationIdentity: {
+      driverKind: driver,
+      continuationKey: `${driver}:instance:${instanceId}`,
+    },
     displayName: undefined,
     enabled: true,
     snapshot: {
@@ -556,6 +561,15 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
   yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
   return yield* Layer.build(
     ProviderRegistry.layer.pipe(
+      Layer.provide(
+        hosts === undefined
+          ? Layer.empty
+          : Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({
+              discover: Effect.void,
+              hosts: Ref.get(hosts),
+              changes: Stream.empty,
+            }),
+      ),
       Layer.provide(layerUnusedMutator),
       Layer.provideMerge(layerInstanceRegistry),
       Layer.provideMerge(
@@ -4716,6 +4730,64 @@ it.layer(
           ]);
         }).pipe(Effect.provide(runtimeServices));
       }),
+    );
+
+    it.effect.each(["piDurable", "codex"] as const)(
+      "keeps installation and model facts during a host status change for %s",
+      (driver) =>
+        Effect.gen(function* () {
+          const instanceId = ProviderInstanceId.make("fixture");
+          const original = decodeServerProvider({
+            instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: "1.6.0",
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-11-24T00:00:00Z",
+            models: [
+              {
+                slug: "fixture-model",
+                name: "Fixture model",
+                isDefault: true,
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          });
+          const host = {
+            phase: "recovery-required",
+            activeCount: 1,
+            parkedCount: 0,
+            countsKnown: false,
+            recovery: { state: "reconnecting" },
+          } as const satisfies ManagedProviderHost;
+          const hosts = yield* Ref.make<ReadonlyMap<ProviderInstanceId, ManagedProviderHost>>(
+            new Map([[instanceId, host]]),
+          );
+          const snapshot = yield* Ref.make(original);
+          const services = yield* buildRegistryOverSnapshot(snapshot, hosts);
+          const registry = yield* Effect.provide(ProviderRegistry.ProviderRegistry, services);
+          const providers = yield* registry.getProviders;
+          if (driver === "piDurable") {
+            expect(providers[0]).toMatchObject({
+              enabled: true,
+              installed: true,
+              status: "ready",
+              auth: original.auth,
+              models: original.models,
+              startAvailability: "unavailable",
+              managedHost: host,
+            });
+            yield* Ref.set(hosts, new Map());
+            expect((yield* registry.getProviders)[0]?.startAvailability).toBeUndefined();
+          } else {
+            expect(providers[0]?.models).toEqual(original.models);
+            expect(providers[0]?.startAvailability).toBeUndefined();
+            expect(providers[0]?.managedHost).toBeUndefined();
+          }
+        }),
     );
 
     describe("update results across refreshes", () => {

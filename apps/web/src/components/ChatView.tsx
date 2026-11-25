@@ -91,7 +91,7 @@ import {
   RuntimeMode,
 } from "@t3tools/contracts";
 import {
-  canResumeThread,
+  managedThreadRecovery,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
   deriveReportedModelSelection,
@@ -102,12 +102,14 @@ import {
   deriveLatestThreadRun,
   deriveThreadStructureRuntime,
   limitRecoveryOwnsSnooze,
+  selectThreadResumeActionState,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveWorkflowOpening,
   workflowOpeningParentThreadId,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
+  findHeldManagedHost,
   getUserQueuedThreadRuns,
   threadSteersDuringCompaction,
   threadSupportsProviderHandoff,
@@ -404,7 +406,11 @@ import { ThreadVisitWatermark } from "./chat/ThreadVisitWatermark";
 import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
 import { ChatRightPanel } from "./chat/ChatRightPanel";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
-import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
+import {
+  branchMismatchBannerItem,
+  extensionStatusBannerItem,
+  managedHostRecoveryBannerItem,
+} from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
@@ -894,13 +900,25 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread &&
     serverProjection?.runs.some((run) => run.status === "queued" && run.queueHeld === true) ===
       true;
+  const heldManagedHost =
+    hasHeldQueuedRuns && serverProjection !== null
+      ? findHeldManagedHost(serverProjection, providersByEnvironment.get(environmentId))
+      : null;
   const resumableRunId =
     !isServerThread || serverProjection === null
       ? null
       : deriveResumableRunId(serverProjection, serverRuntime);
-  const canResume =
-    serverProjection !== null &&
-    canResumeThread(serverProjection, resumableRunId, hasHeldQueuedRuns);
+  const resumeAction =
+    serverProjection === null
+      ? { visible: false, canResume: false, blockedReason: null }
+      : selectThreadResumeActionState(
+          serverProjection,
+          serverRuntime,
+          hasHeldQueuedRuns,
+          messages,
+          heldManagedHost,
+        );
+  const canResume = resumeAction.canResume;
   const parentSubagentThreadId =
     activeThread?.lineage.relationshipToParent === "subagent"
       ? activeThread.lineage.parentThreadId
@@ -2638,6 +2656,7 @@ export default function ChatView(props: ChatViewProps) {
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const managedRecovery = serverProjection ? managedThreadRecovery(serverProjection) : null;
   const agentCompactDisabled = agentPanelCompactionBlocked({
     sendUnavailable:
       compactSendUnavailable ||
@@ -2654,6 +2673,7 @@ export default function ChatView(props: ChatViewProps) {
     freshSessionPending,
     queueHeld: hasHeldQueuedRuns,
     hasQueuedRuns: queuedRunCount > 0,
+    recoveryBlocked: managedRecovery !== null,
   });
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
@@ -2799,6 +2819,11 @@ export default function ChatView(props: ChatViewProps) {
       deriveProviderExtensionStatuses(serverProjection),
     );
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
+    const hostRecoveryBanner =
+      activeEnvironment?.connection.phase === "connected"
+        ? managedHostRecoveryBannerItem(environmentId, managedRecovery, messages)
+        : null;
+    const hostRecoveryItems = hostRecoveryBanner === null ? [] : [hostRecoveryBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
     // An approval's feedback goes to that approval; the armed session waits for the next message.
@@ -2812,6 +2837,7 @@ export default function ChatView(props: ChatViewProps) {
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
+        ...hostRecoveryItems,
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
@@ -2823,6 +2849,7 @@ export default function ChatView(props: ChatViewProps) {
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
+      ...hostRecoveryItems,
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
@@ -3890,6 +3917,7 @@ export default function ChatView(props: ChatViewProps) {
                                   isResuming
                                 }
                                 canResume={canResume}
+                                resumeBlockedReason={resumeAction.blockedReason}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
                                   !canOperateThread

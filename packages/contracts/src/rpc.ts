@@ -100,6 +100,8 @@ import {
 } from "./providerSetup.ts";
 import * as Schema from "effect/Schema";
 import {
+  RetryProviderHostRecoveryError,
+  RetryProviderHostRecoveryInput,
   StopProviderHostError,
   StopProviderHostInput,
   StopProviderHostResult,
@@ -671,6 +673,7 @@ export const WS_METHODS = {
   serverReadProviderInventory: "server.readProviderInventory",
   serverUpdateProvider: "server.updateProvider",
   serverStopProviderHost: "server.stopProviderHost",
+  serverRetryProviderHostRecovery: "server.retryProviderHostRecovery",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
   serverCommitDesktopUpdate: "server.commitDesktopUpdate",
@@ -906,6 +909,12 @@ const WsServerStopProviderHostRpc = Rpc.make(WS_METHODS.serverStopProviderHost, 
   payload: StopProviderHostInput,
   success: StopProviderHostResult,
   error: StopProviderHostError,
+});
+
+const WsServerRetryProviderHostRecoveryRpc = Rpc.make(WS_METHODS.serverRetryProviderHostRecovery, {
+  payload: RetryProviderHostRecoveryInput,
+  success: Schema.Void,
+  error: Schema.Union([RetryProviderHostRecoveryError, EnvironmentAuthorizationError]),
 });
 
 const ProviderSetupRpcError = Schema.Union([ProviderSetupError, EnvironmentAuthorizationError]);
@@ -2746,6 +2755,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReadProviderInventoryRpc,
   WsServerUpdateProviderRpc,
   WsServerStopProviderHostRpc,
+  WsServerRetryProviderHostRecoveryRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
   WsProviderAuthCompleteRpc,

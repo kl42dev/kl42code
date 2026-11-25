@@ -1,3 +1,4 @@
+import { showsPiDurableInstance } from "@t3tools/client-runtime/managed-provider-host";
 import { Spinner } from "~/components/ui/spinner";
 
 import {
@@ -898,12 +899,15 @@ export function ProviderInstanceCard({
   const m = useMessages();
   const enabled = projectOverride?.effectiveEnabled ?? resolveProviderInstanceEnabled(instance);
   const effectiveProvider = liveProvider && { ...liveProvider, enabled };
+  const showsManagedHostStatus = showsPiDurableInstance(false, effectiveProvider);
   const compatibility = enabled ? liveProvider?.compatibilityAdvisory : undefined;
-  const statusKey = enabled ? getProviderStatusKey(effectiveProvider) : "disabled";
+  const statusKey =
+    enabled || showsManagedHostStatus ? getProviderStatusKey(effectiveProvider) : "disabled";
   const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
-  const summary = enabled
-    ? getProviderSummary(effectiveProvider, m)
-    : { headline: gt("Disabled", { $context: "provider status" }), detail: null };
+  const summary =
+    enabled || showsManagedHostStatus
+      ? getProviderSummary(effectiveProvider, m)
+      : { headline: gt("Disabled", { $context: "provider status" }), detail: null };
   const authEmail = liveProvider?.auth.email?.trim();
   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
   const authLabel =

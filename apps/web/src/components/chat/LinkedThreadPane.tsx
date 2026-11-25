@@ -1,4 +1,5 @@
 import { isLinkedThreadWorking, linkedThreadFailure } from "@t3tools/client-runtime/linked-thread";
+import { managedThreadRecovery } from "@t3tools/client-runtime/state/thread-execution";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { EyeIcon, InfoIcon, PlugIcon } from "lucide-react";
@@ -26,10 +27,11 @@ import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import type { MessagesTimelineHistoryControls } from "./MessagesTimeline";
 import { ReadOnlyThreadTimeline } from "./ReadOnlyThreadTimeline";
+import { managedHostRecoveryBannerItem } from "./ThreadActivityBanners";
 
 /**
  * Stands where a composer would: the thread takes no messages from here. `action` is the one way
- * forward it offers, and `notice` what came of it.
+ * forward it offers, and `notices` what came of it.
  */
 function LinkedThreadComposer(props: {
   /** The linked environment the thread is on. */
@@ -38,13 +40,15 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly action?: ReactNode;
-  readonly notice?: ComposerBannerStackItem | null;
+  readonly notices?: ReadonlyArray<ComposerBannerStackItem>;
 }) {
   const { label, via } = props;
   const gt = useGT();
   return (
     <div className="chat-composer-lane flex shrink-0 flex-col gap-1 pt-1.5 pb-4 sm:pt-2 sm:pb-5">
-      {props.notice ? <ComposerBannerStack items={[props.notice]} detached /> : null}
+      {props.notices && props.notices.length > 0 ? (
+        <ComposerBannerStack items={props.notices} detached />
+      ) : null}
       <ComposerSurface.Shell>
         <ComposerSurface.Host>
           <div className="relative z-10">
@@ -167,6 +171,20 @@ export function LinkedThread(props: {
     </p>
   ));
   const working = projection !== null && isLinkedThreadWorking(projection);
+  const recovery =
+    projection === null ? null : (managedThreadRecovery(projection)?.recovery ?? null);
+  const recoveryNotice =
+    recovery === null
+      ? null
+      : managedHostRecoveryBannerItem(
+          surface.environmentId,
+          { recovery, retryTarget: undefined },
+          m,
+        );
+  const composerNotices = [
+    ...(recoveryNotice === null ? [] : [recoveryNotice]),
+    ...(connectNotice === null ? [] : [connectNotice]),
+  ];
   const historyControls: MessagesTimelineHistoryControls | undefined =
     view === null || view.thread.historyCursor === null
       ? undefined
@@ -196,7 +214,7 @@ export function LinkedThread(props: {
         label={label}
         via={via}
         working={working}
-        notice={connectNotice}
+        notices={composerNotices}
         action={
           <div className="flex shrink-0 items-center gap-1">
             <Button
@@ -270,7 +288,7 @@ export function LinkedThread(props: {
           label={label}
           via={via}
           working={false}
-          notice={connectNotice}
+          notices={connectNotice === null ? [] : [connectNotice]}
           action={connectAction}
         />
       ) : (

@@ -72,6 +72,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
@@ -1165,6 +1166,9 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
+  const piDurableRecovery = Option.getOrUndefined(
+    yield* Effect.serviceOption(PiDurableRecovery.PiDurableRecovery),
+  );
   const config = yield* ServerConfig.ServerConfig;
   const { settingsPath, devEnablePiDurable } = config;
   const platform = yield* HostProcess.Platform;
@@ -1832,22 +1836,25 @@ const make = Effect.gen(function* () {
           );
           if (refused !== undefined) return yield* refused;
         }
-        if (supportsHost) {
-          const retired = Object.entries(current.providerInstances).filter(
+        const retired = Object.entries(current.providerInstances)
+          .filter(
             ([id, instance]) =>
               instance.driver === "piDurable" &&
               vettedProviders.settings.providerInstances[id as ProviderInstanceId]?.driver !==
                 "piDurable",
-          );
+          )
+          .map(([id]) => ProviderInstanceId.make(id))
+          .sort();
+        if (supportsHost) {
           if (
             retired.length > 0 &&
             (yield* fs
               .exists(pathService.join(config.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
               .pipe(Effect.orElseSucceed(() => true)))
           ) {
-            for (const [id] of retired) {
+            for (const id of retired) {
               const hostMayExist = yield* Effect.try({
-                try: () => hasHostRecord(config, ProviderInstanceId.make(id)),
+                try: () => hasHostRecord(config, id),
                 catch: () =>
                   new ServerSettingsError({
                     settingsPath,
@@ -1890,19 +1897,39 @@ const make = Effect.gen(function* () {
           if (gateway !== undefined) yield* gateway.afterCommit;
           return materializedExit.value;
         });
-        const materializedNext = yield* (gateway?.commitWithKey?.(commit) ?? commit).pipe(
-          Effect.ensuring(invalidateMaterialized),
-          Effect.uninterruptible,
+        const publish = Effect.gen(function* () {
+          const materializedNext = yield* (gateway?.commitWithKey?.(commit) ?? commit).pipe(
+            Effect.ensuring(invalidateMaterialized),
+            Effect.uninterruptible,
+          );
+          yield* Cache.set(
+            settingsCache,
+            cacheKey,
+            cacheEntry({ settings: next, parseFailure: Option.none() }),
+          );
+          const resolved = toEffective(materializedNext);
+          materialized = { source: next, value: resolved };
+          yield* emitChange(next);
+          return resolved;
+        });
+        if (piDurableRecovery === undefined) return yield* publish;
+        const guardedPublish = retired.reduceRight(
+          (write, instanceId) =>
+            piDurableRecovery.withInstanceRetirementGuard(instanceId, write).pipe(
+              Effect.mapError((error) =>
+                PiDurableRecovery.isPiDurableInstanceRetirementBlocked(error)
+                  ? new ServerSettingsError({
+                      settingsPath,
+                      operation: "write-file",
+                      providerInstanceId: instanceId,
+                      managedHostReason: "instance-recovery-required",
+                    })
+                  : error,
+              ),
+            ),
+          publish,
         );
-        yield* Cache.set(
-          settingsCache,
-          cacheKey,
-          cacheEntry({ settings: next, parseFailure: Option.none() }),
-        );
-        const resolved = toEffective(materializedNext);
-        materialized = { source: next, value: resolved };
-        yield* emitChange(next);
-        return resolved;
+        return yield* guardedPublish;
       }),
     );
 

@@ -20,6 +20,7 @@ import {
 import { deriveThreadCheckpointSummaries } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { summarizeToolGroup } from "@t3tools/client-runtime/work-log/presentation";
 import { getReviewSectionIdForCheckpoint } from "../features/review/reviewModel";
+import type { MessageResolver } from "../i18n/messages";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -55,6 +56,29 @@ it.each(["info", "warning", "error", undefined] as const)(
     expect(activity?.summary).toBe(item.message);
   },
 );
+
+it("uses localized copy for coded system notices across summary, detail, and copy text", () => {
+  const rawEnglish = "Raw English fallback notice";
+  const localized = "Lokalisierter Hinweis zum gleichzeitigen Schreiben.";
+  const item = {
+    ...base("coded-notice", "2026-08-29T00:00:00.000Z", 1),
+    type: "system_notice" as const,
+    level: "warning" as const,
+    noticeCode: "pi-durable-shell-teardown-unconfirmed" as const,
+    message: rawEnglish,
+  };
+  const resolve = ((value: unknown) =>
+    typeof value === "string" ? localized : value) as MessageResolver;
+  const activity = buildThreadFeed([projected(item, 0)], { resolve }).flatMap((entry) =>
+    entry.type === "activity-group" ? entry.activities : [],
+  )[0];
+  expect(activity?.summary).toBe(localized);
+  expect(activity?.detail).toBe(localized);
+  expect(activity?.workEntry.detail).toBe(localized);
+  expect(activity?.getFullDetail()).toBe(localized);
+  expect(activity?.getCopyText()).toBe(localized);
+  expect(activity?.getCopyText()).not.toContain(rawEnglish);
+});
 
 it("shows a captured MCP app for a failed deferred write", () => {
   const mcpApp = {

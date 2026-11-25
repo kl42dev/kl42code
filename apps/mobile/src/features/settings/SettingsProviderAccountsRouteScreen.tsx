@@ -112,7 +112,7 @@ export function SettingsProviderAccountsRouteScreen() {
               />
               <PiDurableProviderSettings
                 environment={environment}
-                providers={managedProviders(environment, providersByEnvironment)}
+                providers={providersByEnvironment.get(environment.environmentId) ?? []}
               />
             </SettingsSection>
           ))

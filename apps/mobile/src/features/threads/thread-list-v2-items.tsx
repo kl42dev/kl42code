@@ -17,6 +17,7 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import {
   formatWorkingDurationLabel,
   resolveThreadWorkingStartedAt,
@@ -909,6 +910,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
   const workingLabel = STATUS_LABEL_BY_STATUS[status];
   const showsWoke = status === "ready" && props.wokeAt !== null;
+  const recovery = status === "recovery" ? (thread.runtime?.managedHostRecovery ?? null) : null;
   const statusEntry =
     (status === "working" && workingLabel !== undefined && thread.goal?.status === "active"
       ? {
@@ -916,10 +918,22 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           label: msg("Goal", { $context: "thread status, working toward a goal" }),
         }
       : workingLabel) ?? (isUnread ? DONE_STATUS_LABEL : undefined);
-  const statusLabel = statusEntry && {
-    ...statusEntry,
-    label: statusEntry.label === null ? null : m(statusEntry.label),
-  };
+  const statusLabel =
+    recovery !== null
+      ? {
+          label: managedRecoveryPresentation(recovery, m).status,
+          icon: (recovery.state === "blocked"
+            ? "exclamationmark.circle"
+            : "circle.dashed.inset.filled") as AppSymbolName,
+          className:
+            recovery.state === "blocked" ? "text-warning-foreground" : "text-foreground-muted",
+          iconTintClassName:
+            recovery.state === "blocked" ? "accent-warning-foreground" : "accent-foreground-muted",
+        }
+      : statusEntry && {
+          ...statusEntry,
+          label: statusEntry.label === null ? null : m(statusEntry.label),
+        };
   const recede = shouldRecedeThreadRow({ status, selected });
   const isRegeneratingTitle = thread.titleRegeneration != null;
   // List items keep marked text so they stay the same objects across a language switch.

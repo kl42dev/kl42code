@@ -22,12 +22,14 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 import {
+  recoverySuspendsLiveWork,
   type ContextMenuItem,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { managedRecoveryStateMessage } from "@t3tools/client-runtime/managed-provider-host";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { AsyncResult } from "effect/reactivity";
 import {
@@ -923,6 +925,7 @@ export type SidebarThreadStatus =
   | "approval"
   | "input"
   | "request"
+  | "recovery"
   | "preparing"
   | "working"
   | "waiting"
@@ -974,6 +977,9 @@ export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): Si
   // A guest is waiting on the owner; the agent's own requests come first.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) {
     return "request";
+  }
+  if (recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery)) {
+    return "recovery";
   }
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
     return "waiting";
@@ -1040,7 +1046,8 @@ export function resolveSidebarFolderDot(
     statuses.has("input") ||
     statuses.has("approval") ||
     statuses.has("request") ||
-    statuses.has("limited")
+    statuses.has("limited") ||
+    threads.some((thread) => thread.runtime?.managedHostRecovery?.state === "blocked")
   ) {
     return "attention";
   }
@@ -1254,6 +1261,19 @@ export function resolveThreadStatusPill(input: {
       label: msg("Guest Request"),
       colorClass: "text-guest-foreground",
       dotClass: "bg-guest",
+      pulse: false,
+    };
+  }
+
+  if (recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery)) {
+    const recovery = thread.runtime!.managedHostRecovery!;
+    const blocked = recovery.state === "blocked";
+    return {
+      label: managedRecoveryStateMessage(recovery.state),
+      colorClass: blocked
+        ? "text-amber-600 dark:text-amber-300/90"
+        : "text-sidebar-muted-foreground",
+      dotClass: blocked ? "bg-amber-500 dark:bg-amber-300/90" : "bg-sidebar-muted-foreground",
       pulse: false,
     };
   }

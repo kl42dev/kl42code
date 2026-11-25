@@ -27,7 +27,9 @@ import {
   CommandId,
   MessageId,
   RuntimeRequestId,
+  RunAttemptId,
   RunId,
+  type RetryProviderHostRecoveryInput,
   ORCHESTRATION_V2_WS_METHODS,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
@@ -143,6 +145,7 @@ describe("RPC scope middleware", () => {
     WS_METHODS.serverProbe,
     WS_METHODS.serverRetryResourceTelemetry,
     WS_METHODS.serverStopProviderHost,
+    WS_METHODS.serverRetryProviderHostRecovery,
   ] as const;
   const group = WsRpcGroup.omit(
     ...[...WsRpcGroup.requests.keys()].filter(
@@ -170,6 +173,9 @@ describe("RPC scope middleware", () => {
             group.toLayerHandler(WS_METHODS.serverStopProviderHost, () =>
               Effect.die("unused Stop"),
             ),
+            group.toLayerHandler(WS_METHODS.serverRetryProviderHostRecovery, () =>
+              Effect.die("unused recovery"),
+            ),
             RpcAuthorization.layer(scopes),
           ),
         ),
@@ -190,10 +196,11 @@ describe("RPC scope middleware", () => {
     { scopes: [AuthOrchestrationOperateScope], missing: AuthProvidersManageScope },
     { scopes: [AuthProvidersManageScope, AuthOrchestrationOperateScope], missing: null },
   ])(
-    "requires both provider management and thread operation for whole-host Stop ($missing)",
+    "requires both provider management and thread operation for Stop and recovery retry ($missing)",
     ({ scopes, missing }) =>
       Effect.gen(function* () {
         const host = { phase: "stopped" as const, activeCount: 0, parkedCount: 0 };
+        const retryInputs: Array<RetryProviderHostRecoveryInput> = [];
         const client = yield* RpcTest.makeClient(group).pipe(
           Effect.provide(
             Layer.mergeAll(
@@ -204,20 +211,42 @@ describe("RPC scope middleware", () => {
               group.toLayerHandler(WS_METHODS.serverStopProviderHost, () =>
                 Effect.succeed({ host }),
               ),
+              group.toLayerHandler(WS_METHODS.serverRetryProviderHostRecovery, (input) =>
+                Effect.sync(() => {
+                  retryInputs.push(input);
+                }),
+              ),
               RpcAuthorization.layer(scopes),
             ),
           ),
         );
+        const instanceId = ProviderInstanceId.make("piDurable_fixture");
         const result = client[WS_METHODS.serverStopProviderHost]({
-          instanceId: ProviderInstanceId.make("piDurable_fixture"),
+          instanceId,
           expectedEpoch: "94184713-3664-4f01-8889-a4576eb7acd1",
         });
-        if (missing === null) expect(yield* result).toEqual({ host });
-        else
+        const target = {
+          instanceId,
+          threadId: ThreadId.make("durable-thread"),
+          runId: RunId.make("durable-run"),
+          attemptId: RunAttemptId.make("durable-attempt"),
+        };
+        const retry = client[WS_METHODS.serverRetryProviderHostRecovery](target);
+        if (missing === null) {
+          expect(yield* result).toEqual({ host });
+          yield* retry;
+          expect(retryInputs).toEqual([target]);
+        } else {
           expect(yield* Effect.flip(result)).toMatchObject({
             _tag: "EnvironmentAuthorizationError",
             requiredPermission: missing,
           });
+          expect(yield* Effect.flip(retry)).toMatchObject({
+            _tag: "EnvironmentAuthorizationError",
+            requiredPermission: missing,
+          });
+          expect(retryInputs).toEqual([]);
+        }
       }),
   );
 });

@@ -12,14 +12,17 @@ import { useAtomValue } from "@effect/atom-react";
 import { compactBeforeSendTokens } from "@t3tools/client-runtime/state/context-window";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { threadSteersDuringCompaction } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  findHeldManagedHost,
+  threadSteersDuringCompaction,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import {
   announcedRun,
   isDetailBehindShell,
 } from "@t3tools/client-runtime/state/thread-activity-announcement";
 import {
-  canResumeThread,
+  managedThreadRecovery,
   deriveProviderSubagentStatus,
   deriveProviderExtensionStatuses,
   deriveResumableRunId,
@@ -27,6 +30,7 @@ import {
   deriveRunlessWorkStartedAt,
   deriveThreadActivityRun,
   deriveThreadRuntime,
+  selectThreadResumeActionState,
   threadRuntimeHasInterruptibleRun,
 } from "@t3tools/client-runtime/state/thread-execution";
 import { useEffect, useRef, useState } from "react";
@@ -458,12 +462,24 @@ export function useThreadComposerState(input: {
   // A stop or a restart holds the queue, completion wakes included, until it
   // is resumed; the queue sheet lists only the user's own messages.
   const queueHeld = queueWorkflow?.isHeld === true;
+  const heldManagedHost =
+    queueHeld && selectedThreadProjection
+      ? findHeldManagedHost(selectedThreadProjection.projection, serverConfig?.providers)
+      : null;
   const resumableRunId = selectedThreadProjection
     ? deriveResumableRunId(selectedThreadProjection.projection, selectedThreadRuntime)
     : null;
-  const canResume = selectedThreadProjection
-    ? canResumeThread(selectedThreadProjection.projection, resumableRunId, queueHeld)
-    : queueHeld;
+  const resumeAction = selectedThreadProjection
+    ? selectThreadResumeActionState(
+        selectedThreadProjection.projection,
+        selectedThreadRuntime,
+        queueHeld,
+        resolve,
+        heldManagedHost,
+      )
+    : { visible: queueHeld, canResume: queueHeld, blockedReason: null };
+  const canResume = resumeAction.canResume;
+  const resumeBlockedReason = resumeAction.blockedReason;
 
   const runlessWorkStartedAt = selectedThreadProjection
     ? deriveRunlessWorkStartedAt(selectedThreadProjection.projection)
@@ -517,6 +533,11 @@ export function useThreadComposerState(input: {
   const interruptibleRunId = threadRuntimeHasInterruptibleRun(selectedThreadRuntime)
     ? (selectedThreadRuntime?.activeRunId ?? null)
     : null;
+  const hasInterruptibleManagedHostRecovery =
+    interruptibleRunId !== null &&
+    selectedThreadProjection?.projection.runs.some(
+      (run) => run.id === interruptibleRunId && run.managedHostRecovery !== undefined,
+    ) === true;
 
   const [stopRequest, setStopRequest] = useState<{
     readonly threadKey: string;
@@ -1194,6 +1215,10 @@ export function useThreadComposerState(input: {
     queueHeld,
     resumableRunId,
     canResume,
+    resumeBlockedReason,
+    managedHostRecovery: selectedThreadProjection
+      ? managedThreadRecovery(selectedThreadProjection.projection)
+      : null,
     queuedRunEdit,
     isSavingQueuedEdit,
     cancelQueuedRunEdit,
@@ -1206,6 +1231,7 @@ export function useThreadComposerState(input: {
     onUpdateInteractionMode: interactionModeAvailable ? onUpdateInteractionMode : undefined,
     activeThreadBusy,
     interruptibleRunId,
+    hasInterruptibleManagedHostRecovery,
     onChangeDraftMessage,
     onPickDraftMedia,
     onPickDraftFiles,

@@ -3,13 +3,17 @@ import {
   canRemoveManagedProvider,
   canStopManagedHost,
   getPiDurableConfig,
+  isManagedHostStopPending,
   managedHostPresentation,
-  managedHostStopDescription,
+  managedHostRecoveryTarget,
+  managedHostSettingsDescription,
   managedHostStopError,
   parsePiDurableModelConfig,
   piDurableInstanceConfig,
   PI_DURABLE_DRIVER,
+  settleManagedHostStop,
   showsPiDurableInstance,
+  type ManagedHostStopState,
 } from "@t3tools/client-runtime/managed-provider-host";
 import {
   deriveAvailableInstanceId,
@@ -39,6 +43,7 @@ import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { TextInput, View } from "react-native";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { RetryProviderHostRecoveryButton } from "../../components/RetryProviderHostRecoveryButton";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Chip } from "../../components/ui/Chip";
 import { ControlPill } from "../../components/ui/ControlPill";
@@ -71,7 +76,7 @@ export function PiDurableProviderSettings({
         )
         .map((provider) => (
           <PiDurableProviderRow
-            key={provider.instanceId}
+            key={JSON.stringify([environment.environmentId, provider.instanceId])}
             provider={provider}
             environment={environment}
             canConfigure={canConfigure && canManage}
@@ -104,27 +109,36 @@ function PiDurableProviderRow({
     instanceId !== undefined &&
     isManagedSettingPath(environment.serverConfig.managedPolicy, `providerInstances.${instanceId}`);
   const canStop = useAtomValue(serverEnvironment.stopProviderHost.permissionAtom(environmentId));
+  const canRetry = useAtomValue(
+    serverEnvironment.retryProviderHostRecovery.permissionAtom(environmentId),
+  );
   const stop = useAtomCommand(serverEnvironment.stopProviderHost, { reportFailure: false });
   const mutate = useAtomCommand(serverEnvironment.mutateProviderInstance, { reportFailure: false });
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string>();
-  const [pending, setPending] = useState(false);
-  const [acknowledged, setAcknowledged] = useState<string>();
-  const [stopError, setStopError] = useState<{ readonly epoch: string; readonly text: string }>();
+  const [stopState, setStopState] = useState<ManagedHostStopState>();
   const host = provider?.managedHost;
   const hostEpoch = host?.epoch;
+  const retryTarget =
+    host === undefined ? undefined : managedHostRecoveryTarget(host, { retryAllowed: canRetry });
+  const hostRetryTarget =
+    retryTarget !== undefined && instanceId !== undefined
+      ? { ...retryTarget, instanceId }
+      : undefined;
+  const stoppableHost = host !== undefined && canStopManagedHost(host) ? host : undefined;
   const error =
-    stopError !== undefined && stopError.epoch === hostEpoch ? stopError.text : undefined;
-  const stopping =
-    pending ||
-    (host !== undefined &&
-      acknowledged !== undefined &&
-      acknowledged === hostEpoch &&
-      (host.phase === "running" || host.phase === "idle"));
+    stopState?.status === "failed" && stopState.epoch === hostEpoch ? stopState.text : undefined;
+  const stopping = isManagedHostStopPending(host, stopState);
   const stopAllowed = host !== undefined && canStopManagedHost(host) && canStop && !stopping;
   const display =
-    host && managedHostPresentation(stopping ? { ...host, phase: "stopping" } : host, enabled, m);
+    host &&
+    managedHostPresentation(
+      stopping ? { ...host, phase: "stopping", countsKnown: false } : host,
+      enabled,
+      m,
+    );
+  const hostDescription = host ? managedHostSettingsDescription(host, stopping, m) : null;
   async function write(mutation: ProviderInstanceMutation) {
     if (saving || !canConfigure || locked) return false;
     setFormError(undefined);
@@ -142,18 +156,19 @@ function PiDurableProviderRow({
   async function stopHost() {
     const expectedEpoch = hostEpoch;
     if (!stopAllowed || expectedEpoch === undefined || instanceId === undefined) return;
-    setPending(true);
-    setStopError(undefined);
+    const request = { epoch: expectedEpoch, status: "pending" } as const;
+    setStopState(request);
     const result = await stop({ environmentId, input: { instanceId, expectedEpoch } });
-    setPending(false);
-    if (result._tag === "Success" && result.value.host.phase !== "recovery-required") {
-      setAcknowledged(expectedEpoch);
-    } else if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      setStopError({
-        epoch: expectedEpoch,
-        text: managedHostStopError(squashAtomCommandFailure(result), m),
-      });
-    }
+    const feedback =
+      result._tag === "Success" && result.value.host.phase !== "recovery-required"
+        ? ({ status: "acknowledged" } as const)
+        : result._tag === "Failure" && !isAtomCommandInterrupted(result)
+          ? ({
+              status: "failed",
+              text: managedHostStopError(squashAtomCommandFailure(result), m),
+            } as const)
+          : undefined;
+    setStopState((current) => settleManagedHostStop(current, request, feedback));
   }
   return (
     <View className="gap-3 border-t border-border-subtle px-4 py-3">
@@ -170,33 +185,43 @@ function PiDurableProviderRow({
               <Text accessibilityLiveRegion="polite" className="text-foreground">
                 {gt("Host on {environment}", { environment: environment.label })} · {display.status}
               </Text>
-              {[display.reason, display.counts, display.versions].map((line) =>
-                line ? (
-                  <Text key={line} className="text-sm text-foreground-muted">
-                    {line}
+              {(["reason", "counts", "queue", "removal", "versions"] as const).map((slot) =>
+                display[slot] ? (
+                  <Text key={slot} className="text-sm text-foreground-muted">
+                    {display[slot]}
                   </Text>
                 ) : null,
               )}
-              {host && (host.epoch !== undefined || stopping) ? (
-                <Text className="text-sm text-foreground-muted">
-                  {m(managedHostStopDescription)}
-                </Text>
+              {hostDescription !== null ? (
+                <Text className="text-sm text-foreground-muted">{hostDescription}</Text>
               ) : null}
             </View>
           ) : null}
-          {host && canStopManagedHost(host) ? (
-            <ControlPill
-              variant="pill"
-              disabled={!stopAllowed}
-              label={
-                stopping
-                  ? gt("Stopping")
-                  : error || host.reason === "stop-stalled"
-                    ? gt("Retry stop")
-                    : gt("Stop host")
-              }
-              onPress={() => void stopHost()}
-            />
+          {hostRetryTarget !== undefined || stoppableHost !== undefined ? (
+            <View className="flex-row flex-wrap gap-2">
+              {hostRetryTarget !== undefined ? (
+                <RetryProviderHostRecoveryButton
+                  key={hostRetryTarget.attemptId}
+                  environmentId={environmentId}
+                  target={hostRetryTarget}
+                  disabled={stopping}
+                />
+              ) : null}
+              {stoppableHost !== undefined ? (
+                <ControlPill
+                  variant="pill"
+                  disabled={!stopAllowed}
+                  label={
+                    stopping
+                      ? gt("Stopping")
+                      : error || stoppableHost.reason === "stop-stalled"
+                        ? gt("Retry stop")
+                        : gt("Stop host")
+                  }
+                  onPress={() => void stopHost()}
+                />
+              ) : null}
+            </View>
           ) : null}
           {error ? (
             <Text accessibilityRole="alert" className="text-danger-foreground">

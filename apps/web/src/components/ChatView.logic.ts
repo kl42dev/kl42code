@@ -1597,6 +1597,9 @@ export function presentThreadShellFromProjection(
       lastVisitedAt,
       latestRunId: latestRun?.runId ?? null,
       activeRunId: runtime?.activeRunId ?? null,
+      ...(runtime?.managedHostRecovery == null
+        ? {}
+        : { managedHostRecovery: runtime.managedHostRecovery }),
       status: runtime?.status ?? "idle",
       pendingRuntimeRequest,
       latestVisibleMessage: null,

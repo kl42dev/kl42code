@@ -482,6 +482,8 @@ export const ServerProvider = Schema.Struct({
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
   managedHost: ForwardCompatibleOptional(ManagedProviderHost),
+  /** Admission can be fenced while configuration and the model catalog still hold. */
+  startAvailability: ForwardCompatibleOptional(Schema.Literal("unavailable")),
   /**
    * Stands for the machine slash commands and skills, which are then left out. Sent to clients
    * that ask for catalog digests; they load both lists with their next cwd snapshot.

@@ -6,7 +6,9 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import {
+  type managedThreadRecovery,
   presentPendingBackgroundWork,
   presentProviderGoal,
   type RunStopPresentation,
@@ -34,6 +36,7 @@ import { Button, InlineButton } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { RetryProviderHostRecoveryButton } from "../settings/RetryProviderHostRecoveryButton";
 import type { ThreadNowItem } from "./ThreadNow";
 
 export function extensionStatusBannerItem(
@@ -45,6 +48,35 @@ export function extensionStatusBannerItem(
     variant: "default",
     icon: <span>▸</span>,
     title: <output>{`Pi · ${statuses.map((status) => status.text).join(" · ")}`}</output>,
+  };
+}
+
+export function managedHostRecoveryBannerItem(
+  environmentId: EnvironmentId,
+  state: ReturnType<typeof managedThreadRecovery>,
+  resolve: MessageResolver,
+): ComposerBannerStackItem | null {
+  if (state === null) return null;
+  const { recovery, retryTarget } = state;
+  const { status, reason } = managedRecoveryPresentation(recovery, resolve);
+  const blocked = recovery.state === "blocked";
+  return {
+    id: "pi-durable-recovery",
+    variant: blocked ? "warning" : "info",
+    icon: blocked ? <TriangleAlertIcon /> : <CircleDashedIcon />,
+    title: <span role="status">{status}</span>,
+    ...(reason === null ? {} : { description: reason }),
+    ...(retryTarget === undefined
+      ? {}
+      : {
+          actions: (
+            <RetryProviderHostRecoveryButton
+              key={JSON.stringify([environmentId, retryTarget.attemptId])}
+              environmentId={environmentId}
+              target={retryTarget}
+            />
+          ),
+        }),
   };
 }
 

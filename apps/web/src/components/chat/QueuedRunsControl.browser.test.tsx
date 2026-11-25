@@ -16,12 +16,13 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult, type Atom, AtomRegistry } from "effect/reactivity";
-import { Profiler, useState, type ComponentProps } from "react";
+import { createRef, Profiler, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 const state = vi.hoisted(() => ({
   threadState: null as unknown as Atom.Writable<AsyncResult.AsyncResult<EnvironmentThreadState>>,
+  providersAtom: null as unknown as Atom.Writable<ReadonlyArray<unknown>>,
   workflow: null as unknown,
   commandResult: undefined as unknown,
 }));
@@ -52,6 +53,15 @@ vi.mock(import("../../state/query"), async (importOriginal) => ({
     data: { tasks: [{ id: "task:webhook", title: "PR dispatcher" }] },
   })) as never,
 }));
+
+vi.mock(import("../../state/server"), async (importOriginal) => {
+  const { Atom } = await import("effect/reactivity");
+  state.providersAtom = Atom.make<ReadonlyArray<unknown>>([]).pipe(Atom.keepAlive);
+  return {
+    ...(await importOriginal()),
+    providersIgnoringCheckedAtAtom: (() => state.providersAtom) as never,
+  };
+});
 
 // The thread detail atoms are real, fed by one state atom the test writes.
 vi.mock(import("../../state/threads"), async (importOriginal) => {
@@ -89,7 +99,7 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/th
 import { act, render as renderUi } from "../../../test/render";
 import { makeStreamingTimelineFixture, makeThreadProjectionFixture } from "../../test-fixtures";
 import { ToastProvider } from "../ui/toast";
-import { QueuedRunsControl } from "./QueuedRunsControl";
+import { QueuedRunsControl, type QueuedRunsControlHandle } from "./QueuedRunsControl";
 import { ExpandedImageDialog } from "./ExpandedImageDialog";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 
@@ -442,4 +452,142 @@ it("tells the user why Send now was rejected", async () => {
 
   await page.getByRole("button", { name: "Send now" }).click();
   await vi.waitFor(() => expect(page.getByText(reason).element()).toBeVisible());
+});
+
+it("shows Send now as disabled with the recovery reason and blocks steerNext during recovery", async () => {
+  setup();
+  state.workflow = {
+    activeRun: null,
+    isHeld: true,
+    canResumeQueue: false,
+    canSendNow: false,
+    canPromoteToSteer: false,
+    promoteSkipsCompaction: false,
+    queueActionBlockedRecovery: {
+      state: "blocked",
+      blocker: "credential-unavailable",
+      retryable: true,
+    },
+    queuedRuns: [
+      {
+        run: { id: "run:queued", userMessageId: "message:queued", queueHeld: true },
+        text: "Follow up",
+        attachments: [],
+      },
+    ],
+  };
+  const ref = createRef<QueuedRunsControlHandle>();
+  await using _screen = await renderQueue({ ref });
+
+  const sendNow = page.getByRole("button", { name: "Send now" });
+  await expect.element(sendNow).toBeVisible();
+  await expect.element(sendNow).toBeDisabled();
+  await expect
+    .element(page.getByText("The saved secret reference did not return a usable API key."))
+    .toBeVisible();
+  expect(ref.current?.steerNext(false)).toBe(false);
+});
+
+it("keeps an ordinary held queue clean and explains a reconciled Pi Durable Stop hold", async () => {
+  setup();
+  const base = makeThreadProjectionFixture();
+  const registry = AtomRegistry.make();
+  await using stack = new AsyncDisposableStack();
+  stack.defer(() => registry.dispose());
+
+  // Ordinary held queue with no managed-host provenance renders nothing extra.
+  registry.set(
+    state.threadState,
+    AsyncResult.success({
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some({
+        ...base,
+        runs: [
+          {
+            id: "run:queued",
+            threadId: base.thread.id,
+            ordinal: 2,
+            providerInstanceId: "codex",
+            userMessageId: "message:queued",
+            status: "queued",
+            queueHeld: true,
+          } as never,
+        ],
+      }),
+    }),
+  );
+  registry.set(state.providersAtom, [{ instanceId: "codex" }]);
+  state.workflow = {
+    activeRun: null,
+    isHeld: true,
+    canResumeQueue: true,
+    canSendNow: true,
+    canPromoteToSteer: false,
+    promoteSkipsCompaction: false,
+    queueActionBlockedRecovery: null,
+    queuedRuns: [
+      {
+        run: {
+          id: "run:queued",
+          userMessageId: "message:queued",
+          providerInstanceId: "codex",
+          queueHeld: true,
+        },
+        text: "Ordinary held follow up",
+        attachments: [],
+      },
+    ],
+  };
+  await using screen = await renderUi(
+    <RegistryContext.Provider value={registry}>
+      <QueuedRunsControl {...baseProps} />
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(page.getByText("Ordinary held follow up")).toBeVisible();
+  await expect.element(page.getByText("Queue held after Stop")).not.toBeInTheDocument();
+  await expect
+    .element(page.getByText("Use Resume, Send now, or send a new message to release the queue."))
+    .not.toBeInTheDocument();
+
+  // Reconciled Pi Durable Stop hold supplies authoritative host provenance.
+  await act(() => {
+    registry.set(
+      state.threadState,
+      AsyncResult.success({
+        ...EMPTY_ENVIRONMENT_THREAD_STATE,
+        data: Option.some({
+          ...base,
+          thread: { ...base.thread, providerInstanceId: "piDurable" as never },
+          runs: [
+            {
+              id: "run:queued",
+              threadId: base.thread.id,
+              ordinal: 2,
+              providerInstanceId: "piDurable",
+              userMessageId: "message:queued",
+              status: "queued",
+              queueHeld: true,
+            } as never,
+          ],
+        }),
+      }),
+    );
+    registry.set(state.providersAtom, [
+      {
+        instanceId: "piDurable",
+        managedHost: { phase: "stopped", activeCount: 0, parkedCount: 0, queueHeld: true },
+      },
+    ]);
+  });
+  await screen.rerender(
+    <RegistryContext.Provider value={registry}>
+      <QueuedRunsControl {...baseProps} />
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(page.getByText("Queue held after Stop")).toBeVisible();
+  await expect
+    .element(page.getByText("Use Resume, Send now, or send a new message to release the queue."))
+    .toBeVisible();
 });

@@ -656,7 +656,7 @@ function ThreadRouteContent({
   };
 
   const handleResumeQueue = async () => {
-    if (!selectedThread) return;
+    if (!selectedThread || !composer.canResume) return;
     const result = await resumeThread({
       thread: selectedThread,
       resumableRunId: composer.resumableRunId,
@@ -1015,6 +1015,7 @@ function ThreadRouteContent({
     freshSessionPending: composer.freshSessionPending,
     queueHeld: composer.queueHeld,
     hasQueuedRuns: composer.hasQueuedRuns,
+    recoveryBlocked: composer.managedHostRecovery !== null,
   });
   const renderThreadRouteBody = () => (
     <>
@@ -1092,9 +1093,13 @@ function ThreadRouteContent({
           activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
           respondingUserInputId={requests.respondingUserInputId}
           connectionStateLabel={routeConnectionState}
+          managedHostRecovery={composer.managedHostRecovery}
           historyControls={historyControls}
           activeThreadBusy={composer.activeThreadBusy}
           canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
+          hasInterruptibleRecovery={
+            !awaitingBootstrapTurn && composer.hasInterruptibleManagedHostRecovery
+          }
           queuedRunEdit={composer.queuedRunEdit}
           composerDraftKey={composer.composerDraftKey}
           resolveDelivery={composer.resolveDelivery}
@@ -1125,6 +1130,7 @@ function ThreadRouteContent({
           serverConfig={serverConfig}
           onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
           onResumeQueue={composer.canResume ? handleResumeQueue : null}
+          resumeBlockedReason={composer.resumeBlockedReason}
           onSendMessage={composer.onSendMessage}
           offersSideChat={composer.sideChatUnavailableReason === null}
           onSendCommand={composer.onSendCommand}

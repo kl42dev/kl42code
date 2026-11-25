@@ -882,7 +882,7 @@ export function EnvironmentProviderSettings({
   for (const provider of serverProviders) {
     if (
       provider.driver === "piDurable" &&
-      provider.managedHost?.epoch !== undefined &&
+      showsPiDurableInstance(false, provider) &&
       !rows.some((row) => row.instanceId === provider.instanceId)
     ) {
       rows.push({
@@ -1537,6 +1537,7 @@ function ProviderInstanceRow({
       setup={
         mode === "editor" && driver === "piDurable" && liveProvider?.managedHost ? (
           <ManagedProviderHostSettings
+            key={JSON.stringify([environmentId, instanceId])}
             environmentId={environmentId}
             environmentLabel={environmentLabel}
             instanceId={instanceId}

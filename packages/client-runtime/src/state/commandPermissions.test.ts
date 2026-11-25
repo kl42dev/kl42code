@@ -827,6 +827,10 @@ it.effect.each([
     method: WS_METHODS.serverStopProviderHost,
     required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
   },
+  {
+    method: WS_METHODS.serverRetryProviderHostRecovery,
+    required: [AuthProvidersManageScope, AuthOrchestrationOperateScope],
+  },
 ])("checks grants on the destination for $method", ({ method, required }) =>
   Effect.gen(function* () {
     const registry = yield* setup;

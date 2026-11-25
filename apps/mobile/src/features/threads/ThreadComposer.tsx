@@ -84,6 +84,7 @@ import {
 } from "../../components/ComposerToolbar";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import { ComposerModelControl } from "../../components/ComposerModelControl";
+import { ANDROID_MIN_TOUCH_TARGET } from "../../lib/androidControlSizing";
 import {
   composerStripAttachments,
   type DraftComposerFileAttachment,
@@ -109,6 +110,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
   resolveComposerSendPresentation,
+  resolveMobileComposerActions,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
@@ -193,8 +195,10 @@ export interface ThreadComposerProps {
   readonly onNativePasteText: (paste: ComposerTextPaste) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
+  readonly hasInterruptibleRecovery?: boolean;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  readonly resumeBlockedReason?: string | null;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
     submission: ComposerDeliverySubmission,
@@ -323,13 +327,23 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage.trim().length > 0 ||
     hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
-  const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
   const onResumeQueue = props.onResumeQueue;
   const [resumingQueue, setResumingQueue] = useState(false);
-  const showResumeAction =
-    !hasContent && !showStopAction && queuedEdit === null && onResumeQueue !== null;
+  const composerActions = resolveMobileComposerActions({
+    hasContent,
+    canStopThread: props.canStopThread,
+    isEditingQueuedMessage: queuedEdit !== null,
+    canOperateThread: props.canOperateThread,
+    resumingQueue,
+    hasResumeHandler: onResumeQueue !== null,
+    resumeBlockedReason: props.resumeBlockedReason,
+    hasInterruptibleRecovery: props.hasInterruptibleRecovery === true,
+  });
+  const showStopAction = composerActions.showStopAction;
+  const showResumeAction = composerActions.showResumeAction;
+  const isRecoveryBlockedResume = showResumeAction && composerActions.resumeBlockedReason !== null;
   const handleResumeQueue = async () => {
-    if (resumingQueue || onResumeQueue === null) return;
+    if (resumingQueue || onResumeQueue === null || composerActions.resumeDisabled) return;
     setResumingQueue(true);
     await onResumeQueue();
     setResumingQueue(false);
@@ -520,6 +534,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   );
   const showsCompactDictation = isVoiceInputPresented;
   const isToolbarVisible = isVoiceInputPresented;
+  const dictationUsesAndroidTouchMinimum =
+    Platform.OS === "android" &&
+    (composerActions.showStopBesideSend ||
+      (isRecoveryBlockedResume && voicePresentation.showsSend));
   const hasEditingAttachments =
     (queuedEdit !== null && queuedEdit.existingAttachments.length > 0) ||
     stripAttachments.length > 0;
@@ -936,7 +954,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     minWidth:
                       compactEditor.isExpanded ||
                       stripAttachments.length > 0 ||
-                      compactControl !== null
+                      compactControl !== null ||
+                      composerActions.showStopBesideSend ||
+                      (Platform.OS === "android" && isRecoveryBlockedResume)
                         ? 0
                         : INLINE_EDITOR_MIN_WIDTH,
                   },
@@ -1137,19 +1157,38 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 ) : showResumeAction ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={gt("Resume thread")}
+                    enforceAndroidTouchMinimum={isRecoveryBlockedResume}
+                    accessibilityLabel={
+                      composerActions.resumeBlockedReason !== null
+                        ? `${gt("Resume thread")}: ${composerActions.resumeBlockedReason}`
+                        : gt("Resume thread")
+                    }
+                    accessibilityHint={composerActions.resumeBlockedReason ?? undefined}
                     icon="play"
-                    disabled={!props.canOperateThread || resumingQueue}
+                    disabled={composerActions.resumeDisabled}
                     onPress={() => void handleResumeQueue()}
                   />
                 ) : (
-                  <SendActionButton
-                    size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={sendBlockedReason ?? sendLabel}
-                    presentation={sendPresentation}
-                    disabled={!canSend}
-                    onSend={handleSend}
-                  />
+                  <>
+                    {composerActions.showStopBesideSend ? (
+                      <ComposerActionButton
+                        size={usesLargeControls ? "large" : "regular"}
+                        enforceAndroidTouchMinimum
+                        accessibilityLabel={gt("Stop agent")}
+                        icon="stop.fill"
+                        variant="danger"
+                        disabled={!props.canOperateThread}
+                        onPress={props.onStopThread}
+                      />
+                    ) : null}
+                    <SendActionButton
+                      size={usesLargeControls ? "large" : "regular"}
+                      accessibilityLabel={sendBlockedReason ?? sendLabel}
+                      presentation={sendPresentation}
+                      disabled={!canSend}
+                      onSend={handleSend}
+                    />
+                  </>
                 )}
               </View>
             </ComposerDictationDraftContent>
@@ -1162,6 +1201,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             style={{ position: "absolute", bottom: surfacePaddingVertical, left: 0, right: 0 }}
           >
             <ComposerDictationToolbar
+              height={dictationUsesAndroidTouchMinimum ? ANDROID_MIN_TOUCH_TARGET : undefined}
               showsDictation={isVoiceInputPresented}
               visible={isToolbarVisible}
             >
@@ -1205,20 +1245,41 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   ) : showResumeAction && voicePresentation.showsSend ? (
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={gt("Resume thread")}
+                      enforceAndroidTouchMinimum={isRecoveryBlockedResume}
+                      accessibilityLabel={
+                        composerActions.resumeBlockedReason !== null
+                          ? `${gt("Resume thread")}: ${composerActions.resumeBlockedReason}`
+                          : gt("Resume thread")
+                      }
+                      accessibilityHint={composerActions.resumeBlockedReason ?? undefined}
                       icon="play"
-                      disabled={!props.canOperateThread || resumingQueue}
+                      disabled={composerActions.resumeDisabled}
                       onPress={() => void handleResumeQueue()}
                     />
-                  ) : voicePresentation.showsSend ? (
-                    <SendActionButton
-                      size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={sendBlockedReason ?? sendLabel}
-                      presentation={sendPresentation}
-                      disabled={!canSend}
-                      onSend={handleSend}
-                    />
-                  ) : null}
+                  ) : (
+                    <>
+                      {composerActions.showStopBesideSend ? (
+                        <ComposerActionButton
+                          size={usesLargeControls ? "large" : "regular"}
+                          enforceAndroidTouchMinimum
+                          accessibilityLabel={gt("Stop agent")}
+                          icon="stop.fill"
+                          variant="danger"
+                          disabled={!props.canOperateThread}
+                          onPress={props.onStopThread}
+                        />
+                      ) : null}
+                      {voicePresentation.showsSend ? (
+                        <SendActionButton
+                          size={usesLargeControls ? "large" : "regular"}
+                          accessibilityLabel={sendBlockedReason ?? sendLabel}
+                          presentation={sendPresentation}
+                          disabled={!canSend}
+                          onSend={handleSend}
+                        />
+                      ) : null}
+                    </>
+                  )}
                 </View>
               </ComposerToolbarRow>
             </ComposerDictationToolbar>

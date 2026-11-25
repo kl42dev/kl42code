@@ -20,6 +20,7 @@ import { createModelCapabilities, createModelSelection } from "@t3tools/shared/m
 import { usageLimitBlockedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveThreadWorkingStartedAt, threadRuntimeIsActive } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
   canResumeThread,
@@ -32,8 +33,11 @@ import {
   deriveThreadActivityRun,
   deriveThreadRuntime,
   formatModelSelectionEffort,
+  selectThreadQueueActionAvailability,
+  selectThreadResumeActionState,
   formatSubagentEffort,
   isBackgroundWorkStopPending,
+  managedThreadRecovery,
   presentPendingBackgroundWork,
   presentProviderGoal,
   presentRunStop,
@@ -504,6 +508,183 @@ describe("thread execution presentation", () => {
     ).toBe(expected);
   });
 
+  it("keeps recovery on the original attempt without sending a generic continuation or releasing a hold", () => {
+    const original = run("durable-original", 1, "interrupted");
+    const recovering = {
+      ...original,
+      activeAttemptId: RunAttemptId.make("durable-attempt"),
+      managedHostRecovery: {
+        state: "blocked",
+        blocker: "credential-unavailable",
+        retryable: true,
+      },
+    } as const;
+    const queued = { ...run("durable-queued", 2, "queued"), queueHeld: true };
+    const projection = { ...v2Projection, runs: [recovering, queued] };
+    expect(managedThreadRecovery(projection)?.retryTarget).toEqual({
+      instanceId: recovering.providerInstanceId,
+      threadId: recovering.threadId,
+      runId: recovering.id,
+      attemptId: recovering.activeAttemptId,
+    });
+    expect(deriveResumableRunId(projection, null)).toBeNull();
+    expect(canResumeThread(projection, null, true)).toBe(false);
+    expect(selectThreadResumeActionState(projection, null, true)).toEqual({
+      visible: true,
+      canResume: false,
+      blockedReason: "The saved secret reference did not return a usable API key.",
+    });
+    // Also keeps Resume visible and disabled when only a held automated wake is blocked by recovery.
+    const heldWakeOnly = {
+      ...projection,
+      runs: [
+        { ...original, status: "completed" as const },
+        {
+          ...queued,
+          managedHostRecovery: {
+            state: "recovering" as const,
+            blocker: "linux-teardown-unverified" as const,
+          },
+        },
+      ],
+    };
+    expect(selectThreadResumeActionState(heldWakeOnly, null, true)).toEqual({
+      visible: true,
+      canResume: false,
+      blockedReason:
+        "Work is held until the previous Linux host's processes are confirmed stopped.",
+    });
+    // Does not show disabled Resume when a pending runtime request also blocks resuming.
+    expect(
+      selectThreadResumeActionState(
+        {
+          ...projection,
+          runtimeRequests: [{ id: RuntimeRequestId.make("req-1"), status: "pending" } as never],
+        },
+        null,
+        true,
+      ),
+    ).toEqual({
+      visible: false,
+      canResume: false,
+      blockedReason: null,
+    });
+
+    const reconciled = {
+      ...projection,
+      runs: [{ ...original, status: "completed" as const }, queued],
+    };
+    expect(managedThreadRecovery(reconciled)).toBeNull();
+    expect(canResumeThread(reconciled, null, true)).toBe(true);
+    expect(selectThreadResumeActionState(reconciled, null, true)).toEqual({
+      visible: true,
+      canResume: true,
+      blockedReason: null,
+    });
+    expect(selectThreadResumeActionState(reconciled, null, false)).toEqual({
+      visible: false,
+      canResume: false,
+      blockedReason: null,
+    });
+    expect(
+      managedThreadRecovery({
+        ...projection,
+        runs: [{ ...recovering, activeAttemptId: null }, queued],
+      })?.retryTarget,
+    ).toBeUndefined();
+
+    for (const queuedRecovery of [
+      { state: "reconnecting" as const },
+      { state: "recovering" as const, blocker: "linux-teardown-unverified" as const },
+      { state: "draining" as const },
+      { state: "blocked" as const, blocker: "stop-stalled" as const },
+      { state: "blocked" as const, blocker: "ownership-unverified" as const },
+      { state: "blocked" as const, blocker: "receipt-unverified" as const },
+      { state: "blocked" as const, blocker: "incompatible-server" as const },
+      { state: "blocked" as const },
+    ]) {
+      const queuedBlocked = {
+        ...projection,
+        runs: [
+          { ...original, status: "completed" as const },
+          { ...queued, managedHostRecovery: queuedRecovery },
+        ],
+      };
+      expect(canResumeThread(queuedBlocked, null, true)).toBe(false);
+    }
+
+    const repeatedFailureQueued = {
+      ...projection,
+      runs: [
+        { ...original, status: "failed" as const },
+        {
+          ...queued,
+          managedHostRecovery: { state: "blocked" as const, blocker: "repeated-failure" as const },
+        },
+      ],
+    };
+    expect(canResumeThread(repeatedFailureQueued, null, true)).toBe(true);
+
+    // An applicable unresolved host hold blocks queue and composer release even before per-run
+    // recovery arrives or while a queued row still carries a reconciled failure marker.
+    const unresolvedHost = {
+      phase: "recovery-required" as const,
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+      countsKnown: false,
+      recovery: {
+        state: "recovering" as const,
+        blocker: "linux-teardown-unverified" as const,
+      },
+    };
+    const unresolvedHostWithEpoch = {
+      ...unresolvedHost,
+      epoch: "11111111-1111-4111-8111-111111111111",
+    };
+    const reconciledStoppedHost = {
+      phase: "stopped" as const,
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    };
+    for (const candidate of [reconciled, repeatedFailureQueued]) {
+      for (const host of [unresolvedHost, unresolvedHostWithEpoch]) {
+        expect(selectThreadQueueActionAvailability(candidate, host).allowed).toBe(false);
+        expect(canResumeThread(candidate, null, true, host)).toBe(false);
+        expect(selectThreadResumeActionState(candidate, null, true, undefined, host)).toEqual({
+          visible: true,
+          canResume: false,
+          blockedReason:
+            "Work is held until the previous Linux host's processes are confirmed stopped.",
+        });
+      }
+      expect(selectThreadQueueActionAvailability(candidate, reconciledStoppedHost).allowed).toBe(
+        true,
+      );
+      expect(
+        selectThreadResumeActionState(candidate, null, true, undefined, reconciledStoppedHost),
+      ).toEqual({
+        visible: true,
+        canResume: true,
+        blockedReason: null,
+      });
+    }
+    const stoppingHostNoRecovery = {
+      phase: "stopping" as const,
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    };
+    expect(
+      selectThreadResumeActionState(reconciled, null, true, undefined, stoppingHostNoRecovery),
+    ).toEqual({
+      visible: true,
+      canResume: false,
+      blockedReason: "Stopping",
+    });
+  });
+
   it("does not expose a queued-only run as interruptible", () => {
     const queuedRun = run("run-queued", 1, "queued");
     const projection = { ...v2Projection, runs: [queuedRun], updatedAt: now };
@@ -519,6 +700,74 @@ describe("thread execution presentation", () => {
       activeRunId: null,
     });
     expect(threadRuntimeHasInterruptibleRun(runtime)).toBe(false);
+  });
+
+  it("suspends live work presentation during non-draining recovery while keeping Stop interruptible", () => {
+    for (const status of ["starting", "running"] as const) {
+      for (const recovery of [
+        { state: "reconnecting" as const },
+        { state: "recovering" as const, blocker: "linux-teardown-unverified" as const },
+        { state: "blocked" as const, blocker: "stop-stalled" as const },
+      ]) {
+        const recoveringRun = {
+          ...run("durable-open", 1, status),
+          startedAt: now,
+          managedHostRecovery: recovery,
+        };
+        const projection = { ...v2Projection, runs: [recoveringRun], updatedAt: now };
+        const runtime = deriveThreadRuntime(projection);
+        const latestRun = deriveThreadActivityRun(projection);
+        expect(runtime?.activeRunId).toBe(recoveringRun.id);
+        expect(runtime?.activityStartedAt).toBeNull();
+        expect(runtime?.managedHostRecovery).toEqual(recovery);
+        expect(threadRuntimeIsActive(runtime)).toBe(false);
+        expect(threadRuntimeHasInterruptibleRun(runtime)).toBe(true);
+        expect(resolveThreadWorkingStartedAt({ latestRun, runtime })).toBeNull();
+      }
+    }
+
+    const drainingRun = {
+      ...run("durable-draining", 1, "running"),
+      startedAt: now,
+      managedHostRecovery: { state: "draining" as const },
+    };
+    const drainingRuntime = deriveThreadRuntime({
+      ...v2Projection,
+      runs: [drainingRun],
+      updatedAt: now,
+    });
+    expect(threadRuntimeIsActive(drainingRuntime)).toBe(true);
+    expect(drainingRuntime?.activityStartedAt).not.toBeNull();
+
+    // A queued Pi Durable failure hold must not suspend an independently running turn of another provider.
+    const runningCodex = {
+      ...run("running-codex", 1, "running"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      startedAt: now,
+    };
+    const queuedPiFailureHold = {
+      ...run("queued-pi", 2, "queued"),
+      providerInstanceId: ProviderInstanceId.make("piDurable"),
+      queueHeld: true,
+      managedHostRecovery: { state: "blocked" as const, blocker: "repeated-failure" as const },
+    };
+    const mixedProjection = {
+      ...v2Projection,
+      runs: [runningCodex, queuedPiFailureHold],
+      updatedAt: now,
+    };
+    const mixedRuntime = deriveThreadRuntime(mixedProjection);
+    const mixedLatestRun = deriveThreadActivityRun(mixedProjection);
+    expect(mixedRuntime?.activeRunId).toBe(runningCodex.id);
+    expect(mixedRuntime?.status).toBe("running");
+    expect(mixedRuntime?.managedHostRecovery).toBeUndefined();
+    expect(mixedRuntime?.activityStartedAt).not.toBeNull();
+    expect(threadRuntimeIsActive(mixedRuntime)).toBe(true);
+    expect(threadRuntimeHasInterruptibleRun(mixedRuntime)).toBe(true);
+    expect(
+      resolveThreadWorkingStartedAt({ latestRun: mixedLatestRun, runtime: mixedRuntime }),
+    ).toBe(DateTime.formatIso(now));
+    expect(selectThreadQueueActionAvailability(mixedProjection).allowed).toBe(true);
   });
 });
 

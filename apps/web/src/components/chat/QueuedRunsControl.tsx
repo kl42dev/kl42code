@@ -1,9 +1,16 @@
+import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
+import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  deriveThreadQueueWorkflowState,
+  findHeldManagedHost,
+  presentHeldThreadQueue,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
@@ -16,6 +23,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type RunId,
+  type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
@@ -30,6 +38,7 @@ import {
   XIcon,
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
@@ -38,6 +47,7 @@ import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { providersIgnoringCheckedAtAtom } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
 import { cn } from "~/lib/utils";
@@ -60,6 +70,9 @@ export interface EditQueuedRunRequest {
 
 // A longer queue shows its first messages and a button that shows the rest.
 const QUEUE_VISIBLE_ROWS = 3;
+const EMPTY_PROVIDERS_ATOM = Atom.make<ReadonlyArray<ServerProvider>>([]).pipe(
+  Atom.withLabel("web-queued-runs-providers:empty"),
+);
 
 export interface QueuedRunsControlHandle {
   steerNext: (repeat: boolean) => boolean;
@@ -119,14 +132,29 @@ export function QueuedRunsControl({
     props.environmentId,
     queuedImageAttachmentResources,
   );
-  const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
+  const isHeld =
+    projection?.runs.some((run) => run.status === "queued" && run.queueHeld === true) === true;
+  const providers = useAtomValue(
+    isHeld ? providersIgnoringCheckedAtAtom(props.environmentId) : EMPTY_PROVIDERS_ATOM,
+  );
+  const heldManagedHost = isHeld && projection ? findHeldManagedHost(projection, providers) : null;
+  const workflow = projection
+    ? deriveThreadQueueWorkflowState(projection, messages, heldManagedHost)
+    : null;
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
+  const queueBlockedReason = threadQueueActionBlockedReason(
+    workflow?.queueActionBlockedRecovery,
+    messages,
+    workflow?.queueActionBlockedHost,
+  );
+  const heldQueue = presentHeldThreadQueue(workflow, messages, heldManagedHost);
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean) =>
-    workflow?.canSendNow === true ||
-    (workflow?.canPromoteToSteer === true &&
-      (!freshContext || workflow.promoteSkipsCompaction === true));
+    queueBlockedReason === null &&
+    (workflow?.canSendNow === true ||
+      (workflow?.canPromoteToSteer === true &&
+        (!freshContext || workflow.promoteSkipsCompaction === true)));
   const queuedImageUrlById = new Map(
     queuedImageAttachmentUrls.flatMap((url, index) => {
       const resource = queuedImageAttachmentResources[index];
@@ -157,6 +185,7 @@ export function QueuedRunsControl({
         };
       }),
       pending: false,
+      recovery: run.managedHostRecovery,
     })),
     ...optimisticQueued.map((message) => ({
       key: message.id,
@@ -170,6 +199,7 @@ export function QueuedRunsControl({
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       pending: true,
+      recovery: undefined,
     })),
   ];
 
@@ -267,6 +297,16 @@ export function QueuedRunsControl({
           count: items.length,
         })}
       </span>
+      {heldQueue !== null ? (
+        <div role="status" className="self-end text-end text-xs text-muted-foreground">
+          <p className="font-medium text-foreground/80">{heldQueue.reason}</p>
+          <p>{heldQueue.release}</p>
+        </div>
+      ) : queueBlockedReason !== null ? (
+        <p role="status" className="self-end text-end text-xs text-muted-foreground">
+          {queueBlockedReason}
+        </p>
+      ) : null}
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
@@ -278,6 +318,10 @@ export function QueuedRunsControl({
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
+          const recovery =
+            item.recovery === undefined
+              ? null
+              : managedRecoveryPresentation(item.recovery, messages);
           return (
             <li
               key={item.key}
@@ -300,16 +344,18 @@ export function QueuedRunsControl({
                 onOpenThread={props.onOpenThread}
                 onImageExpand={props.onImageExpand}
               >
-                {canSendRun(item.freshContext) && !isEditing ? (
+                {(canSendRun(item.freshContext) || queueBlockedReason !== null) && !isEditing ? (
                   <>
                     <Tooltip>
                       <TooltipTrigger render={<span className="flex shrink-0" />}>
                         <Button
                           size="xs"
                           variant="ghost-muted"
-                          disabled={item.runId === null || busyRunId !== null}
+                          disabled={
+                            item.runId === null || busyRunId !== null || queueBlockedReason !== null
+                          }
                           onClick={() => {
-                            if (item.runId !== null) {
+                            if (item.runId !== null && queueBlockedReason === null) {
                               void sendQueuedMessage(item.runId);
                             }
                           }}
@@ -319,29 +365,30 @@ export function QueuedRunsControl({
                         </Button>
                       </TooltipTrigger>
                       <TooltipPopup>
-                        {item.serverIndex === 0 && props.steerShortcutLabel
-                          ? workflow?.canSendNow
-                            ? gt("Start a turn with this message ({shortcut})", {
-                                shortcut: props.steerShortcutLabel,
-                              })
-                            : workflow?.promoteSkipsCompaction
-                              ? gt("Skip compaction and send this message ({shortcut})", {
+                        {queueBlockedReason ??
+                          (item.serverIndex === 0 && props.steerShortcutLabel
+                            ? workflow?.canSendNow
+                              ? gt("Start a turn with this message ({shortcut})", {
                                   shortcut: props.steerShortcutLabel,
                                 })
-                              : movesCommandFirst
-                                ? gt("Move this command to the front of the queue ({shortcut})", {
+                              : workflow?.promoteSkipsCompaction
+                                ? gt("Skip compaction and send this message ({shortcut})", {
                                     shortcut: props.steerShortcutLabel,
                                   })
-                                : gt("Send into the current turn ({shortcut})", {
-                                    shortcut: props.steerShortcutLabel,
-                                  })
-                          : workflow?.canSendNow
-                            ? gt("Start a turn with this message")
-                            : workflow?.promoteSkipsCompaction
-                              ? gt("Skip compaction and send this message")
-                              : movesCommandFirst
-                                ? gt("Move this command to the front of the queue")
-                                : gt("Send into the current turn")}
+                                : movesCommandFirst
+                                  ? gt("Move this command to the front of the queue ({shortcut})", {
+                                      shortcut: props.steerShortcutLabel,
+                                    })
+                                  : gt("Send into the current turn ({shortcut})", {
+                                      shortcut: props.steerShortcutLabel,
+                                    })
+                            : workflow?.canSendNow
+                              ? gt("Start a turn with this message")
+                              : workflow?.promoteSkipsCompaction
+                                ? gt("Skip compaction and send this message")
+                                : movesCommandFirst
+                                  ? gt("Move this command to the front of the queue")
+                                  : gt("Send into the current turn"))}
                       </TooltipPopup>
                     </Tooltip>
                   </>
@@ -427,6 +474,12 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
+              {recovery &&
+              (recovery.reason ?? recovery.status) !== (heldQueue?.reason ?? queueBlockedReason) ? (
+                <p className="max-w-full text-end text-xs text-muted-foreground">
+                  {recovery.reason ?? recovery.status}
+                </p>
+              ) : null}
             </li>
           );
         })}

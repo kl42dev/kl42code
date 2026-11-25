@@ -235,6 +235,28 @@ describe("createInboxReturnTracker", () => {
     expect(notify).not.toHaveBeenCalled();
     expect(tracker.returnedAt(thread("a", false))).toBeUndefined();
   });
+
+  it("excludes non-draining managed host recovery from the Working shelf immediately", () => {
+    const base = thread("a", true);
+    for (const state of ["reconnecting", "recovering", "blocked"] as const) {
+      const recovering = {
+        ...base,
+        runtime: { ...base.runtime!, managedHostRecovery: { state } },
+      };
+      expect(isThreadWorking(recovering)).toBe(false);
+
+      const tracker = createInboxReturnTracker();
+      tracker.observe([base]);
+      tracker.observe([recovering]);
+      expect(tracker.isWorking(recovering)).toBe(false);
+    }
+
+    const draining = {
+      ...base,
+      runtime: { ...base.runtime!, managedHostRecovery: { state: "draining" as const } },
+    };
+    expect(isThreadWorking(draining)).toBe(true);
+  });
 });
 
 describe("sortWorkingThreadsBySend", () => {

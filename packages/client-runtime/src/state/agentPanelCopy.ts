@@ -10,6 +10,7 @@ import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
+import { managedRecoveryPresentation } from "../managedProviderHost.ts";
 import type { AgentPanel, AgentPanelCostReading } from "./agentPanel.ts";
 
 type Reading<Value> =
@@ -157,6 +158,21 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
       label: resolve(msg("Session status")),
       value: formatReading(session.status, (status) => resolve(SESSION_STATUS[status]), resolve),
     },
+    ...(session.recovery === null
+      ? []
+      : (() => {
+          const recovery = managedRecoveryPresentation(session.recovery, resolve);
+          return [
+            {
+              id: "recovery",
+              label: resolve(msg("Recovery")),
+              value:
+                recovery.reason === null
+                  ? recovery.status
+                  : `${recovery.status} · ${recovery.reason}`,
+            },
+          ];
+        })()),
     {
       id: "background",
       label: resolve(msg("Background work")),

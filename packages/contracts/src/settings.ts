@@ -2025,6 +2025,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     if (this.managedHostReason === "instance-host-must-stop") {
       return "Stop the Pi Durable host before removing its provider instance.";
     }
+    if (this.managedHostReason === "instance-recovery-required") {
+      return "Resolve the agent's recovery before removing this provider.";
+    }
     if (this.operation === "write-managed-setting") {
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;
     }

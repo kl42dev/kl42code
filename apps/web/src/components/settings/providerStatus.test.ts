@@ -79,6 +79,106 @@ describe("getProviderSummary", () => {
       detail: "The saved secret reference did not return a usable API key.",
     });
   });
+
+  it("shows old-pin drain while the configured provider remains installed and authenticated", () => {
+    const draining = {
+      ...provider,
+      driver: ProviderDriverKind.make("piDurable"),
+      startAvailability: "unavailable",
+      managedHost: {
+        phase: "running",
+        activeCount: 1,
+        parkedCount: 0,
+        recovery: { state: "draining" },
+      },
+    } as const satisfies ServerProvider;
+    expect(getProviderStatusKey(draining)).toBe("warning");
+    expect(getProviderSummary(draining)).toMatchObject({
+      headline: "Finishing work on the previous version",
+    });
+  });
+
+  it("shows live recovery, drain, stopping, and held-queue status for disabled or orphan Pi Durable hosts", () => {
+    const epoch = "94184713-3664-4f01-8889-a4576eb7acd1";
+    const orphanBlocked = {
+      ...provider,
+      driver: ProviderDriverKind.make("piDurable"),
+      enabled: false,
+      installed: false,
+      status: "disabled",
+      message: "This host has no configured provider instance.",
+      managedHost: {
+        phase: "recovery-required",
+        activeCount: 0,
+        parkedCount: 0,
+        countsKnown: false,
+        recovery: { state: "blocked", blocker: "credential-unavailable" },
+        removalBlocked: true,
+      },
+    } as const satisfies ServerProvider;
+    expect(getProviderStatusKey(orphanBlocked)).toBe("error");
+    expect(getProviderSummary(orphanBlocked)).toEqual({
+      headline: "Recovery required",
+      detail: "The saved secret reference did not return a usable API key.",
+    });
+
+    const disabledDraining = {
+      ...orphanBlocked,
+      message: undefined,
+      managedHost: {
+        phase: "running",
+        activeCount: 1,
+        parkedCount: 0,
+        epoch,
+        recovery: { state: "draining" },
+      },
+    } as const satisfies ServerProvider;
+    expect(getProviderStatusKey(disabledDraining)).toBe("warning");
+    expect(getProviderSummary(disabledDraining)).toEqual({
+      headline: "Finishing work on the previous version",
+      detail: null,
+    });
+
+    const disabledStoppedHeld = {
+      ...orphanBlocked,
+      message: undefined,
+      managedHost: {
+        phase: "stopped",
+        activeCount: 0,
+        parkedCount: 0,
+        queueHeld: true,
+      },
+    } as const satisfies ServerProvider;
+    expect(getProviderStatusKey(disabledStoppedHeld)).toBe("warning");
+    expect(getProviderSummary(disabledStoppedHeld)).toEqual({
+      headline: "Stopped",
+      detail: "Queue held after Stop",
+    });
+  });
+
+  it("prefers live recovery or held-queue detail over stale provider.message when not installed", () => {
+    const gateClosedRecovering = {
+      ...provider,
+      driver: ProviderDriverKind.make("piDurable"),
+      enabled: true,
+      installed: false,
+      status: "error",
+      message: "Pi Durable is disabled on this server.",
+      managedHost: {
+        phase: "recovery-required",
+        activeCount: 0,
+        parkedCount: 0,
+        countsKnown: false,
+        reason: "stop-stalled",
+        recovery: { state: "blocked", blocker: "stop-stalled" },
+        queueHeld: true,
+      },
+    } as const satisfies ServerProvider;
+    expect(getProviderSummary(gateClosedRecovering)).toEqual({
+      headline: "Recovery required",
+      detail: "The host has not finished stopping.",
+    });
+  });
 });
 
 describe("Antigravity with unchecked sign-in", () => {

@@ -48,6 +48,7 @@ import {
   ThreadToolsSnapshot,
   ToolkitPolicySummary,
 } from "./threadTools.ts";
+import { ManagedProviderRunRecovery } from "./managedProviderHost.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import {
@@ -869,6 +870,7 @@ export const OrchestrationV2Run = Schema.Struct({
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
   queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
+  managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
   contextPolicy: Schema.optionalKey(ContextPolicySnapshot),
@@ -1869,6 +1871,16 @@ export type OrchestrationV2UserMessageInputIntent =
 
 /** Notices without a level predate it and are warnings. */
 const OrchestrationV2SystemNoticeLevel = Schema.Literals(["info", "warning", "error"]);
+const OrchestrationV2SystemNoticeCode = Schema.Literals([
+  "pi-durable-work-continued",
+  "pi-durable-output-recovered",
+  "pi-durable-work-resumed",
+  "pi-durable-shell-teardown-unconfirmed",
+  "pi-durable-answer-saved",
+  "pi-durable-answer-applied",
+  "pi-durable-answer-not-applied-stop",
+  "pi-durable-answer-not-applied-authority",
+]);
 
 /** A notice about an MCP server that a sign-in from the thread would fix. */
 const OrchestrationV2McpSignIn = Schema.Struct({ server: Schema.String });
@@ -2132,6 +2144,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),
@@ -2543,6 +2556,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   activityRunStatus: Schema.optional(
     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),
   ),
+  managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
   status: OrchestrationV2ShellThreadStatus,
   lastError: Schema.optional(Schema.NullOr(Schema.String)),
@@ -3042,6 +3056,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),

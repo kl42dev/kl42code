@@ -5,7 +5,10 @@ import {
   type ComposerDeliveryStateInput,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 
-import { resolveComposerSendPresentation } from "./composerSendPresentation";
+import {
+  resolveComposerSendPresentation,
+  resolveMobileComposerActions,
+} from "./composerSendPresentation";
 
 function present(input: Partial<ComposerDeliveryStateInput>, deliveryDeferred = false) {
   return resolveComposerSendPresentation({
@@ -92,5 +95,104 @@ describe("resolveComposerSendPresentation", () => {
     expect(presentation.alternate).toBe("queue");
     expect(presentation.availableActions).toEqual(["queue", "steer", "restart"]);
     expect(presentation.offersFollowUpChoice).toBe(true);
+  });
+});
+
+describe("resolveMobileComposerActions", () => {
+  it("keeps Resume visible and disabled with its localized reason while keeping Stop primary", () => {
+    const reason = "The saved secret reference did not return a usable API key.";
+    expect(
+      resolveMobileComposerActions({
+        hasContent: false,
+        canStopThread: false,
+        isEditingQueuedMessage: false,
+        canOperateThread: true,
+        resumingQueue: false,
+        hasResumeHandler: false,
+        resumeBlockedReason: reason,
+      }),
+    ).toEqual({
+      showStopAction: false,
+      showStopBesideSend: false,
+      showResumeAction: true,
+      resumeDisabled: true,
+      resumeBlockedReason: reason,
+    });
+
+    expect(
+      resolveMobileComposerActions({
+        hasContent: false,
+        canStopThread: true,
+        isEditingQueuedMessage: false,
+        canOperateThread: true,
+        resumingQueue: false,
+        hasResumeHandler: false,
+        resumeBlockedReason: reason,
+      }),
+    ).toEqual({
+      showStopAction: true,
+      showStopBesideSend: false,
+      showResumeAction: false,
+      resumeDisabled: true,
+      resumeBlockedReason: null,
+    });
+  });
+
+  it("keeps a targeted Stop reachable beside a draft or queued edit while recovery is interruptible", () => {
+    const withDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: true,
+    });
+    expect(withDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const withQueuedEdit = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: true,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: true,
+    });
+    expect(withQueuedEdit).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const emptyRecovery = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: true,
+    });
+    expect(emptyRecovery).toMatchObject({
+      showStopAction: true,
+      showStopBesideSend: false,
+    });
+
+    const ordinaryDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: false,
+    });
+    expect(ordinaryDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: false,
+    });
   });
 });

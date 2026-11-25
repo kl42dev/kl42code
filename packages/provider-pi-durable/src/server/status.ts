@@ -22,6 +22,8 @@ export function managedHostFromStatus(status: PiDurableHostStatus): ManagedProvi
       : incompatible && (status.phase === "running" || status.phase === "idle")
         ? "incompatible-host"
         : undefined;
+  const countsKnown =
+    reason === undefined && (status.phase === "idle" || status.phase === "running");
   return {
     phase:
       status.phase === "stop-stalled" || reason === "incompatible-host"
@@ -29,9 +31,14 @@ export function managedHostFromStatus(status: PiDurableHostStatus): ManagedProvi
         : status.phase,
     activeCount: status.work.active + status.work.background,
     parkedCount: status.work.parked,
+    countsKnown,
+    ...(countsKnown ? { backgroundCount: status.work.background } : {}),
     ...(version === undefined ? {} : { hostVersion: `${version.major}.${version.minor}` }),
     runtimeVersion: status.runtime.piDurableVersion,
     epoch: status.epoch,
     ...(reason === undefined ? {} : { reason }),
+    ...(reason === "incompatible-host"
+      ? { recovery: { state: "blocked", blocker: "incompatible-server" } }
+      : {}),
   };
 }

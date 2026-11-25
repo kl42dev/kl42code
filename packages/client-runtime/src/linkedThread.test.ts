@@ -1,6 +1,9 @@
 import {
   EnvironmentId,
   EventId,
+  MessageId,
+  NodeId,
+  RunId,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadStreamItem,
   type PeerLinkClientPairingResult,
@@ -16,6 +19,7 @@ import { TestClock } from "effect/testing";
 import {
   connectLinkedEnvironment,
   followLinkedThread,
+  isLinkedThreadWorking,
   keepLinkedThreadView,
   LINKED_THREAD_RETRY_MS,
   type LinkedThreadView,
@@ -47,6 +51,60 @@ const retitled = (sequence: number, title: string): OrchestrationV2ThreadStreamI
 
 const failure = (reason: string) => ({ _tag: "PeerLinkThreadReadError", reason });
 const titleOf = (view: LinkedThreadView) => view.thread.projection?.thread.title ?? null;
+
+it("treats non-draining managed host recovery on a linked thread as not working", () => {
+  const runningRun = {
+    id: RunId.make("linked-run"),
+    threadId: v2Projection.thread.id,
+    ordinal: 1,
+    providerInstanceId: v2Projection.thread.providerInstanceId,
+    modelSelection: v2Projection.thread.modelSelection,
+    runtimeMode: v2Projection.thread.runtimeMode,
+    interactionMode: v2Projection.thread.interactionMode,
+    userMessageId: MessageId.make("linked-message"),
+    providerThreadId: null,
+    rootNodeId: NodeId.make("linked-root"),
+    activeAttemptId: null,
+    status: "running" as const,
+    requestedAt: v2Now,
+    startedAt: v2Now,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  for (const state of ["reconnecting", "recovering", "blocked"] as const) {
+    expect(
+      isLinkedThreadWorking({
+        ...v2Projection,
+        runs: [{ ...runningRun, managedHostRecovery: { state } }],
+      }),
+    ).toBe(false);
+  }
+  expect(
+    isLinkedThreadWorking({
+      ...v2Projection,
+      runs: [{ ...runningRun, managedHostRecovery: { state: "draining" } }],
+    }),
+  ).toBe(true);
+  expect(
+    isLinkedThreadWorking({
+      ...v2Projection,
+      runs: [
+        runningRun,
+        {
+          ...runningRun,
+          id: RunId.make("queued-pi-hold"),
+          ordinal: 2,
+          providerInstanceId: "piDurable" as never,
+          status: "queued" as const,
+          startedAt: null,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+    }),
+  ).toBe(true);
+});
 
 it.effect("keeps what it read while a linked environment is out of reach, and asks it again", () =>
   Effect.gen(function* () {

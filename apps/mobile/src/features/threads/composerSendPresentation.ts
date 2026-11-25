@@ -76,3 +76,44 @@ export function resolveComposerSendPresentation(
     offersFollowUpChoice: delivery.availableOptions.length > 1,
   };
 }
+
+export interface MobileComposerActions {
+  readonly showStopAction: boolean;
+  readonly showStopBesideSend: boolean;
+  readonly showResumeAction: boolean;
+  readonly resumeDisabled: boolean;
+  readonly resumeBlockedReason: string | null;
+}
+
+export function resolveMobileComposerActions(input: {
+  readonly hasContent: boolean;
+  readonly canStopThread: boolean;
+  readonly isEditingQueuedMessage: boolean;
+  readonly canOperateThread: boolean;
+  readonly resumingQueue: boolean;
+  readonly hasResumeHandler: boolean;
+  readonly resumeBlockedReason?: string | null;
+  readonly hasInterruptibleRecovery?: boolean;
+}): MobileComposerActions {
+  const showStopAction = !input.hasContent && input.canStopThread && !input.isEditingQueuedMessage;
+  const showStopBesideSend =
+    input.canStopThread && input.hasInterruptibleRecovery === true && !showStopAction;
+  const blockedReason = input.resumeBlockedReason ?? null;
+  const showResumeAction =
+    !input.hasContent &&
+    !showStopAction &&
+    !input.isEditingQueuedMessage &&
+    (input.hasResumeHandler || blockedReason !== null);
+  const resumeDisabled =
+    !input.canOperateThread ||
+    input.resumingQueue ||
+    !input.hasResumeHandler ||
+    blockedReason !== null;
+  return {
+    showStopAction,
+    showStopBesideSend,
+    showResumeAction,
+    resumeDisabled,
+    resumeBlockedReason: showResumeAction && !input.hasResumeHandler ? blockedReason : null,
+  };
+}

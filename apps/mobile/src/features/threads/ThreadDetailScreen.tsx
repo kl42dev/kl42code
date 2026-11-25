@@ -1,4 +1,7 @@
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { AppText } from "../../components/ui/AppText";
+import { RetryProviderHostRecoveryButton } from "../../components/RetryProviderHostRecoveryButton";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
@@ -179,7 +182,10 @@ import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
-import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
+import type {
+  managedThreadRecovery,
+  RunStopPresentation,
+} from "@t3tools/client-runtime/state/thread-execution";
 import type {
   PendingApproval,
   PendingUserInput,
@@ -282,9 +288,11 @@ export interface ThreadDetailScreenProps {
   readonly activePendingUserInputAnswers: Record<string, string | ReadonlyArray<string>> | null;
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly connectionStateLabel: EnvironmentConnectionPhase;
+  readonly managedHostRecovery?: ReturnType<typeof managedThreadRecovery>;
   readonly historyControls?: ThreadFeedHistoryControls;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
+  readonly hasInterruptibleRecovery?: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
   readonly composerDraftKey: string | null;
   readonly resolveDelivery?: ThreadComposerProps["resolveDelivery"];
@@ -313,6 +321,7 @@ export interface ThreadDetailScreenProps {
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  readonly resumeBlockedReason?: string | null;
   readonly offersSideChat: boolean;
   readonly onSendMessage: (
     submission: ComposerDeliverySubmission,
@@ -427,6 +436,10 @@ function ThreadDetailBody(
 ) {
   const gt = useGT();
   const messages = useMessages();
+  const hostRecovery =
+    props.connectionStateLabel === "connected" ? props.managedHostRecovery : null;
+  const recoveryDisplay =
+    hostRecovery && managedRecoveryPresentation(hostRecovery.recovery, messages);
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const deviceType = useDeviceType();
   const workspace = useWorkspaceTabs();
@@ -1728,6 +1741,33 @@ function ThreadDetailBody(
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
+                    {recoveryDisplay ? (
+                      <View className="mx-3 my-1 gap-1.5 rounded-xl border border-border-subtle bg-subtle px-3 py-2">
+                        <AppText
+                          accessibilityLiveRegion="polite"
+                          className="text-sm text-foreground"
+                        >
+                          {recoveryDisplay.status}
+                        </AppText>
+                        {recoveryDisplay.reason ? (
+                          <AppText className="text-sm text-foreground-muted">
+                            {recoveryDisplay.reason}
+                          </AppText>
+                        ) : null}
+                        {hostRecovery?.retryTarget ? (
+                          <View className="items-start">
+                            <RetryProviderHostRecoveryButton
+                              key={JSON.stringify([
+                                props.environmentId,
+                                hostRecovery.retryTarget.attemptId,
+                              ])}
+                              environmentId={props.environmentId}
+                              target={hostRecovery.retryTarget}
+                            />
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
                     {props.queuedRunEdit !== null ? (
                       <Animated.View
                         className="shrink-0"
@@ -1974,6 +2014,7 @@ function ThreadDetailBody(
                         readPendingApprovalIds={readPendingApprovalIds}
                         onApprovalChanged={showApprovalChanged}
                         canStopThread={props.canStopThread}
+                        hasInterruptibleRecovery={props.hasInterruptibleRecovery === true}
                         environmentId={props.environmentId}
                         projectCwd={props.threadCwd ?? props.projectWorkspaceRoot}
                         // Keep follow-ups in the draft until server creation succeeds, or rejection strands them in the outbox.
@@ -2018,6 +2059,7 @@ function ThreadDetailBody(
                         onRemoveDraftImage={props.onRemoveDraftImage}
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
+                        resumeBlockedReason={props.resumeBlockedReason}
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}

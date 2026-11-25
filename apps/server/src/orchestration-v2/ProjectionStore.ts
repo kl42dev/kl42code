@@ -19,6 +19,7 @@ import type {
   OrchestrationV2ThreadHistoryPage,
 } from "@t3tools/contracts";
 import {
+  latestExecutedRun,
   latestRootProviderFailure,
   latestUnheldRun,
   runRanAfter,
@@ -65,9 +66,11 @@ import type {
 import {
   ContextPolicyBindingEpoch,
   IDLE_COMPACTION_TEXT,
+  ManagedProviderRunRecovery,
   clearSessionContextPolicyEvidence,
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
+  recoverySuspendsLiveWork,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
   OrchestrationV2CheckpointScopeJson as OrchestrationV2CheckpointScopeJsonSchema,
@@ -106,6 +109,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -1381,6 +1385,7 @@ type ShellThreadRow = {
   readonly active_run_status: string | null;
   readonly activity_run_status: string | null;
   readonly activity_run_started_at: string | null;
+  readonly managed_host_recovery_json: string | null;
   readonly last_error: string | null;
   readonly terminal_failure_payload_json: string | null;
   readonly blocking_run_id: string | null;
@@ -1994,7 +1999,19 @@ export function threadShellFromProjection(
   const activityRun =
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
-  const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
+  const liveRunIds = new Set(
+    runs
+      .filter((run) => isInterruptibleRunForShell(run) || run.status === "waiting")
+      .map((run) => run.id),
+  );
+  const managedHostRecovery =
+    activityRun !== null
+      ? activityRun.managedHostRecovery
+      : (activeRun?.managedHostRecovery ??
+        latestRun?.managedHostRecovery ??
+        latestExecutedRun(runs)?.managedHostRecovery ??
+        runs.find((run) => run.status === "queued" && run.managedHostRecovery !== undefined)
+          ?.managedHostRecovery);
   let pendingRuntimeRequest = pendingRuntimeRequestSummary(
     projection.runtimeRequests
       .filter((request) => request.status === "pending")
@@ -2096,6 +2113,7 @@ export function threadShellFromProjection(
     activityRunStatus: activityRun?.status ?? null,
     activityRunStartedAt:
       activityRun === null ? null : orchestrationV2RunWorkStartedAt(activityRun),
+    ...(managedHostRecovery === undefined ? {} : { managedHostRecovery }),
     status: latestRun?.status ?? "idle",
     ...threadErrorSummary(
       latestRootProviderFailure(latestRun, projection.turnItems),
@@ -2220,8 +2238,15 @@ function isActivityRunForShell(
 ): run is OrchestrationV2ThreadProjection["runs"][number] & {
   readonly status: ShellActivityRunStatus;
 } {
-  return isInterruptibleRunForShell(run) || run.status === "waiting";
+  return (
+    (isInterruptibleRunForShell(run) || run.status === "waiting") &&
+    !recoverySuspendsLiveWork(run.managedHostRecovery)
+  );
 }
+
+const decodeManagedHostRecoveryJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ManagedProviderRunRecovery),
+);
 
 type ShellThreadState = {
   readonly thread: OrchestrationV2ThreadProjection["thread"];
@@ -2236,6 +2261,7 @@ type ShellThreadState = {
   readonly blockedOnThreadWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
   readonly activityRunStartedAt: DateTime.Utc | null;
+  readonly managedHostRecovery: ManagedProviderRunRecovery | undefined;
   readonly lastError: string | null;
   readonly lastErrorClass: OrchestrationV2ThreadShell["lastErrorClass"];
   readonly lastErrorCode: OrchestrationV2ThreadShell["lastErrorCode"];
@@ -2409,6 +2435,9 @@ function shellFromState(input: {
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
     activityRunStartedAt: input.state.activityRunStartedAt,
+    ...(input.state.managedHostRecovery === undefined
+      ? {}
+      : { managedHostRecovery: input.state.managedHostRecovery }),
     status: input.state.latestRunStatus,
     lastError: input.state.lastError,
     lastErrorClass: input.state.lastErrorClass,
@@ -8885,33 +8914,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ${isBackgroundWakeShellRun("presented")} AS latest_run_background_wake,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
-              (
-                SELECT r.status
-                -- Read active runs by status. Walking the ordinal index to skip this sort
-                -- reads every run of a thread with none active.
-                FROM orchestration_v2_projection_runs r
-                  INDEXED BY orchestration_v2_projection_runs_thread_status_idx
-                WHERE r.thread_id = t.thread_id
-                  AND r.status IN ('preparing', 'starting', 'running', 'waiting')
-                  AND NOT ${isSilentShellRun("r")}
-                ORDER BY r.ordinal DESC, r.run_id DESC
-                LIMIT 1
-              ) AS activity_run_status,
-              (
+              activity.status AS activity_run_status,
+              CASE
+                WHEN activity.run_id IS NULL THEN NULL
                 -- Mirrors orchestrationV2RunWorkStartedAt.
-                SELECT COALESCE(
-                  json_extract(r.payload_json, '$.workStartedAt'),
-                  json_extract(r.payload_json, '$.startedAt'),
-                  r.requested_at
+                ELSE COALESCE(
+                  json_extract(activity.payload_json, '$.workStartedAt'),
+                  json_extract(activity.payload_json, '$.startedAt'),
+                  activity.requested_at
                 )
-                FROM orchestration_v2_projection_runs r
-                  INDEXED BY orchestration_v2_projection_runs_thread_status_idx
-                WHERE r.thread_id = t.thread_id
-                  AND r.status IN ('preparing', 'starting', 'running', 'waiting')
-                  AND NOT ${isSilentShellRun("r")}
-                ORDER BY r.ordinal DESC, r.run_id DESC
-                LIMIT 1
-              ) AS activity_run_started_at,
+              END AS activity_run_started_at,
+              CASE
+                WHEN activity.run_id IS NOT NULL
+                  THEN json_extract(activity.payload_json, '$.managedHostRecovery')
+                ELSE COALESCE(
+                  json_extract(active.payload_json, '$.managedHostRecovery'),
+                  json_extract(presented.payload_json, '$.managedHostRecovery'),
+                  json_extract(blocked.payload_json, '$.managedHostRecovery'),
+                  (
+                    SELECT json_extract(r.payload_json, '$.managedHostRecovery')
+                    FROM orchestration_v2_projection_runs r
+                      INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+                    WHERE r.thread_id = t.thread_id
+                      AND r.status IN ('waiting', 'queued')
+                      AND json_extract(r.payload_json, '$.managedHostRecovery') IS NOT NULL
+                    ORDER BY (r.status = 'waiting') DESC, r.ordinal ASC, r.run_id ASC
+                    LIMIT 1
+                  )
+                )
+              END AS managed_host_recovery_json,
               (
                 SELECT json_extract(session.payload_json, '$.lastError')
                 -- Keep bindings outermost: one provider instance can hold every session.
@@ -9020,6 +9051,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               WHERE r.thread_id = t.thread_id
                 AND r.status IN ('preparing', 'starting', 'running')
                 AND NOT ${isSilentShellRun("r")}
+              ORDER BY r.ordinal DESC, r.run_id DESC
+              LIMIT 1
+            )
+            LEFT JOIN orchestration_v2_projection_runs activity ON activity.run_id = (
+              SELECT r.run_id
+              -- Read active runs by status. Walking the ordinal index to skip this sort
+              -- reads every run of a thread with none active.
+              FROM orchestration_v2_projection_runs r
+                INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+              WHERE r.thread_id = t.thread_id
+                AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+                AND NOT ${isSilentShellRun("r")}
+                AND (
+                  json_extract(r.payload_json, '$.managedHostRecovery.state') IS NULL
+                  OR json_extract(r.payload_json, '$.managedHostRecovery.state') = 'draining'
+                )
               ORDER BY r.ordinal DESC, r.run_id DESC
               LIMIT 1
             )
@@ -9654,6 +9701,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             row.activity_run_status === "waiting"
               ? row.activity_run_status
               : null,
+          managedHostRecovery:
+            row.managed_host_recovery_json === null
+              ? undefined
+              : Option.getOrUndefined(
+                  decodeManagedHostRecoveryJson(row.managed_host_recovery_json),
+                ),
           ...threadErrorSummary(
             terminalFailureItem?.type === "error" ? terminalFailureItem.failure : null,
             row.last_error,
