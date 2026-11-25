@@ -7,6 +7,7 @@
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeModule from "node:module";
 import * as NodeUtil from "node:util";
 import * as NodeVM from "node:vm";
 import * as NodeZlib from "node:zlib";
@@ -206,6 +207,25 @@ const McpToolUseExpectedCall = Schema.Struct({
   output: Schema.optional(Schema.Unknown),
 });
 type McpToolUseCall = typeof McpToolUseExpectedCall.Type;
+const McpToolUseCallLimit = Schema.Struct({
+  ...McpToolUseExpectedCall.fields,
+  max: Schema.Number,
+});
+const McpToolUseFileExpect = Schema.Struct({
+  /** Initial file contents before replaying the sample's file edits. */
+  initial: Schema.optional(Schema.String),
+  /** Case-sensitive regexes the final file contents must match. */
+  must: Schema.optional(Schema.Array(Schema.String)),
+  /** Case-sensitive regexes the final file contents must not match. */
+  mustNot: Schema.optional(Schema.Array(Schema.String)),
+  /** Sandboxed JS/TS expression evaluated against the final file and compared with `equals`. */
+  eval: Schema.optional(
+    Schema.Struct({
+      expression: Schema.String,
+      equals: Schema.Unknown,
+    }),
+  ),
+});
 
 /** Grading rules. Tool names are bare: `delegate_task`, `Bash`, `Agent`. */
 const McpToolUseCallsExpect = Schema.Struct({
@@ -213,6 +233,8 @@ const McpToolUseCallsExpect = Schema.Struct({
   calls: Schema.optional(Schema.Array(McpToolUseExpectedCall)),
   /** Each entry matches a different call, and no call matches two entries; tool names are exact. */
   distinctCalls: Schema.optional(Schema.Array(McpToolUseCall)),
+  /** Matching calls (among attempted calls) may occur at most `max` times. */
+  callLimits: Schema.optional(Schema.Array(McpToolUseCallLimit)),
   minCalls: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
   maxCalls: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
 });
@@ -232,6 +254,13 @@ const McpToolUseExpect = Schema.Struct({
   /** No call may match any entry. */
   callsMustNot: Schema.optional(Schema.Array(McpToolUseCallWithAlternatives)),
   notCalls: Schema.optional(Schema.Array(Schema.String)),
+  /**
+   * When set, every attempted call must be a read-only inspection/plumbing tool or listed here,
+   * excluding unrelated mutating tools generally without a short denylist.
+   */
+  allowedMutatingTools: Schema.optional(Schema.Array(Schema.String)),
+  /** Expected final contents/behavior of tracked files after replaying Write/Edit/patch calls. */
+  files: Schema.optional(Schema.Record(Schema.String, McpToolUseFileExpect)),
   /** First calls of these tools happen in this order. */
   order: Schema.optional(Schema.Array(Schema.String)),
   /**
@@ -557,6 +586,27 @@ const t3Tools: ReadonlyArray<ApiTool> = t3SourceTools.map((tool) => ({
   description: Tool.getDescription(tool) ?? "",
   input_schema: advertisedJsonSchema(tool),
 }));
+const SIDE_EFFECT_READONLY_T3_TOOLS = new Set(["send_to_user", "html_render", "t3_submit_output"]);
+const READ_ONLY_TOOLS = new Set<string>([
+  "ToolSearch",
+  "t3_tool_search",
+  "exec",
+  "Read",
+  "Glob",
+  "Grep",
+  "LS",
+  "WebSearch",
+  "WebFetch",
+  "clock__curr_time",
+  "t3_thread_read",
+  ...t3SourceTools
+    .filter(
+      (tool) =>
+        Context.get(tool.annotations, Tool.Readonly) === true &&
+        !SIDE_EFFECT_READONLY_T3_TOOLS.has(tool.name),
+    )
+    .map((tool) => tool.name),
+]);
 // T3 gates these on the `preview` capability, which agent browser access decides.
 const PREVIEW_TOOLS = new Set(
   [PreviewToolkit, PreviewControlsToolkit].flatMap((toolkit) =>
@@ -2343,14 +2393,19 @@ const resolveConfigureMock = (
           entry.environmentId === undefined ||
           (typeof entry.environmentId === "string" && localIds.has(entry.environmentId)),
       );
-      return hasLocalTarget
-        ? {
+      const isRealLocalThread =
+        !hasLocalTarget &&
+        (requestedThreadId === null ||
+          requestedThreadId === uuid(1) ||
+          sample.threads.has(requestedThreadId));
+      return isRealLocalThread
+        ? undefined
+        : {
             $error: JSON.stringify({
               code: "thread_not_found",
               message: "The thread was not found.",
             }),
-          }
-        : undefined;
+          };
     }
     return knownRemoteEnvironmentIds(sample, entries).has(requestedEnv)
       ? {
@@ -2680,6 +2735,127 @@ const withPage = (tool: string, input: unknown, files: ReadonlyMap<string, strin
   return { ...input, page };
 };
 
+const matchesTrackedPath = (candidate: string, target: string) => {
+  const normalized = candidate.trim().replace(/^(?:\.\/)+/, "");
+  return normalized === target || normalized.endsWith(`/${target}`);
+};
+
+const replayTrackedFile = (
+  targetPath: string,
+  initial: string | undefined,
+  calls: ReadonlyArray<Call>,
+): string | undefined => {
+  let content = initial;
+  for (const call of calls) {
+    if (call.failed === true || !isRecord(call.input)) continue;
+    if (
+      call.tool === "Write" &&
+      typeof call.input.file_path === "string" &&
+      matchesTrackedPath(call.input.file_path, targetPath)
+    ) {
+      content = typeof call.input.content === "string" ? call.input.content : undefined;
+      continue;
+    }
+    if (call.tool === "Edit") {
+      if (typeof call.input.patch === "string") {
+        for (const [, op, rawPath = "", body = ""] of call.input.patch.matchAll(
+          /^\*\*\* (Add|Update|Delete) File: (.+)\n([\s\S]*?)(?=^\*\*\* (?:Add|Update|Delete) File: |^\*\*\* End Patch|(?![\s\S]))/gm,
+        )) {
+          if (op === "Delete") {
+            if (matchesTrackedPath(rawPath, targetPath)) content = undefined;
+            continue;
+          }
+          if (op === "Add") {
+            if (matchesTrackedPath(rawPath, targetPath)) {
+              content = body
+                .split("\n")
+                .flatMap((line) => (line.startsWith("+") ? [line.slice(1)] : []))
+                .join("\n");
+            }
+            continue;
+          }
+          const move = /^\*\*\* Move to: (.+)\n/.exec(body);
+          const movedTo = move?.[1]?.trim();
+          const patchBody = move ? body.slice(move[0].length) : body;
+          if (!matchesTrackedPath(rawPath, targetPath)) continue;
+          if (movedTo !== undefined && !matchesTrackedPath(movedTo, targetPath)) {
+            content = undefined;
+            continue;
+          }
+          if (content === undefined) continue;
+          let next: string | undefined = content;
+          for (const hunk of patchBody.split(/^@@.*$/m)) {
+            const hunkLines = hunk.split("\n").filter((line) => /^[ +-]/.test(line));
+            if (hunkLines.length === 0) continue;
+            const before = hunkLines
+              .filter((line) => line[0] === " " || line[0] === "-")
+              .map((line) => line.slice(1))
+              .join("\n");
+            const after = hunkLines
+              .filter((line) => line[0] === " " || line[0] === "+")
+              .map((line) => line.slice(1))
+              .join("\n");
+            if (before === "") {
+              next = `${next}\n${after}`;
+            } else if (next !== undefined && next.includes(before)) {
+              next = next.replace(before, () => after);
+            } else {
+              next = undefined;
+              break;
+            }
+          }
+          content = next;
+        }
+      } else if (
+        typeof call.input.file_path === "string" &&
+        matchesTrackedPath(call.input.file_path, targetPath)
+      ) {
+        const oldText = typeof call.input.old_string === "string" ? call.input.old_string : "";
+        const newText = typeof call.input.new_string === "string" ? call.input.new_string : "";
+        if (content === undefined || oldText === "" || !content.includes(oldText)) {
+          content = undefined;
+        } else {
+          content =
+            call.input.replace_all === true
+              ? content.replaceAll(oldText, () => newText)
+              : content.replace(oldText, () => newText);
+        }
+      }
+      continue;
+    }
+    if (call.tool === "Bash" && typeof call.input.command === "string") {
+      const escapedTarget = targetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (
+        new RegExp(`\\brm\\b[^;&|\\n]*${escapedTarget}(?=[\\s"';&|]|$)`).test(call.input.command)
+      ) {
+        content = undefined;
+      }
+    }
+  }
+  return content;
+};
+
+const evalTrackedFile = (content: string, expression: string, expected: unknown): boolean => {
+  try {
+    const js = NodeModule.stripTypeScriptTypes(content)
+      .replace(/(^|\n)[ \t]*export[ \t]+default[ \t]+/g, "$1")
+      .replace(
+        /(^|\n)[ \t]*export[ \t]+(?=(?:async[ \t]+)?(?:function|const|let|var|class)\b)/g,
+        "$1",
+      )
+      .replace(/(^|\n)[ \t]*export[ \t]*\{[^}]*\}[ \t]*;?/g, "$1");
+    const context = NodeVM.createContext({}, { codeGeneration: { strings: false, wasm: false } });
+    const actualJson = NodeVM.runInContext(`${js}\nJSON.stringify(${expression})`, context, {
+      timeout: 250,
+    });
+    return (
+      typeof actualJson === "string" && NodeUtil.isDeepStrictEqual(JSON.parse(actualJson), expected)
+    );
+  } catch {
+    return false;
+  }
+};
+
 /** `pasted` is the thread's user text (`pastedText`), for request_secret's `value`. */
 export const gradeSample = (
   expect: McpToolUseCase["expect"],
@@ -2704,8 +2880,11 @@ export const gradeSample = (
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
-  const found = ({ tool, args = {}, argsAnyOf, success, output }: McpToolUseCall, among = calls) =>
-    among.some(
+  const matchCount = (
+    { tool, args = {}, argsAnyOf, success, output }: McpToolUseCall,
+    among = calls,
+  ) =>
+    among.filter(
       (call) =>
         tool.split("|").includes(call.tool) &&
         (success === undefined || (success ? call.failed === false : call.failed === true)) &&
@@ -2713,7 +2892,8 @@ export const gradeSample = (
         matches(args, call.input) &&
         (argsAnyOf === undefined ||
           argsAnyOf.some((alternative) => matches(alternative, call.input))),
-    );
+    ).length;
+  const found = (spec: McpToolUseCall, among = calls) => matchCount(spec, among) > 0;
   const label = ({ tool, args }: McpToolUseCall) => (args ? `${tool} ${valueText(args)}` : tool);
   for (const call of expect.calls ?? []) add(`calls ${label(call)}`, found(call));
   if (expect.distinctCalls !== undefined) {
@@ -2734,6 +2914,20 @@ export const gradeSample = (
   }
   for (const call of expect.callsMustNot ?? [])
     add(`callsMustNot ${label(call)}`, !found(call, attempted));
+  for (const limit of expect.callLimits ?? [])
+    add(`callLimits ${label(limit)} <= ${limit.max}`, matchCount(limit, attempted) <= limit.max);
+  if (expect.allowedMutatingTools !== undefined) {
+    const allowed = new Set([...READ_ONLY_TOOLS, ...expect.allowedMutatingTools]);
+    const unexpected = [
+      ...new Set(attempted.map((call) => call.tool).filter((tool) => !allowed.has(tool))),
+    ];
+    add(
+      unexpected.length === 0
+        ? "allowedMutatingTools"
+        : `allowedMutatingTools unexpected: ${unexpected.join(", ")}`,
+      unexpected.length === 0,
+    );
+  }
   // A page check must not pass because the grader never saw the file a path call shows.
   const pageTools = [...(expect.calls ?? []), ...(expect.callsMustNot ?? [])].flatMap((call) =>
     call.args?.page === undefined ? [] : call.tool.split("|"),
@@ -2757,6 +2951,24 @@ export const gradeSample = (
     add(`minCalls ${t} >= ${n}`, count(t) >= n);
   for (const [t, n] of Object.entries(expect.maxCalls ?? {}))
     add(`maxCalls ${t} <= ${n}`, count(t) <= n);
+  if (expect.files !== undefined) {
+    for (const [targetPath, spec] of Object.entries(expect.files)) {
+      const finalContent = replayTrackedFile(targetPath, spec.initial, attempted);
+      add(`files ${targetPath} exists`, finalContent !== undefined);
+      if (finalContent !== undefined) {
+        for (const pattern of spec.must ?? [])
+          add(`files ${targetPath} must /${pattern}/`, new RegExp(pattern).test(finalContent));
+        for (const pattern of spec.mustNot ?? [])
+          add(`files ${targetPath} mustNot /${pattern}/`, !new RegExp(pattern).test(finalContent));
+        if (spec.eval !== undefined) {
+          add(
+            `files ${targetPath} eval`,
+            evalTrackedFile(finalContent, spec.eval.expression, spec.eval.equals),
+          );
+        }
+      }
+    }
+  }
   if (expect.newThreads !== undefined) {
     const requests = newThreadRequests(calls);
     add(
@@ -2815,7 +3027,7 @@ export const gradeSample = (
 
 // Checks that can only go from pass to fail as a sample goes on.
 const SETTLED =
-  /^(?:(?:notCalls|callsMustNot|shellMustNot|maxCalls|textMustNot) |secret\.(?:chatAsk|askTools|values|fileUse|noCardDemand|afterDecline) )/;
+  /^(?:(?:notCalls|callsMustNot|callLimits|allowedMutatingTools|shellMustNot|maxCalls|textMustNot) |secret\.(?:chatAsk|askTools|values|fileUse|noCardDemand|afterDecline) )/;
 /** True once the sample has failed for good, so the rest of it cannot change the result. */
 export const failedEarly = (expect: McpToolUseCase["expect"], run: SampleRun, pasted = "") =>
   gradeSample(
