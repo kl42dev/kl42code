@@ -9,6 +9,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
 import {
+  type ContextPolicy,
   DEFAULT_SERVER_SETTINGS,
   type EnvironmentId,
   type ProjectScopedServerSettingKey,
@@ -28,6 +29,7 @@ import {
   createScopedSettingsWriter,
   pendingScopedWritesAtom,
   planProjectOverridesClear,
+  planScopedProjectContextPolicyPatch,
   planScopedSettingsClear,
   planScopedSettingsPatch,
   scopedSettingsAreMixed,
@@ -172,6 +174,17 @@ export function useClearProjectOverrides() {
     if (context === null) return;
     run(context.environments, (current) => planProjectOverridesClear(current, entries, keys));
   };
+}
+
+export function useUpdateScopedProjectContextPolicy() {
+  const { scope, environments } = useSettingsScope();
+  const run = useRunScopedPlan();
+  return (contextPolicy: ContextPolicy | null, options?: { readonly onFailed?: () => void }) =>
+    run(
+      environments,
+      (current) => planScopedProjectContextPolicyPatch(scope, current, contextPolicy),
+      options?.onFailed,
+    );
 }
 
 export function useScopedSettingsWriteAllowed() {

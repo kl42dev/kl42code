@@ -34,6 +34,7 @@ const reactTests = [
   "src/features/files/ZipArchiveView.test.tsx",
   "src/features/pull-requests/guide/useReviewGuide.test.tsx",
   "src/features/settings/SettingsServerControlsRouteScreen.test.tsx",
+  "src/features/settings/components/ProjectContextPolicySection.test.tsx",
   "src/features/settings/SettingsScheduledTasksRouteScreen.test.tsx",
   "src/features/settings/components/GatewayKeyField.test.tsx",
   "src/features/settings/ModelGatewayPresetSettings.test.tsx",

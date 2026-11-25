@@ -3478,7 +3478,11 @@ export default function ChatView(props: ChatViewProps) {
         config:
           serverConfig === null
             ? null
-            : { environment: serverConfig.environment, providers: providerStatuses },
+            : {
+                environment: serverConfig.environment,
+                providers: providerStatuses,
+                settings: serverConfig.settings,
+              },
         projectPath: activeProject?.workspaceRoot ?? null,
         environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
         compactDisabled: agentCompactDisabled,

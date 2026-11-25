@@ -11,16 +11,28 @@ import {
   type AgentPanel as AgentPanelData,
 } from "@t3tools/client-runtime/state/threads";
 import {
+  CommandId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   ThreadId,
+  type ContextPolicyCapability,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
+  type ThreadContextPolicy,
   type ThreadToolsSnapshot,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
+import type { SaveThreadContextPolicyResult } from "./agentPanel.logic";
 
 const mockState = vi.hoisted(() => ({
   panel: null as AgentPanelData | null,
@@ -32,12 +44,32 @@ const mockState = vi.hoisted(() => ({
   }>,
   refreshCalls: 0,
   onRefresh: (() => {}) as () => void,
+  canEditContextPolicy: false,
+  contextPolicyEnabledChecks: [] as Array<boolean>,
+  savedPolicies: [] as Array<{
+    readonly contextPolicy: ThreadContextPolicy | null;
+    readonly commandId: CommandId;
+  }>,
+  onSavePolicy: (async () => ({ ok: true as const })) as (
+    contextPolicy: ThreadContextPolicy | null,
+    commandId: CommandId,
+  ) => Promise<SaveThreadContextPolicyResult>,
 }));
 
 vi.mock("./agentPanel.logic", () => ({
   useWebAgentPanel: () => mockState.panel,
   useLinkedAgentPanel: () => mockState.panel,
   useWebAgentPanelThreadCosts: () => ({ kind: "unknown" as const }),
+  useWebContextPolicyActions: (_threadRef: ScopedThreadRef, enabled: boolean) => {
+    mockState.contextPolicyEnabledChecks.push(enabled);
+    return {
+      canEdit: enabled && mockState.canEditContextPolicy,
+      savePolicy: async (contextPolicy: ThreadContextPolicy | null, commandId: CommandId) => {
+        mockState.savedPolicies.push({ contextPolicy, commandId });
+        return mockState.onSavePolicy(contextPolicy, commandId);
+      },
+    };
+  },
   useWebAgentTools: (threadRef: ScopedThreadRef, expanded: boolean) => {
     const atom = mockState.directToolsAtom!;
     const state = useAtomValue(atom);
@@ -95,12 +127,18 @@ function makePanel(environmentLabel = "Local"): AgentPanelData {
 
 function setup(
   options: {
+    readonly panel?: AgentPanelData;
     readonly directState?: ThreadToolsReadState;
     readonly linkedState?: ThreadToolsReadState;
     readonly onRefresh?: () => void;
+    readonly canEditContextPolicy?: boolean;
+    readonly onSavePolicy?: (
+      contextPolicy: ThreadContextPolicy | null,
+      commandId: CommandId,
+    ) => Promise<SaveThreadContextPolicyResult>;
   } = {},
 ) {
-  mockState.panel = makePanel();
+  mockState.panel = options.panel ?? makePanel();
   mockState.directToolsAtom = Atom.make<ThreadToolsReadState>(
     options.directState ?? { status: "collapsed" },
   );
@@ -110,6 +148,10 @@ function setup(
   mockState.expandedReads = [];
   mockState.refreshCalls = 0;
   mockState.onRefresh = options.onRefresh ?? (() => {});
+  mockState.canEditContextPolicy = options.canEditContextPolicy ?? false;
+  mockState.contextPolicyEnabledChecks = [];
+  mockState.savedPolicies = [];
+  mockState.onSavePolicy = options.onSavePolicy ?? (async () => ({ ok: true as const }));
 }
 
 function directPanelElement(threadRef: ScopedThreadRef, widthPx?: number) {
@@ -549,5 +591,512 @@ describe("AgentPanel read-only Tools section", () => {
     await userEvent.keyboard("{Enter}");
     await expect.element(disclosure).toHaveAttribute("aria-expanded", "false");
     expect(document.activeElement).toBe(disclosure.element());
+  });
+});
+
+function makeContextPolicyPanel(options: {
+  readonly capability?: ContextPolicyCapability;
+  readonly driver?: string;
+  readonly effectiveContextPolicy?: OrchestrationV2ThreadProjection["effectiveContextPolicy"];
+  readonly threadContextPolicy?: ThreadContextPolicy;
+  readonly threadContextPolicyRevision?: CommandId;
+  readonly binding?: OrchestrationV2ProviderThread["contextPolicyBinding"];
+  readonly linked?: boolean;
+  readonly maxTokens?: number;
+  readonly usedTokens?: number;
+  readonly observedThreshold?: number;
+  readonly modelSelection?: { readonly instanceId: ProviderInstanceId; readonly model: string };
+  readonly projectDefault?: OrchestrationV2ThreadProjection["thread"]["contextPolicy"];
+}): AgentPanelData {
+  const now = DateTime.makeUnsafe("2026-06-20T00:00:00Z");
+  const instanceId = ProviderInstanceId.make("codex");
+  const activeThreadId = ProviderThreadId.make("pt-1");
+  const sessionId = ProviderSessionId.make("sess-1");
+  const projectId = ProjectId.make("proj-1");
+  const driver = ProviderDriverKind.make(options.driver ?? "codex");
+  const liveSelection = { instanceId, model: "gpt-5.4" };
+  const threadSelection = options.modelSelection ?? liveSelection;
+  const pt: OrchestrationV2ProviderThread = {
+    id: activeThreadId,
+    driver,
+    providerInstanceId: instanceId,
+    providerSessionId: sessionId,
+    appThreadId: THREAD_A,
+    ownerNodeId: null,
+    nativeThreadRef: { driver, nativeId: "native-1", strength: "strong" },
+    nativeConversationHeadRef: null,
+    status: "idle",
+    firstRunOrdinal: 1,
+    lastRunOrdinal: 1,
+    handoffIds: [],
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    nativeMetadata: { modelSelection: liveSelection },
+    contextUsage:
+      options.maxTokens === undefined
+        ? null
+        : {
+            usedTokens: options.usedTokens ?? 50_000,
+            maxTokens: options.maxTokens,
+            ...(options.observedThreshold === undefined
+              ? {}
+              : { autoCompactThreshold: options.observedThreshold }),
+          },
+    ...(options.binding === undefined ? {} : { contextPolicyBinding: options.binding }),
+  };
+  const projection = {
+    thread: {
+      id: THREAD_A,
+      projectId,
+      title: "Policy thread",
+      providerInstanceId: threadSelection.instanceId,
+      modelSelection: threadSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      lineage: {
+        parentThreadId: null,
+        rootThreadId: THREAD_A,
+        depth: 0,
+        relationshipToParent: null,
+        creationReason: null,
+      },
+      forkedFrom: null,
+      activeProviderThreadId: activeThreadId,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      deletedAt: null,
+      ...(options.threadContextPolicy === undefined
+        ? {}
+        : { contextPolicy: options.threadContextPolicy }),
+      ...(options.threadContextPolicyRevision === undefined
+        ? {}
+        : { contextPolicyRevision: options.threadContextPolicyRevision }),
+    },
+    providerThreads: [pt],
+    providerTurns: [],
+    runs: [],
+    turnItems: [],
+    visibleTurnItems: [],
+    runtimeRequests: [],
+    contextTransfers: [],
+    checkpoints: [],
+    tasks: [],
+    updatedAt: now,
+    ...(options.effectiveContextPolicy === undefined
+      ? {}
+      : { effectiveContextPolicy: options.effectiveContextPolicy }),
+  } as unknown as OrchestrationV2ThreadProjection;
+
+  const panel = options.linked
+    ? selectAgentPanel({
+        connection: "linked",
+        environmentLabel: "Linked Box",
+        projection,
+      })
+    : selectAgentPanel({
+        projection,
+        shell: null,
+        projectPath: "/work/t3code",
+        environmentLabel: "Local",
+        config: {
+          environment: {
+            capabilities: { threadUsageTotals: true, threadContextPolicy: true },
+          },
+          providers: [
+            {
+              instanceId,
+              driver,
+              displayName: driver === "claudeAgent" ? "Claude Code" : "Codex",
+              models: [],
+              auth: { status: "authenticated" },
+              capabilities: {
+                context: {
+                  usageReporting: "live",
+                  manualCompaction: true,
+                  ...(options.capability === undefined
+                    ? {}
+                    : {
+                        autoCompaction: {
+                          mode: options.capability.mode,
+                          threadPolicy: options.capability,
+                        },
+                      }),
+                },
+              },
+            },
+          ],
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            projectSettingsOverrides:
+              options.projectDefault !== undefined &&
+              options.projectDefault.mode !== "providerDefaults"
+                ? {
+                    [projectId]: {
+                      contextPolicy: options.projectDefault,
+                      contextPolicyRevision: "rev-proj-1",
+                    },
+                  }
+                : {},
+          },
+        },
+      });
+  if (panel === null) throw new Error("Expected context policy AgentPanel fixture");
+  return panel;
+}
+
+describe("AgentPanel Context Policy controls", () => {
+  it("edits a threshold via keyboard and pointer drag, takes a fresh CommandId after definite refusal with form-level fallback, and reuses CommandId only after an unknown outcome", async () => {
+    let attempt = 0;
+    const panel = makeContextPolicyPanel({
+      capability: {
+        mode: "native",
+        thresholds: 1,
+        canDisableRoutine: false,
+        scope: "session",
+        applies: "nextSession",
+        limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+      },
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      effectiveContextPolicy: {
+        key: { source: "baseline" },
+      },
+    });
+    setup({
+      panel,
+      canEditContextPolicy: true,
+      onSavePolicy: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return {
+            ok: false,
+            outcome: "rejected",
+            message: "Background threshold rejected by server",
+          };
+        }
+        if (attempt === 2) {
+          return {
+            ok: false,
+            outcome: "unknown",
+            message: "Connection interrupted while saving",
+          };
+        }
+        return { ok: true };
+      },
+    });
+    const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
+    await using screen = await render(directPanelElement(ref, 320));
+
+    // Collapsed by default: zero switches or sliders until opened, zero Tools reads.
+    assertNoSwitchesOrResets();
+    expect(mockState.expandedReads).toHaveLength(0);
+
+    // Open Edit policy disclosure.
+    const editBtn = screen.getByRole("button", { name: "Edit policy", exact: true });
+    await editBtn.click();
+    await expect
+      .element(screen.getByRole("button", { name: "Close", exact: true }))
+      .toHaveAttribute("aria-expanded", "true");
+
+    // Provider lacks canDisableRoutine -> shows Custom threshold switch + exact required help text.
+    await expect
+      .element(
+        screen.getByText(
+          "Turning this off returns to the provider's own automatic compaction. Compaction can still happen.",
+        ),
+      )
+      .toBeVisible();
+    const customSwitch = screen.getByRole("switch", { name: "Custom threshold" });
+    await customSwitch.click();
+
+    // Slider handle appears; adjust with keyboard ArrowRight (+1% from 80% -> 81%).
+    const slider = screen.getByRole("slider", { name: "Draft main compaction threshold" });
+    (slider.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.element(slider).toHaveAttribute("aria-valuenow", "8100");
+
+    // Drag the slider handle with pointer events to ~50% of the track width.
+    const track = page.getByTestId("context-policy-draft-track").element() as HTMLElement;
+    const rect = track.getBoundingClientRect();
+    const midX = rect.left + rect.width * 0.5;
+    slider
+      .element()
+      .dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, clientX: midX, pointerId: 1 }),
+      );
+    slider
+      .element()
+      .dispatchEvent(
+        new PointerEvent("pointermove", { bubbles: true, clientX: midX, pointerId: 1 }),
+      );
+    slider
+      .element()
+      .dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: midX, pointerId: 1 }));
+    await expect.element(slider).toHaveAttribute("aria-valuenow", "5000");
+
+    // First Apply hits a definite refusal mentioning "background" even though no background field is mounted:
+    // the error must still render at form level (never swallowed), and retry must use a fresh CommandId.
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("Background threshold rejected by server");
+    expect(mockState.savedPolicies).toHaveLength(1);
+    const firstCommandId = mockState.savedPolicies[0]!.commandId;
+    expect(mockState.savedPolicies[0]!.contextPolicy).toEqual({
+      mode: "threshold",
+      at: { unit: "windowShare", basisPoints: 5_000 },
+    });
+
+    // Second Apply after definite refusal MUST generate a fresh CommandId; it fails with unknown transport outcome.
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent("Connection interrupted while saving");
+    expect(mockState.savedPolicies).toHaveLength(2);
+    const secondCommandId = mockState.savedPolicies[1]!.commandId;
+    expect(secondCommandId).not.toBe(firstCommandId);
+
+    // Third Apply after unknown transport outcome MUST reuse secondCommandId, and saved summary stays
+    // at streamed state until projection updates.
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    expect(mockState.savedPolicies).toHaveLength(3);
+    expect(mockState.savedPolicies[2]!.commandId).toBe(secondCommandId);
+    await expect
+      .element(screen.getByRole("button", { name: "Edit policy", exact: true }))
+      .toBeVisible();
+    await expect.element(screen.getByText("Provider defaults").first()).toBeVisible();
+  });
+
+  it("shows honest Saved, not applied on unsupported provider with quick bypass and hides edit controls for read-only/linked viewers", async () => {
+    const parkedPanel = makeContextPolicyPanel({
+      capability: { mode: "none", thresholds: 0, canDisableRoutine: false },
+      driver: "claudeAgent",
+      maxTokens: 200_000,
+      observedThreshold: 170_000,
+      projectDefault: { mode: "off" },
+      effectiveContextPolicy: {
+        key: { source: "project", projectId: ProjectId.make("proj-1"), revision: "rev-proj-1" },
+        policy: { mode: "off" },
+      },
+    });
+    const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
+
+    // Read-only viewer: sees honest status and parked reason, NO Edit or bypass buttons.
+    setup({ panel: parkedPanel, canEditContextPolicy: false });
+    await using screen = await render(directPanelElement(ref, 300));
+    await expect.element(screen.getByText("Saved, not applied", { exact: true })).toBeVisible();
+    await expect
+      .element(
+        screen.getByText("This provider or model version cannot turn automatic compaction off."),
+      )
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Edit policy" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: "Use provider defaults" }))
+      .not.toBeInTheDocument();
+
+    // Writable viewer on unsupported provider with inherited project default: sees direct bypass button.
+    mockState.canEditContextPolicy = true;
+    await screen.rerender(directPanelElement(ref, 300));
+    const bypassBtn = screen.getByRole("button", { name: "Use provider defaults", exact: true });
+    await bypassBtn.click();
+    expect(mockState.savedPolicies).toHaveLength(1);
+    expect(mockState.savedPolicies[0]!.contextPolicy).toEqual({ mode: "providerDefaults" });
+
+    // Linked preview never enables direct context-policy actions and shows unknown status when unbound.
+    const linkedPanel = makeContextPolicyPanel({
+      linked: true,
+      threadContextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_500 } },
+      threadContextPolicyRevision: CommandId.make("cmd-linked"),
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: CommandId.make("cmd-linked") },
+        policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_500 } },
+      },
+    });
+    setup({ panel: linkedPanel, canEditContextPolicy: true });
+    await screen.rerender(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <div style={{ height: 700, width: 320 }}>
+          <LinkedAgentPanel
+            target={{
+              viaEnvironmentId: EnvironmentId.make("local"),
+              environmentId: ENV_ID,
+              threadId: THREAD_A,
+              label: "Linked Box",
+              title: "Linked",
+            }}
+          />
+        </div>
+      </RegistryContext.Provider>,
+    );
+    await expect.element(screen.getByText("Saved · Status unknown", { exact: true })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Edit policy" }))
+      .not.toBeInTheDocument();
+    expect(mockState.contextPolicyEnabledChecks).toEqual([]);
+  });
+
+  it("saves explicit providerDefaults bypass when toggling Custom threshold off without a project default, keeping null on explicit reset", async () => {
+    const cmdId = CommandId.make("cmd-custom-1");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+    };
+    const panel = makeContextPolicyPanel({
+      capability: cap,
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      threadContextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      threadContextPolicyRevision: cmdId,
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: cmdId },
+        policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      },
+    });
+    setup({ panel, canEditContextPolicy: true });
+    const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
+    await using screen = await render(directPanelElement(ref, 320));
+
+    await screen.getByRole("button", { name: "Edit policy", exact: true }).click();
+    await screen.getByRole("switch", { name: "Custom threshold" }).click();
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    expect(mockState.savedPolicies).toHaveLength(1);
+    expect(mockState.savedPolicies[0]!.contextPolicy).toEqual({ mode: "providerDefaults" });
+
+    // Explicit Reset to defaults still saves null (inheritance).
+    await screen.getByRole("button", { name: "Edit policy", exact: true }).click();
+    await screen.getByRole("button", { name: "Reset to defaults", exact: true }).click();
+    expect(mockState.savedPolicies).toHaveLength(2);
+    expect(mockState.savedPolicies[1]!.contextPolicy).toBeNull();
+
+    // When a project default is added later, a thread that saved providerDefaults stays bypassed.
+    const afterProjectDefault = makeContextPolicyPanel({
+      capability: cap,
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      projectDefault: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_000 } },
+      threadContextPolicy: { mode: "providerDefaults" },
+      threadContextPolicyRevision: CommandId.make("cmd-bypass-1"),
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: CommandId.make("cmd-bypass-1") },
+        policy: { mode: "providerDefaults" },
+      },
+    });
+    mockState.panel = afterProjectDefault;
+    await screen.rerender(directPanelElement(ref, 320));
+    await expect.element(screen.getByText("Thread bypasses project default")).toBeVisible();
+    await expect.element(screen.getByText("Provider defaults").first()).toBeVisible();
+  });
+
+  it("renders per-kind marker provenance beside the meter and keeps nearly coincident draft handles hit-testable in separate lanes", async () => {
+    const cmdId = CommandId.make("cmd-two-1");
+    const panel = makeContextPolicyPanel({
+      capability: {
+        mode: "native",
+        thresholds: 2,
+        canDisableRoutine: true,
+        scope: "request",
+        applies: "nextRequest",
+        nativeMayCompactEarlier: true,
+        limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+      },
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      observedThreshold: 100_200,
+      threadContextPolicy: {
+        mode: "threshold",
+        at: { unit: "tokens", value: 100_500 },
+        backgroundAt: { unit: "tokens", value: 100_000 },
+      },
+      threadContextPolicyRevision: cmdId,
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: cmdId },
+        policy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 100_500 },
+          backgroundAt: { unit: "tokens", value: 100_000 },
+        },
+      },
+      binding: {
+        key: { source: "thread", revision: cmdId },
+        basis: {
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          windowTokens: 200_000,
+        },
+        attachment: {
+          providerThreadId: ProviderThreadId.make("pt-1"),
+          providerSessionId: ProviderSessionId.make("sess-1"),
+          nativeThreadId: "native-1",
+          generation: "g-1",
+        },
+        result: {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_500, backgroundAtTokens: 100_000 },
+        },
+      },
+    });
+    setup({ panel, canEditContextPolicy: true });
+    const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
+    await using screen = await render(directPanelElement(ref, 320));
+
+    // All three distinct marker counts remain visibly labeled and screen-reader accessible at the meter.
+    await expect
+      .element(screen.getByText("Applied background compaction threshold (100,000 tokens)"))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Provider auto-compaction estimate (~100,200 tokens)"))
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("Applied compaction threshold (100,500 tokens)"))
+      .toBeVisible();
+
+    // Open editor: background (100,000) and main (100,500) handles are 0.25% apart on X,
+    // yet must occupy separate non-overlapping hit targets so both are directly clickable.
+    await screen.getByRole("button", { name: "Edit policy", exact: true }).click();
+    const bgSlider = screen
+      .getByRole("slider", { name: "Draft background compaction threshold" })
+      .element() as HTMLButtonElement;
+    const mainSlider = screen
+      .getByRole("slider", { name: "Draft main compaction threshold" })
+      .element() as HTMLButtonElement;
+
+    page.getByTestId("context-policy-draft-track").element().scrollIntoView({ block: "center" });
+    const bgRect = bgSlider.getBoundingClientRect();
+    const mainRect = mainSlider.getBoundingClientRect();
+    expect(bgRect.bottom).toBeLessThanOrEqual(mainRect.top);
+    const bgHit = document.elementFromPoint(
+      bgRect.left + bgRect.width / 2,
+      bgRect.top + bgRect.height / 2,
+    );
+    const mainHit = document.elementFromPoint(
+      mainRect.left + mainRect.width / 2,
+      mainRect.top + mainRect.height / 2,
+    );
+    expect(bgHit).toBe(bgSlider);
+    expect(mainHit).toBe(mainSlider);
+
+    // Keyboard adjustment works independently on both handles.
+    bgSlider.focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    await expect
+      .element(screen.getByRole("slider", { name: "Draft background compaction threshold" }))
+      .toHaveAttribute("aria-valuenow", "98000");
+    mainSlider.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    await expect
+      .element(screen.getByRole("slider", { name: "Draft main compaction threshold" }))
+      .toHaveAttribute("aria-valuenow", "102500");
   });
 });

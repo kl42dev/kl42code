@@ -1,5 +1,10 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import {
   createDirectThreadToolsAtoms,
   selectLinkedThreadToolsState,
@@ -7,21 +12,32 @@ import {
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools";
 import {
+  classifyContextPolicyCommandError,
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
   selectAgentPanelThreadCosts,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { CommandId, ScopedThreadRef, ThreadContextPolicy } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import { msg } from "gt-react";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
-import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
+import { m } from "../../i18n/messages";
+import {
+  useQuietThreadProjection,
+  useQuietThreadShell,
+  useThreadSynchronized,
+} from "../../state/entities";
+import { orchestrationEnvironment } from "../../state/orchestration";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { environmentShell } from "../../state/shell";
 import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
+
+const CONTEXT_POLICY_PERMISSION_PROBE = { type: "thread.context-policy.set" } as const;
 
 const EMPTY_LINKED_PROJECTION_ATOM = Atom.make(null).pipe(
   Atom.withLabel("web-agent-tools:linked-collapsed"),
@@ -42,12 +58,17 @@ export function useLinkedAgentPanel({
   threadId,
   label,
 }: LinkedThreadTarget) {
-  const view = peerLinkEnvironment.lastThreadView({
+  const target = {
     environmentId: viaEnvironmentId,
     input: { environmentId, threadId },
-  });
+  };
+  const view = peerLinkEnvironment.lastThreadView(target);
   const projection = useAtomValue(quietLinkedAgentPanelProjectionAtom(view));
-  return selectAgentPanel({ connection: "linked", projection, environmentLabel: label });
+  return selectAgentPanel({
+    connection: "linked",
+    projection,
+    environmentLabel: label,
+  });
 }
 
 export function useWebAgentPanel(input: {
@@ -58,12 +79,14 @@ export function useWebAgentPanel(input: {
 }) {
   const projection = useQuietThreadProjection(input.threadRef)?.projection ?? null;
   const shell = useQuietThreadShell(input.threadRef);
+  const evidenceCurrent = useThreadSynchronized(input.threadRef);
   return selectAgentPanel({
     projection,
     shell,
     config: input.config,
     projectPath: input.projectPath,
     environmentLabel: input.environmentLabel,
+    evidenceCurrent,
   });
 }
 
@@ -91,6 +114,63 @@ export function useWebAgentTools(
   const state = useAtomValue(atom);
   const refresh = useAtomRefresh(atom);
   return { state, refresh };
+}
+
+export type SaveThreadContextPolicyResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly message: string;
+      readonly outcome?: "rejected" | "unknown" | "unavailable";
+      readonly cancelled?: true;
+    };
+
+export function useWebContextPolicyActions(
+  threadRef: ScopedThreadRef,
+  enabled: boolean,
+): {
+  readonly canEdit: boolean;
+  readonly savePolicy: (
+    contextPolicy: ThreadContextPolicy | null,
+    commandId: CommandId,
+  ) => Promise<SaveThreadContextPolicyResult>;
+} {
+  // Passing null when disabled skips subscribing to sessionStateAtom on older servers and idle views.
+  const permitted = useAtomValue(
+    orchestrationEnvironment.v2.dispatchCommand.permissionAtom(
+      enabled ? threadRef.environmentId : null,
+      CONTEXT_POLICY_PERMISSION_PROBE,
+    ),
+  );
+  const dispatchCommand = useAtomCommand(orchestrationEnvironment.v2.dispatchCommand);
+  const canEdit = enabled && permitted;
+  const savePolicy = async (
+    contextPolicy: ThreadContextPolicy | null,
+    commandId: CommandId,
+  ): Promise<SaveThreadContextPolicyResult> => {
+    const result = await dispatchCommand({
+      environmentId: threadRef.environmentId,
+      input: {
+        type: "thread.context-policy.set",
+        commandId,
+        threadId: threadRef.threadId,
+        contextPolicy,
+      },
+    });
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) {
+        return { ok: false, message: "", cancelled: true };
+      }
+      const error = squashAtomCommandFailure(result);
+      return {
+        ok: false,
+        outcome: classifyContextPolicyCommandError(error),
+        message: thrownErrorMessage(error, m) ?? m(msg("Could not save context policy.")),
+      };
+    }
+    return { ok: true };
+  };
+  return { canEdit, savePolicy };
 }
 
 export function useLinkedAgentTools(

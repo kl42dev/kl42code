@@ -35,7 +35,11 @@ import type {
   ThreadStructureTurnItem,
   ThreadStructureVisibleTurnItem,
 } from "./models.ts";
-import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
+import {
+  EMPTY_ENVIRONMENT_THREAD_STATE,
+  isEnvironmentThreadSynchronized,
+  type EnvironmentThreadState,
+} from "./threadState.ts";
 import {
   createQuestionHistoryProjector,
   derivePendingThreadRequests,
@@ -623,6 +627,12 @@ export function createEnvironmentThreadDetailAtoms<E>(
       Atom.withLabel(`environment-thread-status:${key}`),
     ),
   );
+  const synchronizedAtomFamily = Atom.family((key: string) =>
+    Atom.make((get) => isEnvironmentThreadSynchronized(get(threadStateValueAtomFamily(key)))).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-thread-synchronized:${key}`),
+    ),
+  );
   const sequenceAtomFamily = Atom.family((key: string) =>
     Atom.make((get) => get(threadStateValueAtomFamily(key)).sequence).pipe(
       Atom.setIdleTTL(0),
@@ -733,6 +743,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
     assistantMessageTextAtom: (ref: ScopedThreadRef, itemId: string) =>
       assistantMessageTextAtomFamily(`${threadKey(ref)}\u0000${itemId}`),
     statusAtom: (ref: ScopedThreadRef) => statusAtomFamily(threadKey(ref)),
+    synchronizedAtom: (ref: ScopedThreadRef) => synchronizedAtomFamily(threadKey(ref)),
     sequenceAtom: (ref: ScopedThreadRef) => sequenceAtomFamily(threadKey(ref)),
     threadRowSequenceAtom: (ref: ScopedThreadRef) => threadRowSequenceAtomFamily(threadKey(ref)),
     warmThreadRowSequenceAtom: (ref: ScopedThreadRef) =>

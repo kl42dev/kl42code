@@ -28,7 +28,7 @@ import {
   sameThreadStructure,
 } from "./threadDetail.ts";
 import { mergeOlderHistoryIntoProjection } from "./threadHistoryMerge.ts";
-import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
+import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
 
 const later = DateTime.makeUnsafe("2026-06-20T00:00:01.000Z");
 
@@ -554,5 +554,49 @@ describe("deriveWorkspaceMutationId", () => {
     expect(deriveWorkspaceMutationId([item("reply", "assistant_message", "completed")], null)).toBe(
       null,
     );
+  });
+});
+
+describe("synchronizedAtom", () => {
+  it("reports false for cached or synchronizing detail states and true once live without error", () => {
+    const registry = AtomRegistry.make();
+    const stateAtom = Atom.make<EnvironmentThreadState>({
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some(v2Projection),
+      status: "cached",
+      synchronized: false,
+    });
+    const detail = createEnvironmentThreadDetailAtoms(() =>
+      Atom.map(stateAtom, AsyncResult.success),
+    );
+    const ref = { environmentId: EnvironmentId.make("env-1"), threadId: v2Projection.thread.id };
+
+    expect(registry.get(detail.synchronizedAtom(ref))).toBe(false);
+
+    registry.set(stateAtom, {
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some(v2Projection),
+      status: "synchronizing",
+      synchronized: false,
+    });
+    expect(registry.get(detail.synchronizedAtom(ref))).toBe(false);
+
+    // Warm live resume retains status: "live" while synchronized is still false.
+    registry.set(stateAtom, {
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some(v2Projection),
+      status: "live",
+      synchronized: false,
+    });
+    expect(registry.get(detail.synchronizedAtom(ref))).toBe(false);
+
+    registry.set(stateAtom, {
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some(v2Projection),
+      status: "live",
+      synchronized: true,
+    });
+    expect(registry.get(detail.synchronizedAtom(ref))).toBe(true);
+    registry.dispose();
   });
 });

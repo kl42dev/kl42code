@@ -25,8 +25,10 @@ export function SegmentedControl<Value extends string | number>(
   props: SegmentedControlProps<Value>,
 ) {
   const { colors, colorScheme, themeId } = useControlTheme();
-  // UIKit adds a gray fill over the sunken card track.
-  if (props.variant === "card") return <FlatSegmentedControl {...props} />;
+  // UIKit adds a gray fill over the sunken card track and cannot enforce touch-size/disabled parity.
+  if (props.variant === "card" || props.size === "touch" || props.disabled) {
+    return <FlatSegmentedControl {...props} />;
+  }
   const { trackColor, selectedColor, selectedTextColor, mutedColor } = segmentedControlColors(
     colors,
     colorScheme,

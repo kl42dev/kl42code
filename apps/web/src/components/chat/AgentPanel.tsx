@@ -6,7 +6,12 @@ import {
   type AgentPanel as AgentPanelData,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
-import type { ModelSelection, ScopedThreadRef } from "@t3tools/contracts";
+import type {
+  CommandId,
+  ModelSelection,
+  ScopedThreadRef,
+  ThreadContextPolicy,
+} from "@t3tools/contracts";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { Check, Copy } from "lucide-react";
 import type { ReactNode } from "react";
@@ -15,8 +20,14 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { toastManager } from "../ui/toast";
-import { useLinkedAgentPanel, useWebAgentPanel } from "./agentPanel.logic";
+import {
+  useLinkedAgentPanel,
+  useWebAgentPanel,
+  useWebContextPolicyActions,
+  type SaveThreadContextPolicyResult,
+} from "./agentPanel.logic";
 import { DirectAgentToolsSection, LinkedAgentToolsSection } from "./AgentToolsSection";
+import { ContextPolicySection } from "./ContextPolicyControls";
 import { UsageMeter } from "./UsageMeter";
 
 export interface AgentPanelProps {
@@ -107,9 +118,15 @@ export function AgentPanel({
   const panel = useWebAgentPanel({ threadRef, config, projectPath, environmentLabel });
   const selection = panel?.session.selection;
   const compaction = selectAgentPanelCompaction(panel, compactTarget, compactDisabled);
+  const contextPolicyActions = useWebContextPolicyActions(
+    threadRef,
+    panel?.context.policy?.editable.canWriteAnyAction === true,
+  );
   return (
     <AgentPanelDetails
       panel={panel}
+      canEditContextPolicy={contextPolicyActions.canEdit}
+      onSaveContextPolicy={contextPolicyActions.savePolicy}
       compactAction={
         compaction === "hidden" ? null : (
           <Button
@@ -150,11 +167,18 @@ export function LinkedAgentPanel({ target }: { readonly target: LinkedThreadTarg
 function AgentPanelDetails({
   panel,
   compactAction,
+  canEditContextPolicy = false,
+  onSaveContextPolicy,
   connectionNote,
   toolsSection,
 }: {
   readonly panel: AgentPanelData | null;
   readonly compactAction?: ReactNode;
+  readonly canEditContextPolicy?: boolean;
+  readonly onSaveContextPolicy?: (
+    contextPolicy: ThreadContextPolicy | null,
+    commandId: CommandId,
+  ) => Promise<SaveThreadContextPolicyResult>;
   readonly connectionNote?: string;
   readonly toolsSection?: ReactNode;
 }) {
@@ -177,11 +201,30 @@ function AgentPanelDetails({
       </AgentPanelSection>
       <AgentPanelSection title={gt("Context")} action={compactAction}>
         {rows.contextMeter.used === null ? null : (
-          <div className="py-1">
+          <div className="space-y-1.5 py-1">
             <UsageMeter fill={rows.contextMeter.used} ticks={rows.contextMeter.ticks} muted />
+            {rows.contextMeter.markers.length > 0 ? (
+              <ul
+                aria-label={gt("Context meter markers")}
+                className="space-y-0.5 text-2xs text-muted-foreground tabular-nums"
+              >
+                {rows.contextMeter.markers.map((marker) => (
+                  <li key={`${marker.kind}:${marker.tokens}`}>{marker.label}</li>
+                ))}
+              </ul>
+            ) : null}
           </div>
         )}
         <AgentPanelRows rows={rows.contextRows} />
+        {panel.context.policy !== null && rows.contextPolicy !== null ? (
+          <ContextPolicySection
+            policy={panel.context.policy}
+            presented={rows.contextPolicy}
+            usedPercent={rows.contextMeter.used}
+            canEdit={canEditContextPolicy}
+            {...(onSaveContextPolicy === undefined ? {} : { onSave: onSaveContextPolicy })}
+          />
+        ) : null}
       </AgentPanelSection>
       <AgentPanelSection title={gt("Stats")}>
         <table className="w-full table-fixed text-xs">
