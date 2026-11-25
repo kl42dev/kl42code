@@ -128,11 +128,15 @@ export class PeerLinks extends Context.Service<
     readonly get: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
+    readonly grantGeneration: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<string | undefined, PeerLinkError>;
     /** Forgets the link here. The peer still lists the session until it is revoked there. */
     readonly unlink: (environmentId: EnvironmentId) => Effect.Effect<boolean, PeerLinkError>;
     /** An address that answers as the linked peer, with its token, ready to call. */
     readonly resolve: (
       environmentId: EnvironmentId,
+      onGrantRead?: (generation: string) => void,
     ) => Effect.Effect<ResolvedPeerLink, PeerLinkError>;
     /** Records the outcome of a call, so listing shows whether the peer answered last time. */
     readonly recordOutcome: (
@@ -783,13 +787,14 @@ const make = Effect.gen(function* () {
   );
 
   const resolve: PeerLinks["Service"]["resolve"] = Effect.fn("PeerLinks.resolve")(
-    function* (environmentId) {
+    function* (environmentId, onGrantRead) {
       const notLinked = new PeerLinkError({
         reason: "unknown_link",
         message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
       });
       const row = yield* readRow(environmentId);
       if (Option.isNone(row)) return yield* notLinked;
+      onGrantRead?.(row.value.secret_name);
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
         return yield* new PeerLinkError({
@@ -885,6 +890,9 @@ const make = Effect.gen(function* () {
     list,
     names,
     get,
+    grantGeneration: Effect.fn("PeerLinks.grantGeneration")((environmentId) =>
+      readRow(environmentId).pipe(Effect.map((row) => Option.getOrUndefined(row)?.secret_name)),
+    ),
     unlink,
     resolve,
     recordOutcome,

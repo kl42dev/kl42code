@@ -73,6 +73,7 @@ export class PeerThreadRelay extends Context.Service<
     readonly subscribeChildStatuses: (input: {
       readonly environmentId: EnvironmentId;
       readonly request: PeerThreadChildStatusInputV1;
+      readonly onGrantRead?: (generation: string) => void;
     }) => Stream.Stream<PeerThreadChildStatusFrameV1, PeerLinkThreadReadError>;
     /** The turns before a snapshot's window, as the owner's client pages them. */
     readonly historyPage: (
@@ -163,6 +164,7 @@ const make = Effect.gen(function* () {
   const resolveLinkedPeer = Effect.fnUntraced(function* (
     environmentId: EnvironmentId,
     requiredCapability: "linkThreadStream" | "linkThreadTasksReadV1",
+    onGrantRead?: (generation: string) => void,
   ): Effect.fn.Return<
     {
       readonly link: PeerLink;
@@ -200,7 +202,7 @@ const make = Effect.gen(function* () {
     }
     const { label } = link.value;
     const resolved = yield* links
-      .resolve(environmentId)
+      .resolve(environmentId, onGrantRead)
       .pipe(Effect.mapError((error) => fromLinkError(error, label)));
     if (resolved.capabilities[requiredCapability] !== true) {
       return yield* fromStatus(404, undefined, label);
@@ -349,6 +351,7 @@ const make = Effect.gen(function* () {
   const openChildStatus = Effect.fn("PeerThreadRelay.openChildStatus")(function* (
     environmentId: EnvironmentId,
     requestBody: PeerThreadChildStatusInputV1,
+    onGrantRead?: (generation: string) => void,
   ): Effect.fn.Return<
     {
       readonly link: PeerLink;
@@ -359,7 +362,7 @@ const make = Effect.gen(function* () {
     PeerLinkThreadReadError,
     Scope.Scope
   > {
-    const peer = yield* resolveLinkedPeer(environmentId, "linkThreadTasksReadV1");
+    const peer = yield* resolveLinkedPeer(environmentId, "linkThreadTasksReadV1", onGrantRead);
     const bodyText = yield* encodeChildStatusInput(requestBody).pipe(
       Effect.mapError((error) => unreachable(peer.label, error)),
     );
@@ -483,7 +486,11 @@ const make = Effect.gen(function* () {
   const subscribeChildStatuses: PeerThreadRelay["Service"]["subscribeChildStatuses"] = (input) =>
     Stream.unwrap(
       Effect.gen(function* () {
-        const opened = yield* openChildStatus(input.environmentId, input.request);
+        const opened = yield* openChildStatus(
+          input.environmentId,
+          input.request,
+          input.onGrantRead,
+        );
         const sse = opened.response.stream.pipe(
           Stream.timeoutOrElse({
             duration: SILENT_STREAM_TIMEOUT,
@@ -587,16 +594,24 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
 
             const snapshotLinkState = Effect.gen(function* () {
               const version = grantVersion;
-              const on = yield* links.enabled;
-              const rec = yield* links
-                .get(peerEnvironmentId)
-                .pipe(Effect.orElseSucceed(() => Option.none()));
-              return `${version}:${on}:${Option.isSome(rec) ? DateTime.toEpochMillis(rec.value.linkedAt) : "none"}`;
+              const enabled = yield* links.enabled;
+              const generation = yield* links
+                .grantGeneration(peerEnvironmentId)
+                .pipe(Effect.orElseSucceed(() => undefined));
+              return { version, enabled, generation };
             });
 
-            const waitForLinkStateChange = Effect.fnUntraced(function* (baseline: string) {
+            const waitForLinkStateChange = Effect.fnUntraced(function* (
+              baseline: Effect.Success<typeof snapshotLinkState>,
+            ) {
               for (;;) {
-                if ((yield* snapshotLinkState) !== baseline) return;
+                const current = yield* snapshotLinkState;
+                if (
+                  current.version !== baseline.version ||
+                  current.enabled !== baseline.enabled ||
+                  current.generation !== baseline.generation
+                )
+                  return;
                 yield* Queue.take(grantWake);
               }
             });
@@ -618,6 +633,7 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                     readonly buffer: Map<ThreadId, PeerThreadChildStatusV1>;
                   } | null = null;
                   let nextRetries = retries;
+                  let attemptedGeneration: string | undefined;
                   let cutWatchdog: Fiber.Fiber<void, never> | null = null;
                   const cutStalled = yield* Deferred.make<PeerLinkThreadReadError>();
                   const attemptScope = yield* Effect.scope;
@@ -653,6 +669,9 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                   return relay
                     .subscribeChildStatuses({
                       environmentId: peerEnvironmentId,
+                      onGrantRead: (generation) => {
+                        attemptedGeneration = generation;
+                      },
                       request: {
                         version: 1,
                         parentEnvironmentId,
@@ -778,18 +797,16 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
                       Stream.catch((error: PeerLinkThreadReadError) =>
                         Stream.unwrap(
                           Effect.gen(function* () {
-                            // Capture local link baseline BEFORE emitting the unavailable observation,
-                            // so a local re-enable or link replacement arriving before or during
-                            // delivery cannot be lost while waiting.
+                            // Replacements can arrive before the refusal or while it is being delivered.
                             const catchBaseline = yield* snapshotLinkState;
                             const alreadyRecovered =
-                              (error.reason === "disabled" && (yield* links.enabled)) ||
+                              (attemptedGeneration !== undefined &&
+                                catchBaseline.generation !== undefined &&
+                                attemptedGeneration !== catchBaseline.generation) ||
+                              (error.reason === "disabled" && catchBaseline.enabled) ||
                               (error.reason === "unknown_link" &&
-                                Option.isSome(
-                                  yield* links
-                                    .get(peerEnvironmentId)
-                                    .pipe(Effect.orElseSucceed(() => Option.none())),
-                                ));
+                                attemptedGeneration === undefined &&
+                                catchBaseline.generation !== undefined);
                             const isIncompleteCut =
                               error.reason === "unreachable" &&
                               (error.cause === "Incomplete peer child cut" ||

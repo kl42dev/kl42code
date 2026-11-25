@@ -28,6 +28,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -37,6 +38,7 @@ import { HttpRouter, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { TestClock } from "effect/testing";
 
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -1321,6 +1323,130 @@ it.effect(
         yield* Fiber.interrupt(fiber3);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect(
+  "reopens immediately when an old grant refuses the already replaced child-status attempt",
+  () =>
+    Effect.gen(function* () {
+      const peerEnvironmentId = EnvironmentId.make("environment-replaced-peer");
+      const childId = ThreadId.make("thread:replaced-grant-child");
+      const requestEntered = yield* Deferred.make<void>();
+      const releaseRefusal = yield* Deferred.make<void>();
+      const replacementObserved = yield* Deferred.make<void>();
+      const grantChanges = yield* Queue.unbounded<void>();
+      const linkedAt = yield* DateTime.now;
+      const link = {
+        environmentId: peerEnvironmentId,
+        label: "Replacement peer",
+        urls: ["http://127.0.0.1:1"],
+        access: "read-only",
+        linkedAt,
+        expiresAt: DateTime.add(linkedAt, { days: 1 }),
+        lastReachedAt: null,
+        lastError: null,
+      } as const;
+      let activeGrant = "fixture-original";
+      const linksLayer = Layer.mock(PeerLinks.PeerLinks)({
+        enabled: Effect.succeed(true),
+        get: () => Effect.succeedSome(link),
+        grantGeneration: () => Effect.sync(() => activeGrant),
+        resolve: (_environmentId, onGrantRead) =>
+          Effect.sync(() => {
+            onGrantRead?.(activeGrant);
+            return {
+              link,
+              url: link.urls[0],
+              token: activeGrant,
+              capabilities: { repositoryIdentity: true, linkThreadTasksReadV1: true },
+            };
+          }),
+        watchGrantChanges: () =>
+          Stream.fromQueue(grantChanges).pipe(
+            Stream.take(1),
+            Stream.concat(
+              Stream.fromEffect(Deferred.succeed(replacementObserved, undefined)).pipe(
+                Stream.drain,
+              ),
+            ),
+            Stream.concat(Stream.never),
+          ),
+        recordOutcome: () => Effect.void,
+      });
+      let attempts = 0;
+      const epoch = "00000000-0000-4000-8000-000000000301";
+      const http = HttpClient.make((request) =>
+        Effect.gen(function* () {
+          attempts += 1;
+          if (attempts === 1) {
+            yield* Deferred.succeed(requestEntered, undefined);
+            yield* Deferred.await(releaseRefusal);
+            return HttpClientResponse.fromWeb(
+              request,
+              Response.json({ error: "link_session_required" }, { status: 403 }),
+            );
+          }
+          const content = [
+            { version: 1, epoch, revision: 1, kind: "reset", totalCount: 1 },
+            {
+              version: 1,
+              epoch,
+              revision: 1,
+              kind: "rows",
+              index: 0,
+              children: [{ threadId: childId, status: "idle" }],
+            },
+            { version: 1, epoch, revision: 1, kind: "ready", totalCount: 1, finalChunkIndex: 0 },
+          ]
+            .map((frame) => `data: ${JSON.stringify(frame)}\n\n`)
+            .join("");
+          const body = yield* Stream.toReadableStreamEffect(
+            Stream.succeed(content).pipe(Stream.concat(Stream.never), Stream.encodeText),
+          );
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(body, { headers: { "content-type": "text/event-stream" } }),
+          );
+        }),
+      );
+      const observerLayer = PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+        Layer.provide(
+          Layer.merge(
+            linksLayer,
+            PeerThreadRelay.layer.pipe(
+              Layer.provide(Layer.merge(linksLayer, Layer.succeed(HttpClient.HttpClient, http))),
+            ),
+          ),
+        ),
+      );
+      const context = yield* Layer.build(observerLayer);
+      const observer = Context.get(context, ThreadTasksService.ThreadTasksRemoteChildObserver);
+      const observations =
+        yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+      yield* observer
+        .observeBatch({
+          peerEnvironmentId,
+          parentEnvironmentId: laptop.environmentId,
+          parentThreadId: ThreadId.make("thread:replaced-grant-parent"),
+          childThreadIds: [childId],
+        })
+        .pipe(
+          Stream.runForEach((obs) => Queue.offer(observations, obs)),
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(requestEntered);
+      activeGrant = "fixture-replacement";
+      yield* Queue.offer(grantChanges, undefined);
+      yield* Deferred.await(replacementObserved);
+      yield* Deferred.succeed(releaseRefusal, undefined);
+      expect((yield* Queue.take(observations)).availability).toBe("permission_denied");
+      yield* TestClock.adjust("0 millis");
+      expect(attempts).toBe(2);
+      expect(yield* Queue.take(observations)).toMatchObject({
+        availability: "complete",
+        statuses: new Map([[childId, { threadId: childId, status: "idle" }]]),
+      });
+    }),
 );
 
 it.effect(
