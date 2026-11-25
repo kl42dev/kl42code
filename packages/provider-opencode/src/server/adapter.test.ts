@@ -1429,7 +1429,7 @@ describe("OpenCodeAdapterV2", () => {
           turn1.providerTurn.tokenUsage?.policyMeasurement,
         );
 
-        // 2. Tool part after last step-finish downgrades quality to lowerBound.
+        // 2. Non-final step (reason: "tool-calls") followed by a tool part stays display-only (never exact or lowerBound).
         const fiber2 = yield* startAttached("turn 2");
         yield* Effect.promise(() =>
           nativeEvents.push({
@@ -1498,8 +1498,9 @@ describe("OpenCodeAdapterV2", () => {
         );
         yield* Effect.promise(() => nativeEvents.push(status("idle")));
         const turn2 = yield* collectTurn(fiber2);
-        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.quality, "lowerBound");
-        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
+        assert.equal(turn2.providerTurn.tokenUsage?.usedTokens, 130_500);
+        assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn2.providerThread.contextUsage?.policyMeasurement);
 
         // 3. Unresolved pre-compaction step resolved after session.compacted must not qualify.
         const fiber3 = yield* startAttached("turn 3");
@@ -1542,6 +1543,8 @@ describe("OpenCodeAdapterV2", () => {
                 role: "assistant",
                 time: { created: 3 },
                 parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
               },
             },
           }),
@@ -1549,7 +1552,7 @@ describe("OpenCodeAdapterV2", () => {
         yield* Effect.promise(() => nativeEvents.push(status("idle")));
         const turn3 = yield* collectTurn(fiber3);
         assert.equal(turn3.terminal.status, "completed");
-        assert.isUndefined(turn3.providerTurn.tokenUsage);
+        assert.isUndefined(turn3.providerTurn.tokenUsage?.policyMeasurement);
         assert.isNull(turn3.providerThread.contextUsage);
 
         // 4. Successful session.summarize without session.compacted synthesizes completed item with no rearm evidence.
@@ -1618,7 +1621,7 @@ describe("OpenCodeAdapterV2", () => {
         assert.equal(turn5.terminal.status, "completed");
         assert.equal(turn5.providerTurn.tokenUsage?.usedTokens, 30_000);
         assert.equal(turn5.providerTurn.tokenUsage?.policyMeasurement?.quality, "exact");
-        assert.equal(turn5.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 3);
+        assert.equal(turn5.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
         assert.deepEqual(
           turn5.providerThread.contextUsage?.policyMeasurement,
           turn5.providerTurn.tokenUsage?.policyMeasurement,
@@ -1758,9 +1761,9 @@ describe("OpenCodeAdapterV2", () => {
         assert.equal(turn9.providerTurn.tokenUsage?.usedTokens, 25_000);
         assert.isUndefined(turn9.providerTurn.tokenUsage?.policyMeasurement);
 
-        // 10. P1-4: An older buffered step resolved late keeps billing counters, never overwrites
-        //     a newer resolved step, and pre-compaction buffered steps still count toward billing.
-        const fiber10 = yield* startAttached("turn 10 step ordering");
+        // 10. P1-3: Late-resolved buffered pre-tool step + tool part arriving before assistant metadata
+        //     must stay display-only (never exact or lowerBound).
+        const fiber10 = yield* startAttached("turn 10 late pre-tool step");
         yield* Effect.promise(() =>
           nativeEvents.push({
             type: "message.updated",
@@ -1771,16 +1774,15 @@ describe("OpenCodeAdapterV2", () => {
           }),
         );
         yield* Effect.promise(() => nativeEvents.push(status("busy")));
-        // Older step buffered before its assistant message arrives
         yield* Effect.promise(() =>
           nativeEvents.push({
             type: "message.part.updated",
             properties: {
               part: {
                 type: "step-finish",
-                id: "step-10-old",
+                id: "step-10-pretool",
                 sessionID: "root-v1",
-                messageID: "asst-10-old",
+                messageID: "asst-10-pretool",
                 reason: "tool-calls",
                 cost: 0,
                 tokens: {
@@ -1793,14 +1795,92 @@ describe("OpenCodeAdapterV2", () => {
             },
           }),
         );
-        // Newer assistant and step resolve first
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "tool",
+                id: "tool-10",
+                callID: "call-10",
+                sessionID: "root-v1",
+                messageID: "asst-10-pretool",
+                tool: "bash",
+                state: {
+                  status: "completed",
+                  input: { command: "echo hi" },
+                  output: "hi",
+                  title: "echo hi",
+                  metadata: {},
+                  time: { start: 10, end: 11 },
+                },
+              },
+            },
+          }),
+        );
         yield* Effect.promise(() =>
           nativeEvents.push({
             type: "message.updated",
             properties: {
               sessionID: "root-v1",
               info: {
-                id: "asst-10-new",
+                id: "asst-10-pretool",
+                role: "assistant",
+                time: { created: 10 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn10 = yield* collectTurn(fiber10);
+        assert.equal(turn10.terminal.status, "completed");
+        assert.equal(turn10.providerTurn.tokenUsage?.usedTokens, 151_000);
+        assert.isUndefined(turn10.providerTurn.tokenUsage?.policyMeasurement);
+
+        // 11. P1-3: Late-resolved buffered step-finish (even reason: "stop") keeps billing & display
+        //     but disqualifies policy measurement for the turn.
+        const fiber11 = yield* startAttached("turn 11 late stop step");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 11 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-11-old",
+                sessionID: "root-v1",
+                messageID: "asst-11-old",
+                reason: "tool-calls",
+                cost: 0,
+                tokens: {
+                  input: 150_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-11-new",
                 role: "assistant",
                 time: { created: 20 },
                 parentID: promptId,
@@ -1816,9 +1896,9 @@ describe("OpenCodeAdapterV2", () => {
             properties: {
               part: {
                 type: "step-finish",
-                id: "step-10-new",
+                id: "step-11-new",
                 sessionID: "root-v1",
-                messageID: "asst-10-new",
+                messageID: "asst-11-new",
                 reason: "stop",
                 cost: 0,
                 tokens: {
@@ -1831,14 +1911,13 @@ describe("OpenCodeAdapterV2", () => {
             },
           }),
         );
-        // Older assistant resolves late (time.created: 11 < 20)
         yield* Effect.promise(() =>
           nativeEvents.push({
             type: "message.updated",
             properties: {
               sessionID: "root-v1",
               info: {
-                id: "asst-10-old",
+                id: "asst-11-old",
                 role: "assistant",
                 time: { created: 11 },
                 parentID: promptId,
@@ -1849,11 +1928,209 @@ describe("OpenCodeAdapterV2", () => {
           }),
         );
         yield* Effect.promise(() => nativeEvents.push(status("idle")));
-        const turn10 = yield* collectTurn(fiber10);
-        assert.equal(turn10.terminal.status, "completed");
-        assert.equal(turn10.providerTurn.tokenUsage?.usedTokens, 42_000);
-        assert.equal(turn10.providerTurn.turnTokenUsage?.inputTokens, 190_000);
-        assert.isDefined(turn10.providerTurn.tokenUsage?.policyMeasurement);
+        const turn11 = yield* collectTurn(fiber11);
+        assert.equal(turn11.terminal.status, "completed");
+        assert.equal(turn11.providerTurn.turnTokenUsage?.inputTokens, 190_000);
+        assert.isUndefined(turn11.providerTurn.tokenUsage?.policyMeasurement);
+
+        // 12. P1-3: Multi-step turn with pre-resolved ownership and strict time.created ordering
+        //     (earlier tool step -> later final reason: "stop" step) qualifies as exact.
+        const fiber12 = yield* startAttached("turn 12 valid multi-step");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 30 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-12-tool",
+                role: "assistant",
+                time: { created: 31 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-12-tool",
+                sessionID: "root-v1",
+                messageID: "asst-12-tool",
+                reason: "tool-calls",
+                cost: 0,
+                tokens: {
+                  input: 50_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "tool",
+                id: "tool-12",
+                callID: "call-12",
+                sessionID: "root-v1",
+                messageID: "asst-12-tool",
+                tool: "bash",
+                state: {
+                  status: "completed",
+                  input: { command: "echo ok" },
+                  output: "ok",
+                  title: "echo ok",
+                  metadata: {},
+                  time: { start: 31, end: 32 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-12-final",
+                role: "assistant",
+                time: { created: 33 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-12-final",
+                sessionID: "root-v1",
+                messageID: "asst-12-final",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 62_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn12 = yield* collectTurn(fiber12);
+        assert.equal(turn12.terminal.status, "completed");
+        assert.equal(turn12.providerTurn.tokenUsage?.usedTokens, 63_000);
+        assert.equal(turn12.providerTurn.tokenUsage?.policyMeasurement?.quality, "exact");
+        assert.equal(turn12.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 3);
+
+        // 13. P1-3: Equal time.created across two owned steps refuses qualification.
+        const fiber13 = yield* startAttached("turn 13 tied timestamps");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 40 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-13-a",
+                role: "assistant",
+                time: { created: 41 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-13-a",
+                sessionID: "root-v1",
+                messageID: "asst-13-a",
+                reason: "tool-calls",
+                cost: 0,
+                tokens: { input: 50_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-13-b",
+                role: "assistant",
+                time: { created: 41 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-13-b",
+                sessionID: "root-v1",
+                messageID: "asst-13-b",
+                reason: "stop",
+                cost: 0,
+                tokens: { input: 52_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn13 = yield* collectTurn(fiber13);
+        assert.equal(turn13.terminal.status, "completed");
+        assert.equal(turn13.providerTurn.tokenUsage?.usedTokens, 52_500);
+        assert.isUndefined(turn13.providerTurn.tokenUsage?.policyMeasurement);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
