@@ -268,6 +268,10 @@ const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefi
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },
 );
+const OwnedTransaction = Context.Reference<SqlClient.TransactionConnection.Service | undefined>(
+  "t3/orchestration-v2/EventSink/OwnedTransaction",
+  { defaultValue: () => undefined },
+);
 // Projecting `provider-thread.updated` also rewrites its app thread's row.
 const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
   events.flatMap((event) =>
@@ -668,6 +672,19 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
+    const currentTransaction = Effect.serviceOption(sql.transactionService).pipe(
+      Effect.map(Option.getOrUndefined),
+    );
+    const inOwnedTransaction = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.flatMap(currentTransaction, (transaction) =>
+        Effect.provideService(effect, OwnedTransaction, transaction),
+      );
+    const requireOwnedTransaction = Effect.gen(function* () {
+      const transaction = yield* currentTransaction;
+      if (transaction !== (yield* OwnedTransaction)) {
+        return yield* Effect.die(new Error("Use EventSink.withProviderBatch for atomic writes."));
+      }
+    });
     const commitThenPublishNow = <A, E, R>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
@@ -1491,13 +1508,9 @@ const layerBase: Layer.Layer<
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
     ) =>
-      Effect.flatMap(CurrentProviderBatch, (batch) =>
+      Effect.flatMap(Effect.andThen(requireOwnedTransaction, CurrentProviderBatch), (batch) =>
         batch === undefined
-          ? Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
-              Option.isSome(existing)
-                ? commitThenPublishNow(transaction, publish)
-                : coordinator.barrier(commitThenPublishNow(transaction, publish), threadIds),
-            )
+          ? coordinator.barrier(commitThenPublishNow(transaction, publish), threadIds)
           : transaction.pipe(
               Effect.tap((committed) =>
                 Effect.sync(() => {
@@ -1510,6 +1523,7 @@ const layerBase: Layer.Layer<
     const withProviderBatch: EventSinkV2Shape["withProviderBatch"] = Effect.fn(
       "orchestrationV2.EventSink.providerBatch",
     )(function* <A, E, R>(effect: Effect.Effect<A, E, R>) {
+      yield* requireOwnedTransaction;
       if ((yield* CurrentProviderBatch) !== undefined) return yield* effect;
       const batch: ProviderBatchPublication = {
         publish: [],
@@ -1523,7 +1537,7 @@ const layerBase: Layer.Layer<
           started = true;
         }).pipe(
           Effect.andThen(
-            effect.pipe(
+            inOwnedTransaction(effect).pipe(
               Effect.provideService(CurrentProviderBatch, batch),
               Effect.provideService(ProjectionStore.ProviderBatchProjectionState, batch.projection),
               Effect.tap(() =>
@@ -1578,7 +1592,7 @@ const layerBase: Layer.Layer<
         const eventCount = batch?.eventCount ?? 0;
         const projectedSequence = batch?.projectedSequence;
         const threadTouches = new Map(batch?.projection.threadTouches);
-        return yield* sql.withTransaction(work).pipe(
+        return yield* sql.withTransaction(inOwnedTransaction(work)).pipe(
           Effect.onError(() =>
             Effect.sync(() => {
               if (batch !== undefined) {

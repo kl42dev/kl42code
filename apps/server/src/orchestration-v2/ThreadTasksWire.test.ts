@@ -37,6 +37,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -1141,6 +1142,41 @@ describe("ThreadTasksWire", () => {
 
           assert.strictEqual(titleOfCut(yield* nextCut), "state A");
 
+          const sql = yield* SqlClient.SqlClient;
+          const signals = yield* eventSink.openTasksInvalidationReader({ threadIds: [threadId] });
+          const ambientStaged = yield* Deferred.make<void>();
+          const finishAmbient = yield* Deferred.make<void>();
+          const ambient = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const nested = yield* eventSink
+                  .write({
+                    events: [itemEvent("e:aba:ambient", "ambient write")],
+                  })
+                  .pipe(Effect.exit);
+                yield* Deferred.succeed(ambientStaged, undefined);
+                yield* Deferred.await(finishAmbient);
+                return nested;
+              }),
+            )
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(ambientStaged);
+          const beforeAmbientCommit = yield* signals.clearDirty;
+          yield* TestClock.adjust("300 millis");
+          assert.deepEqual(yield* Queue.clear(frames), []);
+          yield* Deferred.succeed(finishAmbient, undefined);
+          const ambientWrite = yield* Fiber.join(ambient);
+          assert.isFalse(
+            beforeAmbientCommit,
+            "an ambient savepoint must not signal before the outer commit",
+          );
+          assert.strictEqual(
+            ambientWrite._tag,
+            "Failure",
+            "ambient sink writes must use the explicit outer batch",
+          );
+          assert.isFalse(yield* signals.clearDirty);
+
           // Writer 1 commits B and pauses in EventStore publication.
           const first = yield* eventSink
             .write({ events: [itemEvent("e:aba:b", "state B")] })
@@ -1165,6 +1201,9 @@ describe("ThreadTasksWire", () => {
           yield* TestClock.adjust("300 millis");
           assert.strictEqual(titleOfCut(yield* nextCut), "state B");
 
+          assert.isTrue(yield* signals.clearDirty, "the first commit must reach the registration");
+          assert.deepEqual(yield* Queue.clear(frames), []);
+
           // Release Writer 2 -> stream MUST receive A (must not be suppressed by stale cache).
           yield* Deferred.succeed(allowSecondCommit, undefined);
           yield* Fiber.join(second);
@@ -1173,6 +1212,27 @@ describe("ThreadTasksWire", () => {
             titleOfCut(yield* nextCut),
             "state A",
             "writer 2 commit A must emit a ready cut after writer 1 published B",
+          );
+
+          assert.isTrue(yield* signals.clearDirty, "the explicit outer commit must signal");
+          const beforeRollback = signals.position();
+          const rolledBack = yield* eventSink
+            .withProviderBatch(
+              eventSink
+                .write({
+                  events: [itemEvent("e:aba:rollback", "rolled back")],
+                })
+                .pipe(Effect.andThen(Effect.fail("rollback"))),
+            )
+            .pipe(Effect.exit);
+          assert.strictEqual(rolledBack._tag, "Failure");
+          assert.strictEqual(signals.position(), beforeRollback);
+          assert.isFalse(yield* signals.clearDirty);
+          yield* TestClock.adjust("300 millis");
+          assert.deepEqual(yield* Queue.clear(frames), []);
+          const fresh = yield* tasks.readSnapshot({ owner, authority });
+          assert.isTrue(
+            fresh.rows.some((row) => row.kind === "background" && row.title === "state A"),
           );
 
           yield* Fiber.interrupt(fiber);

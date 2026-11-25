@@ -85,6 +85,7 @@ it.effect("routes shell selectors to readers while imports stay writable", () =>
   Effect.gen(function* () {
     const importer = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
     const sql = yield* SqlClient.SqlClient;
+    const eventSink = yield* EventSink.EventSinkV2;
     const { queries, trace } = traceSqlRouting();
     yield* seedPendingTranscripts.pipe(trace);
     const selectors = queries.filter(
@@ -99,7 +100,7 @@ it.effect("routes shell selectors to readers while imports stay writable", () =>
       importedThreadCount: 0,
       importedMessageCount: 0,
     });
-    yield* sql.withTransaction(
+    yield* eventSink.withProviderBatch(
       Effect.gen(function* () {
         yield* sql`
         INSERT INTO projection_threads (
