@@ -89,6 +89,14 @@ it("keeps an epoch-less unresolved host visible and blocks removal until reconci
   expect(
     managedHostPresentation({ phase: "stopped", activeCount: 0, parkedCount: 0 }, false).counts,
   ).toBeNull();
+  for (const phase of ["stopped", "unavailable"] as const) {
+    for (const countsKnown of [false, true] as const) {
+      expect(
+        managedHostPresentation({ phase, activeCount: 0, parkedCount: 0, countsKnown }, false)
+          .counts,
+      ).toBeNull();
+    }
+  }
 });
 
 it("keeps Stop available with a verified epoch while refusing to display stale work counts", () => {

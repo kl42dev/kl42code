@@ -191,6 +191,12 @@ export function managedRecoveryPresentation(
 
 function managedHostCounts(host: ManagedProviderHost, resolve: MFunctionType) {
   if (
+    host.epoch === undefined &&
+    host.recovery === undefined &&
+    (host.phase === "stopped" || host.phase === "unavailable")
+  )
+    return null;
+  if (
     host.countsKnown === false ||
     (host.countsKnown === undefined &&
       (host.recovery !== undefined || host.phase === "recovery-required"))
