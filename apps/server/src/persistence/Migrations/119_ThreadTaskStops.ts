@@ -100,6 +100,11 @@ export default Effect.gen(function* () {
     CREATE INDEX orchestration_v2_thread_task_stop_targets_thread_idx
     ON orchestration_v2_thread_task_stop_targets(thread_id, operation_id, ordinal)
   `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_effect_outbox_start_run_idx
+    ON orchestration_v2_effect_outbox(thread_id, json_extract(payload_json, '$.runId'), effect_id)
+    WHERE effect_type = 'provider-turn.start' AND json_valid(payload_json)
+  `;
 
   // Durable queue generation rotates on queue entry, payload replacement, and user-message edits,
   // while preserving the token across hold/resume and reorder updates.

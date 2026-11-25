@@ -3809,7 +3809,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     completedRunId: RunId,
   ) {
-    const held = yield* projectionStore.getHeldQueuedRuns(threadId);
+    const held = (yield* projectionStore.getHeldQueuedRuns(threadId)).filter(isAutomaticQueueHold);
     if (held.length === 0) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
@@ -3835,9 +3835,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .map((message) => message.id),
     );
     const now = yield* DateTime.now;
-    const released = held.filter(
-      (run) => isAutomaticQueueHold(run) && unattended.has(run.userMessageId),
-    );
+    const released = held.filter((run) => unattended.has(run.userMessageId));
     if (released.length === 0) return;
     yield* writeSystemEvents(
       released.map((run) => ({

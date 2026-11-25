@@ -1061,6 +1061,7 @@ export class ThreadTaskStopStore extends Context.Service<
               FROM orchestration_v2_effect_outbox
               WHERE thread_id = ${threadId}
                 AND effect_type = 'provider-turn.start'
+                AND json_valid(payload_json)
                 AND json_extract(payload_json, '$.runId') = ${runId}
             `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
             return rows.map((row) => row.effect_id);

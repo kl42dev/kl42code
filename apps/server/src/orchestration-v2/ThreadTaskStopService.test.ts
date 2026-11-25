@@ -1266,8 +1266,9 @@ describe("ThreadTaskStopStore", () => {
               const normalized = sqlText.trimStart().toUpperCase();
               if (
                 normalized.startsWith("SELECT") &&
-                sqlText.includes("orchestration_v2_thread_task_stop_targets") &&
-                !sqlText.includes("WHERE operation_id =")
+                ((sqlText.includes("orchestration_v2_thread_task_stop_targets") &&
+                  !sqlText.includes("WHERE operation_id =")) ||
+                  sqlText.includes("orchestration_v2_effect_outbox"))
               ) {
                 captured.push({ label: currentLabel, sqlText, params });
               }
@@ -1307,7 +1308,58 @@ describe("ThreadTaskStopStore", () => {
             ],
           });
         }
+        // Seed 150 historical provider-turn.start outbox rows plus one target start row on threadId.
+        const seedNowIso = DateTime.formatIso(yield* DateTime.now);
+        for (let i = 0; i < 150; i += 1) {
+          const histRunId = `run:hist-start-${i}`;
+          const payloadJson = JSON.stringify({
+            type: "provider-turn.start",
+            threadId,
+            runId: histRunId,
+          });
+          yield* baseSql`
+            INSERT INTO orchestration_v2_effect_outbox (
+              effect_id, command_id, thread_id, effect_type, payload_json, status,
+              attempt_count, available_at, created_at, updated_at, completed_at
+            ) VALUES (
+              ${`effect:hist-start-${i}`}, ${`cmd:hist-start-${i}`}, ${threadId},
+              'provider-turn.start', ${payloadJson}, 'succeeded',
+              1, ${seedNowIso}, ${seedNowIso}, ${seedNowIso}, ${seedNowIso}
+            )
+          `;
+        }
+        const targetStartRunId = RunId.make("run:target-start");
+        const targetStartPayload = JSON.stringify({
+          type: "provider-turn.start",
+          threadId,
+          runId: targetStartRunId,
+        });
+        yield* baseSql`
+          INSERT INTO orchestration_v2_effect_outbox (
+            effect_id, command_id, thread_id, effect_type, payload_json, status,
+            attempt_count, available_at, created_at, updated_at, completed_at
+          ) VALUES (
+            'effect:target-start', 'cmd:target-start', ${threadId},
+            'provider-turn.start', ${targetStartPayload}, 'succeeded',
+            1, ${seedNowIso}, ${seedNowIso}, ${seedNowIso}, ${seedNowIso}
+          )
+        `;
+
+        currentLabel = "preAnalyze:getRunStartEffectIds";
+        assert.deepStrictEqual(
+          yield* store.getRunStartEffectIds({ threadId, runId: targetStartRunId }),
+          ["effect:target-start"],
+        );
+        currentLabel = "";
+
         yield* baseSql`ANALYZE`;
+
+        currentLabel = "postAnalyze:getRunStartEffectIds";
+        assert.deepStrictEqual(
+          yield* store.getRunStartEffectIds({ threadId, runId: targetStartRunId }),
+          ["effect:target-start"],
+        );
+        currentLabel = "";
 
         // Capture idle worker queries when only settled receipts exist.
         currentLabel = "idle:claimNextTarget";
@@ -1426,33 +1478,46 @@ describe("ThreadTaskStopStore", () => {
           );
           const details = planRows.map((row) => row.detail);
           const joined = details.join(" | ");
-          // Never scan the full targets table (which contains terminal receipts).
+          // Never scan the full targets or outbox table (which contain historical rows).
           assert.isFalse(
             details.some(
               (detail) =>
-                detail.includes("SCAN orchestration_v2_thread_task_stop_targets") &&
+                (detail.includes("SCAN orchestration_v2_thread_task_stop_targets") ||
+                  detail.includes("SCAN orchestration_v2_effect_outbox")) &&
                 !detail.includes("USING INDEX") &&
                 !detail.includes("USING COVERING INDEX"),
             ),
             `[${entry.label}] full table scan detected: ${joined}`,
           );
-          // Never allocate a temporary B-tree sort for claim, due-time, drain, or coalesce.
+          // Never allocate a temporary B-tree sort for claim, due-time, drain, coalesce, or start lookup.
           assert.isFalse(
             details.some((detail) => detail.includes("USE TEMP B-TREE")),
             `[${entry.label}] temp B-tree detected: ${joined}`,
           );
-          // Must bind to one of the unsettled partial indexes (terminal receipts never enter them).
-          assert.isTrue(
-            details.some(
-              (detail) =>
-                detail.includes("orchestration_v2_thread_task_stop_targets_pending_claim_idx") ||
-                detail.includes("orchestration_v2_thread_task_stop_targets_claimed_claim_idx") ||
-                detail.includes("orchestration_v2_thread_task_stop_targets_coalesce_idx") ||
-                detail.includes("orchestration_v2_thread_task_stop_targets_unsettled_idx") ||
-                detail.includes("orchestration_v2_thread_task_stop_targets_leader_idx"),
-            ),
-            `[${entry.label}] expected partial index seek, got: ${joined}`,
-          );
+          if (entry.sqlText.includes("orchestration_v2_effect_outbox")) {
+            assert.isTrue(
+              details.some(
+                (detail) =>
+                  detail.includes("SEARCH orchestration_v2_effect_outbox USING") &&
+                  detail.includes("orchestration_v2_effect_outbox_start_run_idx") &&
+                  detail.includes("thread_id=? AND <expr>=?"),
+              ),
+              `[${entry.label}] expected exact index seek on orchestration_v2_effect_outbox_start_run_idx, got: ${joined}`,
+            );
+          } else {
+            // Must bind to one of the unsettled partial indexes (terminal receipts never enter them).
+            assert.isTrue(
+              details.some(
+                (detail) =>
+                  detail.includes("orchestration_v2_thread_task_stop_targets_pending_claim_idx") ||
+                  detail.includes("orchestration_v2_thread_task_stop_targets_claimed_claim_idx") ||
+                  detail.includes("orchestration_v2_thread_task_stop_targets_coalesce_idx") ||
+                  detail.includes("orchestration_v2_thread_task_stop_targets_unsettled_idx") ||
+                  detail.includes("orchestration_v2_thread_task_stop_targets_leader_idx"),
+              ),
+              `[${entry.label}] expected partial index seek, got: ${joined}`,
+            );
+          }
         }
       }).pipe(Effect.scoped, Effect.provide(makeStoreLayer())),
   );
@@ -4936,14 +5001,43 @@ describe("ThreadTaskStopService integration", () => {
     () =>
       Effect.gen(function* () {
         const tableRowsRead = new Map<string, number>();
+        const capturedOutboxStartQueries: Array<{
+          readonly sqlText: string;
+          readonly params: ReadonlyArray<unknown>;
+        }> = [];
         let counting = false;
+        let reactionSteerWait:
+          | { readonly runId: RunId; readonly deferred: Deferred.Deferred<void> }
+          | undefined;
         const harness = makeIntegrationHarness({
           wrapSql: (baseSql) =>
             new Proxy(baseSql, {
               apply(target, thisArg, argArray) {
                 const stmt = Reflect.apply(target, thisArg, argArray);
-                if (!counting || !Array.isArray(argArray[0])) return stmt;
-                const [sqlText] = stmt.compile();
+                if (!Array.isArray(argArray[0])) return stmt;
+                const [sqlText, params] = stmt.compile();
+                if (
+                  reactionSteerWait !== undefined &&
+                  /^\s*SELECT\s+payload_json\s+FROM\s+orchestration_v2_projection_turn_items\b/i.test(
+                    sqlText,
+                  ) &&
+                  params.includes(JSON.stringify([reactionSteerWait.runId])) &&
+                  params.includes('["user_message"]') &&
+                  params.includes('["pending"]')
+                ) {
+                  const targetDeferred = reactionSteerWait.deferred;
+                  return Effect.tap(
+                    stmt as Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
+                    () => Deferred.succeed(targetDeferred, undefined),
+                  );
+                }
+                if (!counting) return stmt;
+                if (
+                  sqlText.includes("FROM orchestration_v2_effect_outbox") &&
+                  sqlText.includes("provider-turn.start")
+                ) {
+                  capturedOutboxStartQueries.push({ sqlText, params });
+                }
                 const match = sqlText.match(
                   /^\s*SELECT\s+payload_json\s+FROM\s+(orchestration_v2_projection_[a-z_]+)/i,
                 );
@@ -5189,6 +5283,180 @@ describe("ThreadTaskStopService integration", () => {
             startMeasured.counts.get("orchestration_v2_projection_run_attempts") ?? 0,
             1,
           );
+
+          // 5. Second independent cancelStart (resolve_missing_row on ended start): bounded reads AND
+          //    indexed covering outbox start-run lookup (never scanning the 35+ historical starts).
+          capturedOutboxStartQueries.length = 0;
+          const missingStartMeasured = yield* measureApply({
+            requestId: uuid(2705),
+            selection: startCand.selection,
+          });
+          assert.strictEqual(missingStartMeasured.result.receipt.totals.ended, 1);
+          assert.isAtMost(
+            missingStartMeasured.counts.get("orchestration_v2_projection_runs") ?? 0,
+            1,
+          );
+          assert.strictEqual(
+            missingStartMeasured.counts.get("orchestration_v2_projection_messages") ?? 0,
+            0,
+          );
+          assert.isAtMost(
+            missingStartMeasured.counts.get("orchestration_v2_projection_run_attempts") ?? 0,
+            1,
+          );
+          assert.strictEqual(capturedOutboxStartQueries.length, 1);
+          const sqlClient = yield* SqlClient.SqlClient;
+          const missingStartPlan = yield* sqlClient.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${capturedOutboxStartQueries[0]!.sqlText}`,
+            capturedOutboxStartQueries[0]!.params,
+          );
+          const missingStartPlanJoined = missingStartPlan.map((row) => row.detail).join(" | ");
+          assert.isTrue(
+            missingStartPlan.some(
+              (row) =>
+                row.detail.includes("SEARCH orchestration_v2_effect_outbox USING") &&
+                row.detail.includes("orchestration_v2_effect_outbox_start_run_idx") &&
+                row.detail.includes("thread_id=? AND <expr>=?"),
+            ),
+            `Expected exact index seek for missing-row cancelStart proof, got: ${missingStartPlanJoined}`,
+          );
+
+          // 6. Pruned outbox start row: unavailable generation proof must refuse with stale_generation.
+          if (startCand.fence.kind !== "initialStart") {
+            return assert.fail("expected initialStart fence");
+          }
+          yield* sqlClient`
+            DELETE FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${tid} AND effect_id = ${startCand.fence.effectId}
+          `;
+          const prunedStartMeasured = yield* measureApply({
+            requestId: uuid(2706),
+            selection: startCand.selection,
+          });
+          assert.strictEqual(prunedStartMeasured.result.receipt.totals.refused, 1);
+          const prunedStored = Option.getOrThrow(yield* stopStore.getOperation(uuid(2706)));
+          assert.deepStrictEqual(prunedStored.targets[0]?.outcome, {
+            state: "refused",
+            reason: "stale_generation",
+          });
+
+          // 7. Later run completion on a long-history thread whose only held entry is a Tasks hold:
+          //    releaseUnattendedHolds must filter for eligible automatic holds BEFORE loading thread history.
+          yield* sendMessage(tid, "foreground-before-hold", "start_immediately");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("send:p2-7-unattended-held"),
+            threadId: tid,
+            messageId: MessageId.make("msg:p2-7-unattended-held"),
+            text: "agent-queued-held-by-tasks",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const workBeforeHold = yield* tasksRead.readLocal({ owner, authority: defaultAuthority });
+          const holdPlan = planThreadTasksStopAll({
+            owner,
+            audience: defaultAuthority.audience,
+            work: workBeforeHold,
+          });
+          if (holdPlan.kind !== "ready") return assert.fail("expected ready hold plan");
+          const holdAllResult = yield* instrumentedStop.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: uuid(2707),
+              selection: {
+                kind: "all",
+                actionSetStamp: holdPlan.stopAll.actionSetStamp,
+              },
+            },
+          });
+          assert.isAbove(
+            holdAllResult.receipt.totals.confirmed,
+            0,
+            `holdAllResult=${JSON.stringify(holdAllResult.receipt)}`,
+          );
+          // Start and complete a subsequent agent run (which does NOT clear Tasks holds) while
+          // measuring runs/messages read by the completion reactor's releaseUnattendedHolds.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("send:p2-7-later-agent"),
+            threadId: tid,
+            messageId: MessageId.make("msg:p2-7-later-agent"),
+            text: "later-agent-run",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const projBeforeComplete = yield* orchestrator.getThreadProjection(tid);
+          const heldTaskRuns = projBeforeComplete.runs.filter(
+            (r) => r.status === "queued" && r.queueHoldReason === "tasks_stop",
+          );
+          assert.isAbove(heldTaskRuns.length, 0);
+          const laterRun = projBeforeComplete.runs.find(
+            (r) => r.userMessageId === MessageId.make("msg:p2-7-later-agent"),
+          )!;
+          const laterAttempt = projBeforeComplete.attempts.find(
+            (a) => a.id === laterRun.activeAttemptId,
+          )!;
+          const completeNow = yield* DateTime.now;
+          const reactionDone = yield* Deferred.make<void>();
+          tableRowsRead.clear();
+          reactionSteerWait = { runId: laterRun.id, deferred: reactionDone };
+          counting = true;
+          const completedLater = yield* eventSink.writeIfRunCurrent({
+            threadId: tid,
+            runId: laterRun.id,
+            activeAttemptId: laterAttempt.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make("p2-7-later-att-done"),
+                type: "run-attempt.updated",
+                threadId: tid,
+                runId: laterRun.id,
+                occurredAt: completeNow,
+                payload: {
+                  ...laterAttempt,
+                  status: "completed",
+                  startedAt: completeNow,
+                  completedAt: completeNow,
+                },
+              },
+              {
+                id: EventId.make("p2-7-later-run-done"),
+                type: "run.updated",
+                threadId: tid,
+                runId: laterRun.id,
+                occurredAt: completeNow,
+                payload: {
+                  ...laterRun,
+                  status: "completed",
+                  startedAt: completeNow,
+                  completedAt: completeNow,
+                },
+              },
+            ],
+          });
+          assert.isTrue(completedLater.committed);
+          yield* Deferred.await(reactionDone);
+          counting = false;
+          reactionSteerWait = undefined;
+          // Only the held queued runs from getHeldQueuedRuns may be read — NEVER all 36+ historical runs!
+          assert.isAtMost(
+            tableRowsRead.get("orchestration_v2_projection_runs") ?? 0,
+            heldTaskRuns.length,
+          );
+          assert.strictEqual(tableRowsRead.get("orchestration_v2_projection_messages") ?? 0, 0);
+          const projAfterComplete = yield* orchestrator.getThreadProjection(tid);
+          for (const heldRun of heldTaskRuns) {
+            const after = projAfterComplete.runs.find((r) => r.id === heldRun.id);
+            assert.strictEqual(after?.queueHeld, true);
+            assert.strictEqual(after?.queueHoldReason, "tasks_stop");
+          }
         }).pipe(Effect.provide(harness));
       }),
   );
