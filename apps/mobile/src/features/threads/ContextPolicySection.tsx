@@ -285,7 +285,7 @@ function MobileContextPolicyEditor(props: {
     clearErrors();
     let payload: ThreadContextPolicy | null;
     if (mode === "defaults") {
-      payload = policy.projectDefault !== undefined ? { mode: "providerDefaults" } : null;
+      payload = { mode: "providerDefaults" };
     } else if (mode === "off") {
       payload = { mode: "off" };
     } else {

@@ -946,4 +946,60 @@ describe("AgentPanel Context Policy controls", () => {
       .not.toBeInTheDocument();
     expect(mockState.contextPolicyEnabledChecks).toEqual([]);
   });
+
+  it("saves explicit providerDefaults bypass when toggling Custom threshold off without a project default, keeping null on explicit reset", async () => {
+    const cmdId = CommandId.make("cmd-custom-1");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+    };
+    const panel = makeContextPolicyPanel({
+      capability: cap,
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      threadContextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      threadContextPolicyRevision: cmdId,
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: cmdId },
+        policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      },
+    });
+    setup({ panel, canEditContextPolicy: true });
+    const ref: ScopedThreadRef = { environmentId: ENV_ID, threadId: THREAD_A };
+    await using screen = await render(directPanelElement(ref, 320));
+
+    await screen.getByRole("button", { name: "Edit policy", exact: true }).click();
+    await screen.getByRole("switch", { name: "Custom threshold" }).click();
+    await screen.getByRole("button", { name: "Apply", exact: true }).click();
+    expect(mockState.savedPolicies).toHaveLength(1);
+    expect(mockState.savedPolicies[0]!.contextPolicy).toEqual({ mode: "providerDefaults" });
+
+    // Explicit Reset to defaults still saves null (inheritance).
+    await screen.getByRole("button", { name: "Edit policy", exact: true }).click();
+    await screen.getByRole("button", { name: "Reset to defaults", exact: true }).click();
+    expect(mockState.savedPolicies).toHaveLength(2);
+    expect(mockState.savedPolicies[1]!.contextPolicy).toBeNull();
+
+    // When a project default is added later, a thread that saved providerDefaults stays bypassed.
+    const afterProjectDefault = makeContextPolicyPanel({
+      capability: cap,
+      maxTokens: 200_000,
+      usedTokens: 60_000,
+      projectDefault: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_000 } },
+      threadContextPolicy: { mode: "providerDefaults" },
+      threadContextPolicyRevision: CommandId.make("cmd-bypass-1"),
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: CommandId.make("cmd-bypass-1") },
+        policy: { mode: "providerDefaults" },
+      },
+    });
+    mockState.panel = afterProjectDefault;
+    await screen.rerender(directPanelElement(ref, 320));
+    await expect.element(screen.getByText("Thread bypasses project default")).toBeVisible();
+    await expect.element(screen.getByText("Provider defaults").first()).toBeVisible();
+  });
 });

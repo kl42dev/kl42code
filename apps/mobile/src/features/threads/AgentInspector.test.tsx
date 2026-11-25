@@ -2205,3 +2205,190 @@ it("edits mobile Context policy via stepper buttons and numeric input, reuses Co
   expect(mocks.directEnvironmentCalls).toEqual([]);
   expect(mocks.contextPolicyPermissionCalls).toEqual([]);
 });
+
+it("saves explicit providerDefaults bypass on mobile when toggling Custom threshold off without a project default, keeping null on reset", async () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("policy-bypass-env");
+  const threadId = ThreadId.make("thread-policy-bypass");
+  const threadRef = { environmentId, threadId };
+  const activePtId = ProviderThreadId.make("pt-bypass");
+  const sessionId = ProviderSessionId.make("sess-bypass");
+  const cmdId = CommandId.make("cmd-custom-mobile");
+
+  const shell = makeThreadShell({
+    id: threadId,
+    activeProviderThreadId: activePtId,
+  });
+  const baseProjection: OrchestrationV2ThreadProjection = {
+    ...makeThreadProjection(shell),
+    thread: {
+      ...makeThreadProjection(shell).thread,
+      contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      contextPolicyRevision: cmdId,
+    },
+    effectiveContextPolicy: {
+      key: { source: "thread", revision: cmdId },
+      policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+    },
+    providerThreads: [
+      {
+        id: activePtId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: sampleProviderInstanceId,
+        providerSessionId: sessionId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "native-bypass",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: sampleTimestamp,
+        updatedAt: sampleTimestamp,
+        nativeMetadata: { modelSelection: sampleModelSelection },
+        contextUsage: { usedTokens: 60_000, maxTokens: 200_000 },
+      },
+    ],
+  };
+
+  const makeConfig = (projectDefault?: {
+    readonly mode: "threshold";
+    readonly at: { readonly unit: "windowShare"; readonly basisPoints: number };
+  }) =>
+    ({
+      environment: {
+        id: environmentId,
+        label: "Mac Studio",
+        capabilities: { threadUsageTotals: true, threadContextPolicy: true },
+      },
+      providers: [
+        {
+          instanceId: sampleProviderInstanceId,
+          driver: ProviderDriverKind.make("codex"),
+          displayName: "Codex",
+          models: [],
+          auth: { status: "authenticated" },
+          capabilities: {
+            context: {
+              usageReporting: "live",
+              manualCompaction: true,
+              autoCompaction: {
+                mode: "native",
+                threadPolicy: {
+                  mode: "native",
+                  thresholds: 1,
+                  canDisableRoutine: false,
+                  scope: "session",
+                  applies: "nextSession",
+                  limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+                },
+              },
+            },
+          },
+        },
+      ],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        projectSettingsOverrides:
+          projectDefault === undefined
+            ? {}
+            : {
+                [sampleProjectId]: {
+                  contextPolicy: projectDefault,
+                  contextPolicyRevision: "rev-proj-1",
+                },
+              },
+      },
+    }) as unknown as ServerConfig;
+
+  screen.setEnvironmentThreads(environmentId, { threads: [shell] });
+  mocks.detailStructures.set(threadRefKey(threadRef), {
+    environmentId,
+    projection: baseProjection,
+  });
+  mocks.remoteRuntimeByEnv.set(environmentId, { serverConfig: makeConfig() });
+  screen.registry.set(mocks.contextPolicyPermittedAtom!, true);
+
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+    />,
+  );
+
+  const clickByText = (text: string) => {
+    const button = Array.from(screen.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === text,
+    );
+    expect(button).toBeDefined();
+    act(() => button!.click());
+  };
+
+  clickByText("Edit policy");
+  const customSwitch = screen.container.querySelector('[role="switch"]') as HTMLButtonElement;
+  act(() => customSwitch.click());
+  await act(async () => {
+    const apply = Array.from(screen.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Apply",
+    )!;
+    apply.click();
+    await Promise.resolve();
+  });
+  expect(mocks.dispatchedCommands).toHaveLength(1);
+  expect(mocks.dispatchedCommands[0]!.input.contextPolicy).toEqual({ mode: "providerDefaults" });
+
+  // Explicit Reset to defaults saves null.
+  clickByText("Edit policy");
+  await act(async () => {
+    const reset = Array.from(screen.container.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Reset to defaults",
+    )!;
+    reset.click();
+    await Promise.resolve();
+  });
+  expect(mocks.dispatchedCommands).toHaveLength(2);
+  expect(mocks.dispatchedCommands[1]!.input.contextPolicy).toBeNull();
+
+  // Adding a project default later keeps the providerDefaults thread bypassed.
+  mocks.remoteRuntimeByEnv.set(environmentId, {
+    serverConfig: makeConfig({
+      mode: "threshold",
+      at: { unit: "windowShare", basisPoints: 7_000 },
+    }),
+  });
+  mocks.detailStructures.set(threadRefKey(threadRef), {
+    environmentId,
+    projection: {
+      ...baseProjection,
+      thread: {
+        ...baseProjection.thread,
+        contextPolicy: { mode: "providerDefaults" },
+        contextPolicyRevision: CommandId.make("cmd-bypass-mobile"),
+      },
+      effectiveContextPolicy: {
+        key: { source: "thread", revision: CommandId.make("cmd-bypass-mobile") },
+        policy: { mode: "providerDefaults" },
+      },
+    },
+  });
+  screen.render(
+    <AgentInspector
+      threadRef={threadRef}
+      projectPath="/repo"
+      compactDisabled={false}
+      onSendCommand={async () => null}
+      active
+    />,
+  );
+  expect(screen.container.textContent).toContain("Thread bypasses project default");
+  expect(screen.container.textContent).toContain("Provider defaults");
+});
