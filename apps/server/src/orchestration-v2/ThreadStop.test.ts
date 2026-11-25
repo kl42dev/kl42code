@@ -3452,3 +3452,387 @@ it.effect.each(["ordinary", "trusted-operator"] as const)(
       assert.isUndefined(runBAfterUserSend?.queueHoldReason);
     }).pipe(Effect.provide(makeTasksStopLayer())),
 );
+
+it.effect(
+  "queued-run.start emits queueHeld: false events for unheld and automatic siblings while excluding unrelated explicit Tasks holds",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const stopStore = yield* ThreadTaskStopStore;
+      const tasksEnvId = EnvironmentId.make("env:tasks-stop-test");
+      const projectId = ProjectId.make("project:tasks-stop-test");
+      const authority: ThreadTasksAuthority = {
+        audience: "ordinary",
+        sessionId: AuthSessionId.make("sess:queued-start-siblings"),
+        principal: "op:queued-start",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      };
+
+      // 1. Ordinary thread with NO Tasks Stop and two unheld queued runs:
+      //    queued-run.start writes run.updated(queueHeld: false) for BOTH selected and unheld sibling.
+      const ordinaryTid = ThreadId.make("thread:queued-start-ordinary-siblings");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:queued-start-ordinary"),
+        threadId: ordinaryTid,
+        projectId,
+        title: "Ordinary queued start",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:ord-fg"),
+        threadId: ordinaryTid,
+        messageId: MessageId.make("msg:ord-fg"),
+        text: "fg",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:ord-q1"),
+        threadId: ordinaryTid,
+        messageId: MessageId.make("msg:ord-q1"),
+        text: "q1",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:ord-q2"),
+        threadId: ordinaryTid,
+        messageId: MessageId.make("msg:ord-q2"),
+        text: "q2",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const ordBefore = yield* orchestrator.getThreadProjection(ordinaryTid);
+      const ordFg = ordBefore.runs[0]!;
+      const ordQ1 = ordBefore.runs[1]!;
+      const ordQ2 = ordBefore.runs[2]!;
+      assert.isUndefined(ordQ1.queueHeld);
+      assert.isUndefined(ordQ2.queueHeld);
+      // End foreground run through runtime-reconcile so neither queued sibling is auto-promoted yet.
+      const now1 = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:ord-fg"),
+        events: [
+          {
+            id: EventId.make("ord-fg-interrupted"),
+            type: "run.updated",
+            threadId: ordinaryTid,
+            runId: ordFg.id,
+            occurredAt: now1,
+            payload: { ...ordFg, status: "interrupted", completedAt: now1 },
+          },
+        ],
+      });
+
+      const ordStartCmd = CommandId.make("queued-start:ordinary-q1");
+      const ordDispatch = yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: ordStartCmd,
+        threadId: ordinaryTid,
+        runId: ordQ1.id,
+      });
+      const ordReleased = ordDispatch.storedEvents
+        .filter((stored) => stored.event.type === "run.updated")
+        .map((stored) =>
+          stored.event.type === "run.updated"
+            ? ([stored.event.payload.id, stored.event.payload.queueHeld] as const)
+            : null,
+        )
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      assert.deepStrictEqual(ordReleased, [
+        [ordQ1.id, false],
+        [ordQ2.id, false],
+      ]);
+      const ordAfter = yield* orchestrator.getThreadProjection(ordinaryTid);
+      assert.strictEqual(ordAfter.runs.find((r) => r.id === ordQ2.id)?.queueHeld, false);
+
+      // 2. Mixed thread: selected Tasks-held run + unheld sibling + automatically held sibling +
+      //    unrelated explicit Tasks-held sibling. Only the unrelated explicit hold is excluded.
+      const mixedTid = ThreadId.make("thread:queued-start-mixed-siblings");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:queued-start-mixed"),
+        threadId: mixedTid,
+        projectId,
+        title: "Mixed queued start",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:mix-fg"),
+        threadId: mixedTid,
+        messageId: MessageId.make("msg:mix-fg"),
+        text: "fg",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      // Admit foreground run to running so Stop all holds the queued entries cleanly.
+      const mixProj0 = yield* orchestrator.getThreadProjection(mixedTid);
+      const mixFg = mixProj0.runs[0]!;
+      const mixFgAtt = mixProj0.attempts.find((a) => a.id === mixFg.activeAttemptId)!;
+      const nowMix = yield* DateTime.now;
+      const mixAdmit = yield* eventSink.writeIfRunCurrent({
+        threadId: mixedTid,
+        runId: mixFg.id,
+        activeAttemptId: mixFgAtt.id,
+        expectedStatus: "starting",
+        events: [
+          {
+            id: EventId.make("mix-fg-pturn"),
+            type: "provider-turn.updated",
+            threadId: mixedTid,
+            runId: mixFg.id,
+            occurredAt: nowMix,
+            payload: {
+              id: ProviderTurnId.make("pturn:mix-fg"),
+              providerThreadId: mixFg.providerThreadId!,
+              nodeId: mixFg.rootNodeId!,
+              runAttemptId: mixFgAtt.id,
+              nativeTurnRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: "native:mix-fg",
+                strength: "strong",
+              },
+              ordinal: 1,
+              status: "running",
+              startedAt: nowMix,
+              completedAt: null,
+            },
+          },
+          {
+            id: EventId.make("mix-fg-att"),
+            type: "run-attempt.updated",
+            threadId: mixedTid,
+            runId: mixFg.id,
+            occurredAt: nowMix,
+            payload: {
+              ...mixFgAtt,
+              status: "running",
+              providerTurnId: ProviderTurnId.make("pturn:mix-fg"),
+              startedAt: nowMix,
+            },
+          },
+          {
+            id: EventId.make("mix-fg-run"),
+            type: "run.updated",
+            threadId: mixedTid,
+            runId: mixFg.id,
+            occurredAt: nowMix,
+            payload: { ...mixFg, status: "running", startedAt: nowMix },
+          },
+        ],
+      });
+      assert.isTrue(mixAdmit.committed);
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:mix-sel"),
+        threadId: mixedTid,
+        messageId: MessageId.make("msg:mix-sel"),
+        text: "selected-tasks-held",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:mix-tasks"),
+        threadId: mixedTid,
+        messageId: MessageId.make("msg:mix-tasks"),
+        text: "other-tasks-held",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const mixBeforeHold = yield* orchestrator.getThreadProjection(mixedTid);
+      const mixSel = mixBeforeHold.runs[1]!;
+      const mixTasks = mixBeforeHold.runs[2]!;
+      const owner = { environmentId: tasksEnvId, threadId: mixedTid };
+      const buildQueueCand = (run: (typeof mixBeforeHold.runs)[number], idx: number) =>
+        Effect.gen(function* () {
+          const qg = Option.getOrElse(
+            yield* stopStore.getRunQueueGeneration({ threadId: mixedTid, runId: run.id }),
+            () => "",
+          );
+          const fence = {
+            kind: "queue" as const,
+            runId: run.id,
+            messageId: run.userMessageId,
+            attemptId: run.activeAttemptId,
+            queueGeneration: qg,
+            origin: "human" as const,
+            held: run.queueHeld === true,
+          };
+          const rowKey = idx.toString(16).padStart(64, "0") as ThreadTaskKey;
+          const selection = {
+            kind: "row" as const,
+            action: "removeQueued" as const,
+            locator: { kind: "run" as const, runId: run.id },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: tasksEnvId,
+              threadId: mixedTid,
+              action: "removeQueued",
+              fence,
+            }),
+          };
+          return {
+            row: {
+              key: rowKey,
+              kind: "queue" as const,
+              status: "waiting" as const,
+              origin: "human" as const,
+              ordinal: run.ordinal,
+              requestedAt: run.requestedAt,
+              control: selection,
+            },
+            candidate: { rowKey, owner, kind: "row" as const, selection, fence },
+          };
+        });
+      const c1 = yield* buildQueueCand(mixSel, 1);
+      const c2 = yield* buildQueueCand(mixTasks, 2);
+      const mixWork: ThreadTaskActiveWork = {
+        owner,
+        ownerAvailability: "complete",
+        sources: [],
+        backgroundOwners: [],
+        rows: [c1.row, c2.row],
+        candidates: [c1.candidate, c2.candidate],
+      };
+      const mixPlan = planThreadTasksStopAll({ owner, audience: "ordinary", work: mixWork });
+      if (mixPlan.kind !== "ready") return assert.fail("expected ready mixPlan");
+      const mixService = yield* ThreadTaskStopService.pipe(
+        Effect.provide(
+          Layer.fresh(layerThreadTaskStopService).pipe(
+            Layer.provide(
+              Layer.succeed(ThreadTasksService, {
+                readLocal: () => Effect.succeed(mixWork),
+                readSnapshot: () => Effect.die("unused"),
+                subscribe: () => Stream.empty,
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* mixService.apply({
+        owner,
+        authority,
+        request: {
+          threadId: mixedTid,
+          requestId: ThreadTaskRequestId.make("00000000-0000-4000-8000-000000007701"),
+          selection: { kind: "all", actionSetStamp: mixPlan.stopAll.actionSetStamp },
+        },
+      });
+
+      // Add an automatically held sibling (agent send inherits reasonless hold) and an unheld sibling.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:mix-auto"),
+        threadId: mixedTid,
+        messageId: MessageId.make("msg:mix-auto"),
+        text: "auto-held-sibling",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send:mix-unheld"),
+        threadId: mixedTid,
+        messageId: MessageId.make("msg:mix-unheld"),
+        text: "unheld-sibling",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const mixProjBeforeStart = yield* orchestrator.getThreadProjection(mixedTid);
+      const mixAuto = mixProjBeforeStart.runs[3]!;
+      const mixUnheld = mixProjBeforeStart.runs[4]!;
+      assert.strictEqual(mixAuto.queueHeld, true);
+      assert.isUndefined(mixAuto.queueHoldReason);
+      // Clear queueHeld on mixUnheld and end mixFg via runtime-reconcile so all 4 queued runs are present.
+      const nowMix2 = yield* DateTime.now;
+      yield* eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:mix-setup"),
+        events: [
+          {
+            id: EventId.make("mix-unheld-clear"),
+            type: "run.updated",
+            threadId: mixedTid,
+            runId: mixUnheld.id,
+            occurredAt: nowMix2,
+            payload: { ...mixUnheld, queueHeld: undefined },
+          },
+          {
+            id: EventId.make("mix-fg-end"),
+            type: "run.updated",
+            threadId: mixedTid,
+            runId: mixFg.id,
+            occurredAt: nowMix2,
+            payload: { ...mixFg, status: "interrupted", completedAt: nowMix2 },
+          },
+        ],
+      });
+
+      const mixStartCmd = CommandId.make("queued-start:mixed-sel");
+      const mixDispatch = yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: mixStartCmd,
+        threadId: mixedTid,
+        runId: mixSel.id,
+      });
+      const mixReleased = mixDispatch.storedEvents
+        .filter((stored) => stored.event.type === "run.updated")
+        .map((stored) =>
+          stored.event.type === "run.updated"
+            ? ([
+                stored.event.payload.id,
+                stored.event.payload.queueHeld,
+                stored.event.payload.queueHoldReason,
+              ] as const)
+            : null,
+        )
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      assert.deepStrictEqual(mixReleased, [
+        [mixSel.id, false, undefined],
+        [mixAuto.id, false, undefined],
+        [mixUnheld.id, false, undefined],
+      ]);
+      const mixAfter = yield* orchestrator.getThreadProjection(mixedTid);
+      const mixTasksAfter = mixAfter.runs.find((r) => r.id === mixTasks.id);
+      assert.strictEqual(mixTasksAfter?.status, "queued");
+      assert.strictEqual(mixTasksAfter?.queueHeld, true);
+      assert.strictEqual(mixTasksAfter?.queueHoldReason, "tasks_stop");
+      assert.strictEqual(mixAfter.runs.find((r) => r.id === mixAuto.id)?.queueHeld, false);
+      assert.strictEqual(mixAfter.runs.find((r) => r.id === mixUnheld.id)?.queueHeld, false);
+    }).pipe(Effect.provide(makeTasksStopLayer())),
+);

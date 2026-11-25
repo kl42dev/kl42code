@@ -16787,7 +16787,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const runsToRelease =
           selectedRunId === undefined
             ? queued
-            : queued.filter((run) => run.id === selectedRunId || isAutomaticQueueHold(run));
+            : queued.filter((run) => run.id === selectedRunId || !isExplicitQueueHold(run));
         for (const run of runsToRelease) {
           yield* emit(
             events,
