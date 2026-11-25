@@ -27,6 +27,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ScheduledTaskId,
   ThreadId,
+  ThreadTasksError,
   type ApplyThreadTaskActionInputV1,
   type AuthSessionState,
   type ServerConfig,
@@ -1421,4 +1422,133 @@ it("surfaces owner unavailability reasons on completed zero-row cuts and gates R
   await expect
     .element(screen.getByRole("button", { name: "Recent stops", exact: true }))
     .toBeVisible();
+});
+
+it("replays the same requestId after a lost reply, uses a new requestId after a definite failure, and shows the typed stale refusal reason (P2-2)", async () => {
+  setup();
+  const localEnv = EnvironmentId.make("local-owner");
+  const localThread = ThreadId.make("thread");
+  const tasksState = buildStateFromFixture(threadTasksFixtures.local);
+
+  const seenRequestIds: string[] = [];
+  let attempt = 0;
+  const override: ThreadTasksOverride = {
+    getDirectState: () => tasksState,
+    isActionAllowed: () => true,
+    dispatchAction: async (input) => {
+      seenRequestIds.push(input.requestId);
+      attempt += 1;
+      if (attempt === 1) {
+        return { _tag: "Failure", error: new Error("WebSocket transport disconnected") };
+      }
+      if (attempt === 2) {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            receipt: {
+              ...threadTaskStopReceiptFixtures.history.receipts[0],
+              operationId: input.requestId,
+              selectionKind: "row",
+              totals: {
+                accepted: 0,
+                outstanding: 0,
+                confirmed: 0,
+                ended: 0,
+                refused: 1,
+                unsupported: 0,
+                failed: 0,
+              },
+            },
+          },
+        };
+      }
+      if (attempt === 3) {
+        return {
+          _tag: "Failure",
+          error: new ThreadTasksError({ reason: "unavailable" }),
+        };
+      }
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          receipt: {
+            ...threadTaskStopReceiptFixtures.history.receipts[0],
+            operationId: input.requestId,
+            selectionKind: "row",
+            totals: {
+              accepted: 0,
+              outstanding: 0,
+              confirmed: 1,
+              ended: 0,
+              refused: 0,
+              unsupported: 0,
+              failed: 0,
+            },
+          },
+        },
+      };
+    },
+    fetchStopPage: async ({ request }) => {
+      if (request.page.kind === "targets") {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: request.page.operationId,
+            revision: 2,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: `${"0".repeat(63)}e`,
+                action: "stopNativeChild",
+                expectedGeneration: `${"0".repeat(62)}67`,
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        };
+      }
+      return { _tag: "Success", value: threadTaskStopReceiptFixtures.history };
+    },
+  };
+
+  await using screen = await render(
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <AgentPanel
+          threadRef={scopeThreadRef(localEnv, localThread)}
+          config={null}
+          projectPath={null}
+          environmentLabel="Local"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
+  );
+
+  const stopButton = screen.getByRole("button", { name: "Stop native child", exact: true });
+  await stopButton.click();
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+
+  await stopButton.click();
+  expect(seenRequestIds).toHaveLength(2);
+  expect(seenRequestIds[1]).toBe(seenRequestIds[0]);
+  await expect
+    .element(screen.getByText("Task changed before stopping. Refresh and try again."))
+    .toBeVisible();
+
+  // Attempt 3 fails with a definite ThreadTasksError; attempt 4 MUST mint a brand-new requestId.
+  await stopButton.click();
+  expect(seenRequestIds).toHaveLength(3);
+  expect(seenRequestIds[2]).not.toBe(seenRequestIds[1]);
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+
+  await stopButton.click();
+  expect(seenRequestIds).toHaveLength(4);
+  expect(seenRequestIds[3]).not.toBe(seenRequestIds[2]);
 });
