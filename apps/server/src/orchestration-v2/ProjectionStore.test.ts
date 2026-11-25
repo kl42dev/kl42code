@@ -12497,4 +12497,900 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "getThreadActiveWork matches unclaimed pending provider-turn.start effects and excludes retries",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const nowIso = DateTime.formatIso(now);
+        const threadId = ThreadId.make("thread:active-work-pending-start");
+        const runId = RunId.make("run:active-work-pending-start:1");
+        const retriedRunId = RunId.make("run:active-work-pending-start:2");
+        const attemptId = RunAttemptId.make("attempt:active-work-pending-start:1");
+        const rootNodeId = NodeId.make("node:active-work-pending-start:1");
+        const messageId = MessageId.make("msg:active-work-pending-start:1");
+
+        yield* store.apply({
+          id: EventId.make("event:active-work-start:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make("project:active-work"),
+            title: "Pending Start",
+            modelSelection,
+            providerInstanceId,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            lineage: {
+              parentThreadId: null,
+              rootThreadId: threadId,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            activeProviderThreadId: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:active-work-start:run1"),
+          type: "run.created",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: messageId,
+            rootNodeId,
+            activeAttemptId: attemptId,
+            status: "starting",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:active-work-start:attempt1"),
+          type: "run-attempt.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: attemptId,
+            runId,
+            attemptOrdinal: 1,
+            rootNodeId,
+            providerInstanceId,
+            providerThreadId: ProviderThreadId.make("pt:active-work:1"),
+            providerTurnId: null,
+            reason: "initial",
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+        });
+        yield* sql`
+          INSERT INTO orchestration_v2_effect_outbox (
+            effect_id, command_id, thread_id, effect_type, payload_json,
+            status, attempt_count, available_at, created_at, updated_at
+          ) VALUES
+            ('eff:unclaimed', 'cmd:1', ${threadId}, 'provider-turn.start',
+             ${JSON.stringify({ type: "provider-turn.start", runId })},
+             'pending', 0, ${nowIso}, ${nowIso}, ${nowIso}),
+            ('eff:retried', 'cmd:2', ${threadId}, 'provider-turn.start',
+             ${JSON.stringify({ type: "provider-turn.start", runId: retriedRunId })},
+             'pending', 1, ${nowIso}, ${nowIso}, ${nowIso}),
+            ('eff:running', 'cmd:3', ${threadId}, 'provider-turn.start',
+             ${JSON.stringify({ type: "provider-turn.start", runId: retriedRunId })},
+             'running', 1, ${nowIso}, ${nowIso}, ${nowIso})
+        `;
+
+        const activeWork = yield* store.getThreadActiveWork(threadId);
+        assert.deepStrictEqual(activeWork.pendingStartEffects, [
+          { effectId: "eff:unclaimed", runId },
+        ]);
+        assert.deepStrictEqual(
+          activeWork.runs.map((run) => run.id),
+          [runId],
+        );
+        assert.deepStrictEqual(
+          activeWork.attempts.map((attempt) => attempt.id),
+          [attemptId],
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "getDelegatedChildActiveStatus uses the delegated_from partial expression index against large settled history",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const parentEnv = EnvironmentId.make("env:parent-delegator");
+        const parentThread = ThreadId.make("thread:parent-delegator");
+        const sessionId = "session:link-origin-1";
+
+        const makeChildThread = (
+          id: ThreadId,
+          options: {
+            readonly delegatedFrom?: {
+              readonly environmentId: EnvironmentId;
+              readonly threadId: ThreadId;
+              readonly title: string;
+            };
+            readonly linkOriginSessionId?: string;
+            readonly deletedAt?: DateTime.Utc | null;
+          } = {},
+        ) =>
+          store.apply({
+            id: EventId.make(`event:child:${id}`),
+            type: options.deletedAt ? "thread.deleted" : "thread.created",
+            threadId: id,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id,
+              projectId: ProjectId.make("project:peer"),
+              title: `Thread ${id}`,
+              modelSelection,
+              providerInstanceId,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: id,
+                relationshipToParent: null,
+              },
+              forkedFrom: null,
+              activeProviderThreadId: null,
+              ...(options.delegatedFrom === undefined
+                ? {}
+                : { delegatedFrom: options.delegatedFrom }),
+              ...(options.linkOriginSessionId === undefined
+                ? {}
+                : {
+                    linkOrigin: {
+                      sessionId: options.linkOriginSessionId as never,
+                      label: "Parent Env",
+                      access: "full-access",
+                    },
+                  }),
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: options.deletedAt ?? null,
+            },
+          });
+
+        // Seed 150 unrelated settled threads to verify index usage over table scans.
+        for (let i = 0; i < 150; i += 1) {
+          yield* makeChildThread(ThreadId.make(`thread:settled-noise:${i}`));
+        }
+        const activeChild = ThreadId.make("thread:delegated:active");
+        const idleChild = ThreadId.make("thread:delegated:idle");
+        const mismatchedChild = ThreadId.make("thread:delegated:mismatch");
+        const deletedChild = ThreadId.make("thread:delegated:deleted");
+        const unrelatedChild = ThreadId.make("thread:settled-noise:0");
+        const missingChild = ThreadId.make("thread:delegated:missing");
+        const delegatedFrom = { environmentId: parentEnv, threadId: parentThread, title: "Parent" };
+
+        yield* makeChildThread(activeChild, { delegatedFrom, linkOriginSessionId: sessionId });
+        yield* makeChildThread(idleChild, { delegatedFrom, linkOriginSessionId: sessionId });
+        yield* makeChildThread(mismatchedChild, {
+          delegatedFrom,
+          linkOriginSessionId: "session:repaired-other",
+        });
+        yield* makeChildThread(deletedChild, {
+          delegatedFrom,
+          linkOriginSessionId: sessionId,
+          deletedAt: now,
+        });
+        yield* store.apply({
+          id: EventId.make("event:delegated-active-run"),
+          type: "run.created",
+          threadId: activeChild,
+          runId: RunId.make("run:delegated-active:1"),
+          occurredAt: now,
+          payload: {
+            id: RunId.make("run:delegated-active:1"),
+            threadId: activeChild,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:delegated-active:1"),
+            rootNodeId: NodeId.make("node:delegated-active:1"),
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        const { statements, tracer } = traceSqlStatements();
+        const { statuses } = yield* store
+          .getDelegatedChildActiveStatus({
+            parentEnvironmentId: parentEnv,
+            parentThreadId: parentThread,
+            childThreadIds: [
+              activeChild,
+              idleChild,
+              mismatchedChild,
+              deletedChild,
+              unrelatedChild,
+              missingChild,
+            ],
+            callerSessionId: sessionId,
+          })
+          .pipe(Effect.withTracer(tracer));
+
+        assert.deepStrictEqual(statuses, [
+          { threadId: activeChild, status: "active", activity: ["foreground"] },
+          { threadId: idleChild, status: "idle" },
+          { threadId: mismatchedChild, status: "provenance_mismatch" },
+          { threadId: deletedChild, status: "not_found" },
+          { threadId: unrelatedChild, status: "not_found" },
+          { threadId: missingChild, status: "not_found" },
+        ]);
+
+        const lookupQuery = statements.find((statement) =>
+          statement.includes("orchestration_v2_projection_threads_delegated_from_idx"),
+        );
+        assert.isDefined(lookupQuery);
+        const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${lookupQuery}`,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          plan.some((detail) =>
+            detail.includes("USING INDEX orchestration_v2_projection_threads_delegated_from_idx"),
+          ),
+          `Expected expression index plan, got: ${plan.join(" | ")}`,
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "avoids settled-history scans across long owner history, unrelated provider owners, and same-parent child batches",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+        const projectId = ProjectId.make("project:tasks-perf");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const modelSelection = {
+          provider: "codex",
+          instanceId: providerInstanceId,
+          model: "gpt-5.4",
+        } as const;
+        const longThread = ThreadId.make("thread:long-history");
+        const emptyThread = ThreadId.make("thread:empty-owner");
+        const parentEnv = EnvironmentId.make("env:parent-perf");
+        const parentThread = ThreadId.make("thread:parent-perf");
+        const callerSessionId = "session:parent-perf";
+
+        for (const tid of [longThread, emptyThread]) {
+          yield* store.apply({
+            id: EventId.make(`event:create:${tid}`),
+            type: "thread.created",
+            threadId: tid,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: tid,
+              projectId,
+              title: tid,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              lineage: {
+                parentThreadId: null,
+                rootThreadId: tid,
+                relationshipToParent: null,
+              },
+              forkedFrom: null,
+              activeProviderThreadId: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+        }
+
+        // Seed 200 settled runs + 200 settled nodes on longThread, plus 1 live run.
+        const isoNow = DateTime.formatIso(now);
+        for (let i = 1; i <= 200; i += 1) {
+          const runId = RunId.make(`run:settled:${i}`);
+          const nodeId = NodeId.make(`node:settled:${i}`);
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs (
+              run_id, thread_id, ordinal, provider, provider_thread_id, status, requested_at, completed_at, payload_json
+            ) VALUES (
+              ${runId}, ${longThread}, ${i}, 'codex', NULL, 'completed', ${isoNow}, ${isoNow},
+              ${JSON.stringify({
+                id: runId,
+                threadId: longThread,
+                ordinal: i,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: `msg:settled:${i}`,
+                rootNodeId: nodeId,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: isoNow,
+                startedAt: isoNow,
+                completedAt: isoNow,
+                checkpointId: null,
+                contextHandoffId: null,
+              })}
+            )
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_nodes (
+              node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status,
+              provider_thread_id, provider_turn_id, runtime_request_id, checkpoint_scope_id,
+              started_at, completed_at, payload_json
+            ) VALUES (
+              ${nodeId}, ${longThread}, ${runId}, NULL, ${nodeId}, 'root', 'completed',
+              NULL, NULL, NULL, NULL, ${isoNow}, ${isoNow}, '{}'
+            )
+          `;
+        }
+        yield* store.apply({
+          id: EventId.make("event:long-live-run"),
+          type: "run.created",
+          threadId: longThread,
+          runId: RunId.make("run:long:live"),
+          occurredAt: now,
+          payload: {
+            id: RunId.make("run:long:live"),
+            threadId: longThread,
+            ordinal: 201,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:long:live"),
+            rootNodeId: NodeId.make("node:long:live"),
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // Seed 200 unrelated provider threads with owner_node_id on another thread.
+        for (let i = 1; i <= 200; i += 1) {
+          const otherThread = `thread:other:${i}`;
+          const otherNode = `node:other:${i}`;
+          const otherPt = `pt:other:${i}`;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_nodes (
+              node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status,
+              provider_thread_id, provider_turn_id, runtime_request_id, checkpoint_scope_id,
+              started_at, completed_at, payload_json
+            ) VALUES (
+              ${otherNode}, ${otherThread}, NULL, NULL, ${otherNode}, 'root', 'completed',
+              NULL, NULL, NULL, NULL, ${isoNow}, ${isoNow}, '{}'
+            )
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_provider_threads (
+              provider_thread_id, thread_id, owner_node_id, provider, driver, provider_instance_id,
+              provider_session_id, status, first_run_ordinal, last_run_ordinal, updated_at, payload_json
+            ) VALUES (
+              ${otherPt}, NULL, ${otherNode}, 'codex', 'codex', ${providerInstanceId},
+              NULL, 'active', 1, 1, ${isoNow}, '{}'
+            )
+          `;
+        }
+
+        // Seed 200 children sharing the SAME parent, with settled run history on requested children.
+        for (let i = 1; i <= 200; i += 1) {
+          const cid = ThreadId.make(`thread:same-parent-child:${i}`);
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads (
+              thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+              active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+            ) VALUES (
+              ${cid}, ${projectId}, ${`Child ${i}`}, 'codex', 'full-access', 'default',
+              NULL, ${isoNow}, ${isoNow}, NULL, NULL,
+              ${JSON.stringify({
+                createdBy: "user",
+                creationSource: "web",
+                id: cid,
+                projectId,
+                title: `Child ${i}`,
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                lineage: {
+                  parentThreadId: null,
+                  rootThreadId: cid,
+                  relationshipToParent: null,
+                },
+                forkedFrom: null,
+                activeProviderThreadId: null,
+                delegatedFrom: {
+                  environmentId: parentEnv,
+                  threadId: parentThread,
+                  title: "Parent",
+                },
+                linkOrigin: {
+                  sessionId: callerSessionId,
+                  label: "Parent Env",
+                  access: "full-access",
+                },
+                createdAt: isoNow,
+                updatedAt: isoNow,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              })}
+            )
+          `;
+        }
+        const childA = ThreadId.make("thread:same-parent-child:1");
+        const childB = ThreadId.make("thread:same-parent-child:200");
+        yield* store.apply({
+          id: EventId.make("event:child-a-live-run"),
+          type: "run.created",
+          threadId: childA,
+          runId: RunId.make("run:child-a:live"),
+          occurredAt: now,
+          payload: {
+            id: RunId.make("run:child-a:live"),
+            threadId: childA,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:child-a:live"),
+            rootNodeId: NodeId.make("node:child-a:live"),
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        // 1. Long owner active-work query must NOT scan settled runs via thread_ordinal_idx.
+        const longTrace = traceSqlStatements();
+        const longWork = yield* store
+          .getThreadActiveWork(longThread)
+          .pipe(Effect.withTracer(longTrace.tracer));
+        assert.equal(longWork.runs.length, 1);
+        const ownerRunsSql = longTrace.statements.find(
+          (s) => s.includes("FROM orchestration_v2_projection_runs") && s.includes("ORDER BY"),
+        );
+        assert.isDefined(ownerRunsSql);
+        const ownerRunsPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${ownerRunsSql}`,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          ownerRunsPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_runs_thread_ordinal_idx"),
+          ),
+          `Owner runs query scanned settled history: ${ownerRunsPlan.join(" | ")}`,
+        );
+
+        // 2. Empty thread active-work query must NOT scan global owner_node_id provider threads.
+        const emptyTrace = traceSqlStatements();
+        const emptyWork = yield* store
+          .getThreadActiveWork(emptyThread)
+          .pipe(Effect.withTracer(emptyTrace.tracer));
+        assert.equal(emptyWork.providerThreads.length, 0);
+        for (const stmt of emptyTrace.statements) {
+          if (!stmt.includes("orchestration_v2_projection_provider_threads")) continue;
+          const ptPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${stmt}`,
+          )).map((row) => row.detail);
+          assert.isFalse(
+            ptPlan.some((detail) =>
+              detail.includes(
+                "orchestration_v2_projection_provider_threads_owner_idx (owner_node_id>?)",
+              ),
+            ),
+            `Empty thread scanned global provider owners: ${ptPlan.join(" | ")}`,
+          );
+        }
+
+        // 3. Peer child batch must bind thread_id inside the 3-column delegated_from index and batch child queries.
+        const childTrace = traceSqlStatements();
+        const { statuses } = yield* store
+          .getDelegatedChildActiveStatus({
+            parentEnvironmentId: parentEnv,
+            parentThreadId: parentThread,
+            childThreadIds: [childA, childB],
+            callerSessionId,
+          })
+          .pipe(Effect.withTracer(childTrace.tracer));
+        assert.deepStrictEqual(statuses, [
+          { threadId: childA, status: "active", activity: ["foreground"] },
+          { threadId: childB, status: "idle" },
+        ]);
+
+        const membershipSql = childTrace.statements.find((s) =>
+          s.includes("orchestration_v2_projection_threads_delegated_from_idx"),
+        );
+        assert.isDefined(membershipSql);
+        const membershipPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${membershipSql}`,
+        )).map((row) => row.detail);
+        assert.isTrue(
+          membershipPlan.some(
+            (detail) =>
+              detail.includes("orchestration_v2_projection_threads_delegated_from_idx") &&
+              detail.includes("thread_id=?"),
+          ),
+          `Peer child membership did not bound thread_id in index: ${membershipPlan.join(" | ")}`,
+        );
+
+        const childRunQueries = childTrace.statements.filter(
+          (s) =>
+            s.includes("FROM orchestration_v2_projection_runs") && s.includes("is_open_completion"),
+        );
+        assert.equal(
+          childRunQueries.length,
+          1,
+          `Expected 1 batched child runs query for 2 children, got ${childRunQueries.length}`,
+        );
+        const childRunsPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${childRunQueries[0]!}`,
+        )).map((row) => row.detail);
+        assert.isFalse(
+          childRunsPlan.some((detail) =>
+            detail.includes("orchestration_v2_projection_runs_thread_ordinal_idx"),
+          ),
+          `Child runs query scanned settled history: ${childRunsPlan.join(" | ")}`,
+        );
+
+        // 4. Scoped targeted active-work options skip unrelated table queries.
+        const targetedTrace = traceSqlStatements();
+        const targetedWork = yield* store
+          .getThreadActiveWork(longThread, {
+            includeRuns: false,
+            includeTurnItems: false,
+            includeRequests: false,
+            includeSubagents: false,
+            includeQueuedMessages: false,
+            includeProviderDetails: false,
+            includeChildren: false,
+          })
+          .pipe(Effect.withTracer(targetedTrace.tracer));
+        assert.equal(targetedWork.runs.length, 0);
+        assert.isFalse(
+          targetedTrace.statements.some((s) => s.includes("orchestration_v2_projection_runs")),
+        );
+        assert.isFalse(
+          targetedTrace.statements.some((s) =>
+            s.includes("orchestration_v2_projection_provider_threads"),
+          ),
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "getThreadActiveWork and child roster queries stay O(active) on settled items, settled nodes, rolled-back cohorts, and extract compact fields",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const isoNow = DateTime.formatIso(now);
+        const projectId = ProjectId.make("project:scale-v2");
+        const longThread = ThreadId.make("thread:scale-v2:long");
+        const otherThread = ThreadId.make("thread:scale-v2:other");
+        const parentEnv = EnvironmentId.make("env:scale-v2:parent");
+        const parentThread = ThreadId.make("thread:scale-v2:parent");
+        const callerSessionId = "session:scale-v2";
+
+        for (const [tid, delegated] of [
+          [longThread, true],
+          [otherThread, false],
+        ] as const) {
+          yield* store.apply({
+            id: EventId.make(`e:scale-v2:thread:${tid}`),
+            type: "thread.created",
+            threadId: tid,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: tid,
+              projectId,
+              title: tid,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              lineage: { parentThreadId: null, rootThreadId: tid, relationshipToParent: null },
+              forkedFrom: null,
+              activeProviderThreadId: null,
+              ...(delegated
+                ? {
+                    delegatedFrom: {
+                      environmentId: parentEnv,
+                      threadId: parentThread,
+                      title: "Parent",
+                    },
+                    linkOrigin: {
+                      sessionId: callerSessionId,
+                      label: "Parent",
+                      access: "full-access" as const,
+                    },
+                  }
+                : {}),
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+        }
+
+        // Seed 200 settled nodes and 200 settled turn items on longThread, plus 100 unrelated active owner-node provider threads on otherThread, plus 50 rolled-back open-completion runs on longThread.
+        for (let i = 1; i <= 200; i += 1) {
+          const nodeId = `node:scale-v2:long:${i}`;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, payload_json)
+            VALUES (${nodeId}, ${longThread}, NULL, NULL, ${nodeId}, 'root', 'completed', ${JSON.stringify({ id: nodeId, threadId: longThread, kind: "root", status: "completed" })})
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_turn_items (
+              turn_item_id, thread_id, run_id, node_id, provider_thread_id, provider_turn_id,
+              ordinal, type, status, updated_at, payload_json
+            ) VALUES (
+              ${`item:scale-v2:settled:${i}`}, ${longThread}, NULL, ${nodeId}, NULL, NULL,
+              ${i}, 'assistant_message', 'completed', ${isoNow},
+              ${JSON.stringify({ id: `item:scale-v2:settled:${i}`, type: "assistant_message", status: "completed" })}
+            )
+          `;
+        }
+        for (let i = 1; i <= 100; i += 1) {
+          const otherNode = `node:scale-v2:other:${i}`;
+          const otherPt = `pt:scale-v2:other:${i}`;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_nodes (node_id, thread_id, run_id, parent_node_id, root_node_id, kind, status, payload_json)
+            VALUES (${otherNode}, ${otherThread}, NULL, NULL, ${otherNode}, 'root', 'running', ${JSON.stringify({ id: otherNode, threadId: otherThread, kind: "root", status: "running" })})
+          `;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_provider_threads (
+              provider_thread_id, thread_id, owner_node_id, provider,
+              provider_session_id, status, first_run_ordinal, updated_at, payload_json
+            ) VALUES (
+              ${otherPt}, NULL, ${otherNode}, 'codex', NULL, 'active', ${i}, ${isoNow},
+              ${JSON.stringify({
+                id: otherPt,
+                appThreadId: null,
+                ownerNodeId: otherNode,
+                driver: "codex",
+                providerInstanceId,
+                providerSessionId: null,
+                status: "active",
+                pendingBackgroundTasks: [{ taskId: `bg:${i}`, kind: "command" }],
+              })}
+            )
+          `;
+        }
+        for (let i = 1; i <= 50; i += 1) {
+          const rbRunId = `run:scale-v2:rb:${i}`;
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_runs (
+              run_id, thread_id, ordinal, provider, provider_thread_id, status,
+              requested_at, completed_at, payload_json
+            ) VALUES (
+              ${rbRunId}, ${longThread}, ${i}, 'codex', NULL, 'rolled_back',
+              ${isoNow}, ${isoNow},
+              ${JSON.stringify({
+                id: rbRunId,
+                threadId: longThread,
+                ordinal: i,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: `msg:rb:${i}`,
+                rootNodeId: `node:rb:${i}`,
+                activeAttemptId: null,
+                status: "rolled_back",
+                requestedAt: isoNow,
+                startedAt: isoNow,
+                completedAt: isoNow,
+                checkpointId: null,
+                contextHandoffId: null,
+                delegatedCompletion: { disposition: "open", nextGeneration: 1, delivery: null },
+              })}
+            )
+          `;
+        }
+
+        // One live run + one live command with a large output blob on longThread.
+        const liveRunId = RunId.make("run:scale-v2:live");
+        yield* store.apply({
+          id: EventId.make("e:scale-v2:live-run"),
+          type: "run.created",
+          threadId: longThread,
+          runId: liveRunId,
+          occurredAt: now,
+          payload: {
+            id: liveRunId,
+            threadId: longThread,
+            ordinal: 500,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:scale-v2:live"),
+            rootNodeId: NodeId.make("node:scale-v2:live"),
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("e:scale-v2:live-cmd"),
+          type: "turn-item.updated",
+          threadId: longThread,
+          runId: liveRunId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:scale-v2:live-cmd"),
+            type: "command_execution",
+            status: "running",
+            threadId: longThread,
+            runId: liveRunId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 201,
+            title: "long-running cmd",
+            input: "echo hi",
+            output: "x".repeat(32_768),
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        });
+
+        const ownerTrace = traceSqlStatements();
+        const work = yield* store
+          .getThreadActiveWork(longThread)
+          .pipe(Effect.withTracer(ownerTrace.tracer));
+        assert.strictEqual(work.runs.length, 1);
+        assert.strictEqual(work.runs[0]?.id, liveRunId);
+
+        // 1. Interrupt-request query must use dedicated partial index, never thread_ordinal_idx.
+        const interruptSql = ownerTrace.statements.find((s) => s.includes("run_interrupt_request"));
+        assert.isDefined(interruptSql);
+        const interruptPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${interruptSql}`,
+        )).map((r) => r.detail);
+        assert.isTrue(
+          interruptPlan.some((d) =>
+            d.includes("orchestration_v2_projection_turn_items_interrupt_request_idx"),
+          ),
+          `Interrupt request query did not use partial index: ${interruptPlan.join(" | ")}`,
+        );
+
+        // 2. Owner provider-thread query must NOT scan orchestration_v2_projection_nodes.
+        const ownerPtSql = ownerTrace.statements.find((s) =>
+          s.includes("FROM orchestration_v2_projection_provider_threads"),
+        );
+        assert.isDefined(ownerPtSql);
+        const ownerPtPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${ownerPtSql}`,
+        )).map((r) => r.detail);
+        assert.isFalse(
+          ownerPtPlan.some((d) => d.includes("orchestration_v2_projection_nodes")),
+          `Owner providerThreads query scanned nodes table: ${ownerPtPlan.join(" | ")}`,
+        );
+
+        // 3. Rolled-back open-completion cohort must be filtered at SQL/index boundary.
+        const ownerRunsSql = ownerTrace.statements.find(
+          (s) => s.includes("FROM orchestration_v2_projection_runs") && s.includes("ORDER BY"),
+        );
+        assert.isDefined(ownerRunsSql);
+        assert.isTrue(
+          ownerRunsSql.includes("status != 'rolled_back'"),
+          "Owner runs open-completion branch must exclude rolled_back rows in SQL",
+        );
+
+        // 4. Compact extraction: no active-work query selects raw payload_json for turn items.
+        const turnItemsSql = ownerTrace.statements.find(
+          (s) =>
+            s.includes("FROM orchestration_v2_projection_turn_items") &&
+            !s.includes("run_interrupt_request"),
+        );
+        assert.isDefined(turnItemsSql);
+        assert.isFalse(
+          /SELECT\s+item\.payload_json\b/.test(turnItemsSql),
+          "Active-work turn-items query must extract compact fields instead of full payload_json",
+        );
+
+        // 5. Child roster query must NOT scan orchestration_v2_projection_nodes.
+        const childTrace = traceSqlStatements();
+        const { statuses: childStatuses } = yield* store
+          .getDelegatedChildActiveStatus({
+            parentEnvironmentId: parentEnv,
+            parentThreadId: parentThread,
+            childThreadIds: [longThread],
+            callerSessionId,
+          })
+          .pipe(Effect.withTracer(childTrace.tracer));
+        assert.strictEqual(childStatuses[0]?.status, "active");
+        const childRosterSql = childTrace.statements.find(
+          (s) =>
+            s.includes("pendingBackgroundTasks") &&
+            s.includes("orchestration_v2_projection_provider_threads"),
+        );
+        assert.isDefined(childRosterSql);
+        const childRosterPlan = (yield* sql.unsafe<{ readonly detail: string }>(
+          `EXPLAIN QUERY PLAN ${childRosterSql}`,
+        )).map((r) => r.detail);
+        assert.isFalse(
+          childRosterPlan.some((d) => d.includes("orchestration_v2_projection_nodes")),
+          `Child roster query scanned nodes table: ${childRosterPlan.join(" | ")}`,
+        );
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

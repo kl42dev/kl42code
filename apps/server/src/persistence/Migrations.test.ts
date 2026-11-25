@@ -131,6 +131,7 @@ describe("runMigrations", () => {
               [114, "AuthTeamHostLinks"],
               [115, "ProviderHostQueueHolds"],
               [116, "PiDurableDeliveryRecovery"],
+              [118, "ThreadTasksReadIndexes"],
               [119, "ThreadTaskStops"],
               [123, "PiDurableSteerHandoff"],
               [125, "ProviderThreadContextPolicyBindingEpoch"],
@@ -383,7 +384,7 @@ describe("runMigrations", () => {
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* runMigrations({ toMigrationInclusive: 116 });
+        yield* runMigrations({ toMigrationInclusive: 118 });
 
         yield* sql`
         INSERT INTO orchestration_v2_projection_runs (

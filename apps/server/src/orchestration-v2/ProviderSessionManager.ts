@@ -41,6 +41,7 @@ import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -327,10 +328,12 @@ export interface ProviderSessionManagerV2Shape {
     Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>,
     ProviderSessionManagerV2Error
   >;
+  /** Read-only lookup of a live runtime without touching idle activity or opening a session. */
   readonly peek: (
     providerSessionId: ProviderSessionId,
     continuationGeneration?: string,
   ) => Effect.Effect<Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>>;
+  readonly sessionChanges: Stream.Stream<ThreadId>;
   readonly peekThreadToolsAttachment: (input: {
     readonly providerSessionId: ProviderSessionId | null;
     readonly threadId: ThreadId;
@@ -572,6 +575,15 @@ export const layerWithOptions = (
       const promptSuggestionStore = yield* SubscriptionRef.make<
         ReadonlyMap<ThreadId, NonNullable<OrchestrationV2PromptSuggestion>>
       >(new Map());
+      const sessionChangesPubSub = yield* PubSub.unbounded<ThreadId>();
+      const notifySessionChanged = (threadIds: Iterable<ThreadId>) =>
+        Effect.forEach(
+          new Set(threadIds),
+          (threadId) => PubSub.publish(sessionChangesPubSub, threadId),
+          {
+            discard: true,
+          },
+        );
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const random = yield* SecureRandom.SecureRandom;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
@@ -1737,6 +1749,9 @@ export const layerWithOptions = (
             candidate.requestEventPermit.withPermits(1),
           );
           if (outcome === "changed") return yield* removeLiveEntry(input);
+          if (outcome === "removed") {
+            yield* notifySessionChanged(candidate.attachedThreadIds);
+          }
           return [
             outcome === "removed" ? Option.some(candidate) : Option.none<LiveSessionEntry>(),
             releasedAt,
@@ -2289,7 +2304,9 @@ export const layerWithOptions = (
                       ] as const;
                     }),
                   ),
-                  Effect.flatMap((attached) => (attached ? Effect.void : Effect.fail(released()))),
+                  Effect.flatMap((attached) =>
+                    attached ? notifySessionChanged([threadId]) : Effect.fail(released()),
+                  ),
                   Effect.onError(() => removeThreadAttachment(input)),
                   Effect.ensuring(
                     Effect.sync(() => endPendingToolsOpen(threadId, runtime.instanceId)),
@@ -4134,6 +4151,7 @@ export const layerWithOptions = (
                       payload: runtime.providerSession,
                     }),
                   );
+                  yield* notifySessionChanged([input.threadId]);
                   yield* startEventPump(entry, sessionClosed);
                   yield* scheduleIdleRelease(input.providerSessionId);
                   return exposedRuntime;
@@ -4186,6 +4204,7 @@ export const layerWithOptions = (
               ),
             ),
         ),
+        sessionChanges: Stream.fromPubSub(sessionChangesPubSub),
         close: (providerSessionId) =>
           releaseEntry({ providerSessionId, reason: "manual_shutdown" }).pipe(
             Effect.mapError(
@@ -4376,6 +4395,7 @@ export const layerWithOptions = (
               ] as const;
             });
             if (Option.isSome(detachResult)) {
+              yield* notifySessionChanged([input.threadId]);
               yield* cancelIdleFiber(detachResult.value.idleUnloadFiber);
             }
             const detached = Option.map(detachResult, (result) => result.entry);

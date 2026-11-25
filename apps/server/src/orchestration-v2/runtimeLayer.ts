@@ -194,6 +194,7 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
       layerEventSink,
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
+      ProjectionStore.layer,
       TurnItemPositionStore.layer,
       ThreadCommandExecutor.layer,
     ),
@@ -470,6 +471,9 @@ export const layer = Layer.mergeAll(
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
+  layerEventSink,
+  EffectOutbox.layer,
+  ProjectionStore.layer,
 );
 
 export const layerProduction = Layer.mergeAll(

@@ -1224,6 +1224,16 @@ export const make = Effect.gen(function* () {
           ),
         );
     }
+    if (trigger === "startup") {
+      const affectedLivenessThreads = yield* Effect.suspend(
+        () => projections.markProviderLivenessUnknownForProcessLoss,
+      ).pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadId>)));
+      if (affectedLivenessThreads.length > 0) {
+        yield* Effect.suspend(() => eventSink.notifyTasksInvalidated(affectedLivenessThreads)).pipe(
+          Effect.ignoreCause,
+        );
+      }
+    }
     // After the drain, which cancels every unsettled provider start. A crash before this write
     // leaves the run unstarted, so the next recovery sends it again.
     if (resends.length > 0) {

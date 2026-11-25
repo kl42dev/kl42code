@@ -119,12 +119,13 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
-        peek: () => Effect.succeedNone,
         peekThreadToolsAttachment: () => Effect.undefined,
         readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
         shutdown: Effect.void,
         open: () => Effect.die("unused open"),
         get: () => Effect.succeedNone,
+        peek: () => Effect.succeedNone,
+        sessionChanges: Stream.empty,
         isLive: () => Effect.succeed(false),
         close: () => Effect.void,
         closeInstance: () => Effect.void,

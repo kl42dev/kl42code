@@ -13,11 +13,13 @@ import {
   type ThreadUsageTotals,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { mFallback } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   agentPanelCompactionBlocked,
+  quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
   selectAgentPanelCompaction,
   selectAgentPanelThreadCosts,
@@ -25,6 +27,13 @@ import {
 } from "./agentPanel.ts";
 import { formatAgentPanelCosts, presentAgentPanel } from "./agentPanelCopy.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
+import {
+  initialThreadTasksState,
+  reduceThreadTasks,
+  selectThreadTasks,
+  type ThreadTasksState,
+} from "./threadTasks.ts";
+import { threadTasksFixtures } from "./threadTasks.test-fixtures.ts";
 
 const activeInstance = ProviderInstanceId.make("codex-work");
 const previousInstance = v2Projection.thread.providerInstanceId;
@@ -709,6 +718,108 @@ describe("selectAgentPanel", () => {
         label: "Recovery",
         value: "Recovery required · The saved secret reference did not return a usable API key.",
       });
+    }
+  });
+
+  it("keeps mounted Tasks registry completely isolated from streaming transcript updates", () => {
+    const registry = AtomRegistry.make();
+    try {
+      const linkedViewAtom = Atom.make<{
+        readonly thread: { readonly projection: OrchestrationV2ThreadProjection | null };
+      } | null>({
+        thread: { projection },
+      });
+      const quietPanelAtom = quietLinkedAgentPanelProjectionAtom(linkedViewAtom as never);
+
+      // Separate opt-in Tasks atom in the same registry, completely decoupled from transcript state.
+      const tasksStateAtom = Atom.make<ThreadTasksState>(initialThreadTasksState);
+      let tasksDerivationCount = 0;
+      let tasksRenderCount = 0;
+      const tasksViewAtom = Atom.make((get) => {
+        tasksDerivationCount += 1;
+        return selectThreadTasks(get(tasksStateAtom));
+      });
+
+      const unmountPanel = registry.mount(quietPanelAtom);
+      const unmountTasks = registry.mount(tasksViewAtom);
+      const unsubTasks = registry.subscribe(tasksViewAtom, () => {
+        tasksRenderCount += 1;
+      });
+
+      // Seed initial ready Tasks cut.
+      let nextTasks = reduceThreadTasks(initialThreadTasksState, {
+        kind: "connect",
+        connectionId: "conn:1",
+        owner: threadTasksFixtures.local.owner,
+        mode: "direct",
+      });
+      for (const frame of threadTasksFixtures.local.frames) {
+        nextTasks = reduceThreadTasks(nextTasks, {
+          kind: "frame",
+          connectionId: "conn:1",
+          frame,
+        });
+      }
+      registry.set(tasksStateAtom, nextTasks);
+
+      const derivationsBeforeStream = tasksDerivationCount;
+      const rendersBeforeStream = tasksRenderCount;
+      expect(registry.get(tasksViewAtom).status).toBe("ready");
+
+      // Simulate 20 streaming assistant text updates on the transcript projection.
+      for (let i = 1; i <= 20; i += 1) {
+        registry.set(linkedViewAtom, {
+          thread: {
+            projection: {
+              ...projection,
+              messages: [
+                {
+                  id: "msg:stream" as never,
+                  threadId: projection.thread.id,
+                  runId: null,
+                  nodeId: null,
+                  role: "assistant",
+                  text: `streaming token chunk ${i}`,
+                  attachments: [],
+                  streaming: true,
+                  createdBy: "agent",
+                  creationSource: "provider",
+                  createdAt: v2Now,
+                  updatedAt: v2Now,
+                },
+              ],
+            },
+          },
+        });
+        registry.get(quietPanelAtom);
+      }
+
+      // ZERO Tasks derivations or renders during transcript streaming!
+      expect(tasksDerivationCount).toBe(derivationsBeforeStream);
+      expect(tasksRenderCount).toBe(rendersBeforeStream);
+
+      // Live Tasks update propagates cleanly on its own atom.
+      const idleCut = threadTasksFixtures.idle.frames.reduce(
+        (state, frame) =>
+          reduceThreadTasks(state, { kind: "frame", connectionId: "conn:2", frame }),
+        reduceThreadTasks(nextTasks, {
+          kind: "connect",
+          connectionId: "conn:2",
+          owner: threadTasksFixtures.idle.owner,
+          mode: "direct",
+          retainCut: true,
+        }),
+      );
+      registry.set(tasksStateAtom, idleCut);
+      expect(registry.get(tasksViewAtom)).toMatchObject({ status: "ready", rowCount: 0 });
+      expect(tasksDerivationCount).toBe(derivationsBeforeStream + 1);
+      expect(tasksRenderCount).toBe(rendersBeforeStream + 1);
+
+      unsubTasks();
+      unmountTasks();
+      unmountPanel();
+    } finally {
+      registry.dispose();
     }
   });
 });
