@@ -166,17 +166,14 @@ const decodeRouteSettingsEnv = Schema.decodeUnknownEffect(
 
 /**
  * Claude's workspace and user settings files in highest-to-lowest precedence order, including the
- * enclosing repository root's `.claude/settings.local.json`. Shared by snapshot and turn checks.
+ * enclosing repository root's `.claude/settings.local.json`. Callers supply the resolved user
+ * config directory (`homePath` for ordinary adapter lookups; workspace-resolved config dir for
+ * route resolution).
  */
 export const claudeWorkspaceSettingsFilesByPrecedence = Effect.fn(
   "claudeWorkspaceSettingsFilesByPrecedence",
-)(function* (
-  config: Pick<ClaudeSettings, "homePath">,
-  cwd: string | null | undefined,
-  environment: NodeJS.ProcessEnv,
-) {
+)(function* (userConfigDirPath: string, cwd: string | null | undefined) {
   const path = yield* Path.Path;
-  const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd ?? undefined);
   const localDirectory = cwd == null ? null : yield* claudeLocalSettingsDirectory(cwd);
   return [
     ...(cwd == null || localDirectory === null
@@ -186,7 +183,7 @@ export const claudeWorkspaceSettingsFilesByPrecedence = Effect.fn(
           ...(localDirectory === cwd ? [] : [path.join(cwd, ".claude", "settings.local.json")]),
           path.join(cwd, ".claude", "settings.json"),
         ]),
-    path.join(configDirPath, "settings.json"),
+    path.join(userConfigDirPath, "settings.json"),
   ];
 });
 
@@ -235,15 +232,15 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
         Effect.orElseSucceed(() => undefined),
       );
 
+    const configDirPath = yield* resolveClaudeConfigDirPath(
+      input.config,
+      input.environment,
+      input.cwd,
+    );
     const managedEnv: Readonly<Record<string, unknown>> =
       input.managedEnv !== undefined
         ? input.managedEnv
         : yield* Effect.gen(function* () {
-            const configDirPath = yield* resolveClaudeConfigDirPath(
-              input.config,
-              input.environment,
-              input.cwd,
-            );
             const remoteEnv = yield* readEnvFile(path.join(configDirPath, "remote-settings.json"));
             const osManagedEnv = yield* readClaudeSettingsEnv(
               input.config,
@@ -259,11 +256,7 @@ export const readClaudeContextPolicyRoute = Effect.fn("readClaudeContextPolicyRo
         ? input.providerFlagSettings
         : yield* resolveClaudeEndpointFlags(input.config, input.environment);
 
-    const settingsFiles = yield* claudeWorkspaceSettingsFilesByPrecedence(
-      input.config,
-      input.cwd,
-      input.environment,
-    );
+    const settingsFiles = yield* claudeWorkspaceSettingsFilesByPrecedence(configDirPath, input.cwd);
     const workspaceEnvs: Array<Readonly<Record<string, unknown>>> = [];
     for (const settingsPath of settingsFiles) {
       const env = yield* readEnvFile(settingsPath);

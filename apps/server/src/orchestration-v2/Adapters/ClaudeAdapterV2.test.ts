@@ -6718,6 +6718,107 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           });
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect(
+      "keeps pre-resolved homePath for policy-free relative CLAUDE_CONFIG_DIR tool-search and compaction-window lookups",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-relative-config-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const serverCwd = path.join(baseDir, "server");
+          const turnCwd = path.join(baseDir, "project");
+          const configDir = "relative-config";
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(serverCwd, configDir), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(turnCwd, configDir), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(serverCwd, configDir, "settings.json"),
+            JSON.stringify({
+              env: { ENABLE_TOOL_SEARCH: "auto:35", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "170000" },
+            }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(turnCwd, configDir, "settings.json"),
+            JSON.stringify({
+              env: { ENABLE_TOOL_SEARCH: "false", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "130000" },
+            }),
+          );
+
+          const originalCwd = process.cwd();
+          yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              process.chdir(serverCwd);
+            }),
+            () =>
+              Effect.sync(() => {
+                process.chdir(originalCwd);
+              }),
+          );
+
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: DEFAULT_CLAUDE_SETTINGS,
+            environment: { CLAUDE_CONFIG_DIR: configDir },
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-relative-config-policy-free"),
+              text: "Policy-free turn with relative config.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: turnCwd,
+              }),
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001901",
+              text: "Observed legacy usage.",
+              model,
+            }),
+          );
+          yield* result(harness, 1, {
+            [model]: {
+              inputTokens: 1_000,
+              outputTokens: 100,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200_000,
+              maxOutputTokens: 8_192,
+            },
+          });
+
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.isUndefined(binding(harness));
+          const openedSettings = harness.getOpenedOptions()?.settings;
+          assert.equal(
+            typeof openedSettings === "object" && openedSettings !== null
+              ? openedSettings.env?.ENABLE_TOOL_SEARCH
+              : undefined,
+            "true",
+          );
+          const turnThresholds = harness.events.flatMap((event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined
+              ? [event.providerTurn.tokenUsage.autoCompactThreshold]
+              : [],
+          );
+          assert.equal(turnThresholds.at(-1), 137_000);
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {

@@ -6424,11 +6424,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     );
   const settingsFilesByPrecedence = Effect.fn("ClaudeAdapterV2.settingsFilesByPrecedence")(
     function* (cwd: string | null) {
-      return yield* claudeWorkspaceSettingsFilesByPrecedence(
-        adapterOptions.settings,
-        cwd,
-        environment,
-      ).pipe(
+      return yield* claudeWorkspaceSettingsFilesByPrecedence(homePath, cwd).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
