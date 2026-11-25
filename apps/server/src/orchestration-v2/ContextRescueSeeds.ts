@@ -877,7 +877,12 @@ const make = Effect.gen(function* () {
         "detail" in snapshot ? snapshot.detail : undefined,
       );
     const { fit, history, complete, omissions, captured, thread } = snapshot;
-    const omissionMetadata = omissions.omittedMayBeHigher ? { omittedIsLowerBound: true } : {};
+    const omissionMetadata = {
+      ...(omissions.omittedMayBeHigher ? { omittedIsLowerBound: true } : {}),
+      ...(omissions.constraintsInspectedFromOrdinal === undefined
+        ? {}
+        : { constraintsInspectedFromOrdinal: omissions.constraintsInspectedFromOrdinal }),
+    };
     const base = {
       method,
       disposition: "available",

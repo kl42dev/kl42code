@@ -1,11 +1,8 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import {
-  CommandId,
   ContextRescueMethod,
+  EventId,
   MessageId,
-  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
@@ -16,22 +13,13 @@ import {
   type ProviderReplayTranscript,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { renderRescueFrames } from "@t3tools/provider-core/server/rescueFrames";
-import { OmpAdapterV2Driver } from "@t3tools/provider-omp/server";
-import { OmpSettings } from "@t3tools/provider-omp/settings";
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
-import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Cause from "effect/Cause";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
-import * as Sink from "effect/Sink";
-import * as Stream from "effect/Stream";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import * as NodeSqlite from "node:sqlite";
@@ -68,9 +56,8 @@ import {
   buildSnapcompact,
   buildSnapcompactOutcome,
 } from "./ContextRescueSeeds.ts";
-import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
-import { runOrchestratorV2Scenario } from "./testkit/OrchestratorScenario.ts";
 import { GROK_PROMPT_ERROR_PROMPT } from "./testkit/fixtures/grok_prompt_error/input.ts";
 import { messageRestartInput } from "./testkit/fixtures/message_steering/input.ts";
 import {
@@ -96,7 +83,6 @@ import {
   readReplayFixtureTranscript,
 } from "./testkit/ProviderReplayFixtures.ts";
 import {
-  layerWithRegistry,
   runOrchestratorV2ProviderReplayScenario,
   type OrchestratorV2ProviderReplayHarness,
 } from "./testkit/ProviderReplayHarness.ts";
@@ -106,7 +92,6 @@ import { ingestRealOmpTurns } from "./testkit/RealOmpRescueTurns.ts";
 const instanceId = ProviderInstanceId.make("fixture");
 const threadId = ThreadId.make("thread");
 const providerThreadId = ProviderThreadId.make("provider-thread");
-const decodeOmpSettings = Schema.decodeSync(OmpSettings);
 const hasReplayRequestId = Schema.is(Schema.Struct({ id: Schema.Number }));
 const isCodexTurnCompleted = Schema.is(
   Schema.Struct({
@@ -898,213 +883,25 @@ describe("real-adapter rescue history ingestion", () => {
     "reads OMP turns through real ingestion, redacts credentials, and enforces boundary and native ID",
     () =>
       Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        const workspace = yield* checkpointWorkspace("omp-rescue-history");
-        const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
-        const emit = (record: Record<string, unknown>) =>
-          Queue.offer(stdout, new TextEncoder().encode(`${JSON.stringify(record)}\n`));
-        const entries: Array<Record<string, unknown>> = [];
-        let leafId: string | null = null;
-        let buffered = "";
-        let turnNumber = 0;
-        const sessionFile = "/fake/.omp/agent/sessions/rescue-omp.jsonl";
-        const spawner = ChildProcessSpawner.make(() =>
-          Effect.gen(function* () {
-            yield* emit({ type: "ready", protocolVersion: 1 });
-            return ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(999_999_999),
-              exitCode: Effect.never,
-              isRunning: Effect.succeed(true),
-              kill: () => Effect.void,
-              unref: Effect.succeed(Effect.void),
-              stdin: Sink.forEach((chunk: Uint8Array) =>
-                Effect.gen(function* () {
-                  buffered += new TextDecoder().decode(chunk);
-                  const lines = buffered.split("\n");
-                  buffered = lines.pop() ?? "";
-                  for (const line of lines.filter(Boolean)) {
-                    const record = JSON.parse(line) as Record<string, unknown>;
-                    const cmd = String(record["type"]);
-                    const id = record["id"];
-                    const data =
-                      cmd === "get_state"
-                        ? {
-                            capabilities: {},
-                            sessionFile,
-                            sessionId: "omp-native-session",
-                            isStreaming: false,
-                            isSettled: true,
-                            hasPendingAsyncWork: false,
-                            queuedMessageCount: 0,
-                          }
-                        : cmd === "get_entries"
-                          ? { entries, leafId }
-                          : cmd === "get_session_stats"
-                            ? { sessionFile, sessionId: "omp-native-session" }
-                            : {};
-                    yield* emit({ type: "response", id, command: cmd, success: true, data });
-                    if (cmd === "prompt") {
-                      turnNumber += 1;
-                      const entryId = `omp-entry-${turnNumber}`;
-                      entries.push({
-                        id: entryId,
-                        parentId: leafId,
-                        type: "message",
-                        message: { role: "user" },
-                      });
-                      leafId = entryId;
-                      const reply =
-                        turnNumber === 1
-                          ? "Use fixture.ts, synthetic-setting-value"
-                          : "Second turn reply";
-                      yield* emit({ type: "agent_start" });
-                      yield* emit({
-                        type: "message_update",
-                        assistantMessageEvent: {
-                          type: "text_delta",
-                          contentIndex: 0,
-                          delta: reply,
-                        },
-                      });
-                      yield* emit({
-                        type: "message_update",
-                        assistantMessageEvent: { type: "text_end", contentIndex: 0 },
-                      });
-                      yield* emit({
-                        type: "message_end",
-                        message: {
-                          role: "assistant",
-                          provider: "openai",
-                          model: "default",
-                          content: [{ type: "text", text: reply }],
-                        },
-                      });
-                      yield* emit({ type: "agent_end", isTerminal: true, messages: [] });
-                      yield* emit({
-                        type: "prompt_result",
-                        status: "completed",
-                        sessionSettled: true,
-                      });
-                      yield* emit({ type: "session_settled" });
-                    }
-                  }
-                }),
-              ),
-              stdout: Stream.fromQueue(stdout),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-            });
-          }),
-        );
-
-        const ompInstanceId = ProviderInstanceId.make("omp");
-        const layerRegistry = ProviderAdapterRegistry.layerFromAdaptersEffect(
-          OmpAdapterV2Driver.create({
-            instanceId: ompInstanceId,
-            displayName: undefined,
-            environment: [],
-            enabled: true,
-            config: decodeOmpSettings({ enabled: true, binaryPath: "omp" }),
-          }).pipe(Effect.map((adapter) => [adapter])),
-        ).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              NodeServices.layer,
-              NodeCrypto.layer,
-              IdAllocator.layer,
-              ProviderContinuationRequests.layer,
-              TestProviderHost.layer().pipe(
-                Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-              ),
-              Layer.succeed(HostProcess.Environment, {}),
-              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            ),
-          ),
-        );
-
-        const ompThreadId = ThreadId.make("thread-omp-rescue-history");
-        const ompSelection = { instanceId: ompInstanceId, model: "default" };
-        const result = yield* runOrchestratorV2Scenario({
-          name: "omp-rescue-history",
-          commands: [],
-          steps: [
+        const ingested = yield* ingestRealOmpTurns({
+          name: "rescue-history",
+          turns: [
             {
-              type: "dispatch",
-              command: {
-                type: "thread.create",
-                commandId: CommandId.make("cmd-omp-create"),
-                threadId: ompThreadId,
-                projectId: ProjectId.make("project-omp-rescue"),
-                title: "OMP rescue history",
-                modelSelection: ompSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                createdBy: "user",
-                creationSource: "web",
-              },
+              user: "Keep UTC. Authorization: Bearer synthetic-only-token",
+              assistant: "Use fixture.ts, synthetic-setting-value",
             },
-            {
-              type: "dispatch",
-              command: {
-                type: "message.dispatch",
-                commandId: CommandId.make("cmd-omp-turn-1"),
-                threadId: ompThreadId,
-                messageId: MessageId.make("msg-omp-turn-1"),
-                text: "Keep UTC. Authorization: Bearer synthetic-only-token",
-                attachments: [],
-                modelSelection: ompSelection,
-                dispatchMode: { type: "start_immediately" },
-                createdBy: "user",
-                creationSource: "web",
-              },
-            },
-            { type: "await_thread_idle", threadId: ompThreadId },
-            {
-              type: "dispatch",
-              command: {
-                type: "message.dispatch",
-                commandId: CommandId.make("cmd-omp-turn-2"),
-                threadId: ompThreadId,
-                messageId: MessageId.make("msg-omp-turn-2"),
-                text: "Finish CSV export.",
-                attachments: [],
-                modelSelection: ompSelection,
-                dispatchMode: { type: "start_immediately" },
-                createdBy: "user",
-                creationSource: "web",
-              },
-            },
-            { type: "await_thread_idle", threadId: ompThreadId },
+            { user: "Finish CSV export.", assistant: "Second turn reply" },
           ],
-          projectionThreadIds: [ompThreadId],
-        }).pipe(
-          Effect.provide(
-            layerWithRegistry(
-              { name: "omp-rescue-history", runtimePolicyOverride: { cwd: workspace } },
-              layerRegistry,
-              { databaseLayer: Layer.succeed(SqlClient.SqlClient, sql) },
-            ),
-          ),
-          provideDeterministicTestRuntime,
-        );
-        const projection = result.projections.get(ompThreadId)!;
-        const pt = projection.providerThreads.find(
-          (candidate) => candidate.id === projection.thread.activeProviderThreadId,
-        )!;
-        const nativeId = pt.nativeThreadRef?.nativeId;
-        if (nativeId == null) throw new Error("Expected OMP nativeThreadId.");
-        const full = yield* readRescueHistory({
-          threadId: ompThreadId,
-          providerThreadId: pt.id,
-          instanceId: ompInstanceId,
-          nativeThreadId: nativeId,
+        });
+        const scope = {
+          threadId: ingested.threadId,
+          providerThreadId: ingested.providerThread.id,
+          instanceId: ingested.instanceId,
+          nativeThreadId: ingested.nativeThreadId,
           boundaryOrdinal: 1,
           knownCredentials: ["synthetic-setting-value"],
-        });
+        };
+        const full = yield* readRescueHistory(scope);
         expect(full?.complete).toBe(true);
         expect(full?.messages.map((m) => [m.role, m.text])).toEqual([
           ["user", "Keep UTC. Authorization: Bearer [redacted]"],
@@ -1112,26 +909,15 @@ describe("real-adapter rescue history ingestion", () => {
           ["user", "Finish CSV export."],
           ["assistant", "Second turn reply"],
         ]);
-        const bounded = yield* readRescueHistory({
-          threadId: ompThreadId,
-          providerThreadId: pt.id,
-          instanceId: ompInstanceId,
-          nativeThreadId: nativeId,
-          boundaryOrdinal: 2,
-          knownCredentials: ["synthetic-setting-value"],
-        });
+        const bounded = yield* readRescueHistory({ ...scope, boundaryOrdinal: 2 });
         expect(bounded?.complete).toBe(true);
         expect(bounded?.messages.map((m) => [m.role, m.text])).toEqual([
           ["user", "Finish CSV export."],
           ["assistant", "Second turn reply"],
         ]);
         const wrongNative = yield* readRescueHistory({
-          threadId: ompThreadId,
-          providerThreadId: pt.id,
-          instanceId: ompInstanceId,
+          ...scope,
           nativeThreadId: "other-native-session",
-          boundaryOrdinal: 1,
-          knownCredentials: ["synthetic-setting-value"],
         });
         expect(wrongNative?.messages).toEqual([]);
       }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
@@ -1269,25 +1055,119 @@ effectIt.effect("Soft round-trips a long source ID from the real OMP adapter", (
   }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
 );
 
-effectIt.effect("bounds rescue history reads against the real OMP archive", () =>
+effectIt.effect.each([
+  "D1 boundary",
+  "D2 notices",
+  "D3 retired",
+  "D4 logs",
+  "D5 user horizon",
+] as const)("scopes rescue history (%s)", (name) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const constraint = "Constraint: keep UTC.";
-    const ingested = yield* ingestRealOmpTurns({
-      name: "bounded-rescue-read",
-      turns: [
-        { user: constraint, assistant: Array.from({ length: 1_550 }, () => "ok") },
-        { user: "Repair the export.", assistant: "File: src/export.ts" },
-      ],
-    });
-    expect(ingested.assistantItemIds).toHaveLength(1_551);
+    const goal = "Fix the failing export.";
+    const fresh = { user: goal, assistant: "Fresh reply." };
+    const previous = { user: "Earlier request.", assistant: "Earlier reply." };
+    const olderConstraint = "Constraint: keep older output.";
+    const turns =
+      name === "D1 boundary"
+        ? [{ ...previous, assistant: Array.from({ length: 1_030 }, () => "old") }, previous, fresh]
+        : name === "D2 notices"
+          ? [previous, fresh]
+          : name === "D3 retired"
+            ? [fresh]
+            : name === "D5 user horizon"
+              ? [{ ...previous, user: olderConstraint }, fresh]
+              : [
+                  ...Array.from({ length: 45 }, (_, index) => ({
+                    user: `Build log ${index}:\n${"x".repeat(50 * 1024)}`,
+                    assistant: "Read the log.",
+                  })),
+                  fresh,
+                ];
+    const ingested = yield* ingestRealOmpTurns({ name, turns });
+    expect(ingested.userItemIds).toHaveLength(turns.length);
+    const first = ingested.projection.turnItems.find((item) => item.type === "user_message")!;
+    const owner = {
+      threadId: first.threadId,
+      runId: first.runId!,
+      nodeId: first.nodeId!,
+      occurredAt: first.updatedAt,
+    };
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    if (name === "D5 user horizon") {
+      const original = ingested.projection.messages.find(({ id }) => id === first.messageId)!;
+      for (let index = 0; index < 2_050; index++) {
+        const id = TurnItemId.make(`steer-${index}`);
+        const messageId = MessageId.make(`message-${id}`);
+        const status = index < 2_048 ? "completed" : index === 2_048 ? "pending" : "failed";
+        const text = status === "completed" ? "Earlier steer." : "Constraint: refused steer.";
+        yield* store.apply({
+          ...owner,
+          type: "message.updated",
+          id: EventId.make(`event:${messageId}`),
+          payload: { ...original, id: messageId, text },
+        });
+        yield* store.apply({
+          ...owner,
+          type: "turn-item.updated",
+          id: EventId.make(`event:${id}`),
+          payload: {
+            ...first,
+            id,
+            messageId,
+            inputIntent: "steer",
+            status,
+            text,
+            completedAt: status === "pending" ? null : first.completedAt,
+            ordinal: first.ordinal + index + 3,
+          },
+        });
+      }
+    }
+    if (name === "D2 notices" || name === "D3 retired") {
+      for (let index = 0; index < (name === "D2 notices" ? 1_024 : 2_048); index++) {
+        const id = TurnItemId.make(`padding-${index}`);
+        yield* store.apply({
+          ...owner,
+          type: "turn-item.updated",
+          id: EventId.make(`event:${id}`),
+          payload:
+            name === "D2 notices"
+              ? {
+                  id,
+                  threadId: first.threadId,
+                  runId: first.runId,
+                  nodeId: first.nodeId,
+                  providerThreadId: first.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  status: "completed",
+                  ordinal: first.ordinal + index + 3,
+                  type: "system_notice",
+                  message: "Outside the rescue conversation.",
+                  title: null,
+                  startedAt: first.startedAt,
+                  completedAt: first.completedAt,
+                  updatedAt: first.updatedAt,
+                }
+              : {
+                  ...first,
+                  id,
+                  ordinal: first.ordinal - index - 1,
+                  providerThreadId: ProviderThreadId.make("retired-thread"),
+                },
+        });
+      }
+    }
+
     const statements: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     const history = yield* readRescueHistory({
       threadId: ingested.threadId,
       providerThreadId: ingested.providerThread.id,
       instanceId: ingested.instanceId,
       nativeThreadId: ingested.nativeThreadId,
-      boundaryOrdinal: 1,
+      boundaryOrdinal: name === "D1 boundary" ? 2 : 1,
       knownCredentials: [],
     }).pipe(
       Effect.provideService(Statement.CurrentTransformer, (statement) => {
@@ -1295,14 +1175,31 @@ effectIt.effect("bounds rescue history reads against the real OMP archive", () =
         return Effect.succeed(statement);
       }),
     );
-    expect(history?.complete).toBe(false);
-    expect(history?.omittedMayBeHigher).toBe(true);
-    expect(history?.messages).toHaveLength(512);
-    expect(history?.messages[0]?.text).toBe(constraint);
-    expect(history?.messages.findLast(({ role }) => role === "user")?.text).toBe(
-      "Repair the export.",
-    );
-    const copyPath = "file:/bounded-rescue-history-proof?vfs=memdb";
+    expect(history?.protectedHistoryFits).toBe(true);
+    expect(history?.messages.findLast(({ role }) => role === "user")?.text).toBe(goal);
+    if (name === "D5 user horizon") {
+      expect(history?.constraintsInspectedFromOrdinal).toBe(first.ordinal + 4);
+      expect(history?.messages.some(({ text }) => text.includes("Constraint:"))).toBe(false);
+      expect(history?.complete).toBe(false);
+      expect(buildShake(history?.messages ?? [], destination)).toBeDefined();
+      return;
+    }
+    if (name === "D4 logs") {
+      expect(ingested.assistantItemIds).toHaveLength(46);
+      expect(buildShake(history?.messages ?? [], destination)).toBeDefined();
+      expect(history?.complete).toBe(false);
+      expect(history?.omittedBeforeWindow).toBeGreaterThan(0);
+    } else {
+      expect(history?.messages.map(({ text }) => text)).toEqual(
+        name === "D3 retired"
+          ? [goal, fresh.assistant]
+          : [previous.user, previous.assistant, goal, fresh.assistant],
+      );
+      expect(history?.complete).toBe(true);
+      expect(history?.omittedBeforeWindow).toBe(0);
+    }
+
+    const copyPath = "file:/scoped-rescue-history-proof?vfs=memdb";
     using copy = new NodeSqlite.DatabaseSync(copyPath);
     yield* sql`VACUUM INTO ${copyPath}`;
     expect(statements).toHaveLength(1);
@@ -1312,29 +1209,61 @@ effectIt.effect("bounds rescue history reads against the real OMP archive", () =
       .prepare(`EXPLAIN QUERY PLAN ${query}`)
       .all(...args)
       .map(({ detail }) => String(detail));
-    const countSteps = () => {
+    const measure = () => {
       const statement = copy.prepare(query);
-      statement.all(...args);
-      return statement.stat("vmStep");
+      const rows = statement.all(...args);
+      return {
+        steps: statement.stat("vmStep"),
+        rows: rows.length,
+        textBytes: rows.reduce(
+          (sum, row) =>
+            sum + (typeof row["text"] === "string" ? Buffer.byteLength(row["text"]) : 0),
+          0,
+        ),
+      };
     };
-    const long = countSteps();
-    copy
-      .prepare(`
-      DELETE FROM orchestration_v2_projection_turn_items
-      WHERE turn_item_id IN (
-        SELECT turn_item_id FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ? AND type = 'assistant_message'
-        ORDER BY ordinal ASC LIMIT 500
-      )
-    `)
-      .run(ingested.threadId);
-    const short = countSteps();
-    yield* Effect.logInfo("Rescue archive SQLite VM steps", { long, short });
-    yield* Effect.logInfo(plan.join("\n"));
-    expect(long).toBeLessThanOrEqual(short * 1.05);
-    expect(plan.some((line) => line.includes("turn_items_conversation_idx"))).toBe(true);
-    expect(plan.some((line) => line.includes("turn_items_user_message_idx"))).toBe(true);
-  }).pipe(Effect.provide(Sqlite.layerMemory), Effect.scoped),
+    const padded = measure();
+    let short: ReturnType<typeof measure> | undefined;
+    if (name !== "D4 logs") {
+      if (name === "D1 boundary") {
+        const attemptId = ingested.projection.attempts[0]!.id;
+        copy
+          .prepare(
+            "DELETE FROM orchestration_v2_projection_provider_turns WHERE run_attempt_id = ?",
+          )
+          .run(attemptId);
+        copy
+          .prepare("DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id = ?")
+          .run(attemptId);
+        copy
+          .prepare("DELETE FROM orchestration_v2_projection_runs WHERE run_id = ?")
+          .run(first.runId);
+      }
+      copy
+        .prepare(`
+            DELETE FROM orchestration_v2_projection_turn_items
+            WHERE turn_item_id LIKE 'padding-%' OR run_id = ?
+          `)
+        .run(name === "D1 boundary" ? first.runId : null);
+      short = measure();
+      expect(padded.rows).toBe(short.rows);
+      expect(padded.textBytes).toBe(short.textBytes);
+      expect(padded.steps - short.steps).toBeLessThanOrEqual(10);
+    } else {
+      expect(padded.textBytes).toBeLessThan(1_048_576);
+    }
+    yield* Console.info(name, { padded, short }, "\n" + plan.join("\n")).pipe(
+      Effect.provideService(Console.Console, Console.Console.defaultValue()),
+    );
+    expect(plan.some((line) => line.includes("turn_items_rescue_messages_idx"))).toBe(true);
+    expect(plan.some((line) => line.includes("turn_items_rescue_users_idx"))).toBe(true);
+    expect(
+      plan.some((line) => line.includes("provider_turns_attempt_idx (run_attempt_id=?)")),
+    ).toBe(true);
+  }).pipe(
+    Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(Sqlite.layerMemory))),
+    Effect.scoped,
+  ),
 );
 
 describe("bounded rescue planning on long and oversized conversations", () => {
@@ -1571,7 +1500,7 @@ describe("bounded rescue planning on long and oversized conversations", () => {
   effectIt.effect.each([
     {
       ceiling: "record",
-      constraint: "Constraint: keep UTC.",
+      constraint: "- CONſTRAINTS: keep UTC.",
       assistant: Array.from({ length: 517 }, () => "ok"),
     },
     {

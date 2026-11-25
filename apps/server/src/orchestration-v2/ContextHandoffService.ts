@@ -35,7 +35,6 @@ const MAX_RESCUE_RECORDS = 512;
 const MAX_RESCUE_RECENT_SCAN = 1_024;
 const MAX_RESCUE_HISTORY_BYTES = 1_048_576;
 const MAX_RESCUE_USER_SCAN = 2_048;
-const MAX_RESCUE_USER_SCAN_BYTES = 2 * MAX_RESCUE_HISTORY_BYTES;
 const MIN_KNOWN_CREDENTIAL_LENGTH = 4;
 
 export const RESCUE_CONSTRAINT_LINE = /^\s*(?:[-*]\s+)?constraints?:\s*(.+)$/iu;
@@ -76,6 +75,7 @@ export interface RescueHistoryWindow {
   readonly protectedHistoryFits: boolean;
   readonly omittedMayBeHigher: boolean;
   readonly omittedBeforeWindow: number;
+  readonly constraintsInspectedFromOrdinal?: number;
 }
 
 export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHistory")(
@@ -88,78 +88,29 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
     readonly knownCredentials: ReadonlyArray<string>;
   }): Effect.fn.Return<RescueHistoryWindow | undefined, SqlError.SqlError, SqlClient.SqlClient> {
     const sql = yield* SqlClient.SqlClient;
-    const results = yield* sql<
-      | {
-          readonly type: "user_message" | "assistant_message";
-          readonly id: string;
-          readonly run_id: string;
-          readonly ordinal: number;
-          readonly text: string | null;
-        }
-      | {
-          readonly type: "window";
-          readonly total_count: number;
-          readonly recent_overflow: number;
-          readonly user_overflow: number;
-        }
-    >`
-    WITH recent_ids AS MATERIALIZED (
-      SELECT turn_item_id AS id
-      FROM orchestration_v2_projection_turn_items
-        INDEXED BY orchestration_v2_projection_turn_items_conversation_idx
-      WHERE thread_id = ${input.threadId}
-        AND type NOT IN (
-          'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'
-        )
-      ORDER BY ordinal DESC, type DESC, run_id DESC
-      LIMIT ${MAX_RESCUE_RECENT_SCAN + 1}
-    ),
-    user_ids AS MATERIALIZED (
-      SELECT turn_item_id AS id
-      FROM orchestration_v2_projection_turn_items
-        INDEXED BY orchestration_v2_projection_turn_items_user_message_idx
-      WHERE thread_id = ${input.threadId} AND type = 'user_message'
-      ORDER BY ordinal DESC, turn_item_id DESC
-      LIMIT ${MAX_RESCUE_USER_SCAN + 1}
-    ),
-    ids AS (
-      SELECT id FROM recent_ids
-      UNION
-      SELECT id FROM user_ids
-    ),
-    started_turns AS NOT MATERIALIZED (
-      SELECT attempt.run_id, attempt.root_node_id, turn.provider_turn_id
-      FROM orchestration_v2_projection_run_attempts AS attempt
-      JOIN orchestration_v2_projection_provider_turns AS turn
-        ON turn.run_attempt_id = attempt.attempt_id AND turn.node_id = attempt.root_node_id
-      WHERE attempt.thread_id = ${input.threadId}
-        AND attempt.provider_thread_id = ${input.providerThreadId}
-        AND json_extract(attempt.payload_json, '$.providerInstanceId') = ${input.instanceId}
-        AND attempt.status IN ('completed', 'interrupted', 'failed', 'superseded')
-        AND coalesce(json_extract(attempt.payload_json, '$.nativeThreadId'), ${input.nativeThreadId}) = ${input.nativeThreadId}
-        AND turn.thread_id = attempt.thread_id AND turn.provider_thread_id = attempt.provider_thread_id
-        AND turn.started_at IS NOT NULL
-        AND coalesce(json_extract(turn.payload_json, '$.nativeThreadRef.nativeId'), ${input.nativeThreadId}) = ${input.nativeThreadId}
-    ),
-    eligible_meta AS MATERIALIZED (
-      SELECT item.turn_item_id AS id, item.run_id, item.ordinal, item.type,
-             length(CAST(json_extract(item.payload_json, '$.text') AS BLOB)) +
-             length(CAST(item.turn_item_id AS BLOB)) +
-             length(CAST(item.run_id AS BLOB)) AS raw_bytes
-      FROM ids
-      CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = ids.id
-      CROSS JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+    // A run seek also covers older stored items whose ordinal predates run-based allocation.
+    const scopedItems = (usersOnly: boolean) => sql`
+      SELECT item.turn_item_id AS id, item.ordinal
+      FROM orchestration_v2_projection_runs AS run
+        INDEXED BY orchestration_v2_projection_runs_thread_ordinal_idx
+      CROSS JOIN orchestration_v2_projection_turn_items AS item INDEXED BY ${sql(
+        usersOnly
+          ? "orchestration_v2_projection_turn_items_rescue_users_idx"
+          : "orchestration_v2_projection_turn_items_rescue_messages_idx",
+      )}
+        ON item.thread_id = run.thread_id AND item.run_id = run.run_id
+           AND item.provider_thread_id = run.provider_thread_id
       CROSS JOIN orchestration_v2_projection_nodes AS node ON node.node_id = item.node_id
       CROSS JOIN orchestration_v2_projection_messages AS message
         ON message.message_id = CASE WHEN item.type = 'user_message'
           THEN json_extract(item.payload_json, '$.messageId')
           ELSE json_extract(run.payload_json, '$.userMessageId')
         END
-      WHERE item.type IN ('user_message', 'assistant_message')
-        AND item.status = 'completed' AND item.parent_item_id IS NULL
-        AND item.provider_thread_id = ${input.providerThreadId}
-        AND run.thread_id = item.thread_id AND run.provider_thread_id = item.provider_thread_id
+      WHERE run.thread_id = ${input.threadId}
+        AND run.provider_thread_id = ${input.providerThreadId}
         AND run.ordinal >= ${input.boundaryOrdinal}
+        AND item.status = 'completed' AND item.parent_item_id IS NULL
+        AND ${usersOnly ? sql`item.type = 'user_message'` : sql`item.type IN ('user_message', 'assistant_message')`}
         AND run.status IN ('completed', 'interrupted', 'failed')
         AND json_extract(run.payload_json, '$.providerInstanceId') = ${input.instanceId}
         AND json_extract(run.payload_json, '$.automaticCompaction') IS NULL
@@ -183,8 +134,8 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
           FROM orchestration_v2_projection_turn_items AS output
           JOIN started_turns AS turn
             ON turn.run_id = output.run_id AND turn.provider_turn_id = output.provider_turn_id
-          WHERE output.run_id = run.run_id AND output.thread_id = item.thread_id
-            AND output.provider_thread_id = item.provider_thread_id AND output.parent_item_id IS NULL
+          WHERE output.run_id = run.run_id AND output.thread_id = run.thread_id
+            AND output.provider_thread_id = run.provider_thread_id AND output.parent_item_id IS NULL
             AND (output.type IN ('command_execution', 'dynamic_tool', 'file_change', 'file_search', 'web_search', 'subagent')
                  OR (output.type = 'assistant_message' AND length(json_extract(output.payload_json, '$.text')) > 0))
         ))
@@ -198,49 +149,112 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
            AND message.node_id = item.node_id)
         )
         AND length(json_extract(item.payload_json, '$.text')) > 0
+    `;
+    const results = yield* sql<
+      | {
+          readonly type: "user_message" | "assistant_message";
+          readonly id: string;
+          readonly run_id: string;
+          readonly ordinal: number;
+          readonly text: string;
+          readonly goal: number;
+          readonly core_candidate: number;
+          readonly optional: number;
+        }
+      | {
+          readonly type: "window";
+          readonly total_count: number;
+          readonly recent_overflow: number;
+          readonly constraint_floor: number | null;
+        }
+    >`
+    WITH started_turns AS NOT MATERIALIZED (
+      SELECT attempt.run_id, attempt.root_node_id, turn.provider_turn_id
+      FROM orchestration_v2_projection_run_attempts AS attempt
+        INDEXED BY orchestration_v2_projection_run_attempts_thread_idx
+      CROSS JOIN orchestration_v2_projection_provider_turns AS turn
+        INDEXED BY orchestration_v2_projection_provider_turns_attempt_idx
+        ON turn.run_attempt_id = attempt.attempt_id AND turn.node_id = attempt.root_node_id
+      WHERE attempt.thread_id = ${input.threadId}
+        AND attempt.provider_thread_id = ${input.providerThreadId}
+        AND json_extract(attempt.payload_json, '$.providerInstanceId') = ${input.instanceId}
+        AND attempt.status IN ('completed', 'interrupted', 'failed', 'superseded')
+        AND coalesce(json_extract(attempt.payload_json, '$.nativeThreadId'), ${input.nativeThreadId}) = ${input.nativeThreadId}
+        AND turn.thread_id = attempt.thread_id AND turn.provider_thread_id = attempt.provider_thread_id
+        AND turn.started_at IS NOT NULL
+        AND coalesce(json_extract(turn.payload_json, '$.nativeThreadRef.nativeId'), ${input.nativeThreadId}) = ${input.nativeThreadId}
     ),
-    ranked AS (
-      SELECT id, run_id, ordinal, type, raw_bytes,
-             row_number() OVER (ORDER BY ordinal DESC, id DESC) AS rn
-      FROM eligible_meta
+    recent AS MATERIALIZED (
+      ${scopedItems(false)}
+      ORDER BY item.ordinal DESC, id DESC LIMIT ${MAX_RESCUE_RECENT_SCAN + 1}
     ),
-    budgeted AS (
-      SELECT id, run_id, ordinal, type, raw_bytes,
+    users AS MATERIALIZED (
+      ${scopedItems(true)}
+      ORDER BY item.ordinal DESC, id DESC LIMIT ${MAX_RESCUE_USER_SCAN + 1}
+    ),
+    inspected_users AS (
+      SELECT id, ordinal, row_number() OVER (ORDER BY ordinal DESC, id DESC) AS rank FROM users
+    ),
+    -- SQLite lower() is ASCII-only. The /iu label also folds long s.
+    core_candidates AS MATERIALIZED (
+      SELECT u.id, u.rank = 1 AS goal
+      FROM inspected_users AS u
+      JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = u.id
+      WHERE u.rank <= ${MAX_RESCUE_USER_SCAN}
+        AND (u.rank = 1 OR instr(lower(replace(json_extract(item.payload_json, '$.text'), 'ſ', 's')), 'constraint') > 0)
+    ),
+    optional_sizes AS (
+      SELECT recent.id, recent.ordinal,
+             length(CAST(json_extract(item.payload_json, '$.text') AS BLOB)) +
+             length(CAST(recent.id AS BLOB)) + length(CAST(item.run_id AS BLOB)) AS raw_bytes
+      FROM (SELECT id, ordinal FROM recent ORDER BY ordinal DESC, id DESC LIMIT ${MAX_RESCUE_RECORDS}) AS recent
+      JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = recent.id
+    ),
+    optional_budget AS (
+      SELECT id, raw_bytes,
              sum(CASE WHEN raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES} THEN raw_bytes ELSE 0 END)
-               OVER (PARTITION BY type ORDER BY ordinal DESC, id DESC) AS running_bytes
-      FROM ranked
-      WHERE type = 'user_message' OR rn <= ${MAX_RESCUE_RECORDS}
+               OVER (ORDER BY ordinal DESC, id DESC) AS running_bytes
+      FROM optional_sizes
+    ),
+    optional_ids AS MATERIALIZED (
+      SELECT id FROM optional_budget
+      WHERE raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES} AND running_bytes <= ${MAX_RESCUE_HISTORY_BYTES}
+    ),
+    selected AS (
+      SELECT id FROM core_candidates UNION SELECT id FROM optional_ids
     )
-    SELECT b.id AS id, b.run_id AS run_id, b.ordinal AS ordinal, b.type AS type,
-           CASE WHEN b.raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES}
-                 AND b.running_bytes <= CASE WHEN b.type = 'user_message'
-                   THEN ${MAX_RESCUE_USER_SCAN_BYTES} ELSE ${MAX_RESCUE_HISTORY_BYTES} END
-                THEN json_extract(item.payload_json, '$.text')
-           END AS text,
-           NULL AS total_count, NULL AS recent_overflow, NULL AS user_overflow
-    FROM budgeted AS b
-    JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = b.id
+    SELECT selected.id AS id, item.run_id AS run_id, item.ordinal AS ordinal, item.type AS type,
+           json_extract(item.payload_json, '$.text') AS text, coalesce(core.goal, 0) AS goal,
+           core.id IS NOT NULL AS core_candidate, optional.id IS NOT NULL AS optional,
+           NULL AS total_count, NULL AS recent_overflow, NULL AS constraint_floor
+    FROM selected
+    JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = selected.id
+    LEFT JOIN core_candidates AS core ON core.id = selected.id
+    LEFT JOIN optional_ids AS optional ON optional.id = selected.id
     UNION ALL
-    SELECT NULL, NULL, NULL, 'window', NULL,
-           (SELECT count(*) FROM eligible_meta),
-           (SELECT count(*) > ${MAX_RESCUE_RECENT_SCAN} FROM recent_ids),
-           (SELECT count(*) > ${MAX_RESCUE_USER_SCAN} FROM user_ids)
+    SELECT NULL, NULL, NULL, 'window', NULL, NULL, NULL, NULL,
+           (SELECT count(*) FROM (SELECT id FROM recent UNION SELECT id FROM users)),
+           (SELECT count(*) > ${MAX_RESCUE_RECENT_SCAN} FROM recent),
+           CASE WHEN (SELECT count(*) FROM users) > ${MAX_RESCUE_USER_SCAN}
+                THEN (SELECT ordinal FROM inspected_users WHERE rank = ${MAX_RESCUE_USER_SCAN}) END
     ORDER BY ordinal DESC, id DESC
   `;
     const rows = results.filter((row) => row.type !== "window");
     const window = results.find((row) => row.type === "window");
     const totalCount = Number(window?.total_count ?? 0);
     const omittedMayBeHigher = window?.recent_overflow === 1;
+    const constraintsInspectedFromOrdinal = window?.constraint_floor;
+    const omissions = {
+      omittedMayBeHigher,
+      ...(constraintsInspectedFromOrdinal == null ? {} : { constraintsInspectedFromOrdinal }),
+    };
     const protectedUnavailable = {
       messages: [],
       complete: false,
       protectedHistoryFits: false,
-      omittedMayBeHigher,
+      ...omissions,
       omittedBeforeWindow: totalCount,
     } as const;
-    // Exhaustion before the sentinel is the only proof no older eligible constraint was skipped.
-    if (window?.user_overflow === 1) return protectedUnavailable;
-    const goal = rows.find((row) => row.type === "user_message");
     const required = new Set<string>();
     const kept: Array<{
       readonly ordinal: number;
@@ -268,19 +282,18 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       });
       return true;
     };
-    // A missing user body can hide a constraint. Reserve the full protected core before recency.
     for (const row of rows) {
-      if (row.type !== "user_message") continue;
-      if (row.text === null || !row.text.isWellFormed()) return protectedUnavailable;
+      if (!row.core_candidate) continue;
       const constraint = hasRescueConstraint(row.text);
-      if (row !== goal && !constraint) continue;
+      if (!row.goal && !constraint) continue;
+      if (!row.text.isWellFormed()) return protectedUnavailable;
       const text = redact(row.text);
       if ((constraint && !hasRescueConstraint(text)) || !keep(row, text))
         return protectedUnavailable;
       required.add(row.id);
     }
     for (const row of rows) {
-      if (required.has(row.id) || row.text === null) continue;
+      if (!row.optional || required.has(row.id)) continue;
       if (!row.text.isWellFormed()) return undefined;
       keep(row, redact(row.text));
     }
@@ -294,7 +307,7 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
     return {
       messages,
       complete: !omittedMayBeHigher && omittedBeforeWindow === 0,
-      omittedMayBeHigher,
+      ...omissions,
       protectedHistoryFits: true,
       omittedBeforeWindow,
     };
