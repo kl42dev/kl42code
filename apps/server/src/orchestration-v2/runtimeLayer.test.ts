@@ -1535,6 +1535,219 @@ it.effect.each([
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("ordinary non-rescue turn finalization skips EventSink pending-binding fence", () =>
+  Effect.gen(function* () {
+    type Turn = ProviderAdapter.ProviderAdapterV2TurnInput;
+    const started = yield* Queue.unbounded<Turn>();
+    const sessionsById = new Map<
+      ProviderSessionId,
+      {
+        readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>;
+        readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime["providerSession"];
+      }
+    >();
+    const rescueQueries: Array<string> = [];
+    const finalizationQueries: Array<string> = [];
+    let recordingFinalization = false;
+    const database = Layer.effect(
+      SqlClient.SqlClient,
+      Effect.map(
+        SqlClient.SqlClient,
+        (sql) =>
+          new Proxy(sql, {
+            apply(target, receiver, args) {
+              const chunks = args[0];
+              if (Array.isArray(chunks)) {
+                const text = chunks.join("?").replace(/\s+/g, " ").trim();
+                if (text.includes("orchestration_v2_context_rescue_")) {
+                  rescueQueries.push(text);
+                }
+                if (recordingFinalization) {
+                  finalizationQueries.push(text);
+                }
+              }
+              return Reflect.apply(target, receiver, args);
+            },
+          }),
+      ),
+    ).pipe(Layer.provide(SqlitePersistence.layerMemory));
+
+    const fakeAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+      ...orchestrationAdapter,
+      openSession: (input) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          const session = {
+            id: input.providerSessionId,
+            driver,
+            providerInstanceId: modelSelection.instanceId,
+            status: "ready",
+            cwd: process.cwd(),
+            model: modelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime["providerSession"];
+          sessionsById.set(input.providerSessionId, { events, session });
+          return {
+            instanceId: modelSelection.instanceId,
+            driver,
+            providerSessionId: input.providerSessionId,
+            providerSession: session,
+            events: Stream.fromQueue(events),
+            ensureThread: ({ existingProviderThread }) =>
+              Effect.succeed({
+                ...existingProviderThread!,
+                providerSessionId: input.providerSessionId,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: "ordinary-turn-native",
+                  strength: "strong",
+                },
+              }),
+            resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+            startTurn: (turn) => Queue.offer(started, turn).pipe(Effect.asVoid),
+            steerTurn: () => Effect.void,
+            interruptTurn: () => Effect.void,
+            forkThread: () => Effect.die("No native fork in ordinary finalization fixture"),
+            rollbackThread: () => Effect.die("No rollback in ordinary finalization fixture"),
+            readThreadSnapshot: () => Effect.die("No snapshot in ordinary finalization fixture"),
+            respondToRuntimeRequest: () => Effect.void,
+          } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        }),
+    };
+    const fakeInstance = { ...providerInstance, orchestrationAdapter: fakeAdapter };
+    const registry = Layer.merge(
+      ModelManifest.layerTest,
+      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+        getInstance: (id) =>
+          Effect.succeed(id === fakeInstance.instanceId ? fakeInstance : undefined),
+        listInstances: Effect.succeed([fakeInstance]),
+        listUnavailable: Effect.succeed([]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.never,
+      }),
+    );
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("ordinary-finalize-no-fence");
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-ordinary-finalize"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        projectId: ProjectId.make("ordinary-finalize-project"),
+        title: "Ordinary finalization fixture",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      rescueQueries.length = 0;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch-ordinary-finalize"),
+        threadId,
+        messageId: MessageId.make("msg-ordinary-finalize"),
+        text: "Run an ordinary turn without rescue",
+        createdBy: "user",
+        creationSource: "web",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      });
+
+      const workerFiber = yield* worker.drain().pipe(Effect.forkScoped);
+      const turn = yield* Queue.take(started);
+      const sessionEntry = sessionsById.get(turn.providerThread.providerSessionId!)!;
+      const providerTurnId = ProviderTurnId.make("pturn-ordinary-finalize");
+      const turnRunning = yield* sink.stream({ threadId, eventType: "provider-turn.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.id === providerTurnId &&
+            event.payload.status === "running",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped,
+      );
+      yield* Queue.offer(sessionEntry.events, {
+        type: "provider_turn.updated",
+        driver,
+        providerTurn: {
+          id: providerTurnId,
+          providerThreadId: turn.providerThread.id,
+          nodeId: turn.rootNodeId,
+          runAttemptId: turn.attemptId,
+          nativeTurnRef: null,
+          ordinal: turn.providerTurnOrdinal,
+          status: "running",
+          startedAt: yield* DateTime.now,
+          completedAt: null,
+        },
+      });
+      yield* Fiber.join(turnRunning);
+
+      const finalized = yield* sink.stream({ threadId, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === turn.runId &&
+            event.payload.status === "waiting",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped,
+      );
+      finalizationQueries.length = 0;
+      recordingFinalization = true;
+      yield* Queue.offer(sessionEntry.events, {
+        type: "turn.terminal",
+        driver,
+        providerThreadId: turn.providerThread.id,
+        providerTurnId,
+        runOrdinal: turn.runOrdinal,
+        status: "completed",
+        failure: null,
+        threadDisposition: "reusable",
+      });
+      yield* Fiber.join(finalized);
+      recordingFinalization = false;
+      yield* Fiber.join(workerFiber);
+
+      const fenceProviderThreadReads = finalizationQueries.filter((query) =>
+        query.includes("AND provider_thread_id IN (SELECT value FROM json_each("),
+      );
+      const fenceAttemptReads = finalizationQueries.filter((query) =>
+        query.includes("FROM orchestration_v2_projection_run_attempts"),
+      );
+      assert.deepEqual(rescueQueries, []);
+      assert.deepEqual(fenceProviderThreadReads, []);
+      assert.deepEqual(fenceAttemptReads, []);
+
+      const after = yield* projections.getThreadRecords(threadId, ["providerThreads", "attempts"]);
+      const finalizedPt = after.providerThreads.find(({ id }) => id === turn.providerThread.id);
+      assert.equal(finalizedPt?.status, "idle");
+      assert.equal(finalizedPt?.nativeThreadRef?.nativeId, "ordinary-turn-native");
+      assert.equal(after.attempts[0]?.nativeThreadId, "ordinary-turn-native");
+    }).pipe(
+      Effect.provide(
+        makeRuntimeTestLayer(registry, database).pipe(Layer.provide(layerRescueMethodsFixture)),
+      ),
+      Effect.scoped,
+    );
+  }),
+);
+
 it.effect("commits thread context policy as quiet metadata and replays saves and resets", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
