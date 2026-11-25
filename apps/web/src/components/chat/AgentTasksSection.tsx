@@ -149,6 +149,7 @@ interface ReceiptDetailsState {
   readonly revision: number;
   readonly requestedRevision: number;
   readonly requestSeq: number;
+  readonly onLaterPage: boolean;
   readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
   readonly cursor: string | null;
   readonly error: string | null;
@@ -172,8 +173,9 @@ function RecentStopItem(props: {
   const resolve = useMessages();
   const { receipt, detail, disclosureRef } = props;
   const refreshButtonRef = useRef<HTMLButtonElement>(null);
+  const firstPageButtonRef = useRef<HTMLButtonElement>(null);
   const loadMoreButtonRef = useRef<HTMLButtonElement>(null);
-  const pendingRestoreRef = useRef<"targets" | "refresh" | null>(null);
+  const pendingRestoreRef = useRef<"targets" | "first" | "refresh" | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus inside the receipt or disclosure once a target page load commits
   useEffect(() => {
@@ -189,17 +191,22 @@ function RecentStopItem(props: {
       loadMoreButtonRef.current !== null &&
       !loadMoreButtonRef.current.disabled
         ? loadMoreButtonRef.current
-        : refreshButtonRef.current !== null && !refreshButtonRef.current.disabled
-          ? refreshButtonRef.current
-          : disclosureRef.current;
+        : pending === "targets" &&
+            firstPageButtonRef.current !== null &&
+            !firstPageButtonRef.current.disabled
+          ? firstPageButtonRef.current
+          : refreshButtonRef.current !== null && !refreshButtonRef.current.disabled
+            ? refreshButtonRef.current
+            : disclosureRef.current;
     target?.focus({ preventScroll: true });
   }, [detail, disclosureRef]);
 
   const detailMatchesRevision = detail !== undefined && detail.revision >= receipt.revision;
+  const detailMatchesSummary = detail !== undefined && detail.revision === receipt.revision;
   const summary = presentThreadTaskStopSummary(
     receipt,
     resolve,
-    detailMatchesRevision ? { targets: detail.targets } : undefined,
+    detailMatchesSummary ? { targets: detail.targets } : undefined,
   );
   const targetsListHeight =
     detail !== undefined ? Math.min(Math.max(detail.targets.length * 22, 32), 140) : 0;
@@ -278,25 +285,49 @@ function RecentStopItem(props: {
               />
             </div>
           )}
-          {detailMatchesRevision && detail.cursor ? (
-            <Button
-              ref={loadMoreButtonRef}
-              type="button"
-              variant="ghost"
-              size="xs"
-              disabled={detail.loading}
-              onClick={() => {
-                if (
-                  loadMoreButtonRef.current !== null &&
-                  document.activeElement === loadMoreButtonRef.current
-                ) {
-                  pendingRestoreRef.current = "targets";
-                }
-                void props.onLoadTargets(receipt.operationId, detail.cursor!, receipt.revision);
-              }}
-            >
-              {gt("Load more outcomes")}
-            </Button>
+          {detailMatchesRevision && (detail.onLaterPage || detail.cursor !== null) ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {detail.onLaterPage ? (
+                <Button
+                  ref={firstPageButtonRef}
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={detail.loading}
+                  onClick={() => {
+                    if (
+                      firstPageButtonRef.current !== null &&
+                      document.activeElement === firstPageButtonRef.current
+                    ) {
+                      pendingRestoreRef.current = "first";
+                    }
+                    void props.onLoadTargets(receipt.operationId, undefined, detail.revision);
+                  }}
+                >
+                  {gt("First page")}
+                </Button>
+              ) : null}
+              {detail.cursor ? (
+                <Button
+                  ref={loadMoreButtonRef}
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={detail.loading}
+                  onClick={() => {
+                    if (
+                      loadMoreButtonRef.current !== null &&
+                      document.activeElement === loadMoreButtonRef.current
+                    ) {
+                      pendingRestoreRef.current = "targets";
+                    }
+                    void props.onLoadTargets(receipt.operationId, detail.cursor!, detail.revision);
+                  }}
+                >
+                  {gt("Load more outcomes")}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       ) : null}
@@ -316,9 +347,12 @@ function RecentStopsDisclosure(props: {
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const disclosureRef = useRef<HTMLDivElement>(null);
+  const historyFirstButtonRef = useRef<HTMLButtonElement>(null);
   const historyButtonRef = useRef<HTMLButtonElement>(null);
   const pendingHistoryFocusRef = useRef(false);
-  const [olderReceipts, setOlderReceipts] = useState<ReadonlyArray<ThreadTaskStopSummaryV1>>([]);
+  const [historyReceipts, setHistoryReceipts] =
+    useState<ReadonlyArray<ThreadTaskStopSummaryV1> | null>(null);
+  const [historyOnLaterPage, setHistoryOnLaterPage] = useState(false);
   const [historyCursor, setHistoryCursor] = useState<string | null | undefined>(undefined);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -345,18 +379,13 @@ function RecentStopsDisclosure(props: {
     const target =
       historyButtonRef.current !== null && !historyButtonRef.current.disabled
         ? historyButtonRef.current
-        : disclosureRef.current;
+        : historyFirstButtonRef.current !== null && !historyFirstButtonRef.current.disabled
+          ? historyFirstButtonRef.current
+          : disclosureRef.current;
     target?.focus({ preventScroll: true });
   });
 
-  const allReceipts: ThreadTaskStopSummaryV1[] = [...props.receipts];
-  const seenIds = new Set(allReceipts.map((receipt) => receipt.operationId));
-  for (const receipt of olderReceipts) {
-    if (!seenIds.has(receipt.operationId)) {
-      allReceipts.push(receipt);
-      seenIds.add(receipt.operationId);
-    }
-  }
+  const allReceipts = historyReceipts ?? props.receipts;
 
   const loadTargets = async (
     operationId: ThreadTaskRequestId,
@@ -366,17 +395,19 @@ function RecentStopsDisclosure(props: {
     if (props.mode === "linked") return;
     requestSeqRef.current += 1;
     const seq = requestSeqRef.current;
+    const baselineRevision = cursor !== undefined ? targetRevision : 0;
     setDetailsByOperation((current) => {
       const existing = current[operationId];
       return {
         ...current,
         [operationId]: {
           loading: true,
-          revision: cursor ? (existing?.revision ?? 0) : 0,
+          revision: cursor ? (existing?.revision ?? baselineRevision) : 0,
           requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
           requestSeq: seq,
-          targets: cursor ? (existing?.targets ?? []) : [],
-          cursor: cursor ? (existing?.cursor ?? null) : null,
+          onLaterPage: cursor !== undefined,
+          targets: [],
+          cursor: null,
           error: null,
         },
       };
@@ -384,6 +415,7 @@ function RecentStopsDisclosure(props: {
     const result = await fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: props.accessKey,
+      ...(targetRevision > 0 ? { revision: targetRevision } : {}),
       request: {
         threadId: props.threadId,
         page: {
@@ -394,21 +426,35 @@ function RecentStopsDisclosure(props: {
       },
     });
     if (!mountedRef.current) return;
+    // Mid-pagination revision change: discard the orphan suffix and restart cleanly from page 1.
+    if (
+      result._tag === "Success" &&
+      result.value.kind === "targets" &&
+      result.value.operationId === operationId &&
+      cursor !== undefined &&
+      baselineRevision > 0 &&
+      result.value.revision > baselineRevision
+    ) {
+      if (requestSeqRef.current === seq) {
+        void loadTargets(operationId, undefined, result.value.revision);
+      }
+      return;
+    }
     setDetailsByOperation((current) => {
       const existing = current[operationId];
       if (existing !== undefined && existing.requestSeq !== seq) {
         return current;
       }
-      const prior = existing?.targets ?? [];
       if (result._tag === "Failure") {
         return {
           ...current,
           [operationId]: {
             loading: false,
             revision: existing?.revision ?? 0,
-            requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
+            requestedRevision: existing?.revision ?? 0,
             requestSeq: seq,
-            targets: prior,
+            onLaterPage: existing?.onLaterPage ?? false,
+            targets: existing?.targets ?? [],
             cursor: existing?.cursor ?? null,
             error: result.message,
           },
@@ -420,32 +466,32 @@ function RecentStopsDisclosure(props: {
           [operationId]: {
             loading: false,
             revision: existing?.revision ?? 0,
-            requestedRevision: Math.max(existing?.requestedRevision ?? 0, targetRevision),
+            requestedRevision: existing?.revision ?? 0,
             requestSeq: seq,
-            targets: prior,
+            onLaterPage: false,
+            targets: [],
             cursor: null,
             error: gt("Unexpected receipt page."),
           },
         };
       }
-      if (
-        cursor !== undefined &&
-        existing !== undefined &&
-        result.value.revision < existing.revision
-      ) {
+      if (baselineRevision > 0 && result.value.revision < baselineRevision) {
         return {
           ...current,
           [operationId]: {
-            ...existing,
+            ...(existing ?? {
+              requestedRevision: baselineRevision,
+              requestSeq: seq,
+              onLaterPage: cursor !== undefined,
+              targets: [],
+              cursor: null,
+              error: null,
+            }),
+            revision: baselineRevision,
             loading: false,
           },
         };
       }
-      const resetForNewerRevision =
-        cursor !== undefined &&
-        existing !== undefined &&
-        existing.revision > 0 &&
-        result.value.revision > existing.revision;
       return {
         ...current,
         [operationId]: {
@@ -457,10 +503,8 @@ function RecentStopsDisclosure(props: {
             result.value.revision,
           ),
           requestSeq: seq,
-          targets:
-            cursor && !resetForNewerRevision
-              ? [...prior, ...result.value.targets]
-              : result.value.targets,
+          onLaterPage: cursor !== undefined,
+          targets: result.value.targets,
           cursor: result.value.cursor ?? null,
           error: null,
         },
@@ -468,7 +512,7 @@ function RecentStopsDisclosure(props: {
     });
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- automatically reloads target outcomes for an expanded receipt when the live cut advances its revision
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- automatically reloads target outcomes from page 1 for an expanded receipt when the live cut advances its revision
   useEffect(() => {
     if (props.mode === "linked") return;
     for (const receipt of props.receipts) {
@@ -486,7 +530,11 @@ function RecentStopsDisclosure(props: {
 
   const loadHistoryPage = async (cursor?: string) => {
     if (props.mode === "linked" || historyLoading) return;
-    if (historyButtonRef.current !== null && document.activeElement === historyButtonRef.current) {
+    if (
+      (historyButtonRef.current !== null && document.activeElement === historyButtonRef.current) ||
+      (historyFirstButtonRef.current !== null &&
+        document.activeElement === historyFirstButtonRef.current)
+    ) {
       pendingHistoryFocusRef.current = true;
     }
     setHistoryLoading(true);
@@ -509,8 +557,8 @@ function RecentStopsDisclosure(props: {
       return;
     }
     if (result.value.kind === "history") {
-      const incoming = result.value.receipts;
-      setOlderReceipts((current) => (cursor ? [...current, ...incoming] : incoming));
+      setHistoryReceipts(result.value.receipts);
+      setHistoryOnLaterPage(cursor !== undefined);
       setHistoryCursor(result.value.cursor ?? null);
     }
   };
@@ -563,6 +611,18 @@ function RecentStopsDisclosure(props: {
             <p role="alert" className="text-destructive-foreground">
               {historyError}
             </p>
+          ) : null}
+          {historyOnLaterPage ? (
+            <Button
+              ref={historyFirstButtonRef}
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={historyLoading}
+              onClick={() => void loadHistoryPage(undefined)}
+            >
+              {gt("First page")}
+            </Button>
           ) : null}
           {historyCursor !== null ? (
             <Button
@@ -760,7 +820,8 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       return;
     }
     let cancelled = false;
-    targetRefreshKeyRef.current = targetRefreshKey;
+    const capturedRefreshKey = targetRefreshKey;
+    targetRefreshKeyRef.current = capturedRefreshKey;
     const capturedScopeKey = scopeKey;
     const capturedReceipt = feedbackReceipt;
     void resolveReceiptOutcome({
@@ -773,7 +834,12 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       sourceLabel: props.sourceLabel,
       resolve,
     }).then((resolved) => {
-      if (cancelled || resolved.kind !== "outcome") return;
+      if (cancelled || resolved.kind !== "outcome") {
+        if (targetRefreshKeyRef.current === capturedRefreshKey) {
+          targetRefreshKeyRef.current = null;
+        }
+        return;
+      }
       setResolvedTargetOutcome({
         scopeKey: capturedScopeKey,
         operationId: capturedReceipt.operationId,
@@ -784,6 +850,9 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
     });
     return () => {
       cancelled = true;
+      if (targetRefreshKeyRef.current === capturedRefreshKey) {
+        targetRefreshKeyRef.current = null;
+      }
     };
   }, [
     authorityKey,
@@ -833,7 +902,6 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       return;
     }
     if (result.kind !== "receipt") return;
-    targetRefreshKeyRef.current = `${capturedScopeKey}:${result.receipt.operationId}:${result.receipt.revision}`;
     const resolved = await resolveReceiptOutcome({
       environmentId,
       threadId,
@@ -845,6 +913,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
       resolve,
     });
     if (resolved.kind === "outcome") {
+      targetRefreshKeyRef.current = `${capturedScopeKey}:${result.receipt.operationId}:${result.receipt.revision}`;
       setResolvedTargetOutcome({
         scopeKey: capturedScopeKey,
         operationId: result.receipt.operationId,
@@ -1152,35 +1221,44 @@ function AgentTasksSectionBody(props: {
       return;
     }
     let cancelled = false;
-    stopAllTargetFetchKeyRef.current = stopAllTargetFetchKey;
+    const capturedFetchKey = stopAllTargetFetchKey;
+    stopAllTargetFetchKeyRef.current = capturedFetchKey;
     const capturedScopeKey = scopeKey;
     const capturedOpId = stopAllReceipt.operationId;
     const capturedMinRevision = stopAllReceipt.revision;
     void fetchStopPage({
       environmentId: props.environmentId,
       expectedAccessKey: authorityKey,
+      revision: capturedMinRevision,
       request: {
         threadId: props.threadId,
         page: { kind: "targets", operationId: capturedOpId },
       },
     }).then((result) => {
-      if (cancelled) return;
       if (
-        result._tag === "Success" &&
-        result.value.kind === "targets" &&
-        result.value.operationId === capturedOpId &&
-        result.value.revision >= capturedMinRevision
+        cancelled ||
+        result._tag !== "Success" ||
+        result.value.kind !== "targets" ||
+        result.value.operationId !== capturedOpId ||
+        result.value.revision < capturedMinRevision
       ) {
-        setStopAllTargetsState({
-          scopeKey: capturedScopeKey,
-          operationId: result.value.operationId,
-          revision: result.value.revision,
-          targets: result.value.targets,
-        });
+        if (stopAllTargetFetchKeyRef.current === capturedFetchKey) {
+          stopAllTargetFetchKeyRef.current = null;
+        }
+        return;
       }
+      setStopAllTargetsState({
+        scopeKey: capturedScopeKey,
+        operationId: result.value.operationId,
+        revision: result.value.revision,
+        targets: result.value.targets,
+      });
     });
     return () => {
       cancelled = true;
+      if (stopAllTargetFetchKeyRef.current === capturedFetchKey) {
+        stopAllTargetFetchKeyRef.current = null;
+      }
     };
   }, [
     authorityKey,
@@ -1200,12 +1278,19 @@ function AgentTasksSectionBody(props: {
     stopAllTargetsState.revision >= stopAllReceipt.revision
       ? stopAllTargetsState.targets
       : undefined;
+  const matchingStopAllSummaryTargets =
+    matchingStopAllTargets !== undefined &&
+    stopAllTargetsState?.revision === stopAllReceipt?.revision
+      ? matchingStopAllTargets
+      : undefined;
   const stopAllSummary =
     stopAllReceipt !== null
       ? presentThreadTaskStopSummary(
           stopAllReceipt,
           resolve,
-          matchingStopAllTargets === undefined ? undefined : { targets: matchingStopAllTargets },
+          matchingStopAllSummaryTargets === undefined
+            ? undefined
+            : { targets: matchingStopAllSummaryTargets },
         )
       : null;
   const stopAllError =

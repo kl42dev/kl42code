@@ -218,6 +218,7 @@ export function useResolveThreadTaskReceiptOutcome() {
       fetchTargets: async (operationId) => {
         const result = await threadTasksEnvironment.fetchReceiptPage(registry, {
           environmentId: input.environmentId,
+          revision: input.receipt.revision,
           ...(input.expectedAccessKey === undefined
             ? {}
             : { expectedAccessKey: input.expectedAccessKey }),

@@ -20,7 +20,6 @@ import type {
   ThreadTaskSelectionV1,
   ThreadTasksRowV1,
   ThreadTaskStopSummaryV1,
-  ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
@@ -386,6 +385,12 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     stopAllTargetsPage.data.revision >= stopAllReceiptForTargets.revision
       ? stopAllTargetsPage.data.targets
       : undefined;
+  const stopAllSummaryTargets =
+    stopAllTargets !== undefined &&
+    stopAllTargetsPage.data?.kind === "targets" &&
+    stopAllTargetsPage.data.revision === stopAllReceiptForTargets?.revision
+      ? stopAllTargets
+      : undefined;
   const vanishedRowReceiptForTargets = lastRowVanished ? vanishedRowReceipt : null;
   const vanishedRowTargetsPage = useEnvironmentQuery(
     props.mode === "direct" &&
@@ -407,7 +412,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     vanishedRowTargetsPage.data?.kind === "targets" &&
     vanishedRowReceiptForTargets !== null &&
     vanishedRowTargetsPage.data.operationId === vanishedRowReceiptForTargets.operationId &&
-    vanishedRowTargetsPage.data.revision >= vanishedRowReceiptForTargets.revision
+    vanishedRowTargetsPage.data.revision === vanishedRowReceiptForTargets.revision
       ? vanishedRowTargetsPage.data.targets
       : undefined;
   const stopAllRetry = resolveThreadTaskRetryAction({
@@ -461,8 +466,8 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       : threadTaskFeedbackMessage(
           stopAllFeedback,
           messages,
-          stopAllFeedback.kind === "receipt" && stopAllTargets !== undefined
-            ? { targets: stopAllTargets }
+          stopAllFeedback.kind === "receipt" && stopAllSummaryTargets !== undefined
+            ? { targets: stopAllSummaryTargets }
             : undefined,
         );
   const vanishedRowFeedbackText =
@@ -1466,7 +1471,6 @@ function RecentStopsPanel(props: {
   const gt = useGT();
   const [historyEnabled, setHistoryEnabled] = useState(false);
   const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
-  const [extraReceipts, setExtraReceipts] = useState<ReadonlyArray<ThreadTaskStopSummaryV1>>([]);
   const [expandedOperationId, setExpandedOperationId] = useState<ThreadTaskRequestId | null>(null);
 
   const historyPage = useEnvironmentQuery(
@@ -1485,41 +1489,22 @@ function RecentStopsPanel(props: {
       : null,
   );
   const pageData = historyPage.data?.kind === "history" ? historyPage.data : null;
-
-  const mergedReceipts = (() => {
-    const byId = new Map<string, ThreadTaskStopSummaryV1>();
-    for (const receipt of props.receipts) byId.set(receipt.operationId, receipt);
-    for (const receipt of extraReceipts) {
-      if (!byId.has(receipt.operationId)) byId.set(receipt.operationId, receipt);
-    }
-    if (pageData !== null) {
-      for (const receipt of pageData.receipts) {
-        if (!byId.has(receipt.operationId)) byId.set(receipt.operationId, receipt);
-      }
-    }
-    return [...byId.values()];
-  })();
-
+  const displayedReceipts = historyEnabled ? (pageData?.receipts ?? []) : props.receipts;
   const nextCursor = pageData?.cursor;
+
   const loadOlderHistory = () => {
     if (!historyEnabled) {
       setHistoryEnabled(true);
       return;
     }
     if (nextCursor === undefined) return;
-    if (pageData !== null) {
-      setExtraReceipts((prev) => {
-        const seen = new Set(prev.map((entry) => entry.operationId));
-        return [...prev, ...pageData.receipts.filter((entry) => !seen.has(entry.operationId))];
-      });
-    }
     setHistoryCursor(nextCursor);
   };
 
   return (
     <View className="gap-2 rounded-xl border border-border-subtle bg-subtle/40 p-3">
       <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Recent stops")}</Text>
-      {mergedReceipts.length === 0 ? (
+      {displayedReceipts.length === 0 ? (
         <Text className="text-xs text-foreground-muted">
           {historyPage.isPending ? gt("Loading recent stops…") : gt("No recent stops.")}
         </Text>
@@ -1527,7 +1512,7 @@ function RecentStopsPanel(props: {
         <View style={{ maxHeight: 280 }}>
           {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Windowed receipt history inside the inspector Tasks disclosure. */}
           <LegendList
-            data={mergedReceipts}
+            data={displayedReceipts}
             keyExtractor={(receipt) => receipt.operationId}
             estimatedItemSize={64}
             nestedScrollEnabled
@@ -1556,18 +1541,35 @@ function RecentStopsPanel(props: {
       ) : null}
       {props.mode === "direct" &&
       props.canPageHistory &&
-      (!historyEnabled || nextCursor !== undefined) ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={gt("Load earlier stops")}
-          disabled={historyPage.isPending}
-          onPress={loadOlderHistory}
-          className="min-h-[44px] self-start justify-center rounded-full bg-secondary px-3.5 active:opacity-70 disabled:opacity-50"
-        >
-          <Text className="font-t3-medium text-xs text-secondary-foreground">
-            {historyPage.isPending ? gt("Loading…") : gt("Load earlier stops")}
-          </Text>
-        </Pressable>
+      (historyCursor !== undefined || !historyEnabled || nextCursor !== undefined) ? (
+        <View className="flex-row flex-wrap items-center gap-2">
+          {historyEnabled && historyCursor !== undefined ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt("First page")}
+              disabled={historyPage.isPending}
+              onPress={() => setHistoryCursor(undefined)}
+              className="min-h-[44px] android:min-h-[48px] self-start justify-center rounded-full bg-secondary px-3.5 active:opacity-70 disabled:opacity-50"
+            >
+              <Text className="font-t3-medium text-xs text-secondary-foreground">
+                {gt("First page")}
+              </Text>
+            </Pressable>
+          ) : null}
+          {!historyEnabled || nextCursor !== undefined ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt("Load earlier stops")}
+              disabled={historyPage.isPending}
+              onPress={loadOlderHistory}
+              className="min-h-[44px] android:min-h-[48px] self-start justify-center rounded-full bg-secondary px-3.5 active:opacity-70 disabled:opacity-50"
+            >
+              <Text className="font-t3-medium text-xs text-secondary-foreground">
+                {historyPage.isPending ? gt("Loading…") : gt("Load earlier stops")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
@@ -1588,10 +1590,9 @@ function ReceiptRow(props: {
   const [paging, setPaging] = useState<{
     readonly revision: number;
     readonly cursor: string | undefined;
-    readonly extraTargets: ReadonlyArray<ThreadTaskStopTargetV1>;
-  }>({ revision: props.receipt.revision, cursor: undefined, extraTargets: [] });
-  const cursor = paging.revision === props.receipt.revision ? paging.cursor : undefined;
-  const extraTargets = paging.revision === props.receipt.revision ? paging.extraTargets : [];
+  }>({ revision: props.receipt.revision, cursor: undefined });
+  const targetRevision = Math.max(props.receipt.revision, paging.revision);
+  const cursor = paging.revision === targetRevision ? paging.cursor : undefined;
   const canExpand = props.mode === "direct" && props.canPageTargets;
 
   const targetsPage = useEnvironmentQuery(
@@ -1599,7 +1600,7 @@ function ReceiptRow(props: {
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
           authorityKey: props.authorityKey,
-          revision: props.receipt.revision,
+          revision: targetRevision,
           input: {
             threadId: props.threadId,
             page:
@@ -1610,17 +1611,23 @@ function ReceiptRow(props: {
         })
       : null,
   );
-  const pageData =
+  const matchingData =
     targetsPage.data?.kind === "targets" &&
     targetsPage.data.operationId === props.receipt.operationId &&
-    targetsPage.data.revision >= props.receipt.revision
+    targetsPage.data.revision >= targetRevision
       ? targetsPage.data
       : null;
-  const targets = pageData === null ? extraTargets : [...extraTargets, ...pageData.targets];
+  const midPageRevisionChanged =
+    cursor !== undefined && matchingData !== null && matchingData.revision > targetRevision;
+  if (midPageRevisionChanged) {
+    setPaging({ revision: matchingData.revision, cursor: undefined });
+  }
+  const pageData = midPageRevisionChanged ? null : matchingData;
+  const targets = pageData?.targets ?? [];
   const summary = threadTaskReceiptSummaryLabel(
     props.receipt,
     messages,
-    targets.length > 0 ? { targets } : undefined,
+    pageData !== null && pageData.revision === props.receipt.revision ? { targets } : undefined,
   );
   const kindLabel = props.receipt.selectionKind === "all" ? gt("Stop all") : gt("Task stop");
 
@@ -1648,7 +1655,7 @@ function ReceiptRow(props: {
           accessibilityState={{ expanded: props.expanded }}
           accessibilityLabel={`${kindLabel}: ${summary}`}
           onPress={props.onToggle}
-          className="min-h-[44px] justify-center active:opacity-70"
+          className="min-h-[44px] android:min-h-[48px] justify-center active:opacity-70"
         >
           {header}
         </Pressable>
@@ -1659,7 +1666,7 @@ function ReceiptRow(props: {
         <View className="gap-1.5 pl-2">
           {targetsPage.error !== null ? (
             <Text className="text-xs text-danger-foreground">{targetsPage.error}</Text>
-          ) : targets.length === 0 && targetsPage.isPending ? (
+          ) : targets.length === 0 && (targetsPage.isPending || midPageRevisionChanged) ? (
             <Text className="text-xs text-foreground-muted">{gt("Loading targets…")}</Text>
           ) : targets.length > 0 ? (
             <View style={{ maxHeight: 200 }}>
@@ -1684,24 +1691,40 @@ function ReceiptRow(props: {
               />
             </View>
           ) : null}
-          {pageData?.cursor !== undefined ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={gt("Load more targets")}
-              disabled={targetsPage.isPending}
-              onPress={() => {
-                setPaging({
-                  revision: props.receipt.revision,
-                  cursor: pageData.cursor,
-                  extraTargets: [...extraTargets, ...pageData.targets],
-                });
-              }}
-              className="min-h-[44px] self-start justify-center px-2 active:opacity-70"
-            >
-              <Text className="font-t3-medium text-xs text-primary-text">
-                {gt("Load more targets")}
-              </Text>
-            </Pressable>
+          {cursor !== undefined || pageData?.cursor !== undefined ? (
+            <View className="flex-row flex-wrap items-center gap-2">
+              {cursor !== undefined ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt("First page")}
+                  disabled={targetsPage.isPending}
+                  onPress={() => setPaging({ revision: targetRevision, cursor: undefined })}
+                  className="min-h-[44px] android:min-h-[48px] self-start justify-center px-2 active:opacity-70"
+                >
+                  <Text className="font-t3-medium text-xs text-primary-text">
+                    {gt("First page")}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {pageData?.cursor !== undefined ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={gt("Load more targets")}
+                  disabled={targetsPage.isPending}
+                  onPress={() => {
+                    setPaging({
+                      revision: pageData.revision,
+                      cursor: pageData.cursor,
+                    });
+                  }}
+                  className="min-h-[44px] android:min-h-[48px] self-start justify-center px-2 active:opacity-70"
+                >
+                  <Text className="font-t3-medium text-xs text-primary-text">
+                    {gt("Load more targets")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           ) : null}
         </View>
       ) : null}

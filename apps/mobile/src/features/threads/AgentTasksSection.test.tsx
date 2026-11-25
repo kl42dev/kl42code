@@ -54,6 +54,9 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     activeReceiptQueries: [] as Array<unknown>,
     receiptResponse: null as ThreadTaskStopPageV1 | null,
     receiptResponseByOperation: null as ReadonlyMap<string, ThreadTaskStopPageV1> | null,
+    receiptResponseResolver: null as
+      | ((atom: { page?: unknown; revision?: number }) => ThreadTaskStopPageV1 | null)
+      | null,
     inspectedSubagentIds: [] as Array<string>,
     directTasksRenderCount: 0,
     linkedTasksRenderCount: 0,
@@ -296,9 +299,11 @@ vi.mock("../../state/query", () => ({
     const data =
       atom === null
         ? null
-        : opId !== null && mocks.receiptResponseByOperation?.has(opId)
-          ? (mocks.receiptResponseByOperation.get(opId) ?? null)
-          : mocks.receiptResponse;
+        : mocks.receiptResponseResolver !== null
+          ? mocks.receiptResponseResolver(atom)
+          : opId !== null && mocks.receiptResponseByOperation?.has(opId)
+            ? (mocks.receiptResponseByOperation.get(opId) ?? null)
+            : mocks.receiptResponse;
     return {
       data,
       error: null,
@@ -408,6 +413,7 @@ beforeEach(() => {
   mocks.activeReceiptQueries.length = 0;
   mocks.receiptResponse = null;
   mocks.receiptResponseByOperation = null;
+  mocks.receiptResponseResolver = null;
   mocks.inspectedSubagentIds.length = 0;
   mocks.directTasksRenderCount = 0;
   mocks.linkedTasksRenderCount = 0;
@@ -597,12 +603,13 @@ describe("AgentTasksSection fixtures and interactions", () => {
     await act(async () => buttonByLabel("Stop all")!.click());
     expect(container.textContent).toContain("The destination is temporarily unavailable.");
 
-    mocks.receiptResponse = threadTaskStopReceiptFixtures.history;
+    mocks.receiptResponseResolver = (atom) =>
+      (atom.page as { kind?: string } | undefined)?.kind === "history"
+        ? threadTaskStopReceiptFixtures.history
+        : threadTaskStopReceiptFixtures.targets;
     act(() => buttonByLabel("Recent stops")!.click());
     act(() => buttonByLabel("Load earlier stops")!.click());
-    // Second page press moves page 1 into cached extraReceipts, mirroring paged history.
     act(() => buttonByLabel("Load earlier stops")!.click());
-    mocks.receiptResponse = threadTaskStopReceiptFixtures.targets;
     act(() => buttonByLabel(/Stop all: 1 target changed/)!.click());
     expect(container.textContent).toContain("Changed before stop could run");
 
@@ -2158,5 +2165,119 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     act(() => registry.set(directStateAtom, denied));
     expect(container.textContent).toContain("This connection cannot read Tasks here.");
     expect(buttonByLabel("Refresh tasks")).toBeUndefined();
+  });
+
+  it("keeps receipt history and target pages bounded to one revision, restarts page 1 on mid-pagination revision change, and offers First page (R2-3)", () => {
+    const owner = threadTasksFixtures.local.owner;
+    const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+    const rev2Page1: ThreadTaskStopPageV1 = {
+      version: 1,
+      kind: "targets",
+      operationId: baseReceipt.operationId,
+      revision: baseReceipt.revision,
+      cursor: "ord-2",
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: "a".repeat(64),
+          action: "interruptTurn",
+          outcome: { state: "refused", reason: "stale_generation" },
+        },
+      ],
+    };
+    const rev3Suffix: ThreadTaskStopPageV1 = {
+      version: 1,
+      kind: "targets",
+      operationId: baseReceipt.operationId,
+      revision: baseReceipt.revision + 1,
+      targets: [
+        {
+          ordinal: 2,
+          rowKey: "b".repeat(64),
+          action: "removeQueued",
+          outcome: { state: "confirmed", disposition: "removed" },
+        },
+      ],
+    };
+    const rev3Page1: ThreadTaskStopPageV1 = {
+      version: 1,
+      kind: "targets",
+      operationId: baseReceipt.operationId,
+      revision: baseReceipt.revision + 1,
+      cursor: "ord-3",
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: "c".repeat(64),
+          action: "holdQueued",
+          outcome: { state: "confirmed", disposition: "held" },
+        },
+      ],
+    };
+    const rev3Page2: ThreadTaskStopPageV1 = {
+      version: 1,
+      kind: "targets",
+      operationId: baseReceipt.operationId,
+      revision: baseReceipt.revision + 1,
+      targets: [
+        {
+          ordinal: 1,
+          rowKey: "d".repeat(64),
+          action: "stopNativeChild",
+          outcome: { state: "unsupported", reason: "provider_unsupported" },
+        },
+      ],
+    };
+    let phase: "rev2-p1" | "rev3" = "rev2-p1";
+    mocks.receiptResponseResolver = (atom) => {
+      const page = atom.page as { kind?: string; cursor?: string } | undefined;
+      if (phase === "rev2-p1") return rev2Page1;
+      if (page?.cursor === "ord-2") return rev3Suffix;
+      if (page?.cursor === "ord-3") return rev3Page2;
+      return rev3Page1;
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    act(() => buttonByLabel("Recent stops")!.click());
+    act(() => buttonByLabel(/Stop all:/)!.click());
+    expect(container.textContent).toContain("Changed before stop could run");
+
+    // Advance to page 2, but server returns revision 3 suffix mid-pagination.
+    phase = "rev3";
+    mocks.activeReceiptQueries.length = 0;
+    act(() => buttonByLabel("Load more targets")!.click());
+
+    // Must NOT combine revision 2 prefix ("Changed before stop could run") with revision 3 suffix ("Removed"),
+    // and must immediately restart from page 1 (cursor undefined) at revision 3 and show rev-3 page 1 ("Queue paused")
+    // without leaking rev-3 confirmed "held" counts into the rev-2 receipt summary header.
+    expect(container.textContent).not.toContain("Changed before stop could run");
+    expect(container.textContent).not.toContain("Removed");
+    expect(container.textContent).toContain("Queue paused");
+    expect(container.textContent).toContain("1 target changed or was refused");
+    expect(container.textContent).not.toContain("1 held");
+    const lastTargetQuery = mocks.activeReceiptQueries.at(-1) as {
+      page?: { kind?: string; cursor?: string };
+      revision?: number;
+    } | null;
+    expect(lastTargetQuery?.page?.cursor).toBeUndefined();
+    expect(lastTargetQuery?.revision).toBe(baseReceipt.revision + 1);
+
+    // On a same-revision page 2, page 2 replaces page 1 (no accumulation) and offers "First page".
+    act(() => buttonByLabel("Load more targets")!.click());
+    expect(container.textContent).toContain("Provider cannot stop this target");
+    expect(container.textContent).not.toContain("Queue paused");
+    const firstPageBtn = buttonByLabel("First page");
+    expect(firstPageBtn).toBeDefined();
+    act(() => firstPageBtn!.click());
+    expect(container.textContent).toContain("Queue paused");
   });
 });

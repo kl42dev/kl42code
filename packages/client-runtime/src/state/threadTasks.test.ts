@@ -4188,4 +4188,75 @@ describe("Thread Tasks environment atoms", () => {
         unmountLinked();
       }),
   );
+
+  it.effect(
+    "separates overlapping fetchReceiptPage queries by revision instead of sharing a stale unversioned call (R2-3)",
+    () =>
+      Effect.gen(function* () {
+        const rev1Gate = yield* Deferred.make<void>();
+        const rev1Started = yield* Deferred.make<void>();
+        let rpcCalls = 0;
+        const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+        const { registry, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            getThreadTaskStop: () => {
+              rpcCalls += 1;
+              const call = rpcCalls;
+              if (call === 1) {
+                return Deferred.succeed(rev1Started, undefined).pipe(
+                  Effect.andThen(Deferred.await(rev1Gate)),
+                  Effect.as({
+                    ...threadTaskStopReceiptFixtures.targets,
+                    operationId: baseReceipt.operationId,
+                    revision: 1,
+                  }),
+                );
+              }
+              return Effect.succeed({
+                ...threadTaskStopReceiptFixtures.targets,
+                operationId: baseReceipt.operationId,
+                revision: 2,
+              });
+            },
+          },
+        );
+        const direct = atoms.directTasksAtom(local.owner);
+        const unmount = registry.mount(direct);
+        yield* awaitAtom(registry, direct, (s) => s.sync.kind === "ready");
+        const accessKey = registry.get(atoms.readAccessAtom(local.owner.environmentId)).accessKey!;
+
+        const req = {
+          threadId: local.owner.threadId,
+          page: { kind: "targets" as const, operationId: baseReceipt.operationId },
+        };
+        const p1 = atoms.fetchReceiptPage(registry, {
+          environmentId: local.owner.environmentId,
+          input: req,
+          expectedAccessKey: accessKey,
+          revision: 1,
+        });
+        yield* Deferred.await(rev1Started);
+        const r2 = yield* Effect.promise(() =>
+          atoms.fetchReceiptPage(registry, {
+            environmentId: local.owner.environmentId,
+            input: req,
+            expectedAccessKey: accessKey,
+            revision: 2,
+          }),
+        );
+        yield* Deferred.succeed(rev1Gate, undefined);
+        const r1 = yield* Effect.promise(() => p1);
+
+        expect(rpcCalls).toBe(2);
+        expect(
+          r1._tag === "Success" && r1.value.kind === "targets" ? r1.value.revision : null,
+        ).toBe(1);
+        expect(
+          r2._tag === "Success" && r2.value.kind === "targets" ? r2.value.revision : null,
+        ).toBe(2);
+        unmount();
+      }),
+  );
 });

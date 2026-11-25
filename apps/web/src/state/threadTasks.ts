@@ -104,6 +104,7 @@ export interface ThreadTasksOverride {
   readonly fetchStopPage?: (input: {
     readonly environmentId: EnvironmentId;
     readonly request: GetThreadTaskStopInputV1;
+    readonly revision?: number;
   }) => Promise<
     | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
     | { readonly _tag: "Failure"; readonly error: unknown }
@@ -450,6 +451,7 @@ export function useFetchThreadTaskStopPage() {
     readonly environmentId: EnvironmentId;
     readonly request: GetThreadTaskStopInputV1;
     readonly expectedAccessKey?: string | null;
+    readonly revision?: number;
   }): Promise<
     | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
     | { readonly _tag: "Failure"; readonly message: string }
@@ -500,6 +502,7 @@ export function useFetchThreadTaskStopPage() {
       ...(input.expectedAccessKey === undefined
         ? {}
         : { expectedAccessKey: input.expectedAccessKey }),
+      ...(input.revision === undefined ? {} : { revision: input.revision }),
     });
     if (result._tag === "Success") return { _tag: "Success", value: result.value };
     const error = squashAtomCommandFailure(result);
@@ -570,6 +573,7 @@ export function useResolveThreadTaskReceiptOutcome() {
       fetchTargets: async (operationId) => {
         const page = await fetchStopPage({
           environmentId: input.environmentId,
+          revision: input.receipt.revision,
           ...(input.expectedAccessKey === undefined
             ? {}
             : { expectedAccessKey: input.expectedAccessKey }),

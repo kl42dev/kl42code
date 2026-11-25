@@ -889,7 +889,13 @@ it("resets Recent stops history, target details, and Stop all feedback on access
 
   const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({ request }) => {
     if (request.page.kind === "targets") {
-      return { _tag: "Success", value: threadTaskStopReceiptFixtures.targets };
+      return {
+        _tag: "Success",
+        value: {
+          ...threadTaskStopReceiptFixtures.targets,
+          operationId: request.page.operationId,
+        },
+      };
     }
     historyCall += 1;
     if (historyCall === 1) {
@@ -2128,4 +2134,154 @@ it("windows paginated Recent stops receipts and targets and keeps focus inside t
   ).length;
   expect(mountedTargets).toBeGreaterThan(0);
   expect(mountedTargets).toBeLessThan(35);
+});
+
+it("forwards revision to receipt target queries, restarts page 1 on mid-pagination revision change, and lets navigation return to First page (R2-3)", async () => {
+  setup();
+  const environmentId = EnvironmentId.make("local-owner");
+  const threadId = ThreadId.make("thread");
+  const threadRef = scopeThreadRef(environmentId, threadId);
+  const localState = buildStateFromFixture(threadTasksFixtures.local);
+  const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
+  const requestedPages: Array<{ readonly cursor?: string; readonly revision?: number }> = [];
+  let revBumped = false;
+
+  const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({
+    request,
+    revision,
+  }) => {
+    if (request.page.kind === "targets") {
+      requestedPages.push({
+        ...(request.page.cursor === undefined ? {} : { cursor: request.page.cursor }),
+        ...(revision === undefined ? {} : { revision }),
+      });
+      if (request.page.cursor === "ord-2" && !revBumped) {
+        revBumped = true;
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: request.page.operationId,
+            revision: baseReceipt.revision + 1,
+            targets: [
+              {
+                ordinal: 2,
+                rowKey: "c".repeat(64),
+                action: "removeQueued",
+                outcome: { state: "confirmed", disposition: "removed" },
+              },
+            ],
+          },
+        };
+      }
+      if (revBumped) {
+        if (request.page.cursor === "ord-3") {
+          return {
+            _tag: "Success",
+            value: {
+              version: 1,
+              kind: "targets",
+              operationId: request.page.operationId,
+              revision: baseReceipt.revision + 1,
+              targets: [
+                {
+                  ordinal: 2,
+                  rowKey: "e".repeat(64),
+                  action: "stopNativeChild",
+                  outcome: { state: "unsupported", reason: "peer_unsupported" },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: request.page.operationId,
+            revision: baseReceipt.revision + 1,
+            cursor: "ord-3",
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: "d".repeat(64),
+                action: "holdQueued",
+                outcome: { state: "confirmed", disposition: "held" },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          kind: "targets",
+          operationId: request.page.operationId,
+          revision: baseReceipt.revision,
+          cursor: "ord-2",
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "a".repeat(64),
+              action: "interruptTurn",
+              outcome: { state: "refused", reason: "stale_generation" },
+            },
+          ],
+        },
+      };
+    }
+    return {
+      _tag: "Success",
+      value: { version: 1, kind: "history", receipts: [baseReceipt] },
+    };
+  };
+
+  await using screen = await render(
+    <div style={{ height: 520, width: 380, display: "flex", flexDirection: "column" }}>
+      <AppAtomRegistryProvider>
+        <ThreadTasksOverrideProvider
+          value={{
+            getDirectState: () => localState,
+            isActionAllowed: () => true,
+            fetchStopPage,
+          }}
+        >
+          <AgentPanel
+            threadRef={threadRef}
+            config={null}
+            projectPath={null}
+            environmentLabel="Local"
+            compactDisabled
+            compactTarget={null}
+            onCompact={() => undefined}
+          />
+        </ThreadTasksOverrideProvider>
+      </AppAtomRegistryProvider>
+    </div>,
+  );
+
+  await screen.getByRole("button", { name: /Recent stops/ }).click();
+  await screen.getByRole("button", { name: "Details", exact: true }).first().click();
+  await expect.element(screen.getByText(/Task changed before stopping/)).toBeVisible();
+  await screen.getByRole("button", { name: "Load more outcomes", exact: true }).click();
+  // Mid-pagination revision bump discards the orphan suffix ("Removed from queue") and reloads page 1 ("Held in queue").
+  await expect.element(screen.getByText("Held in queue")).toBeVisible();
+  expect(screen.getByText("Removed from queue").query()).toBeNull();
+  expect(screen.getByText(/Task changed before stopping/).query()).toBeNull();
+  expect(requestedPages).toEqual([
+    { revision: baseReceipt.revision },
+    { cursor: "ord-2", revision: baseReceipt.revision },
+    { revision: baseReceipt.revision + 1 },
+  ]);
+  // Same-revision page 2 replaces page 1 (bounded) and First page returns to page 1.
+  await screen.getByRole("button", { name: "Load more outcomes", exact: true }).click();
+  await expect
+    .element(screen.getByText(/The linked environment does not support this stop action yet/))
+    .toBeVisible();
+  expect(screen.getByText("Held in queue").query()).toBeNull();
+  await screen.getByRole("button", { name: "First page", exact: true }).click();
+  await expect.element(screen.getByText("Held in queue")).toBeVisible();
 });
