@@ -113,6 +113,7 @@ describe("resolveMobileComposerActions", () => {
       }),
     ).toEqual({
       showStopAction: false,
+      showStopBesideSend: false,
       showResumeAction: true,
       resumeDisabled: true,
       resumeBlockedReason: reason,
@@ -130,9 +131,68 @@ describe("resolveMobileComposerActions", () => {
       }),
     ).toEqual({
       showStopAction: true,
+      showStopBesideSend: false,
       showResumeAction: false,
       resumeDisabled: true,
       resumeBlockedReason: null,
+    });
+  });
+
+  it("keeps a targeted Stop reachable beside a draft or queued edit while recovery is interruptible", () => {
+    const withDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: true,
+    });
+    expect(withDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const withQueuedEdit = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: true,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: true,
+    });
+    expect(withQueuedEdit).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: true,
+    });
+
+    const emptyRecovery = resolveMobileComposerActions({
+      hasContent: false,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: true,
+    });
+    expect(emptyRecovery).toMatchObject({
+      showStopAction: true,
+      showStopBesideSend: false,
+    });
+
+    const ordinaryDraft = resolveMobileComposerActions({
+      hasContent: true,
+      canStopThread: true,
+      isEditingQueuedMessage: false,
+      canOperateThread: true,
+      resumingQueue: false,
+      hasResumeHandler: false,
+      hasInterruptibleRecovery: false,
+    });
+    expect(ordinaryDraft).toMatchObject({
+      showStopAction: false,
+      showStopBesideSend: false,
     });
   });
 });

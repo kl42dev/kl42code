@@ -194,6 +194,7 @@ export interface ThreadComposerProps {
   readonly onNativePasteText: (paste: ComposerTextPaste) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
+  readonly hasInterruptibleRecovery?: boolean;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
   readonly resumeBlockedReason?: string | null;
@@ -335,6 +336,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     resumingQueue,
     hasResumeHandler: onResumeQueue !== null,
     resumeBlockedReason: props.resumeBlockedReason,
+    hasInterruptibleRecovery: props.hasInterruptibleRecovery === true,
   });
   const showStopAction = composerActions.showStopAction;
   const showResumeAction = composerActions.showResumeAction;
@@ -1158,13 +1160,25 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     onPress={() => void handleResumeQueue()}
                   />
                 ) : (
-                  <SendActionButton
-                    size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={sendBlockedReason ?? sendLabel}
-                    presentation={sendPresentation}
-                    disabled={!canSend}
-                    onSend={handleSend}
-                  />
+                  <>
+                    {composerActions.showStopBesideSend ? (
+                      <ComposerActionButton
+                        size={usesLargeControls ? "large" : "regular"}
+                        accessibilityLabel={gt("Stop agent")}
+                        icon="stop.fill"
+                        variant="danger"
+                        disabled={!props.canOperateThread}
+                        onPress={props.onStopThread}
+                      />
+                    ) : null}
+                    <SendActionButton
+                      size={usesLargeControls ? "large" : "regular"}
+                      accessibilityLabel={sendBlockedReason ?? sendLabel}
+                      presentation={sendPresentation}
+                      disabled={!canSend}
+                      onSend={handleSend}
+                    />
+                  </>
                 )}
               </View>
             </ComposerDictationDraftContent>
@@ -1230,15 +1244,29 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                       disabled={composerActions.resumeDisabled}
                       onPress={() => void handleResumeQueue()}
                     />
-                  ) : voicePresentation.showsSend ? (
-                    <SendActionButton
-                      size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={sendBlockedReason ?? sendLabel}
-                      presentation={sendPresentation}
-                      disabled={!canSend}
-                      onSend={handleSend}
-                    />
-                  ) : null}
+                  ) : (
+                    <>
+                      {composerActions.showStopBesideSend ? (
+                        <ComposerActionButton
+                          size={usesLargeControls ? "large" : "regular"}
+                          accessibilityLabel={gt("Stop agent")}
+                          icon="stop.fill"
+                          variant="danger"
+                          disabled={!props.canOperateThread}
+                          onPress={props.onStopThread}
+                        />
+                      ) : null}
+                      {voicePresentation.showsSend ? (
+                        <SendActionButton
+                          size={usesLargeControls ? "large" : "regular"}
+                          accessibilityLabel={sendBlockedReason ?? sendLabel}
+                          presentation={sendPresentation}
+                          disabled={!canSend}
+                          onSend={handleSend}
+                        />
+                      ) : null}
+                    </>
+                  )}
                 </View>
               </ComposerToolbarRow>
             </ComposerDictationToolbar>

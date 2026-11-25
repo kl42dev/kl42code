@@ -79,6 +79,7 @@ export function resolveComposerSendPresentation(
 
 export interface MobileComposerActions {
   readonly showStopAction: boolean;
+  readonly showStopBesideSend: boolean;
   readonly showResumeAction: boolean;
   readonly resumeDisabled: boolean;
   readonly resumeBlockedReason: string | null;
@@ -92,8 +93,11 @@ export function resolveMobileComposerActions(input: {
   readonly resumingQueue: boolean;
   readonly hasResumeHandler: boolean;
   readonly resumeBlockedReason?: string | null;
+  readonly hasInterruptibleRecovery?: boolean;
 }): MobileComposerActions {
   const showStopAction = !input.hasContent && input.canStopThread && !input.isEditingQueuedMessage;
+  const showStopBesideSend =
+    input.canStopThread && input.hasInterruptibleRecovery === true && !showStopAction;
   const blockedReason = input.resumeBlockedReason ?? null;
   const showResumeAction =
     !input.hasContent &&
@@ -107,6 +111,7 @@ export function resolveMobileComposerActions(input: {
     blockedReason !== null;
   return {
     showStopAction,
+    showStopBesideSend,
     showResumeAction,
     resumeDisabled,
     resumeBlockedReason: showResumeAction && !input.hasResumeHandler ? blockedReason : null,

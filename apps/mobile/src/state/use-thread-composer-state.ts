@@ -525,6 +525,11 @@ export function useThreadComposerState(input: {
   const interruptibleRunId = threadRuntimeHasInterruptibleRun(selectedThreadRuntime)
     ? (selectedThreadRuntime?.activeRunId ?? null)
     : null;
+  const hasInterruptibleManagedHostRecovery =
+    interruptibleRunId !== null &&
+    selectedThreadProjection?.projection.runs.some(
+      (run) => run.id === interruptibleRunId && run.managedHostRecovery !== undefined,
+    ) === true;
 
   const [stopRequest, setStopRequest] = useState<{
     readonly threadKey: string;
@@ -1218,6 +1223,7 @@ export function useThreadComposerState(input: {
     onUpdateInteractionMode: interactionModeAvailable ? onUpdateInteractionMode : undefined,
     activeThreadBusy,
     interruptibleRunId,
+    hasInterruptibleManagedHostRecovery,
     onChangeDraftMessage,
     onPickDraftMedia,
     onPickDraftFiles,
