@@ -20,6 +20,7 @@ import {
   type ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as PiDurableDeliveryStore from "./PiDurableDeliveryStore.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
@@ -310,6 +311,14 @@ export interface ThreadTaskPendingStartCancellation {
   readonly attemptId: RunAttemptId;
   readonly reason: string;
   readonly piDurable?: boolean;
+}
+
+export interface ThreadTaskQueueMutation {
+  readonly runId: RunId;
+  readonly piDurable?: {
+    readonly attemptId: RunAttemptId;
+    readonly cancelLinked: boolean;
+  };
 }
 
 export type CommitThreadTaskStopResult<Receipt> =
@@ -638,6 +647,13 @@ export interface EventSinkV2Shape {
     readonly rejectedAt: DateTime.Utc;
     readonly error: string;
   }) => Effect.Effect<CommandReceiptStore.CommandReceiptV2, EventSinkV2Error>;
+  readonly findThreadTaskStopState: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    { readonly deleted: boolean; readonly hasPiDurableSteers: boolean } | undefined,
+    EventSinkV2Error
+  >;
+  readonly hasPiDurableLinkedStart: (runId: RunId) => Effect.Effect<boolean, EventSinkV2Error>;
   /**
    * Atomically executes pending-only initial start CAS checks, optional domain events, and
    * the Tasks receipt write inside one SQLite transaction. Any CAS miss rolls back all work.
@@ -647,7 +663,7 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
-    readonly queueRunIds?: ReadonlyArray<RunId>;
+    readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2061,7 +2077,7 @@ const layerBase: Layer.Layer<
       readonly commandId: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
-      readonly queueRunIds?: ReadonlyArray<RunId>;
+      readonly queueMutations?: ReadonlyArray<ThreadTaskQueueMutation>;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2069,7 +2085,8 @@ const layerBase: Layer.Layer<
       commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
-          const queueRunIds = input.queueRunIds ?? [];
+          const queueMutations = input.queueMutations ?? [];
+          const queueRunIds = queueMutations.map(({ runId }) => runId);
           const occupiedSlot =
             queueRunIds.length === 0
               ? sql`0`
@@ -2173,20 +2190,56 @@ const layerBase: Layer.Layer<
             cancelledEffectIds.push(start.effectId);
           }
 
+          const steerEffectIds: string[] = [];
+          for (const { runId, piDurable } of queueMutations) {
+            if (piDurable?.cancelLinked !== true) continue;
+            const linked = yield* PiDurableDeliveryStore.cancelLinkedStart({
+              threadId: input.threadId,
+              runId,
+              attemptId: piDurable.attemptId,
+            }).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.catchTags({
+                PiDurableDeliveryConflict: () =>
+                  Effect.fail(new TaskStopRollback({ result: { status: "queue_cas_missed" } })),
+              }),
+            );
+            cancelledEffectIds.push(...linked.cancelled);
+            steerEffectIds.push(linked.steerEffectId);
+          }
+
           const appended =
             input.events.length === 0
               ? { storedEvents: [], outcomes: [], ownershipThreadIds: [] }
               : yield* appendProjectedEvents(yield* normalizeEvents(input.events), input.commandId);
 
+          for (const { runId, piDurable } of queueMutations) {
+            if (piDurable === undefined || piDurable.cancelLinked) continue;
+            yield* PiDurableDeliveryStore.clearSelectedStart(
+              input.threadId,
+              runId,
+              piDurable.attemptId,
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          }
+
           const receipt = yield* input.writeReceipt.pipe(
             Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
           );
+
+          let recheck: ThreadId | undefined;
+          for (const effectId of steerEffectIds) {
+            const recorded = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            );
+            recheck = recorded ?? recheck;
+          }
 
           return {
             status: "committed" as const,
             receipt,
             ...appended,
             cancelledEffectIds,
+            recheck,
           };
         }),
         (result) => {
@@ -2195,8 +2248,21 @@ const layerBase: Layer.Layer<
               ? Effect.void
               : effectOutbox
                   .signalCancellations(result.cancelledEffectIds)
-                  .pipe(Effect.andThen(effectOutbox.notifyPendingStartChanged([input.threadId])));
-          const receiptCommitted = input.afterCommit?.(result.receipt) ?? Effect.void;
+                  .pipe(
+                    Effect.andThen(
+                      input.cancelPendingStarts.length > 0
+                        ? effectOutbox.notifyPendingStartChanged([input.threadId])
+                        : Effect.void,
+                    ),
+                  );
+          const receiptCommitted = (input.afterCommit?.(result.receipt) ?? Effect.void).pipe(
+            Effect.andThen(
+              result.recheck === undefined
+                ? Effect.void
+                : PubSub.publish(piDurableQueueRechecks, result.recheck),
+            ),
+            Effect.asVoid,
+          );
           return result.storedEvents.length === 0
             ? { orchestration: cancellations.pipe(Effect.andThen(receiptCommitted)) }
             : storedEventPublication(
@@ -3048,6 +3114,28 @@ const layerBase: Layer.Layer<
                 cause,
               }),
           ),
+        ),
+      findThreadTaskStopState: Effect.fn("EventSink.findThreadTaskStopState")(function* (threadId) {
+        const [row] = yield* sql<{
+          readonly deleted_at: string | null;
+          readonly has_steers: number;
+        }>`
+          SELECT deleted_at, EXISTS (
+            SELECT 1 FROM orchestration_v2_pi_durable_deliveries
+            WHERE thread_id = ${threadId} AND operation = 'steer'
+          ) AS has_steers
+          FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        );
+        if (row !== undefined)
+          return { deleted: row.deleted_at !== null, hasPiDurableSteers: row.has_steers === 1 };
+      }),
+      hasPiDurableLinkedStart: (runId) =>
+        PiDurableDeliveryStore.hasLinkedStart(runId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),
       commitThreadTaskStop: commitThreadTaskStopEffect,
       commitProjectCommand: (input) =>

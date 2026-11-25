@@ -205,6 +205,7 @@ import {
   type EventSinkV2Shape,
   type ProviderHostQueueResume,
   type ThreadTaskPendingStartCancellation,
+  type ThreadTaskQueueMutation,
 } from "./EventSink.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import type { CompletionCohortFence, ThreadTaskRowFence } from "./ThreadTaskStopService.ts";
@@ -14280,14 +14281,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  const dispatchQueuedRunCancel = Effect.fn("Orchestrator.dispatchQueuedRunCancel")(function* (
+  const loadQueuedRunCancelProjection = (
     command: Extract<OrchestrationV2Command, { readonly type: "queued-run.cancel" }>,
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-    // Settling disposes a cancelled wake's whole cohort, so a sibling's late result cannot unsettle it.
-    disposes: "wake" | "cohort" = "wake",
-  ) {
-    yield* ensureQueueSlotAvailable(command);
-    const projection = yield* loadProjectionForCommand(
+  ) =>
+    loadProjectionForCommand(
       command,
       ["runs", "messages", "nodes", "attempts", "subagents", "turnItems"],
       // Cancelling reads the queued run's own message and root node, never a settled leaf.
@@ -14298,28 +14295,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         omitSettledLeafNodes: true,
       },
     );
-    const queuedRun = projection.runs.find((candidate) => candidate.id === command.runId);
-    const linked =
-      queuedRun?.activeAttemptId == null
-        ? undefined
-        : yield* eventSink
-            .getPiDurableLinkedSteerSeal(queuedRun.id, queuedRun.activeAttemptId)
-            .pipe(mapDispatchError(command));
-    if (
-      queuedRun === undefined ||
-      (queuedRun.status !== "queued" && (linked === undefined || queuedRun.status !== "starting"))
-    ) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Run ${command.runId} is not queued.`,
-      });
-    }
+
+  const emitQueuedRunCancel = Effect.fn("Orchestrator.emitQueuedRunCancel")(function* (input: {
+    readonly command: OrchestrationV2Command;
+    readonly events: Ref.Ref<Array<OrchestrationV2DomainEvent>>;
+    readonly projection: Pick<
+      OrchestrationV2ThreadProjection,
+      "thread" | "runs" | "messages" | "subagents" | "nodes" | "attempts"
+    >;
+    readonly queuedRun: OrchestrationV2Run;
+    readonly now: DateTime.Utc;
+    readonly linked: boolean;
+    readonly disposes?: "wake" | "cohort";
+  }) {
+    const { command, events, projection, queuedRun, now, linked, disposes } = input;
+    const threadId = queuedRun.threadId;
     const queuedMessage = projection.messages.find(
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
-    const now = yield* DateTime.now;
-    if (linked !== undefined && queuedMessage?.delegatedCompletion !== undefined) {
+    if (linked && queuedMessage?.delegatedCompletion !== undefined) {
       const ownership = queuedMessage.delegatedCompletion;
       for (const event of planProtectedMailboxSettlement({
         projection,
@@ -14330,7 +14324,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           MessageId.make(`message:mailbox:${ownership.parentRunId}:${generation}`),
       }))
         yield* emit(events, command)(event);
-    } else if (queuedMessage?.delegatedCompletion !== undefined) {
+    } else if (disposes !== undefined && queuedMessage?.delegatedCompletion !== undefined) {
       yield* disposeDelegatedCompletionCohort({
         command,
         events,
@@ -14352,13 +14346,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (thread !== projection.thread) {
         yield* emitEvent({
           type: "thread.guest-share-updated",
-          threadId: command.threadId,
+          threadId,
           providerInstanceId: thread.providerInstanceId,
           occurredAt: now,
           payload: thread,
         });
       }
     }
+  });
+
+  const dispatchQueuedRunCancel = Effect.fn("Orchestrator.dispatchQueuedRunCancel")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "queued-run.cancel" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    // Settling disposes a cancelled wake's whole cohort, so a sibling's late result cannot unsettle it.
+    disposes: "wake" | "cohort" = "wake",
+  ) {
+    yield* ensureQueueSlotAvailable(command);
+    const projection = yield* loadQueuedRunCancelProjection(command);
+    const queuedRun = projection.runs.find((candidate) => candidate.id === command.runId);
+    const linked =
+      queuedRun?.activeAttemptId == null
+        ? undefined
+        : yield* eventSink
+            .getPiDurableLinkedSteerSeal(queuedRun.id, queuedRun.activeAttemptId)
+            .pipe(mapDispatchError(command));
+    if (
+      queuedRun === undefined ||
+      (queuedRun.status !== "queued" && (linked === undefined || queuedRun.status !== "starting"))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Run ${command.runId} is not queued.`,
+      });
+    }
+    yield* emitQueuedRunCancel({
+      command,
+      events,
+      projection,
+      queuedRun,
+      now: yield* DateTime.now,
+      linked: linked !== undefined,
+      disposes,
+    });
     return linked === undefined || queuedRun.activeAttemptId === null
       ? undefined
       : {
@@ -19991,14 +20021,39 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? new OrchestratorDispatchError({ commandId, commandType, cause })
         : cause;
 
+  const findThreadTaskStopState = Effect.fn("Orchestrator.findThreadTaskStopState")(function* (
+    threadId: ThreadId,
+  ) {
+    return yield* eventSink
+      .findThreadTaskStopState(threadId)
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+  });
+
+  const planThreadTaskQueueMutation = Effect.fn("Orchestrator.planThreadTaskQueueMutation")(
+    function* (
+      run: OrchestrationV2Run,
+      hasPiDurableSteers: boolean,
+      disposition: "apply" | "hold",
+    ): Effect.fn.Return<ThreadTaskQueueMutation, OrchestratorProjectionError> {
+      const { id: runId, activeAttemptId: attemptId, threadId } = run;
+      if (!hasPiDurableSteers || attemptId === null) return { runId };
+      const cancelLinked =
+        disposition === "apply" &&
+        (yield* eventSink
+          .hasPiDurableLinkedStart(runId)
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))));
+      return { runId, piDurable: { attemptId, cancelLinked } };
+    },
+  );
+
   const commitThreadTaskStopPlan: OrchestratorV2Shape["commitThreadTaskStopPlan"] = <Receipt, E>(
     input: CommitThreadTaskStopPlanInput<Receipt, E>,
   ): Effect.Effect<CommitThreadTaskStopPlanResult<Receipt>, E | OrchestratorV2Error> =>
     threadDispatch.withLock(
       input.threadId,
       Effect.gen(function* () {
-        const liveThread = yield* findThread(input.threadId);
-        if (liveThread === null || liveThread.deletedAt !== null) {
+        const liveThread = yield* findThreadTaskStopState(input.threadId);
+        if (liveThread === undefined || liveThread.deleted) {
           return { status: "thread_deleted" } as const;
         }
 
@@ -20225,7 +20280,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const cancelPendingStarts: Array<ThreadTaskPendingStartCancellation> = [];
         const outcomes: Array<ThreadTaskStopPlannedTargetOutcome> = [];
         const cancelledRunIds = new Set<RunId>();
-        const queueRunIds = new Set<RunId>();
+        const queueMutations = new Map<RunId, ThreadTaskQueueMutation>();
         let preCommitAggregateStartMissed = false;
         const plannedCohortParentRunIds = new Set<RunId>(
           decision.targets.flatMap((target) =>
@@ -20347,7 +20402,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 break;
               }
 
-              queueRunIds.add(run.id);
+              const mutation = yield* planThreadTaskQueueMutation(
+                run,
+                liveThread.hasPiDurableSteers,
+                target.disposition,
+              );
+              queueMutations.set(run.id, mutation);
               if (target.disposition === "hold") {
                 if (
                   run.queueHeld !== true ||
@@ -20385,53 +20445,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 break;
               }
 
-              const queuedMessage = currentProjection.messages.find(
+              const parentRunId = currentProjection.messages.find(
                 (candidate) => candidate.id === run.userMessageId,
-              );
-              if (
-                queuedMessage?.delegatedCompletion !== undefined &&
-                (decision.selectionKind === "row" ||
-                  !plannedCohortParentRunIds.has(queuedMessage.delegatedCompletion.parentRunId))
-              ) {
-                yield* disposeDelegatedCompletionCohort({
-                  command: syntheticCommand,
-                  events: eventsRef,
-                  projection: currentProjection,
-                  parentRunId: queuedMessage.delegatedCompletion.parentRunId,
-                  disposition: "disposed",
-                  now,
-                  cancelQueuedDelivery: false,
-                  interruptedWakeTaskIds: queuedMessage.delegatedCompletion.taskIds,
-                });
-                yield* syncProjectionFromPending();
-              }
-              yield* emitQueuedRunCancellation({
+              )?.delegatedCompletion?.parentRunId;
+              yield* emitQueuedRunCancel({
                 command: syntheticCommand,
                 events: eventsRef,
                 projection: currentProjection,
-                run,
+                queuedRun: run,
                 now,
+                linked: mutation.piDurable?.cancelLinked === true,
+                ...(decision.selectionKind === "row" ||
+                parentRunId === undefined ||
+                !plannedCohortParentRunIds.has(parentRunId)
+                  ? { disposes: "wake" as const }
+                  : {}),
               });
               cancelledRunIds.add(run.id);
               yield* syncProjectionFromPending();
-              const guest = queuedMessage?.context?.guest;
-              if (guest !== undefined) {
-                const updatedThread = guestShareAfterCancelledSend(
-                  currentProjection.thread,
-                  guest,
-                  now,
-                );
-                if (updatedThread !== currentProjection.thread) {
-                  yield* emitEvent({
-                    type: "thread.guest-share-updated",
-                    threadId: input.threadId,
-                    providerInstanceId: updatedThread.providerInstanceId,
-                    occurredAt: now,
-                    payload: updatedThread,
-                  });
-                  yield* syncProjectionFromPending();
-                }
-              }
               outcomes.push({
                 ordinal: target.ordinal,
                 rowKey: target.rowKey,
@@ -20516,8 +20547,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   : currentProjection.runs.find(
                       (candidate) => candidate.userMessageId === cohort.delivery!.messageId,
                     );
-              const cancelQueuedDelivery =
+              let cancelQueuedDelivery =
                 deliveryRun === undefined || !cancelledRunIds.has(deliveryRun.id);
+              if (cancelQueuedDelivery && deliveryRun?.status === "queued") {
+                const mutation = yield* planThreadTaskQueueMutation(
+                  deliveryRun,
+                  liveThread.hasPiDurableSteers,
+                  "apply",
+                );
+                queueMutations.set(deliveryRun.id, mutation);
+                cancelledRunIds.add(deliveryRun.id);
+                if (mutation.piDurable?.cancelLinked === true) {
+                  const messages = currentProjection.messages.some(
+                    ({ id }) => id === deliveryRun.userMessageId,
+                  )
+                    ? currentProjection.messages
+                    : (yield* loadProjectionForCommand(syntheticCommand, ["messages"], {
+                        messageIds: [deliveryRun.userMessageId],
+                      })).messages;
+                  yield* emitQueuedRunCancel({
+                    command: syntheticCommand,
+                    events: eventsRef,
+                    projection: { ...currentProjection, messages },
+                    queuedRun: deliveryRun,
+                    now,
+                    linked: true,
+                  });
+                  yield* syncProjectionFromPending();
+                  cancelQueuedDelivery = false;
+                }
+              }
               yield* disposeDelegatedCompletionCohort({
                 command: syntheticCommand,
                 events: eventsRef,
@@ -20527,10 +20586,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 now,
                 cancelQueuedDelivery,
               });
-              if (cancelQueuedDelivery && deliveryRun?.status === "queued") {
-                queueRunIds.add(deliveryRun.id);
-                cancelledRunIds.add(deliveryRun.id);
-              }
               yield* syncProjectionFromPending();
               outcomes.push({
                 ordinal: target.ordinal,
@@ -20772,7 +20827,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId,
             events: emittedEvents,
             cancelPendingStarts,
-            queueRunIds: [...queueRunIds],
+            queueMutations: [...queueMutations.values()],
             writeReceipt: input.writeReceipt({ outcomes }),
             ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
           })
@@ -20843,8 +20898,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* threadDispatch.withLock(
           childThreadId,
           Effect.gen(function* () {
-            const childThread = yield* findThread(childThreadId);
-            if (childThread === null || childThread.deletedAt !== null) {
+            const childThread = yield* findThreadTaskStopState(childThreadId);
+            if (childThread === undefined || childThread.deleted) {
               return {
                 kind: "outcome",
                 outcome: { state: "refused", reason: "thread_deleted" },
@@ -20940,13 +20995,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 } as const;
               }
               const eventsRef = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
-              yield* emitQueuedRunCancellation({
-                command: syntheticCommand,
-                events: eventsRef,
-                projection: childProjection,
-                run: childRun,
-                now,
-              });
+              const mutation = yield* planThreadTaskQueueMutation(
+                childRun,
+                childThread.hasPiDurableSteers,
+                "apply",
+              );
+              if (mutation.piDurable?.cancelLinked === true) {
+                const cancelProjection = yield* loadQueuedRunCancelProjection({
+                  ...syntheticCommand,
+                  type: "queued-run.cancel",
+                  runId: childRun.id,
+                });
+                yield* emitQueuedRunCancel({
+                  command: syntheticCommand,
+                  events: eventsRef,
+                  projection: cancelProjection,
+                  queuedRun: childRun,
+                  now,
+                  linked: true,
+                });
+              } else {
+                yield* emitQueuedRunCancellation({
+                  command: syntheticCommand,
+                  events: eventsRef,
+                  projection: childProjection,
+                  run: childRun,
+                  now,
+                });
+              }
               yield* emit(
                 eventsRef,
                 syntheticCommand,
@@ -20972,7 +21048,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   commandId,
                   events: yield* Ref.get(eventsRef),
                   cancelPendingStarts: [],
-                  queueRunIds: [childRun.id],
+                  queueMutations: [mutation],
                   ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),
                   writeReceipt: input.commitReceiptInTx(outcome),
                   ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),

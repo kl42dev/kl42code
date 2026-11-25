@@ -1041,6 +1041,16 @@ export const releaseUnsentSteersForTerminalStart = Effect.fn(
   return released.length > 0;
 });
 
+export const hasLinkedStart = Effect.fn("PiDurableDeliveryStore.hasLinkedStart")(function* (
+  runId: RunId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`
+    SELECT 1 FROM orchestration_v2_pi_durable_steer_handoffs WHERE run_id = ${runId}
+  `.pipe(NodeSqliteClient.readOnly);
+  return rows.length !== 0;
+});
+
 export const getLinkedSteerSeal = Effect.fn("PiDurableDeliveryStore.getLinkedSteerSeal")(function* (
   runId: RunId,
   attemptId: RunAttemptId,

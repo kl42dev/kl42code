@@ -1104,7 +1104,7 @@ it.effect("starts the linked follow-up on the original conversation after a fres
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect.each(["resume", "newer Stop", "cancel"] as const)(
+it.effect.each(["resume", "newer Stop", "cancel", "Tasks hold", "Tasks cancel"] as const)(
   "reconciles an explicit queue selection after %s",
   (action) =>
     Effect.gen(function* () {
@@ -1171,6 +1171,33 @@ it.effect.each(["resume", "newer Stop", "cancel"] as const)(
 
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        if (action === "Tasks hold" || action === "Tasks cancel") {
+          const run = yield* runFor(selected);
+          const hold = action === "Tasks hold";
+          const targets = hold ? [yield* taskQueueTarget(yield* runFor(head), "hold")] : [];
+          targets.push(yield* taskQueueTarget(run, hold ? "hold" : "apply", targets.length));
+          const result = yield* stopTaskRuns(stoppedThread, hold ? "all" : "row", targets);
+          assert.equal(result.status, "committed");
+          assert.include(
+            yield* runFor(selected),
+            hold ? { status: "queued", queueHoldReason: "tasks_stop" } : { status: "cancelled" },
+          );
+          if (hold) {
+            yield* orchestrator.dispatch({
+              type: "queue.resume",
+              commandId: CommandId.make("resume-after-tasks-hold"),
+              threadId: stoppedThread,
+            });
+            assert.equal((yield* runFor(head)).status, "starting");
+            assert.equal((yield* runFor(selected)).status, "queued");
+          }
+          const [selection] = yield* db<{ readonly pending: number }>`
+            SELECT pending FROM orchestration_v2_pi_durable_queue_selections
+            WHERE thread_id = ${stoppedThread} AND run_id = ${run.id}
+          `;
+          assert.equal(selection?.pending, 0);
+          return;
+        }
         if (action === "cancel") {
           const run = yield* runFor(selected);
           yield* orchestrator.dispatch({
@@ -2356,7 +2383,7 @@ it.effect.each([false, true])(
     }),
 );
 
-it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
+it.effect.each(["placed", "withdrawn", "linked", "stopping", "Tasks cancel linked"] as const)(
   "settles only the proved delegated offer on protected %s",
   (disposition) =>
     Effect.gen(function* () {
@@ -2527,6 +2554,24 @@ it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
                 linkedStartKey: piDurableLinkedStartKey(claim.id),
               };
       assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+      if (disposition === "Tasks cancel linked") {
+        const linked = yield* runFor(wake);
+        const sql = yield* SqlClient.SqlClient;
+        const revisions = sql<{ readonly revision: number }>`
+          SELECT revision FROM orchestration_v2_pi_durable_queue_rechecks WHERE thread_id = ${stoppedThread}
+        `.pipe(Effect.map((rows) => rows[0]?.revision));
+        const before = yield* revisions;
+        assert.isDefined(before);
+        const target = yield* taskQueueTarget(linked, "apply");
+        const result = yield* stopTaskRuns(stoppedThread, "row", [
+          { ...target, fence: { ...target.fence, origin: "delegatedCompletion" } },
+        ]);
+        assert.equal(result.status, "committed");
+        assert.equal((yield* runFor(wake)).status, "cancelled");
+        assert.deepEqual(yield* states(), ["disposed", "claimed"]);
+        assert.equal(yield* revisions, before + 1);
+        return;
+      }
       if (disposition === "linked") {
         assert.deepEqual(yield* states(), ["claimed", "pending"]);
         assert.equal(yield* finish, "committed");
@@ -2538,7 +2583,7 @@ it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
         disposition === "withdrawn" ? "disposed" : "delivered",
         "claimed",
       ]);
-    }).pipe(Effect.provide(layerQueue)),
+    }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
 
 it.effect.each(["placed", "follow-up", "Stop before admission", "Stop after admission"] as const)(
