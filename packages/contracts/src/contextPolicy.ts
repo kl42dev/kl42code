@@ -267,6 +267,8 @@ export function resolveContextPolicy(input: {
 export const ContextPolicyBinding = Schema.Struct({
   ...ContextPolicyIdentity,
   attachment: ContextPolicyAttachment,
+  /** Monotonic per-session binding epoch; invalidations at or above this epoch fence stale writes. */
+  epoch: Schema.optionalKey(PositiveInt),
   result: Schema.Union([
     Schema.Struct({ status: Schema.Literal("applied"), target: ContextPolicyTarget }),
     ContextPolicyDeferred,
@@ -278,6 +280,13 @@ export const ContextPolicyBinding = Schema.Struct({
   ),
 });
 export type ContextPolicyBinding = typeof ContextPolicyBinding.Type;
+
+export const ContextPolicyBindingEpoch = Schema.Struct({
+  attachment: ContextPolicyAttachment,
+  /** Minimum binding epoch accepted for this attachment (clears advance it past invalidated epochs). */
+  epoch: NonNegativeInt,
+});
+export type ContextPolicyBindingEpoch = typeof ContextPolicyBindingEpoch.Type;
 
 export const ContextPolicyNegotiation = Schema.Struct({
   attachment: ContextPolicyAttachment,

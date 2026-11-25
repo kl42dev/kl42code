@@ -1,6 +1,9 @@
 import {
   CommandId,
   MessageId,
+  type ContextPolicyAttachment,
+  type ContextPolicyBinding,
+  type ContextPolicyBindingEpoch,
   EventId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
@@ -23,6 +26,7 @@ import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -349,6 +353,14 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
+  /** Invalidates only the stored binding on this attachment and fences pre-invalidation snapshots. */
+  readonly invalidateContextPolicyBinding: (input: {
+    readonly eventId: EventId;
+    readonly threadId: ThreadId;
+    readonly attachment: ContextPolicyAttachment;
+    readonly throughEpoch?: number;
+    readonly occurredAt: DateTime.Utc;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -567,6 +579,46 @@ const layerBase: Layer.Layer<
         });
       });
 
+    const storedEpochForAttachment = (
+      storedBinding: ContextPolicyBinding | undefined,
+      storedWatermark: ContextPolicyBindingEpoch | undefined,
+      attachment: ContextPolicyAttachment,
+    ): number | undefined => {
+      let epoch: number | undefined;
+      if (storedWatermark !== undefined && Equal.equals(storedWatermark.attachment, attachment)) {
+        epoch = storedWatermark.epoch;
+      }
+      if (storedBinding !== undefined && Equal.equals(storedBinding.attachment, attachment)) {
+        const bindingEpoch = storedBinding.epoch ?? 0;
+        epoch = epoch === undefined ? bindingEpoch : Math.max(epoch, bindingEpoch);
+      }
+      return epoch;
+    };
+
+    const readStoredProviderThreadBindingState = Effect.fnUntraced(function* (
+      providerThreadId: ProviderThreadId,
+    ) {
+      const rows = yield* sql<{
+        readonly payload_json: string;
+        readonly context_policy_binding_epoch_json: string | null;
+      }>`
+        SELECT payload_json, context_policy_binding_epoch_json
+        FROM orchestration_v2_projection_provider_threads
+        WHERE provider_thread_id = ${providerThreadId}
+        LIMIT 1
+      `;
+      const row = rows[0];
+      if (row === undefined) return undefined;
+      const thread = yield* ProjectionStore.decodeProviderThreadPayload(row.payload_json);
+      const watermark =
+        row.context_policy_binding_epoch_json === null
+          ? undefined
+          : yield* ProjectionStore.decodeContextPolicyBindingEpoch(
+              row.context_policy_binding_epoch_json,
+            );
+      return { thread, watermark };
+    });
+
     const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
       const runOrdinals = new Map(
         events.flatMap((event) =>
@@ -575,6 +627,25 @@ const layerBase: Layer.Layer<
             : [],
         ),
       );
+      let boundProviderThreadIds: Set<ProviderThreadId> | undefined;
+      for (const event of events) {
+        if (
+          event.type === "provider-thread.updated" &&
+          event.payload.contextPolicyBinding !== undefined
+        ) {
+          boundProviderThreadIds ??= new Set();
+          boundProviderThreadIds.add(event.payload.id);
+        }
+      }
+      let batchBindingStates:
+        | Map<
+            ProviderThreadId,
+            {
+              readonly binding: ContextPolicyBinding | undefined;
+              readonly watermark: ContextPolicyBindingEpoch | undefined;
+            }
+          >
+        | undefined;
       return Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
@@ -586,6 +657,78 @@ const layerBase: Layer.Layer<
                 payload.runId === null ? undefined : runOrdinals.get(payload.runId),
               )
               .pipe(Effect.map((normalized) => ({ ...event, payload: normalized })));
+          }
+          if (event.type === "provider-thread.updated") {
+            const incomingBinding = event.payload.contextPolicyBinding;
+            if (incomingBinding === undefined) {
+              if (boundProviderThreadIds?.has(event.payload.id) !== true) {
+                return Effect.succeed(event);
+              }
+              return Effect.gen(function* () {
+                batchBindingStates ??= new Map();
+                let state = batchBindingStates.get(event.payload.id);
+                if (state === undefined) {
+                  const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
+                  state = {
+                    binding: stored?.thread.contextPolicyBinding,
+                    watermark: stored?.watermark,
+                  };
+                }
+                batchBindingStates.set(event.payload.id, {
+                  binding: undefined,
+                  watermark: event.contextPolicyBindingEpoch ?? state.watermark,
+                });
+                return event;
+              });
+            }
+            return Effect.gen(function* () {
+              batchBindingStates ??= new Map();
+              let state = batchBindingStates.get(event.payload.id);
+              if (state === undefined) {
+                const stored = yield* readStoredProviderThreadBindingState(event.payload.id);
+                state = {
+                  binding: stored?.thread.contextPolicyBinding,
+                  watermark: stored?.watermark,
+                };
+              }
+              const incomingEpoch = incomingBinding.epoch ?? 0;
+              const storedEpoch = storedEpochForAttachment(
+                state.binding,
+                state.watermark,
+                incomingBinding.attachment,
+              );
+              if (storedEpoch !== undefined && incomingEpoch < storedEpoch) {
+                const { contextPolicyBinding: _stale, ...rest } = event.payload;
+                const preservedWatermark =
+                  state.watermark ??
+                  (state.binding === undefined
+                    ? undefined
+                    : { attachment: state.binding.attachment, epoch: storedEpoch });
+                batchBindingStates.set(event.payload.id, {
+                  binding: state.binding,
+                  watermark: preservedWatermark,
+                });
+                return {
+                  ...event,
+                  payload: {
+                    ...rest,
+                    ...(state.binding === undefined ? {} : { contextPolicyBinding: state.binding }),
+                  },
+                  ...(preservedWatermark === undefined
+                    ? {}
+                    : { contextPolicyBindingEpoch: preservedWatermark }),
+                };
+              }
+              const nextWatermark: ContextPolicyBindingEpoch = {
+                attachment: incomingBinding.attachment,
+                epoch: incomingEpoch,
+              };
+              batchBindingStates.set(event.payload.id, {
+                binding: incomingBinding,
+                watermark: nextWatermark,
+              });
+              return { ...event, contextPolicyBindingEpoch: nextWatermark };
+            });
           }
           return Effect.succeed(event);
         },
@@ -1046,6 +1189,90 @@ const layerBase: Layer.Layer<
         expectedJson,
         input.events,
       );
+    });
+
+    const invalidateContextPolicyBindingEffect = Effect.fn(
+      "orchestrationV2.EventSink.invalidateContextPolicyBinding",
+    )(function* (input: Parameters<EventSinkV2Shape["invalidateContextPolicyBinding"]>[0]) {
+      yield* Effect.annotateCurrentSpan({
+        "orchestration_v2.thread_id": input.threadId,
+        "orchestration_v2.provider_thread_id": input.attachment.providerThreadId,
+      });
+      const throughEpoch = input.throughEpoch ?? 0;
+      const result = yield* commitThenPublish(
+        [input.threadId],
+        Effect.gen(function* () {
+          const state = yield* readStoredProviderThreadBindingState(
+            input.attachment.providerThreadId,
+          );
+          if (state === undefined) {
+            return {
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              outcomes: [] as ReadonlyArray<RunOutcome>,
+            };
+          }
+          const { thread: stored, watermark: storedWatermark } = state;
+          if (stored.appThreadId !== null && stored.appThreadId !== input.threadId) {
+            return {
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              outcomes: [] as ReadonlyArray<RunOutcome>,
+            };
+          }
+          const binding = stored.contextPolicyBinding;
+          const hasMatchingBinding =
+            binding !== undefined && Equal.equals(binding.attachment, input.attachment);
+          const bindingNeedsClear = hasMatchingBinding && (binding.epoch ?? 0) <= throughEpoch;
+          if (
+            (hasMatchingBinding && !bindingNeedsClear) ||
+            (binding !== undefined && !hasMatchingBinding)
+          ) {
+            return {
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              outcomes: [] as ReadonlyArray<RunOutcome>,
+            };
+          }
+          const currentEpoch = storedEpochForAttachment(binding, storedWatermark, input.attachment);
+          const watermarkMatches =
+            storedWatermark !== undefined &&
+            Equal.equals(storedWatermark.attachment, input.attachment);
+          const rowMatchesAttachment =
+            stored.providerSessionId === input.attachment.providerSessionId &&
+            (stored.nativeThreadRef === null ||
+              stored.nativeThreadRef.nativeId === input.attachment.nativeThreadId);
+          if (!bindingNeedsClear && !watermarkMatches && !rowMatchesAttachment) {
+            return {
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              outcomes: [] as ReadonlyArray<RunOutcome>,
+            };
+          }
+          const nextEpoch = Math.max(currentEpoch ?? 0, throughEpoch + 1);
+          if (!bindingNeedsClear && currentEpoch !== undefined && currentEpoch >= nextEpoch) {
+            return {
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+              outcomes: [] as ReadonlyArray<RunOutcome>,
+            };
+          }
+          const { contextPolicyBinding: _cleared, ...clearedThread } = stored;
+          const event: OrchestrationV2DomainEvent = {
+            id: input.eventId,
+            type: "provider-thread.updated",
+            threadId: stored.appThreadId ?? input.threadId,
+            driver: stored.driver,
+            providerInstanceId: stored.providerInstanceId,
+            occurredAt: input.occurredAt,
+            preserveActiveProviderThread: true,
+            contextPolicyBindingEpoch: {
+              attachment: input.attachment,
+              epoch: nextEpoch,
+            },
+            payload: clearedThread,
+          };
+          return yield* appendProjectedEvents([event]);
+        }),
+        ({ storedEvents, outcomes }) =>
+          storedEvents.length === 0 ? Effect.void : publishStoredEvents(storedEvents, outcomes),
+      );
+      return result.storedEvents;
     });
 
     const existingCommandResult =
@@ -2084,6 +2311,10 @@ const layerBase: Layer.Layer<
           Effect.mapError(
             (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
           ),
+        ),
+      invalidateContextPolicyBinding: (input) =>
+        invalidateContextPolicyBindingEffect(input).pipe(
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
         ),
       commitCommand: (input) =>
         commitCommandEffect(input).pipe(

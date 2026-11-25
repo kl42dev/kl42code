@@ -39,6 +39,7 @@ import { gatewayStaticCapabilities } from "../gateway/gatewayProviderInstance.ts
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { ProviderAdapterDriverCreateError } from "@t3tools/provider-core/server/adapterDriver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import { emptyManagedHost, isPiDurableDriver } from "@t3tools/provider-pi-durable/server";
 
 export class ProviderInstanceRegistry extends Context.Service<
@@ -212,7 +213,7 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
 });
 
 function assessedCapabilities(
-  snapshot: ServerProvider,
+  snapshot: ProviderSnapshot,
   capabilities: ServerProviderCapabilities,
   assess: AnyProviderDriver["assessNativeThreadContextPolicy"],
 ): ServerProviderCapabilities {
@@ -250,7 +251,7 @@ function withStaticCapabilities(
   assess: AnyProviderDriver["assessNativeThreadContextPolicy"],
 ): ProviderInstance {
   if (capabilities === undefined) return instance;
-  const attach = <Snapshot extends ServerProvider>(snapshot: Snapshot): Snapshot => ({
+  const attach = <Snapshot extends ProviderSnapshot>(snapshot: Snapshot): Snapshot => ({
     ...snapshot,
     capabilities: assessedCapabilities(snapshot, capabilities, assess),
   });

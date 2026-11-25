@@ -62,6 +62,7 @@ import type {
   ThreadUsageTotals,
 } from "@t3tools/contracts";
 import {
+  ContextPolicyBindingEpoch,
   IDLE_COMPACTION_TEXT,
   clearSessionContextPolicyEvidence,
   idleCompactionOf,
@@ -1238,6 +1239,7 @@ export function applyToProjection(
       return {
         ...base,
         thread:
+          event.preserveActiveProviderThread !== true &&
           event.payload.appThreadId === base.thread.id &&
           (event.payload.providerInstanceId === base.thread.providerInstanceId ||
             (base.thread.activeProviderThreadId === null &&
@@ -1468,6 +1470,9 @@ const encodeProviderSessionPayload = Schema.encodeEffect(
 export const encodeProviderThreadPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2ProviderThreadJsonSchema),
 );
+const encodeContextPolicyBindingEpoch = Schema.encodeEffect(
+  Schema.fromJsonString(ContextPolicyBindingEpoch),
+);
 const encodeProviderTurnPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2ProviderTurnJsonSchema),
 );
@@ -1551,8 +1556,11 @@ const decodeSubagentPayload = Schema.decodeUnknownEffect(
 const decodeProviderSessionPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderSessionJsonSchema),
 );
-const decodeProviderThreadPayload = Schema.decodeUnknownEffect(
+export const decodeProviderThreadPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderThreadJsonSchema),
+);
+export const decodeContextPolicyBindingEpoch = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ContextPolicyBindingEpoch),
 );
 const decodeProviderTurnPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderTurnJsonSchema),
@@ -3028,6 +3036,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ),
               );
               const payload = parseEncodedPayload(payloadJson);
+              const bindingEpochJson =
+                event.contextPolicyBindingEpoch !== undefined
+                  ? yield* encodeContextPolicyBindingEpoch(event.contextPolicyBindingEpoch)
+                  : event.payload.contextPolicyBinding !== undefined
+                    ? yield* encodeContextPolicyBindingEpoch({
+                        attachment: event.payload.contextPolicyBinding.attachment,
+                        epoch: event.payload.contextPolicyBinding.epoch ?? 0,
+                      })
+                    : null;
               yield* sql`
               INSERT INTO orchestration_v2_projection_provider_threads (
                 provider_thread_id,
@@ -3041,7 +3058,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 first_run_ordinal,
                 last_run_ordinal,
                 updated_at,
-                payload_json
+                payload_json,
+                context_policy_binding_epoch_json
               )
               VALUES (
                 ${event.payload.id},
@@ -3055,7 +3073,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ${event.payload.firstRunOrdinal},
                 ${event.payload.lastRunOrdinal},
                 ${stringField(payload, "updatedAt")},
-                ${payloadJson}
+                ${payloadJson},
+                ${bindingEpochJson}
               )
               ON CONFLICT(provider_thread_id)
               DO UPDATE SET
@@ -3069,9 +3088,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 first_run_ordinal = excluded.first_run_ordinal,
                 last_run_ordinal = excluded.last_run_ordinal,
                 updated_at = excluded.updated_at,
-                payload_json = excluded.payload_json
+                payload_json = excluded.payload_json,
+                context_policy_binding_epoch_json = COALESCE(
+                  excluded.context_policy_binding_epoch_json,
+                  orchestration_v2_projection_provider_threads.context_policy_binding_epoch_json
+                )
             `;
               if (
+                event.preserveActiveProviderThread !== true &&
                 event.payload.appThreadId !== null &&
                 !isQueuedProviderThreadPlaceholder(event.payload)
               ) {

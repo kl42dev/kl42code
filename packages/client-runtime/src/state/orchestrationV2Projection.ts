@@ -464,6 +464,7 @@ export function applyOrchestrationV2ProjectionEvent(
       return {
         ...base,
         thread:
+          event.preserveActiveProviderThread !== true &&
           event.payload.appThreadId === base.thread.id &&
           (event.payload.providerInstanceId === base.thread.providerInstanceId ||
             (base.thread.activeProviderThreadId === null &&

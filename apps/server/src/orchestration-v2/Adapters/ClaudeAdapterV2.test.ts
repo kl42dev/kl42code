@@ -36,6 +36,10 @@ import {
   ChatImageAttachment,
   CheckpointId,
   ClaudeSettings,
+  CommandId,
+  type ContextPolicyBasis,
+  type ContextPolicyBinding,
+  type ContextPolicySnapshot,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
@@ -47,6 +51,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   type ResolvedProviderInstanceEnvironment,
+  resolveContextPolicy,
   ProviderDriverKind,
   type ProviderReplayTranscript,
   type ProviderApprovalDecision,
@@ -56,6 +61,7 @@ import {
   RunId,
   type ServerProvider,
   ThreadId,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import { assert, describe, it } from "@effect/vitest";
@@ -85,6 +91,8 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { attachmentRelativePath } from "../../attachmentStore.ts";
@@ -536,9 +544,9 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     const threshold = (options.settings as { env?: Record<string, string> }).env
       ?.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     assert.equal(threshold, "400000");
-    assert.deepEqual(ClaudeAdapterV2.claudeStaticCapabilities.context?.autoCompaction, {
+    assert.include(ClaudeAdapterV2.claudeStaticCapabilities.context?.autoCompaction, {
       mode: "native",
-      ...(threshold === undefined ? {} : { scope: "instance" }),
+      scope: "instance",
     });
   });
 
@@ -3980,7 +3988,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly setModel?: (
       model: string,
       offerAndWait: (message: SDKMessage) => Effect.Effect<void>,
-    ) => Effect.Effect<void>;
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly renameSession?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["renameSession"];
     readonly applyFlagSettings?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["applyFlagSettings"];
     readonly stopTask?: (
@@ -4018,15 +4026,26 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }[];
     };
     readonly freshQueueOnReopen?: boolean;
-    readonly beforeOpen?: (index: number) => Effect.Effect<void>;
+    readonly beforeOpen?: (
+      index: number,
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly afterContinuationOffered?: Effect.Effect<void>;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
-    readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
+    readonly offer?: (
+      message: SDKUserMessage,
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
     readonly pinTierModelsToSelected?: boolean;
     readonly providerFlagSettings?: ClaudeAdapterV2.ClaudeProviderFlagSettings;
+    readonly driver?: ClaudeAdapterV2.ClaudeAdapterV2Options["driver"];
+    readonly contextPolicyQualification?: ClaudeAdapterV2.ClaudeAdapterV2Options["contextPolicyQualification"];
+    readonly recheckContextPolicyApiProvider?: ClaudeAdapterV2.ClaudeAdapterV2Options["recheckContextPolicyApiProvider"];
+    readonly readContextPolicy?: (
+      options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+    ) => NonNullable<ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readContextPolicy"]>;
+    readonly resolveSettings?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["resolveSettings"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -4084,6 +4103,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const openedQueries: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions[] = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        ...(options?.driver === undefined ? {} : { driver: options.driver }),
+        ...(options?.contextPolicyQualification === undefined
+          ? {}
+          : { contextPolicyQualification: options.contextPolicyQualification }),
+        ...(options?.recheckContextPolicyApiProvider === undefined
+          ? {}
+          : { recheckContextPolicyApiProvider: options.recheckContextPolicyApiProvider }),
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
         ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
         environment: options?.environment ?? {},
@@ -4110,6 +4136,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
         },
         queryRunner: {
+          ...(options?.resolveSettings === undefined
+            ? {}
+            : { resolveSettings: options.resolveSettings }),
           allocateSessionId:
             options?.allocateSessionId ??
             Effect.succeed(options?.nativeSessionId ?? WAKE_NATIVE_SESSION),
@@ -4138,14 +4167,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   ),
                 ),
               );
+              const readContextPolicy = options?.readContextPolicy?.(input.options);
               if (options?.freshQueueOnReopen === true && processQueues.length > 0) {
                 processQueues.push(processMessages);
                 return {
                   messages,
+                  ...(readContextPolicy === undefined ? {} : { readContextPolicy }),
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
-                    }).pipe(Effect.andThen(changes.notify)),
+                    }).pipe(
+                      Effect.andThen(changes.notify),
+                      Effect.andThen(options?.offer?.(message) ?? Effect.void),
+                    ),
                   setModel: () => Effect.void,
                   applyFlagSettings: () => Effect.void,
                   setPermissionMode: (mode) =>
@@ -4174,6 +4208,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               processQueues.push(sdkMessages);
               return {
                 messages,
+                ...(readContextPolicy === undefined ? {} : { readContextPolicy }),
                 offer: (message) =>
                   Effect.sync(() => {
                     offeredMessages.push(message);
@@ -4226,6 +4261,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const threadId = ThreadId.make("thread-claude-wake");
       const runtime = yield* adapter.openSession({
         threadId,
+        ...(options?.contextPolicyQualification === undefined
+          ? {}
+          : { continuationGeneration: "context-policy-fixture" }),
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
         runtimePolicy: {
@@ -4316,6 +4354,2923 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  describe("Claude native context policy", () => {
+    const services = Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      ClaudeTestNodeServicesLayer,
+      NodeCrypto.layer,
+    );
+    const version = "2.1.321";
+    const model = CLAUDE_TEST_MODEL_SELECTION.model;
+    const qualification = {
+      cliVersion: version,
+      endpoint: "https://api.anthropic.com",
+      reserveTokens: 33_000,
+      models: new Map(
+        [model, "claude-haiku-4-5", "fixture-omlx"].map((modelId) => [
+          modelId,
+          new Set([100_000, 200_000, 400_000, 1_000_000]),
+        ]),
+      ),
+    };
+    const capability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "process",
+      applies: "nextSession",
+      limits: { minTokens: 67_000, maxTokens: 967_000, windowReserveTokens: 33_000 },
+    } as const;
+    const fixed = (value: number) =>
+      ({ mode: "threshold", at: { unit: "tokens", value } }) as const;
+    const share = (basisPoints: number) =>
+      ({ mode: "threshold", at: { unit: "windowShare", basisPoints } }) as const;
+    const policy = (
+      ordinal: number,
+      saved: ThreadContextPolicy | undefined,
+      basis: ContextPolicyBasis,
+    ): ContextPolicySnapshot => {
+      const revision = CommandId.make(`policy-edit-${ordinal}`);
+      return {
+        key: saved === undefined ? { source: "baseline" } : { source: "thread", revision },
+        threadRevision: revision,
+        basis,
+        ...(saved === undefined ? {} : { policy: saved }),
+        capability,
+        resolution: resolveContextPolicy({
+          policy: saved,
+          capability,
+          windowTokens: basis.windowTokens,
+          sessionQualified: false,
+        }),
+      };
+    };
+    type Harness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+    const turn = (
+      harness: Harness,
+      now: DateTime.Utc,
+      ordinal: number,
+      savedPolicy: ContextPolicySnapshot,
+      runtimePolicy = CLAUDE_TEST_RUNTIME_POLICY,
+    ) => ({
+      ...makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make(`attempt-policy-${ordinal}`),
+        text: "Continue working.",
+        attachments: [],
+        providerTurnOrdinal: ordinal,
+        modelSelection: savedPolicy.basis.modelSelection,
+        runtimePolicy,
+      }),
+      contextPolicy: savedPolicy,
+      contextPolicyAttachment: {
+        providerSessionId: harness.runtime.providerSessionId,
+        providerThreadId: harness.providerThread.id,
+        nativeThreadId: WAKE_NATIVE_SESSION,
+        generation: "context-policy-fixture",
+      },
+    });
+    const result = (
+      harness: Harness,
+      ordinal: number,
+      modelUsage?: SDKResultMessage["modelUsage"],
+    ) =>
+      harness
+        .offerAndWait(
+          makeResultFrame({
+            uuid: `00000000-0000-4000-8000-0000000010${String(ordinal).padStart(2, "0")}`,
+            result: "Finished.",
+            ...(modelUsage === undefined ? {} : { modelUsage }),
+          }),
+        )
+        .pipe(Effect.andThen(Queue.take(harness.terminalReceipts)));
+    const binding = (harness: Harness) =>
+      harness.events.filter((event) => event.type === "provider_thread.updated").at(-1)
+        ?.providerThread.contextPolicyBinding;
+    const launchWindow = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+      typeof options?.settings === "object"
+        ? options.settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+        : undefined;
+    const enabled = (apiModel: string, window: number, threshold: number) => ({
+      cliVersion: version,
+      model: apiModel,
+      rawMaxTokens: window,
+      autoCompactThreshold: threshold,
+      isAutoCompactEnabled: true,
+    });
+
+    it.effect.each([
+      {
+        name: "minimum",
+        saved: fixed(67_000),
+        cap: 200_000,
+        launch: 100_000,
+        at: 67_000,
+        managed: { modelSettings: { haiku: { autoCompactWindow: 160_000 } } },
+      },
+      {
+        name: "largest below 200K",
+        saved: fixed(166_999),
+        cap: 200_000,
+        launch: 199_999,
+        at: 166_999,
+      },
+      {
+        name: "equal to 200K cap",
+        saved: fixed(167_000),
+        cap: 200_000,
+        reason: "outOfRange" as const,
+      },
+      { name: "share of 1M", saved: share(9_000), cap: 1_000_000, launch: 933_000, at: 900_000 },
+      {
+        name: "equal to 1M cap",
+        saved: fixed(967_000),
+        cap: 1_000_000,
+        reason: "outOfRange" as const,
+      },
+      { name: "unknown window", saved: share(8_000), reason: "unknownWindow" as const },
+      {
+        name: "small oMLX window",
+        saved: share(9_000),
+        cap: 100_000,
+        local: true,
+        reason: "outOfRange" as const,
+      },
+      {
+        name: "unverified oMLX model",
+        saved: fixed(80_000),
+        cap: 200_000,
+        local: true,
+        model: "fixture-other-omlx",
+        reason: "unsupportedThreshold" as const,
+      },
+      {
+        name: "unverified oMLX window",
+        saved: fixed(80_000),
+        cap: 300_000,
+        local: true,
+        reason: "unsupportedThreshold" as const,
+      },
+      {
+        name: "wrong oMLX endpoint",
+        saved: fixed(80_000),
+        cap: 200_000,
+        local: true,
+        endpoint: "http://unqualified.invalid:8000",
+        reason: "unsupportedThreshold" as const,
+      },
+      {
+        name: "native Off",
+        saved: { mode: "off" } as const,
+        cap: 200_000,
+        reason: "unsupportedOff" as const,
+      },
+    ])("fits one point on the owned query ($name)", (row) =>
+      Effect.gen(function* () {
+        const selected = row.local
+          ? { ...CLAUDE_TEST_MODEL_SELECTION, model: row.model ?? "fixture-omlx", options: [] }
+          : CLAUDE_TEST_MODEL_SELECTION;
+        const endpoint = row.local ? "http://omlx.invalid:8000" : qualification.endpoint;
+        const harness = yield* makeWakeHarnessWithOptions({
+          ...(row.local
+            ? {
+                driver: T3_INSTRUCTION_DRIVERS.omlx,
+                modelCatalog: Effect.succeed({ models: [] }),
+                pinTierModelsToSelected: true,
+                providerFlagSettings: { env: { ANTHROPIC_BASE_URL: row.endpoint ?? endpoint } },
+              }
+            : {}),
+          contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+          ...(row.managed === undefined
+            ? {}
+            : {
+                resolveSettings: async () => ({
+                  effective: row.managed!,
+                  provenance: {},
+                  sources: [{ source: "managed", settings: row.managed! }],
+                }),
+              }),
+          readContextPolicy: () =>
+            Effect.succeed(enabled(selected.model, row.launch ?? 200_000, row.at ?? 150_000)),
+        });
+        const input = turn(
+          harness,
+          yield* DateTime.now,
+          1,
+          policy(1, row.saved, {
+            modelSelection: selected,
+            ...(row.cap === undefined ? {} : { windowTokens: row.cap }),
+          }),
+        );
+        yield* harness.runtime.startTurn(input);
+        yield* result(harness, 1);
+        const options = harness.getOpenedOptions();
+        const settings = typeof options?.settings === "object" ? options.settings : undefined;
+        assert.equal(launchWindow(options), row.launch?.toString());
+        assert.equal(settings?.autoCompactWindow, row.launch);
+        const actual = binding(harness);
+        assert.deepEqual(actual?.attachment, input.contextPolicyAttachment);
+        assert.deepEqual(actual?.basis, input.contextPolicy.basis);
+        assert.deepEqual(
+          actual?.result,
+          row.reason === "unknownWindow"
+            ? { status: "pending", reason: row.reason }
+            : row.reason !== undefined
+              ? { status: "parked", reason: row.reason }
+              : { status: "applied", target: { mode: "threshold", atTokens: row.at } },
+        );
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each([
+      {
+        name: "launch setting",
+        flags: { autoCompactEnabled: false },
+        reason: "providerDisabled" as const,
+      },
+      {
+        name: "project disable",
+        project: { env: { DISABLE_AUTO_COMPACT: "1" } },
+        reason: "providerDisabled" as const,
+      },
+      {
+        name: "all compaction disabled",
+        flags: { env: { DISABLE_COMPACT: "1" } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed window",
+        managed: { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "160000" } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings family alias",
+        managed: { modelSettings: { sonnet: { autoCompactWindow: 160_000 } } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings case-variant key",
+        managed: { modelSettings: { "CLAUDE-SONNET-4-6": { autoCompactWindow: 160_000 } } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings dated key",
+        managed: {
+          modelSettings: { "claude-sonnet-4-6-20260514": { autoCompactWindow: 160_000 } },
+        },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings canonical key for dated selection",
+        selectedModel: "claude-opus-4-6-20260514",
+        managed: { modelSettings: { "claude-opus-4-6": { autoCompactWindow: 160_000 } } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "different reported threshold",
+        reportedAt: 117_000,
+        reason: "bindingFailed" as const,
+      },
+      {
+        name: "different runtime version",
+        reportedVersion: "2.1.322",
+        reason: "bindingFailed" as const,
+      },
+      {
+        name: "different runtime model",
+        reportedModel: "old-model",
+        reason: "bindingFailed" as const,
+      },
+    ])("keeps a blocked or unconfirmed binding ineffective ($name)", (row) =>
+      Effect.gen(function* () {
+        const managed = row.managed;
+        const selected =
+          row.selectedModel === undefined
+            ? CLAUDE_TEST_MODEL_SELECTION
+            : { ...CLAUDE_TEST_MODEL_SELECTION, model: row.selectedModel, options: [] };
+        const rowQualification =
+          row.selectedModel === undefined
+            ? qualification
+            : {
+                ...qualification,
+                models: new Map([...qualification.models, [row.selectedModel, new Set([200_000])]]),
+              };
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(rowQualification),
+          settings: {
+            ...DEFAULT_CLAUDE_SETTINGS,
+            autoCompactWindow: "150000",
+            ...(row.flags === undefined
+              ? {}
+              : { launchArgs: `--settings '${JSON.stringify(row.flags)}'` }),
+          },
+          ...(managed === undefined
+            ? {}
+            : {
+                resolveSettings: async () => ({
+                  effective: managed,
+                  provenance: {},
+                  sources: [{ source: "managed", settings: managed }],
+                }),
+              }),
+          readContextPolicy: () =>
+            Effect.succeed({
+              ...enabled(selected.model, 133_000, row.reportedAt ?? 100_000),
+              cliVersion: row.reportedVersion ?? version,
+              model: row.reportedModel ?? selected.model,
+            }),
+        });
+        if (row.project !== undefined) {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const project = path.join(harness.attachmentsDir, ".claude");
+          yield* fs.makeDirectory(project);
+          yield* fs.writeFileString(
+            path.join(project, "settings.json"),
+            JSON.stringify(row.project),
+          );
+        }
+        const status = row.reason === "bindingFailed" ? "failed" : "parked";
+        yield* harness.runtime.startTurn(
+          turn(
+            harness,
+            yield* DateTime.now,
+            1,
+            policy(1, fixed(100_000), {
+              modelSelection: selected,
+              windowTokens: 200_000,
+            }),
+            { ...CLAUDE_TEST_RUNTIME_POLICY, cwd: harness.attachmentsDir },
+          ),
+        );
+        yield* result(harness, 1);
+        assert.equal(
+          launchWindow(harness.getOpenedOptions()),
+          status === "failed" ? "133000" : "150000",
+        );
+        const actual = binding(harness)?.result;
+        assert.equal(actual?.status, status);
+        assert.equal(
+          actual !== undefined && "reason" in actual ? actual.reason : undefined,
+          row.reason,
+        );
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("defers a policy-only reopen while background work owns the query", () =>
+      Effect.gen(function* () {
+        let opened = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: Queue.shutdown,
+          freshQueueOnReopen: true,
+          contextPolicyQualification: Effect.succeed(qualification),
+          settings: {
+            ...DEFAULT_CLAUDE_SETTINGS,
+            autoCompactWindow: "150000",
+          },
+          beforeOpen: () =>
+            Effect.sync(() => {
+              opened += 1;
+            }),
+          readContextPolicy: () =>
+            Effect.succeed(
+              opened === 1 ? enabled(model, 123_000, 90_000) : enabled(model, 133_000, 100_000),
+            ),
+        });
+        const now = yield* DateTime.now;
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(90_000), basis)));
+        yield* harness.offerAndWait(wakeTaskStarted);
+        yield* result(harness, 1);
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "123000");
+
+        const desired = policy(2, fixed(100_000), basis);
+        const denied = yield* harness.runtime
+          .startTurn(
+            turn(harness, now, 2, desired, {
+              ...CLAUDE_TEST_RUNTIME_POLICY,
+              runtimeMode: "approval-required",
+            }),
+          )
+          .pipe(Effect.result);
+        assert.equal(denied._tag, "Failure");
+        if (denied._tag === "Failure") {
+          assert.instanceOf(
+            denied.failure.cause,
+            ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
+          );
+        }
+        yield* harness.runtime.startTurn(turn(harness, now, 3, desired));
+        yield* result(harness, 3);
+        assert.lengthOf(harness.openedQueries, 1);
+        assert.lengthOf(harness.offeredMessages, 2);
+        assert.deepEqual(binding(harness)?.result, {
+          status: "pending",
+          reason: "safeSession" as const,
+        });
+        assert.deepEqual(binding(harness)?.previousApplied?.target, {
+          mode: "threshold",
+          atTokens: 90_000,
+        });
+
+        yield* harness.runtime.startTurn(turn(harness, now, 4, desired));
+        yield* harness.offerAndWait(wakeNotification);
+        yield* result(harness, 4);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        yield* harness.runtime.startTurn(turn(harness, now, 5, desired));
+        yield* result(harness, 5);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+
+        yield* harness.runtime.startTurn(turn(harness, now, 6, policy(3, share(5_000), basis)));
+        yield* result(harness, 6);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.deepEqual(binding(harness)?.key, {
+          source: "thread",
+          revision: CommandId.make("policy-edit-3"),
+        });
+
+        yield* harness.runtime.startTurn(
+          turn(harness, now, 7, policy(4, { mode: "providerDefaults" }, basis)),
+        );
+        yield* result(harness, 7);
+        assert.lengthOf(harness.openedQueries, 3);
+        assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "150000");
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps the ordinary send on its live query if a policy-only reopen cannot prepare",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 123_000, 90_000)),
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs: "--settings policy-fixture.json" },
+          });
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const file = path.join(harness.attachmentsDir, "policy-fixture.json");
+          yield* fs.writeFileString(file, "{}");
+          const now = yield* DateTime.now;
+          const runtimePolicy = { ...CLAUDE_TEST_RUNTIME_POLICY, cwd: harness.attachmentsDir };
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(
+            turn(harness, now, 1, policy(1, fixed(90_000), basis), runtimePolicy),
+          );
+          yield* result(harness, 1);
+          yield* fs.remove(file);
+          yield* harness.runtime.startTurn(
+            turn(harness, now, 2, policy(2, fixed(100_000), basis), runtimePolicy),
+          );
+          yield* result(harness, 2);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.lengthOf(harness.offeredMessages, 2);
+          assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+          assert.deepEqual(binding(harness)?.previousApplied?.target, {
+            mode: "threshold",
+            atTokens: 90_000,
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("learns the oMLX window from the matching query before applying a share", () =>
+      Effect.gen(function* () {
+        const selected = { ...CLAUDE_TEST_MODEL_SELECTION, model: "fixture-omlx", options: [] };
+        const endpoint = "http://omlx.invalid:8000";
+        const harness = yield* makeWakeHarnessWithOptions({
+          driver: T3_INSTRUCTION_DRIVERS.omlx,
+          modelCatalog: Effect.succeed({ models: [] }),
+          pinTierModelsToSelected: true,
+          providerFlagSettings: { env: { ANTHROPIC_BASE_URL: endpoint } },
+          contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+          readContextPolicy: () => Effect.succeed(enabled(selected.model, 133_000, 100_000)),
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const desired = policy(1, share(5_000), { modelSelection: selected });
+        yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...wakeTurnInit,
+            model: selected.model,
+            claude_code_version: version,
+          }),
+        );
+        yield* harness.offerAndWait(
+          makeAssistantTextFrame({
+            uuid: "00000000-0000-4000-8000-000000001111",
+            text: "First local result.",
+            model: selected.model,
+          }),
+        );
+        yield* result(harness, 1, {
+          [selected.model]: {
+            inputTokens: 75_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 32_000,
+          },
+        });
+        assert.equal(binding(harness)?.basis.windowTokens, 200_000);
+        assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+        assert.lengthOf(harness.openedQueries, 1);
+
+        yield* harness.runtime.startTurn(turn(harness, now, 2, desired));
+        yield* result(harness, 2);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("recomputes shares and parks fixed counts on an updated window or model basis", () =>
+      Effect.gen(function* () {
+        const alternate = {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-haiku-4-5",
+        };
+        const readings = [
+          enabled(model, 133_000, 100_000),
+          enabled(model, 233_000, 200_000),
+          enabled(alternate.model, 133_000, 100_000),
+        ];
+        let opened = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+          beforeOpen: () =>
+            Effect.sync(() => {
+              opened += 1;
+            }),
+          readContextPolicy: () => Effect.succeed(readings[opened - 1]!),
+        });
+        const now = yield* DateTime.now;
+        const send = (ordinal: number, savedPolicy: ContextPolicySnapshot) =>
+          harness.runtime
+            .startTurn(turn(harness, now, ordinal, savedPolicy))
+            .pipe(Effect.andThen(result(harness, ordinal)));
+        yield* send(
+          1,
+          policy(1, share(5_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          }),
+        );
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+        yield* send(
+          2,
+          policy(1, share(5_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 400_000,
+          }),
+        );
+        assert.equal(launchWindow(harness.getOpenedOptions()), "233000");
+        assert.equal(binding(harness)?.basis.windowTokens, 400_000);
+        yield* send(
+          3,
+          policy(2, fixed(100_000), {
+            modelSelection: alternate,
+            windowTokens: 200_000,
+          }),
+        );
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+        yield* send(
+          4,
+          policy(2, fixed(100_000), {
+            modelSelection: alternate,
+            windowTokens: 100_000,
+          }),
+        );
+        assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        assert.deepEqual(binding(harness)?.result, { status: "parked", reason: "outOfRange" });
+        assert.isUndefined(binding(harness)?.previousApplied);
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "retires confirmation after a live oMLX model switch while preserving the launch flags",
+      () =>
+        Effect.gen(function* () {
+          const modelSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "fixture-omlx",
+            options: [],
+          };
+          const endpoint = "http://omlx.invalid:8000";
+          const harness = yield* makeWakeHarnessWithOptions({
+            driver: T3_INSTRUCTION_DRIVERS.omlx,
+            modelCatalog: Effect.succeed({ models: [] }),
+            pinTierModelsToSelected: true,
+            providerFlagSettings: { env: { ANTHROPIC_BASE_URL: endpoint } },
+            contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+            readContextPolicy: () =>
+              Effect.succeed(enabled(modelSelection.model, 133_000, 100_000)),
+          });
+          const first = turn(
+            harness,
+            yield* DateTime.now,
+            1,
+            policy(1, fixed(100_000), {
+              modelSelection,
+              windowTokens: 200_000,
+            }),
+          );
+          yield* harness.runtime.startTurn(first);
+          const allocator = yield* IdAllocator.IdAllocatorV2;
+          yield* harness.runtime.steerTurn({
+            threadId: harness.threadId,
+            runId: first.runId,
+            providerThread: harness.providerThread,
+            providerTurnId: allocator.derive.providerTurn({
+              driver: T3_INSTRUCTION_DRIVERS.omlx,
+              nativeTurnId: `turn:${first.attemptId}`,
+            }),
+            modelSelection: { ...modelSelection, model: "fixture-omlx-alternate" },
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("steer-context-policy"),
+              text: "Switch models.",
+              attachments: [],
+            },
+          });
+          assert.deepInclude(harness.liveSelectionChanges.at(-1), {
+            env: {
+              ANTHROPIC_BASE_URL: endpoint,
+              CLAUDE_CODE_AUTO_COMPACT_WINDOW: "133000",
+              ANTHROPIC_DEFAULT_OPUS_MODEL: "fixture-omlx-alternate",
+              ANTHROPIC_DEFAULT_SONNET_MODEL: "fixture-omlx-alternate",
+              ANTHROPIC_DEFAULT_HAIKU_MODEL: "fixture-omlx-alternate",
+              ANTHROPIC_SMALL_FAST_MODEL: "fixture-omlx-alternate",
+              CLAUDE_CODE_SUBAGENT_MODEL: "fixture-omlx-alternate",
+            },
+          });
+          yield* result(harness, 1);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.isUndefined(binding(harness));
+          const activeInvalidation = harness.events.find(
+            (event) =>
+              event.type === "context_policy_binding.invalidated" &&
+              event.attachment.providerThreadId === harness.providerThread.id,
+          );
+          assert.isDefined(activeInvalidation);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("keeps same-instance launch flags scoped to the native conversation", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, autoCompactWindow: "150000" },
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const first = turn(
+          harness,
+          now,
+          1,
+          policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          }),
+        );
+        yield* harness.runtime.startTurn(first);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+
+        const threadId = ThreadId.make("parallel-claude-policy");
+        const sessionId = ProviderSessionId.make("parallel-claude-policy");
+        const nativeId = "parallel-native-claude-policy";
+        const other = yield* harness.adapter.openSession({
+          threadId,
+          providerSessionId: sessionId,
+          modelSelection: first.modelSelection,
+          runtimePolicy: first.runtimePolicy,
+          initialNativeThreadId: nativeId,
+        });
+        const providerThread = {
+          ...first.providerThread,
+          appThreadId: threadId,
+          providerSessionId: sessionId,
+          nativeThreadRef: {
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeId,
+            strength: "strong" as const,
+          },
+        };
+        yield* other.startTurn(
+          makeClaudeTestTurnInput({
+            threadId,
+            providerThread,
+            now,
+            attemptId: RunAttemptId.make("parallel-claude-policy"),
+            text: "Use the provider's settings.",
+            attachments: [],
+          }),
+        );
+        assert.equal(launchWindow(harness.getOpenedOptions()), "150000");
+        assert.equal(harness.getOpenedOptions()?.sessionId, nativeId);
+        assert.equal(launchWindow(harness.openedQueries[0]), "133000");
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("supplies an attachment-qualified decision for legacy idle compaction", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        const desired = policy(1, fixed(100_000), basis);
+        yield* harness.runtime.startTurn(turn(harness, yield* DateTime.now, 1, desired));
+        yield* result(harness, 1);
+        const applied = binding(harness);
+        assert.isDefined(applied);
+        const matched = {
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          desired,
+          providerThread: { ...harness.providerThread, contextPolicyBinding: applied! },
+          liveGeneration: "context-policy-fixture",
+        };
+        const inheritedKey = {
+          source: "project",
+          projectId: ProjectId.make("policy-project"),
+          revision: "project-policy",
+        } as const;
+        const suppressed = ClaudeAdapterV2.suppressesClaudeLegacyIdleCompaction;
+        assert.isFunction(suppressed);
+        assert.isTrue(suppressed(matched));
+        assert.isFalse(suppressed({ ...matched, driver: T3_INSTRUCTION_DRIVERS.omlx }));
+        assert.isFalse(suppressed({ ...matched, liveGeneration: "detached-generation" }));
+        assert.isFalse(suppressed({ ...matched, desired: policy(2, fixed(100_000), basis) }));
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            desired: policy(1, fixed(100_000), { ...basis, windowTokens: 400_000 }),
+          }),
+        );
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            desired: policy(1, fixed(100_000), {
+              ...basis,
+              modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+            }),
+          }),
+        );
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            providerThread: {
+              ...matched.providerThread,
+              nativeThreadRef: {
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeId: "superseded",
+                strength: "strong",
+              },
+            },
+          }),
+        );
+        const reasons = [
+          { status: "pending", reason: "safeSession" },
+          { status: "parked", reason: "providerDisabled" },
+          { status: "failed", reason: "bindingFailed" },
+        ] satisfies ReadonlyArray<ContextPolicyBinding["result"]>;
+        for (const result of reasons) {
+          assert.isFalse(
+            suppressed({
+              ...matched,
+              providerThread: {
+                ...matched.providerThread,
+                contextPolicyBinding: {
+                  ...applied!,
+                  result,
+                  previousApplied: {
+                    key: desired.key,
+                    basis,
+                    target: { mode: "threshold", atTokens: 100_000 },
+                  },
+                },
+              },
+            }),
+          );
+        }
+        const inherited = {
+          ...matched,
+          desired: { ...desired, key: inheritedKey },
+          providerThread: {
+            ...matched.providerThread,
+            contextPolicyBinding: { ...applied!, key: inheritedKey },
+          },
+        };
+        assert.isTrue(suppressed(inherited));
+        for (const key of [desired.key, inheritedKey]) {
+          assert.isTrue(
+            suppressed({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              desired: { ...policy(2, { mode: "off" }, basis), key },
+            }),
+          );
+        }
+        assert.isFalse(
+          suppressed({ ...inherited, desired: policy(2, { mode: "providerDefaults" }, basis) }),
+        );
+        assert.isFalse(suppressed({ ...matched, desired: policy(2, undefined, basis) }));
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "clears a replaced query's contextPolicyBinding when the replacement open fails before attachTurn",
+      () =>
+        Effect.gen(function* () {
+          let opens = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            // Defer Q1 stream exit so the replacement open fails before finalizeClosedQuery runs.
+            close: () => Effect.void,
+            beforeOpen: () => {
+              opens += 1;
+              return opens === 2
+                ? Effect.fail(
+                    new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                      method: "open",
+                      cause: new Error("compact replacement open rejected"),
+                    }),
+                  )
+                : Effect.void;
+            },
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
+          yield* result(harness, 1);
+          const applied = binding(harness);
+          assert.deepEqual(applied?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          const eventCountBeforeCompact = harness.events.length;
+          const compactFailure = yield* harness.runtime
+            .startTurn({
+              ...makeClaudeTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: { ...harness.providerThread, contextPolicyBinding: applied! },
+                now,
+                attemptId: RunAttemptId.make("attempt-policy-compact-replace"),
+                text: "/compact",
+                attachments: [],
+                providerTurnOrdinal: 2,
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                runtimePolicy: { ...CLAUDE_TEST_RUNTIME_POLICY, runtimeMode: "approval-required" },
+              }),
+              contextPolicy: policy(1, fixed(100_000), basis),
+              contextPolicyAttachment: {
+                providerSessionId: harness.runtime.providerSessionId,
+                providerThreadId: harness.providerThread.id,
+                nativeThreadId: WAKE_NATIVE_SESSION,
+                generation: "context-policy-fixture",
+              },
+            })
+            .pipe(Effect.result);
+          assert.equal(compactFailure._tag, "Failure");
+          assert.lengthOf(harness.openedQueries, 1);
+          // Even before Q1's stream finishes exiting, closing Q1 for replacement must emit an explicit
+          // binding invalidation (not relying on the turn's attachment-budget finalizer snapshot).
+          const postCompactEvents = harness.events.slice(eventCountBeforeCompact);
+          const invalidation = postCompactEvents.find(
+            (event) => event.type === "context_policy_binding.invalidated",
+          );
+          assert.isDefined(invalidation);
+          if (invalidation?.type === "context_policy_binding.invalidated") {
+            assert.deepEqual(invalidation.attachment, applied!.attachment);
+            assert.equal(invalidation.throughEpoch, applied!.epoch);
+          }
+          yield* Queue.shutdown(harness.processQueues[0]!);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "clears a replaced query's contextPolicyBinding when the session opens a different native thread",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: () => Effect.void,
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(100_000), basis)));
+          yield* result(harness, 1);
+          assert.deepEqual(binding(harness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          const allocator = yield* IdAllocator.IdAllocatorV2;
+          const secondNativeId = "wake-native-session-replacement";
+          const secondProviderThread: OrchestrationV2ProviderThread = {
+            ...harness.providerThread,
+            id: allocator.derive.providerThread({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeThreadId: secondNativeId,
+            }),
+            nativeThreadRef: {
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              nativeId: secondNativeId,
+              strength: "strong",
+            },
+          };
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: secondProviderThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-policy-other-native"),
+              text: "Fresh native conversation on the same session.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+            }),
+          );
+          assert.lengthOf(harness.openedQueries, 2);
+          yield* Queue.shutdown(harness.processQueues[0]!);
+          yield* harness.offerAndWait({
+            ...makeResultFrame({
+              uuid: "00000000-0000-4000-8000-000000001099",
+              result: "Finished second native thread.",
+            }),
+            session_id: secondNativeId,
+          } as SDKMessage);
+          yield* Queue.take(harness.terminalReceipts);
+
+          const firstInvalidation = harness.events.find(
+            (event) =>
+              event.type === "context_policy_binding.invalidated" &&
+              event.attachment.providerThreadId === harness.providerThread.id,
+          );
+          assert.isDefined(firstInvalidation);
+          const lastThreadUpdate = harness.events
+            .filter((event) => event.type === "provider_thread.updated")
+            .at(-1);
+          assert.equal(lastThreadUpdate?.providerThread.id, secondProviderThread.id);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "derives capability bounds, launch window, revalidation, and displayed threshold from the qualified reserve",
+      () =>
+        Effect.gen(function* () {
+          const customQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+            cliVersion: version,
+            endpoint: "https://api.anthropic.com",
+            reserveTokens: 40_000,
+            minLaunchWindowTokens: 120_000,
+            maxLaunchWindowTokens: 500_000,
+            models: new Map([[model, new Set([140_000, 200_000])]]),
+          };
+          const customCapability = {
+            mode: "native",
+            thresholds: 1,
+            canDisableRoutine: false,
+            scope: "process",
+            applies: "nextSession",
+            limits: { minTokens: 80_000, maxTokens: 460_000, windowReserveTokens: 40_000 },
+          } as const;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(customQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 140_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          assert.deepEqual(yield* harness.adapter.threadContextPolicy!, customCapability);
+
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          const customPolicy = (
+            ordinal: number,
+            saved: ThreadContextPolicy,
+          ): ContextPolicySnapshot => {
+            const revision = CommandId.make(`custom-reserve-edit-${ordinal}`);
+            return {
+              key: { source: "thread", revision },
+              threadRevision: revision,
+              basis,
+              policy: saved,
+              capability: customCapability,
+              resolution: resolveContextPolicy({
+                policy: saved,
+                capability: customCapability,
+                windowTokens: basis.windowTokens,
+                sessionQualified: false,
+              }),
+            };
+          };
+
+          // 100_000 + 40_000 reserve => launchWindow 140_000, displayed threshold 100_000 (not 140_000 - 33_000).
+          yield* harness.runtime.startTurn(turn(harness, now, 1, customPolicy(1, fixed(100_000))));
+          assert.equal(launchWindow(harness.getOpenedOptions()), "140000");
+          const attachUpdate = yield* Queue.take(harness.providerThreadReceipts);
+          assert.deepEqual(attachUpdate.providerThread.contextPolicyBinding?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model,
+              claude_code_version: version,
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001201",
+              text: "Observed usage.",
+              model,
+            }),
+          );
+          const usageThresholds = () =>
+            harness.events.flatMap((event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined
+                ? [event.providerTurn.tokenUsage.autoCompactThreshold]
+                : [],
+            );
+          yield* harness.until(() => usageThresholds().length > 0);
+          assert.equal(usageThresholds().at(-1), 100_000);
+
+          // Observing a 140_000 window makes 100_000 + 40_000 == 140_000, which must park outOfRange.
+          yield* result(harness, 1, {
+            [model]: {
+              inputTokens: 50_000,
+              outputTokens: 100,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 140_000,
+              maxOutputTokens: 32_000,
+            },
+          });
+          assert.deepEqual(binding(harness)?.result, { status: "parked", reason: "outOfRange" });
+
+          // 160_000 at 200_000 window hits 160_000 + 40_000 == 200_000 and must also park outOfRange.
+          const second = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(customQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 199_999, 159_999)),
+          });
+          yield* second.runtime.startTurn(turn(second, now, 1, customPolicy(2, fixed(160_000))));
+          yield* result(second, 1);
+          assert.isUndefined(launchWindow(second.getOpenedOptions()));
+          assert.deepEqual(binding(second)?.result, { status: "parked", reason: "outOfRange" });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each([
+      { name: "thread reset", saved: undefined },
+      { name: "providerDefaults", saved: { mode: "providerDefaults" } as const },
+    ])(
+      "keeps previousApplied and displayed threshold when a busy $name is admitted without windowTokens",
+      ({ saved }) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 123_000, 90_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(90_000), basis)));
+          yield* harness.offerAndWait(wakeTaskStarted);
+          // Empty modelUsage leaves Q1.contextPolicyWindow undefined, matching real zero/unmatched results.
+          yield* result(harness, 1);
+          assert.isTrue(yield* harness.hasPendingBackgroundWork);
+
+          const revision2 = CommandId.make("policy-edit-2");
+          const defaultsSnapshot: ContextPolicySnapshot = {
+            key:
+              saved === undefined
+                ? { source: "baseline" }
+                : { source: "thread", revision: revision2 },
+            threadRevision: revision2,
+            ...(saved === undefined ? {} : { policy: saved }),
+            basis: { modelSelection: CLAUDE_TEST_MODEL_SELECTION },
+            resolution: resolveContextPolicy({
+              policy: saved,
+              capability: undefined,
+              windowTokens: undefined,
+              sessionQualified: false,
+            }),
+          };
+          const priorTurnUpdates = harness.events.filter(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined,
+          ).length;
+          yield* harness.runtime.startTurn(turn(harness, now, 2, defaultsSnapshot));
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001202",
+              text: "Still using prior bound threshold.",
+              model,
+            }),
+          );
+          yield* result(harness, 2);
+
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+          assert.deepEqual(binding(harness)?.previousApplied?.target, {
+            mode: "threshold",
+            atTokens: 90_000,
+          });
+          assert.equal(binding(harness)?.previousApplied?.basis.windowTokens, 200_000);
+          const turnThresholds = harness.events
+            .filter(
+              (event) =>
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined,
+            )
+            .slice(priorTurnUpdates)
+            .map((event) =>
+              event.type === "provider_turn.updated"
+                ? event.providerTurn.tokenUsage?.autoCompactThreshold
+                : undefined,
+            );
+          assert.equal(turnThresholds.at(-1), 90_000);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each([
+      {
+        name: "1M opus with canonical assistant model and [1m] modelUsage",
+        selected: {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-opus-4-6",
+          options: [{ id: "contextWindow", value: "1m" }],
+        },
+        apiModelId: "claude-opus-4-6[1m]",
+        assistantModel: "claude-opus-4-6",
+        usageKey: "claude-opus-4-6[1m]",
+        window: 1_000_000,
+        shareBps: 9_000,
+        launch: "933000",
+        at: 900_000,
+      },
+      {
+        name: "1M sonnet with dated assistant model and canonical modelUsage",
+        selected: {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-sonnet-4-6",
+          options: [{ id: "contextWindow", value: "1m" }],
+        },
+        apiModelId: "claude-sonnet-4-6[1m]",
+        assistantModel: "claude-sonnet-4-6-20260514",
+        usageKey: "claude-sonnet-4-6",
+        window: 1_000_000,
+        shareBps: 9_000,
+        launch: "933000",
+        at: 900_000,
+      },
+      {
+        name: "200K sonnet with dated assistant model and dated modelUsage",
+        selected: {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-sonnet-4-6",
+          options: [{ id: "contextWindow", value: "200k" }],
+        },
+        apiModelId: "claude-sonnet-4-6",
+        assistantModel: "claude-sonnet-4-6-20260514",
+        usageKey: "claude-sonnet-4-6-20260514",
+        window: 200_000,
+        shareBps: 5_000,
+        launch: "133000",
+        at: 100_000,
+      },
+    ])("learns the Claude context window for 1M and dated models ($name)", (row) =>
+      Effect.gen(function* () {
+        const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+          ...qualification,
+          models: new Map([
+            ...qualification.models,
+            [row.apiModelId, new Set([200_000, 1_000_000])],
+          ]),
+        };
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(modelQualification),
+          readContextPolicy: () =>
+            Effect.succeed(enabled(row.apiModelId, Number(row.launch), row.at)),
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const desired = policy(1, share(row.shareBps), { modelSelection: row.selected });
+        yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...wakeTurnInit,
+            model: row.assistantModel,
+            claude_code_version: version,
+          }),
+        );
+        yield* harness.offerAndWait(
+          makeAssistantTextFrame({
+            uuid: "00000000-0000-4000-8000-000000001301",
+            text: "Observed model window.",
+            model: row.assistantModel,
+          }),
+        );
+        yield* result(harness, 1, {
+          [row.usageKey]: {
+            inputTokens: 75_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: row.window,
+            maxOutputTokens: 32_000,
+          },
+        });
+        assert.equal(binding(harness)?.basis.windowTokens, row.window);
+        assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+
+        yield* harness.runtime.startTurn(turn(harness, now, 2, desired));
+        yield* result(harness, 2);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(launchWindow(harness.getOpenedOptions()), row.launch);
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: row.at },
+        });
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps oMLX window observation exact and refuses [1m] usage keys for 200K Claude selections",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const claude200k = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "contextWindow", value: "200k" }],
+          };
+          const claudeHarness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+          });
+          yield* claudeHarness.runtime.startTurn(
+            turn(claudeHarness, now, 1, policy(1, share(5_000), { modelSelection: claude200k })),
+          );
+          yield* claudeHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6",
+              claude_code_version: version,
+            }),
+          );
+          yield* claudeHarness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001302",
+              text: "200K turn.",
+              model: "claude-sonnet-4-6",
+            }),
+          );
+          yield* result(claudeHarness, 1, {
+            "claude-sonnet-4-6[1m]": {
+              inputTokens: 75_000,
+              outputTokens: 1,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 1_000_000,
+              maxOutputTokens: 32_000,
+            },
+          });
+          assert.deepEqual(binding(claudeHarness)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          const omlxSelected = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "fixture-omlx[1m]",
+            options: [],
+          };
+          const endpoint = "http://omlx.invalid:8000";
+          const omlxHarness = yield* makeWakeHarnessWithOptions({
+            driver: T3_INSTRUCTION_DRIVERS.omlx,
+            modelCatalog: Effect.succeed({ models: [] }),
+            pinTierModelsToSelected: true,
+            providerFlagSettings: { env: { ANTHROPIC_BASE_URL: endpoint } },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint,
+              models: new Map([["fixture-omlx[1m]", new Set([200_000])]]),
+            }),
+          });
+          yield* omlxHarness.runtime.startTurn(
+            turn(omlxHarness, now, 1, policy(1, share(5_000), { modelSelection: omlxSelected })),
+          );
+          yield* omlxHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "fixture-omlx",
+              claude_code_version: version,
+            }),
+          );
+          yield* omlxHarness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001303",
+              text: "oMLX mismatched model.",
+              model: "fixture-omlx",
+            }),
+          );
+          yield* result(omlxHarness, 1, {
+            "fixture-omlx": {
+              inputTokens: 75_000,
+              outputTokens: 1,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200_000,
+              maxOutputTokens: 32_000,
+            },
+          });
+          assert.deepEqual(binding(omlxHarness)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "uses the identified dated root on conflict and ignores other dated or unidentifiable roots",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const claude200k = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "contextWindow", value: "200k" }],
+          };
+          const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+            ...qualification,
+            models: new Map([
+              ["claude-sonnet-4-6", new Set([200_000, 1_000_000])],
+              ["claude-sonnet-4-6[1m]", new Set([200_000, 1_000_000])],
+              ["claude-sonnet-4-6-20260514", new Set([200_000, 1_000_000])],
+            ]),
+          };
+          const usageEntry = (contextWindow: number) => ({
+            inputTokens: 75_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow,
+            maxOutputTokens: 32_000,
+          });
+
+          // 1. Only a different dated model has usage -> learn nothing.
+          const otherDated = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* otherDated.runtime.startTurn(
+            turn(otherDated, now, 1, policy(1, share(5_000), { modelSelection: claude200k })),
+          );
+          yield* otherDated.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* otherDated.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001311",
+              text: "Other dated sibling only.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(otherDated, 1, {
+            "claude-sonnet-4-6-20260601": usageEntry(1_000_000),
+          });
+          assert.isUndefined(binding(otherDated)?.basis.windowTokens);
+          assert.deepEqual(binding(otherDated)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 2. Canonical key conflicts with the actual dated root -> use the identified dated root (200_000).
+          const canonicalConflict = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            readContextPolicy: () => Effect.succeed(enabled("claude-sonnet-4-6", 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const desired = policy(1, share(5_000), { modelSelection: claude200k });
+          yield* canonicalConflict.runtime.startTurn(turn(canonicalConflict, now, 1, desired));
+          yield* canonicalConflict.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* canonicalConflict.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001312",
+              text: "Canonical conflicts with dated root.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(canonicalConflict, 1, {
+            "claude-sonnet-4-6": usageEntry(1_000_000),
+            "claude-sonnet-4-6-20260514": usageEntry(200_000),
+          });
+          assert.equal(binding(canonicalConflict)?.basis.windowTokens, 200_000);
+          assert.deepEqual(binding(canonicalConflict)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+          yield* canonicalConflict.runtime.startTurn(turn(canonicalConflict, now, 2, desired));
+          yield* result(canonicalConflict, 2);
+          assert.equal(launchWindow(canonicalConflict.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(canonicalConflict)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // 3. Root cannot be uniquely identified (two dated assistant models) -> learn nothing.
+          const ambiguousRoot = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* ambiguousRoot.runtime.startTurn(
+            turn(ambiguousRoot, now, 1, policy(1, share(5_000), { modelSelection: claude200k })),
+          );
+          yield* ambiguousRoot.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* ambiguousRoot.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001313",
+              text: "First dated frame.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* ambiguousRoot.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001314",
+              text: "Second dated frame.",
+              model: "claude-sonnet-4-6-20260601",
+            }),
+          );
+          yield* result(ambiguousRoot, 1, {
+            "claude-sonnet-4-6": usageEntry(1_000_000),
+            "claude-sonnet-4-6-20260514": usageEntry(200_000),
+          });
+          assert.isUndefined(binding(ambiguousRoot)?.basis.windowTokens);
+          assert.deepEqual(binding(ambiguousRoot)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 4. Canonical alias alongside another dated sibling without the actual root -> learn nothing.
+          const ambiguousCanonical = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* ambiguousCanonical.runtime.startTurn(
+            turn(
+              ambiguousCanonical,
+              now,
+              1,
+              policy(1, share(5_000), { modelSelection: claude200k }),
+            ),
+          );
+          yield* ambiguousCanonical.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* ambiguousCanonical.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001315",
+              text: "Canonical plus another dated sibling.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(ambiguousCanonical, 1, {
+            "claude-sonnet-4-6": usageEntry(1_000_000),
+            "claude-sonnet-4-6-20260601": usageEntry(200_000),
+          });
+          assert.isUndefined(binding(ambiguousCanonical)?.basis.windowTokens);
+          assert.deepEqual(binding(ambiguousCanonical)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 5. Identified [1m] root with conflicting plain row -> prefer the literal [1m] root row (1_000_000).
+          const claude1m = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "contextWindow", value: "1m" }],
+          };
+          const literal1mRoot = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            readContextPolicy: () =>
+              Effect.succeed(enabled("claude-sonnet-4-6[1m]", 533_000, 500_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const desired1m = policy(1, share(5_000), { modelSelection: claude1m });
+          yield* literal1mRoot.runtime.startTurn(turn(literal1mRoot, now, 1, desired1m));
+          yield* literal1mRoot.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6[1m]",
+              claude_code_version: version,
+            }),
+          );
+          yield* literal1mRoot.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001316",
+              text: "Literal 1M root conflicts with plain row.",
+              model: "claude-sonnet-4-6[1m]",
+            }),
+          );
+          yield* result(literal1mRoot, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+            "claude-sonnet-4-6[1m]": usageEntry(1_000_000),
+          });
+          assert.equal(binding(literal1mRoot)?.basis.windowTokens, 1_000_000);
+          assert.deepEqual(binding(literal1mRoot)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // 6. Explicitly dated selection with uniquely identified dated root and sole canonical usage alias -> learns 200_000.
+          const datedSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6-20260514",
+            options: [],
+          };
+          const datedAlias = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* datedAlias.runtime.startTurn(
+            turn(datedAlias, now, 1, policy(1, share(5_000), { modelSelection: datedSelection })),
+          );
+          yield* datedAlias.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* datedAlias.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001317",
+              text: "Dated selection with sole canonical alias.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(datedAlias, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+          });
+          assert.equal(binding(datedAlias)?.basis.windowTokens, 200_000);
+          assert.deepEqual(binding(datedAlias)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // 7. Explicitly dated selection with canonical alias + another dated sibling -> learn nothing.
+          const datedAliasSibling = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* datedAliasSibling.runtime.startTurn(
+            turn(
+              datedAliasSibling,
+              now,
+              1,
+              policy(1, share(5_000), { modelSelection: datedSelection }),
+            ),
+          );
+          yield* datedAliasSibling.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* datedAliasSibling.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001318",
+              text: "Dated selection with canonical alias and another dated sibling.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(datedAliasSibling, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+            "claude-sonnet-4-6-20260601": usageEntry(1_000_000),
+          });
+          assert.isUndefined(binding(datedAliasSibling)?.basis.windowTokens);
+          assert.deepEqual(binding(datedAliasSibling)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 8. [1m] root missing its literal row with plain alias + another dated sibling -> learn nothing.
+          const oneMillionSibling = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* oneMillionSibling.runtime.startTurn(turn(oneMillionSibling, now, 1, desired1m));
+          yield* oneMillionSibling.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6[1m]",
+              claude_code_version: version,
+            }),
+          );
+          yield* oneMillionSibling.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001319",
+              text: "1M root missing literal row with plain alias and other dated sibling.",
+              model: "claude-sonnet-4-6[1m]",
+            }),
+          );
+          yield* result(oneMillionSibling, 1, {
+            "claude-sonnet-4-6": usageEntry(200_000),
+            "claude-sonnet-4-6-20260601": usageEntry(1_000_000),
+          });
+          assert.isUndefined(binding(oneMillionSibling)?.basis.windowTokens);
+          assert.deepEqual(binding(oneMillionSibling)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "skips live selection RPCs on a query doomed to reopen for a changed context policy",
+      () =>
+        Effect.gen(function* () {
+          const opus1m = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-opus-4-6",
+            options: [{ id: "contextWindow", value: "1m" }],
+          };
+          const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+            ...qualification,
+            models: new Map([
+              ...qualification.models,
+              ["claude-opus-4-6[1m]", new Set([1_000_000])],
+            ]),
+          };
+          let opened = 0;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            beforeOpen: () =>
+              Effect.sync(() => {
+                opened += 1;
+              }),
+            readContextPolicy: () =>
+              Effect.succeed(
+                opened === 1
+                  ? enabled(model, 133_000, 100_000)
+                  : enabled("claude-opus-4-6[1m]", 533_000, 500_000),
+              ),
+            setModel: () =>
+              Effect.fail(
+                new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                  method: "setModel",
+                  cause: new Error("setModel should not run on a doomed query"),
+                }),
+              ),
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              policy(1, share(5_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+
+          // Switching to compatible 1M opus changes launchWindow 133000 -> 533000, requiring reopen.
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              2,
+              policy(1, share(5_000), {
+                modelSelection: opus1m,
+                windowTokens: 1_000_000,
+              }),
+            ),
+          );
+          yield* result(harness, 2);
+          assert.lengthOf(harness.openedQueries, 2);
+          assert.deepEqual(harness.liveSelectionChanges, []);
+          assert.equal(launchWindow(harness.getOpenedOptions()), "533000");
+          assert.deepEqual(binding(harness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 500_000 },
+          });
+
+          // Control: when background work forces reuse, the live selection change still runs.
+          const busyHarness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* busyHarness.runtime.startTurn(
+            turn(
+              busyHarness,
+              now,
+              1,
+              policy(1, share(5_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* busyHarness.offerAndWait(wakeTaskStarted);
+          yield* result(busyHarness, 1);
+          yield* busyHarness.runtime.startTurn(
+            turn(
+              busyHarness,
+              now,
+              2,
+              policy(1, share(5_000), {
+                modelSelection: opus1m,
+                windowTokens: 1_000_000,
+              }),
+            ),
+          );
+          yield* result(busyHarness, 2);
+          assert.lengthOf(busyHarness.openedQueries, 1);
+          assert.deepInclude(busyHarness.liveSelectionChanges, {
+            model: "claude-opus-4-6[1m]",
+          });
+          assert.deepEqual(binding(busyHarness)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each([
+      {
+        name: "normalized default route applies",
+        baseUrl: "https://API.ANTHROPIC.COM:443/",
+        expectedApplied: true,
+      },
+      {
+        name: "non-default port parks",
+        baseUrl: "https://api.anthropic.com:8443",
+        expectedApplied: false,
+      },
+      {
+        name: "non-default path parks",
+        baseUrl: "https://api.anthropic.com/v1",
+        expectedApplied: false,
+      },
+      {
+        name: "non-default scheme parks",
+        baseUrl: "http://api.anthropic.com",
+        expectedApplied: false,
+      },
+    ])(
+      "applies the same normalized route check at turn time ($name)",
+      ({ baseUrl, expectedApplied }) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(JSON.stringify({ env: { ANTHROPIC_BASE_URL: baseUrl } }))}`,
+            },
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            turn(
+              harness,
+              now,
+              1,
+              policy(1, fixed(100_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+            ),
+          );
+          yield* result(harness, 1);
+          if (expectedApplied) {
+            assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+            assert.deepEqual(binding(harness)?.result, {
+              status: "applied",
+              target: { mode: "threshold", atTokens: 100_000 },
+            });
+          } else {
+            assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+            assert.deepEqual(binding(harness)?.result, {
+              status: "parked",
+              reason: "unsupportedThreshold",
+            });
+          }
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "resolves nested-cwd route precedence identically at turn time and rechecks observed apiProvider when route evidence no longer matches",
+      () =>
+        Effect.gen(function* () {
+          if (yield* HostProcess.isWindows) return;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-nested-turn-route-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const repoRoot = path.join(baseDir, "repo");
+          const leafCwd = path.join(repoRoot, "packages", "leaf");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".git"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(repoRoot, ".claude"), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(leafCwd, ".claude"), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(homeDir, "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(leafCwd, ".claude", "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+          );
+
+          const leafPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: leafCwd,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const leafSettings = { ...DEFAULT_CLAUDE_SETTINGS, homePath: homeDir };
+
+          // 1. Repo-root local :8443 beats lower-precedence leaf & home default URL -> parks.
+          const rejectedHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* rejectedHarness.runtime.startTurn(
+            turn(rejectedHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(rejectedHarness, 1);
+          assert.isUndefined(launchWindow(rejectedHarness.getOpenedOptions()));
+          assert.deepEqual(binding(rejectedHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 2. Reverse precedence: repo-root local default URL beats leaf :8443.
+          yield* fileSystem.writeFileString(
+            path.join(leafCwd, ".claude", "settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(repoRoot, ".claude", "settings.local.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+
+          // 2a. Matching workspace route evidence (apiProvider: "firstParty") applies without recheck.
+          let recheckCount = 0;
+          const matchingEvidenceHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                recheckCount += 1;
+                return "firstParty";
+              }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* matchingEvidenceHarness.runtime.startTurn(
+            turn(matchingEvidenceHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(matchingEvidenceHarness, 1);
+          assert.equal(recheckCount, 0);
+          assert.equal(launchWindow(matchingEvidenceHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(matchingEvidenceHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // 2b. Machine-level route evidence (cwd: undefined) no longer describes leafCwd -> rechecks apiProvider.
+          const recheckedCwds: Array<string | null> = [];
+          const vertexRecheckHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+              },
+            }),
+            recheckContextPolicyApiProvider: (recheckCwd) =>
+              Effect.sync(() => {
+                recheckedCwds.push(recheckCwd);
+                return "vertex";
+              }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* vertexRecheckHarness.runtime.startTurn(
+            turn(vertexRecheckHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(vertexRecheckHarness, 1);
+          assert.deepEqual(recheckedCwds, [leafCwd]);
+          assert.isUndefined(launchWindow(vertexRecheckHarness.getOpenedOptions()));
+          assert.deepEqual(binding(vertexRecheckHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 2c. Positive recheck applies and caches observed apiProvider for the same live process.
+          let firstPartyRechecks = 0;
+          const positiveRecheckHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+              },
+            }),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                firstPartyRechecks += 1;
+                return "firstParty";
+              }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          });
+          yield* positiveRecheckHarness.runtime.startTurn(
+            turn(positiveRecheckHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(positiveRecheckHarness, 1);
+          yield* positiveRecheckHarness.runtime.startTurn(
+            turn(positiveRecheckHarness, now, 2, desired, leafPolicy),
+          );
+          yield* result(positiveRecheckHarness, 2);
+          assert.equal(firstPartyRechecks, 1);
+          assert.equal(launchWindow(positiveRecheckHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(positiveRecheckHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // 2d. Non-first-party apiProvider reported by live readback parks instead of claiming applied.
+          const liveVertexHarness = yield* makeWakeHarnessWithOptions({
+            settings: leafSettings,
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: leafCwd,
+              },
+            }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "vertex" }),
+          });
+          yield* liveVertexHarness.runtime.startTurn(
+            turn(liveVertexHarness, now, 1, desired, leafPolicy),
+          );
+          yield* result(liveVertexHarness, 1);
+          assert.deepEqual(binding(liveVertexHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "probes the prospective turn launch selector, rejects gateway and other SDK backends, and never reuses stale observations across replacements",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-backend-selector-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          const turnPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: baseDir,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const machineRouteQualification = {
+            ...qualification,
+            route: {
+              normalizedEndpoint: "https://api.anthropic.com",
+              apiProvider: "firstParty",
+              usesCloudBackendEnv: false,
+            },
+          };
+
+          // 1. Gateway and the other SDK-supported backend selector env vars in --settings
+          // never receive CLAUDE_CODE_AUTO_COMPACT_WINDOW and park with unsupportedThreshold.
+          for (const selectorVar of [
+            "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+            "CLAUDE_CODE_USE_MANTLE",
+          ] as const) {
+            const settingsFile = path.join(baseDir, `${selectorVar}.json`);
+            yield* fileSystem.writeFileString(
+              settingsFile,
+              JSON.stringify({ env: { [selectorVar]: "1" } }),
+            );
+            const selectorHarness = yield* makeWakeHarnessWithOptions({
+              settings: {
+                ...DEFAULT_CLAUDE_SETTINGS,
+                homePath: homeDir,
+                launchArgs: `--settings ${JSON.stringify(settingsFile)}`,
+              },
+              environment: { HOME: homeDir },
+              contextPolicyQualification: Effect.succeed(machineRouteQualification),
+              recheckContextPolicyApiProvider: () => Effect.succeed("firstParty"),
+              readContextPolicy: () =>
+                Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
+              freshQueueOnReopen: true,
+              close: Queue.shutdown,
+            });
+            // Turn 1 policy-free, then Turn 2 requests a threshold (mirrors backend-selector-probe.mts).
+            yield* selectorHarness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: selectorHarness.threadId,
+                providerThread: selectorHarness.providerThread,
+                now,
+                attemptId: RunAttemptId.make(`attempt-selector-${selectorVar}-1`),
+                text: "Turn 1 policy-free.",
+                attachments: [],
+                providerTurnOrdinal: 1,
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                runtimePolicy: turnPolicy,
+              }),
+            );
+            yield* result(selectorHarness, 1);
+            yield* selectorHarness.runtime.startTurn(
+              turn(selectorHarness, now, 2, desired, turnPolicy),
+            );
+            yield* result(selectorHarness, 2);
+            assert.lengthOf(selectorHarness.openedQueries, 1, selectorVar);
+            assert.isUndefined(launchWindow(selectorHarness.getOpenedOptions()), selectorVar);
+            assert.deepEqual(
+              binding(selectorHarness)?.result,
+              { status: "parked", reason: "unsupportedThreshold" },
+              selectorVar,
+            );
+          }
+
+          // 2. A non-env backend selector in --settings (e.g. forceLoginMethod: "gateway") reaches
+          // the recheck callback with the prospective launch settings and environment and parks
+          // before any process receives CLAUDE_CODE_AUTO_COMPACT_WINDOW.
+          const forceLoginFile = path.join(baseDir, "force-gateway.json");
+          yield* fileSystem.writeFileString(
+            forceLoginFile,
+            JSON.stringify({ forceLoginMethod: "gateway" }),
+          );
+          const receivedForceLogin: Array<unknown> = [];
+          const receivedEnvMarkers: Array<string | undefined> = [];
+          const nonEnvHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+              launchArgs: `--settings ${JSON.stringify(forceLoginFile)}`,
+            },
+            environment: { HOME: homeDir, CUSTOM_LAUNCH_MARKER: "turn-env" },
+            contextPolicyQualification: Effect.succeed(machineRouteQualification),
+            recheckContextPolicyApiProvider: (_cwd, launch) =>
+              Effect.sync(() => {
+                receivedForceLogin.push(launch?.launchSettings?.forceLoginMethod);
+                receivedEnvMarkers.push(launch?.environment.CUSTOM_LAUNCH_MARKER);
+                return launch?.launchSettings?.forceLoginMethod === "gateway"
+                  ? "gateway"
+                  : "firstParty";
+              }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "gateway" }),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* nonEnvHarness.runtime.startTurn(turn(nonEnvHarness, now, 1, desired, turnPolicy));
+          yield* result(nonEnvHarness, 1);
+          assert.deepEqual(receivedForceLogin, ["gateway"]);
+          assert.deepEqual(receivedEnvMarkers, ["turn-env"]);
+          assert.isUndefined(launchWindow(nonEnvHarness.getOpenedOptions()));
+          assert.deepEqual(binding(nonEnvHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 3. When ordinary reuse rejects an existing firstParty process (e.g. resume: true),
+          // the planner must not reuse the old process's observedApiProvider for the replacement.
+          let selectorForNextProbe = "firstParty";
+          let probeCalls = 0;
+          const rejectedReuseHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: homeDir },
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(machineRouteQualification),
+            recheckContextPolicyApiProvider: () =>
+              Effect.sync(() => {
+                probeCalls += 1;
+                return selectorForNextProbe;
+              }),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* rejectedReuseHarness.runtime.startTurn(
+            turn(rejectedReuseHarness, now, 1, desired, turnPolicy),
+          );
+          yield* result(rejectedReuseHarness, 1);
+          assert.equal(probeCalls, 1);
+          assert.equal(launchWindow(rejectedReuseHarness.getOpenedOptions()), "133000");
+
+          selectorForNextProbe = "gateway";
+          yield* rejectedReuseHarness.runtime.startTurn({
+            ...turn(rejectedReuseHarness, now, 2, desired, turnPolicy),
+            resume: true,
+          });
+          yield* result(rejectedReuseHarness, 2);
+          assert.equal(probeCalls, 2);
+          assert.lengthOf(rejectedReuseHarness.openedQueries, 2);
+          assert.isUndefined(launchWindow(rejectedReuseHarness.getOpenedOptions()));
+          assert.deepEqual(binding(rejectedReuseHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 4. When a live firstParty process reopens for a changed threshold and reloaded
+          // --settings switches to gateway, the prospective replacement probes fresh and never
+          // receives the threshold override.
+          const changingFile = path.join(baseDir, "changing-selector.json");
+          yield* fileSystem.writeFileString(changingFile, JSON.stringify({}));
+          const reloadSelectorHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              homePath: homeDir,
+              launchArgs: `--settings ${JSON.stringify(changingFile)}`,
+            },
+            environment: { HOME: homeDir },
+            contextPolicyQualification: Effect.succeed(machineRouteQualification),
+            recheckContextPolicyApiProvider: (_cwd, launch) =>
+              Effect.succeed(
+                launch?.launchSettings?.forceLoginMethod === "gateway" ? "gateway" : "firstParty",
+              ),
+            readContextPolicy: () =>
+              Effect.succeed({ ...enabled(model, 133_000, 100_000), apiProvider: "firstParty" }),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* reloadSelectorHarness.runtime.startTurn(
+            turn(reloadSelectorHarness, now, 1, desired, turnPolicy),
+          );
+          yield* result(reloadSelectorHarness, 1);
+          assert.equal(launchWindow(reloadSelectorHarness.getOpenedOptions()), "133000");
+
+          yield* fileSystem.writeFileString(
+            changingFile,
+            JSON.stringify({ forceLoginMethod: "gateway" }),
+          );
+          const higherThreshold = policy(2, fixed(120_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* reloadSelectorHarness.runtime.startTurn(
+            turn(reloadSelectorHarness, now, 2, higherThreshold, turnPolicy),
+          );
+          yield* result(reloadSelectorHarness, 2);
+          assert.lengthOf(reloadSelectorHarness.openedQueries, 2);
+          assert.isUndefined(launchWindow(reloadSelectorHarness.getOpenedOptions()));
+          assert.deepEqual(binding(reloadSelectorHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "matches snapshot and turn managed settings precedence for conflicting remote and local sources",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const now = yield* DateTime.now;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-managed-turn-route-",
+          });
+          const configDir = path.join(baseDir, "home");
+          const programFiles = path.join(baseDir, "ProgramFiles");
+          const turnCwd = path.join(baseDir, "workspace");
+          yield* fileSystem.makeDirectory(configDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(programFiles, "ClaudeCode"), {
+            recursive: true,
+          });
+          yield* fileSystem.makeDirectory(turnCwd, { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "remote-settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443" } }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(programFiles, "ClaudeCode", "managed-settings.json"),
+            JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } }),
+          );
+
+          const sdk = yield* Effect.promise(() =>
+            vi.importActual<typeof ClaudeSdk>("@anthropic-ai/claude-agent-sdk"),
+          );
+          vi.mocked(ClaudeSdk.resolveSettings).mockImplementation(sdk.resolveSettings);
+          const winEnv = { ProgramFiles: programFiles };
+          const winPlatformLayer = Layer.mergeAll(
+            Layer.succeed(HostProcess.Platform, "win32"),
+            Layer.succeed(HostProcess.HomeDirectory, configDir),
+            Layer.succeed(HostProcess.Environment, winEnv),
+          );
+          const turnPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: turnCwd,
+          });
+          const desired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: configDir },
+            environment: winEnv,
+            resolveSettings: sdk.resolveSettings,
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          }).pipe(Effect.provide(winPlatformLayer));
+          yield* harness.runtime
+            .startTurn(turn(harness, now, 1, desired, turnPolicy))
+            .pipe(Effect.provide(winPlatformLayer));
+          yield* result(harness, 1);
+          assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+          assert.deepEqual(binding(harness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // Under managedSourcesBehavior "first-wins" vs "merge", the turn path uses the same
+          // SDK managed-source resolver as the snapshot path (and does not re-read OS files
+          // when the resolver returns an empty managed env).
+          const localConflictEnv = {
+            ANTHROPIC_BASE_URL: "https://api.anthropic.com:8443",
+            CLAUDE_CODE_USE_BEDROCK: "1",
+          };
+          const managedModeResolver: typeof ClaudeSdk.resolveSettings = async (options) => {
+            const remote = options?.serverManagedSettings;
+            const behavior = remote?.managedSourcesBehavior ?? "first-wins";
+            const effectiveEnv =
+              behavior === "merge"
+                ? { ...localConflictEnv, ...remote?.env }
+                : remote && Object.keys(remote).length > 0
+                  ? remote.env
+                  : localConflictEnv;
+            return {
+              effective: effectiveEnv === undefined ? {} : { env: effectiveEnv },
+              provenance: {},
+              sources: [],
+            };
+          };
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "remote-settings.json"),
+            JSON.stringify({ managedSourcesBehavior: "first-wins", autoCompactEnabled: true }),
+          );
+          const firstWinsHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: configDir },
+            environment: winEnv,
+            resolveSettings: managedModeResolver,
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          }).pipe(Effect.provide(winPlatformLayer));
+          yield* firstWinsHarness.runtime
+            .startTurn(turn(firstWinsHarness, now, 1, desired, turnPolicy))
+            .pipe(Effect.provide(winPlatformLayer));
+          yield* result(firstWinsHarness, 1);
+          assert.equal(launchWindow(firstWinsHarness.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(firstWinsHarness)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "remote-settings.json"),
+            JSON.stringify({
+              managedSourcesBehavior: "merge",
+              env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+            }),
+          );
+          const mergeHarness = yield* makeWakeHarnessWithOptions({
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: configDir },
+            environment: winEnv,
+            resolveSettings: managedModeResolver,
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              route: {
+                normalizedEndpoint: "https://api.anthropic.com",
+                apiProvider: "firstParty",
+                usesCloudBackendEnv: false,
+                cwd: turnCwd,
+              },
+            }),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          }).pipe(Effect.provide(winPlatformLayer));
+          yield* mergeHarness.runtime
+            .startTurn(turn(mergeHarness, now, 1, desired, turnPolicy))
+            .pipe(Effect.provide(winPlatformLayer));
+          yield* result(mergeHarness, 1);
+          assert.isUndefined(launchWindow(mergeHarness.getOpenedOptions()));
+          assert.deepEqual(binding(mergeHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps the pre-reload ordinary reuse decision fixed without context policy while still cancelling unneeded policy-only reopens",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const settingsDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-reload-reuse-",
+          });
+          const settingsPath = path.join(settingsDir, "settings.json");
+          yield* fileSystem.writeFileString(
+            settingsPath,
+            JSON.stringify({ skillOverrides: { lint: "off" } }),
+          );
+
+          // 1. Policy-free thread with QA's catalog case (claude-sonnet-4-6 -> sonnet -> claude-sonnet-4-6):
+          // once ordinary reuse rejects the live query, reloading --settings must still open a fresh query.
+          const routes = yield* makeClaudeCodeModelRoutes(
+            () => Effect.succeed("same-key"),
+            settingsDir,
+          );
+          yield* routes.settle;
+          const noPolicyHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(settingsPath)}`,
+            },
+            routeModelCatalog: routes.route,
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const plainTurn = (
+            harness: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>,
+            ordinal: number,
+          ) =>
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make(`attempt-reload-plain-${ordinal}`),
+              text: `Plain turn ${ordinal}.`,
+              attachments: [],
+              providerTurnOrdinal: ordinal,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: settingsDir,
+              }),
+            });
+          const now = yield* DateTime.now;
+          yield* noPolicyHarness.runtime.startTurn(plainTurn(noPolicyHarness, 1));
+          yield* noPolicyHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              permissionMode: "default",
+              model: "claude-sonnet-4-6",
+            }),
+          );
+          yield* result(noPolicyHarness, 1);
+          assert.lengthOf(noPolicyHarness.openedQueries, 1);
+          assert.equal(noPolicyHarness.getOpenedOptions()?.model, "claude-sonnet-4-6");
+          assert.equal(
+            (
+              noPolicyHarness.getOpenedOptions()?.settings as {
+                skillOverrides?: Record<string, string>;
+              }
+            )?.skillOverrides?.lint,
+            "off",
+          );
+
+          yield* routes.record([
+            { value: "sonnet", resolvedModel: "us.anthropic.claude-sonnet-4-6-v1:0" },
+          ]);
+          yield* fileSystem.writeFileString(
+            settingsPath,
+            JSON.stringify({
+              skillOverrides: { lint: "on" },
+              env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6" },
+            }),
+          );
+          yield* noPolicyHarness.runtime.startTurn(plainTurn(noPolicyHarness, 2));
+          yield* result(noPolicyHarness, 2);
+          assert.lengthOf(noPolicyHarness.openedQueries, 2);
+          assert.equal(noPolicyHarness.getOpenedOptions()?.model, "claude-sonnet-4-6");
+          assert.equal(
+            (
+              noPolicyHarness.getOpenedOptions()?.settings as {
+                skillOverrides?: Record<string, string>;
+              }
+            )?.skillOverrides?.lint,
+            "on",
+          );
+
+          // 2. When a policy-only reload changes --settings on the same model (QA same-model probe:
+          // autoCompactEnabled true -> false), complete the replacement so providerDisabled matches
+          // the process that actually executes; Turn 3 then reuses the replacement.
+          const policySettingsPath = path.join(settingsDir, "policy-settings.json");
+          yield* fileSystem.writeFileString(
+            policySettingsPath,
+            JSON.stringify({ autoCompactEnabled: true }),
+          );
+          const policyHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(policySettingsPath)}`,
+            },
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const sameModelPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: settingsDir,
+          });
+          const sameModelDesired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* policyHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: policyHarness.threadId,
+              providerThread: policyHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-same-model-1"),
+              text: "Turn 1 with autoCompactEnabled=true.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: sameModelPolicy,
+            }),
+          );
+          yield* result(policyHarness, 1);
+          assert.lengthOf(policyHarness.openedQueries, 1);
+          assert.equal(
+            (policyHarness.openedQueries[0]?.settings as { autoCompactEnabled?: boolean })
+              ?.autoCompactEnabled,
+            true,
+          );
+
+          yield* fileSystem.writeFileString(
+            policySettingsPath,
+            JSON.stringify({ autoCompactEnabled: false }),
+          );
+          yield* policyHarness.runtime.startTurn(
+            turn(policyHarness, now, 2, sameModelDesired, sameModelPolicy),
+          );
+          yield* result(policyHarness, 2);
+          assert.lengthOf(policyHarness.openedQueries, 2);
+          assert.equal(
+            (policyHarness.openedQueries[1]?.settings as { autoCompactEnabled?: boolean })
+              ?.autoCompactEnabled,
+            false,
+          );
+          assert.isUndefined(launchWindow(policyHarness.getOpenedOptions()));
+          assert.deepEqual(binding(policyHarness)?.result, {
+            status: "parked",
+            reason: "providerDisabled",
+          });
+
+          yield* policyHarness.runtime.startTurn(
+            turn(policyHarness, now, 3, sameModelDesired, sameModelPolicy),
+          );
+          yield* result(policyHarness, 3);
+          assert.lengthOf(policyHarness.openedQueries, 2);
+          assert.deepEqual(binding(policyHarness)?.result, {
+            status: "parked",
+            reason: "providerDisabled",
+          });
+
+          // 3. When a policy-only reload switches the resolved model (QA reload probe:
+          // claude-sonnet-4-6 -> sonnet), complete the planned replacement so the bound plan
+          // matches the process that actually executes instead of binding sonnet's parked plan
+          // onto the unchanged claude-sonnet-4-6 process.
+          const switchSettingsPath = path.join(settingsDir, "switch-model-settings.json");
+          yield* fileSystem.writeFileString(
+            switchSettingsPath,
+            JSON.stringify({ env: { ANTHROPIC_DEFAULT_SONNET_MODEL: model } }),
+          );
+          const switchRoutes = yield* makeClaudeCodeModelRoutes(
+            () => Effect.succeed("switch-key"),
+            settingsDir,
+          );
+          yield* switchRoutes.settle;
+          yield* switchRoutes.record([
+            { value: "sonnet", resolvedModel: "us.anthropic.claude-sonnet-4-6-v1:0" },
+          ]);
+          const switchPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: settingsDir,
+          });
+          const switchHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(switchSettingsPath)}`,
+            },
+            routeModelCatalog: switchRoutes.route,
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: (opened) => Effect.succeed(enabled(opened.model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* switchHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: switchHarness.threadId,
+              providerThread: switchHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-switch-1"),
+              text: "Turn 1 on claude-sonnet-4-6.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: switchPolicy,
+            }),
+          );
+          yield* result(switchHarness, 1);
+          assert.deepEqual(
+            switchHarness.openedQueries.map((entry) => entry.model),
+            [model],
+          );
+
+          yield* fileSystem.writeFileString(switchSettingsPath, JSON.stringify({}));
+          const switchDesired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* switchHarness.runtime.startTurn(
+            turn(switchHarness, now, 2, switchDesired, switchPolicy),
+          );
+          yield* result(switchHarness, 2);
+          assert.deepEqual(
+            switchHarness.openedQueries.map((entry) => entry.model),
+            [model, "sonnet"],
+          );
+          assert.isUndefined(launchWindow(switchHarness.getOpenedOptions()));
+          assert.deepEqual(binding(switchHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          yield* switchHarness.runtime.startTurn(
+            turn(switchHarness, now, 3, switchDesired, switchPolicy),
+          );
+          yield* result(switchHarness, 3);
+          assert.deepEqual(
+            switchHarness.openedQueries.map((entry) => entry.model),
+            [model, "sonnet"],
+          );
+          assert.deepEqual(binding(switchHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 4. If replacement falls back to retaining the original process after a model-switching
+          // reload (e.g. an unreadable --append-system-prompt-file), bind the retained process's
+          // plan (pending / safeSession for claude-sonnet-4-6), not the reloaded model's plan.
+          const fallbackSettingsPath = path.join(settingsDir, "fallback-model-settings.json");
+          const promptFilePath = path.join(settingsDir, "append-prompt.md");
+          yield* fileSystem.writeFileString(
+            fallbackSettingsPath,
+            JSON.stringify({ env: { ANTHROPIC_DEFAULT_SONNET_MODEL: model } }),
+          );
+          yield* fileSystem.writeFileString(promptFilePath, "Initial prompt.");
+          const fallbackHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(fallbackSettingsPath)} --append-system-prompt-file ${JSON.stringify(promptFilePath)}`,
+            },
+            routeModelCatalog: switchRoutes.route,
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: (opened) => Effect.succeed(enabled(opened.model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* fallbackHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: fallbackHarness.threadId,
+              providerThread: fallbackHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-fallback-1"),
+              text: "Turn 1 on retained claude-sonnet-4-6.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: switchPolicy,
+            }),
+          );
+          yield* result(fallbackHarness, 1);
+          assert.deepEqual(
+            fallbackHarness.openedQueries.map((entry) => entry.model),
+            [model],
+          );
+
+          yield* fileSystem.writeFileString(fallbackSettingsPath, JSON.stringify({}));
+          yield* fileSystem.remove(promptFilePath);
+          yield* fallbackHarness.runtime.startTurn(
+            turn(fallbackHarness, now, 2, switchDesired, switchPolicy),
+          );
+          yield* result(fallbackHarness, 2);
+          assert.deepEqual(
+            fallbackHarness.openedQueries.map((entry) => entry.model),
+            [model],
+          );
+          assert.deepEqual(binding(fallbackHarness)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // 5. Same-model --settings change with a late fallback retaining the original process
+          // must publish the initial plan for its actual autoCompactEnabled=true settings.
+          const sameModelFallbackSettings = path.join(settingsDir, "same-model-fallback.json");
+          const sameModelPromptFile = path.join(settingsDir, "same-model-prompt.md");
+          yield* fileSystem.writeFileString(
+            sameModelFallbackSettings,
+            JSON.stringify({ autoCompactEnabled: true }),
+          );
+          yield* fileSystem.writeFileString(sameModelPromptFile, "Same-model prompt.");
+          const sameModelFallbackHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(sameModelFallbackSettings)} --append-system-prompt-file ${JSON.stringify(sameModelPromptFile)}`,
+            },
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* sameModelFallbackHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: sameModelFallbackHarness.threadId,
+              providerThread: sameModelFallbackHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-same-model-fallback-1"),
+              text: "Turn 1 retained on autoCompactEnabled=true.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: sameModelPolicy,
+            }),
+          );
+          yield* result(sameModelFallbackHarness, 1);
+          yield* fileSystem.writeFileString(
+            sameModelFallbackSettings,
+            JSON.stringify({ autoCompactEnabled: false }),
+          );
+          yield* fileSystem.remove(sameModelPromptFile);
+          yield* sameModelFallbackHarness.runtime.startTurn(
+            turn(sameModelFallbackHarness, now, 2, sameModelDesired, sameModelPolicy),
+          );
+          yield* result(sameModelFallbackHarness, 2);
+          assert.lengthOf(sameModelFallbackHarness.openedQueries, 1);
+          assert.deepEqual(binding(sameModelFallbackHarness)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps pre-resolved homePath for policy-free relative CLAUDE_CONFIG_DIR tool-search and compaction-window lookups",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-relative-config-",
+          });
+          const homeDir = path.join(baseDir, "home");
+          const serverCwd = path.join(baseDir, "server");
+          const turnCwd = path.join(baseDir, "project");
+          const configDir = "relative-config";
+          yield* fileSystem.makeDirectory(homeDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(serverCwd, configDir), { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(turnCwd, configDir), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(serverCwd, configDir, "settings.json"),
+            JSON.stringify({
+              env: { ENABLE_TOOL_SEARCH: "auto:35", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "170000" },
+            }),
+          );
+          yield* fileSystem.writeFileString(
+            path.join(turnCwd, configDir, "settings.json"),
+            JSON.stringify({
+              env: { ENABLE_TOOL_SEARCH: "false", CLAUDE_CODE_AUTO_COMPACT_WINDOW: "130000" },
+            }),
+          );
+
+          const originalCwd = process.cwd();
+          yield* Effect.acquireRelease(
+            Effect.sync(() => {
+              process.chdir(serverCwd);
+            }),
+            () =>
+              Effect.sync(() => {
+                process.chdir(originalCwd);
+              }),
+          );
+
+          const harness = yield* makeWakeHarnessWithOptions({
+            settings: DEFAULT_CLAUDE_SETTINGS,
+            environment: { CLAUDE_CONFIG_DIR: configDir },
+          });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-relative-config-policy-free"),
+              text: "Policy-free turn with relative config.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                cwd: turnCwd,
+              }),
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001901",
+              text: "Observed legacy usage.",
+              model,
+            }),
+          );
+          yield* result(harness, 1, {
+            [model]: {
+              inputTokens: 1_000,
+              outputTokens: 100,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200_000,
+              maxOutputTokens: 8_192,
+            },
+          });
+
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.isUndefined(binding(harness));
+          const openedSettings = harness.getOpenedOptions()?.settings;
+          assert.equal(
+            typeof openedSettings === "object" && openedSettings !== null
+              ? openedSettings.env?.ENABLE_TOOL_SEARCH
+              : undefined,
+            "true",
+          );
+          const turnThresholds = harness.events.flatMap((event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined
+              ? [event.providerTurn.tokenUsage.autoCompactThreshold]
+              : [],
+          );
+          assert.equal(turnThresholds.at(-1), 137_000);
+        }).pipe(Effect.provide(services)),
+    );
+  });
 
   describe("Claude Library session inputs", () => {
     const library = (revision: string) => ({

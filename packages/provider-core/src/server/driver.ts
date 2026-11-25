@@ -32,7 +32,7 @@ import type {
   ProviderContextFilesInstanceConfig,
 } from "./contextFiles.ts";
 import type { ProviderDriverError } from "./errors.ts";
-import type { ManagedServerProvider } from "./snapshot.ts";
+import type { ManagedServerProvider, ProviderSnapshot } from "./snapshot.ts";
 import type { ProviderTextGeneration } from "./textGeneration.ts";
 import type { ProviderUsageReader } from "./usage.ts";
 
@@ -188,7 +188,7 @@ export interface ProviderDriver<Config, R = never, UsageR = never> {
   readonly getStaticCapabilities?: (config: Config | undefined) => ServerProviderCapabilities;
   /** Qualifies or narrows a version-gated thread policy using cached instance evidence. */
   readonly assessNativeThreadContextPolicy?: (input: {
-    readonly snapshot: ServerProvider;
+    readonly snapshot: ProviderSnapshot;
     readonly declaration: Exclude<ContextPolicyCapability, { mode: "none" }>;
   }) => typeof input.declaration | undefined;
   /** Failures become unavailable snapshots; never throw defects. */

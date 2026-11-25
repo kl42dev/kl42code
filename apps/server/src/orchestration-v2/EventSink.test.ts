@@ -13,14 +13,19 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  type ContextPolicyAttachment,
   type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -29,6 +34,8 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
+import { projectDomainEventForWire } from "./WireProjection.ts";
 
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
@@ -480,4 +487,473 @@ it.effect("rolls back an interrupted durable unit and skips replay of a committe
       "committed",
     );
   }).pipe(Effect.provide(layer)),
+);
+
+const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
+  const threadId = ThreadId.make("binding-watermark-thread");
+  const providerInstanceId = ProviderInstanceId.make("claudeAgent");
+  const driver = ProviderDriverKind.make("claudeAgent");
+  const modelSelection = { instanceId: providerInstanceId, model: "claude-sonnet-4-6" };
+  const attachment: ContextPolicyAttachment = {
+    providerSessionId: ProviderSessionId.make("watermark-session"),
+    providerThreadId: ProviderThreadId.make("watermark-provider-thread"),
+    nativeThreadId: "watermark-native-thread",
+    generation: "watermark-generation",
+  };
+  const threadCreated: OrchestrationV2DomainEvent = {
+    id: EventId.make("watermark-thread-created"),
+    type: "thread.created",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: threadId,
+      projectId: ProjectId.make("watermark-project"),
+      title: "Binding watermark",
+      createdBy: "user",
+      creationSource: "web",
+      providerInstanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      lastVisitedAt: null,
+    },
+  };
+  const snapshot = (input: {
+    readonly id: string;
+    readonly epoch?: number;
+    readonly status?: "active" | "idle";
+    readonly lastRunOrdinal?: number;
+    readonly withBinding?: boolean;
+  }): OrchestrationV2DomainEvent => ({
+    id: EventId.make(input.id),
+    type: "provider-thread.updated",
+    threadId,
+    driver,
+    providerInstanceId,
+    occurredAt: now,
+    payload: {
+      id: attachment.providerThreadId,
+      driver,
+      providerInstanceId,
+      providerSessionId: attachment.providerSessionId,
+      appThreadId: threadId,
+      ownerNodeId: null,
+      nativeThreadRef: { driver, nativeId: attachment.nativeThreadId, strength: "strong" },
+      nativeConversationHeadRef: null,
+      status: input.status ?? "idle",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: input.lastRunOrdinal ?? 1,
+      handoffIds: [],
+      forkedFrom: null,
+      pendingBackgroundTasks: [],
+      contextUsage: null,
+      nativeMetadata: null,
+      goal: null,
+      ...(input.withBinding === false
+        ? {}
+        : {
+            contextPolicyBinding: {
+              key: { source: "baseline" },
+              basis: { modelSelection, windowTokens: 200_000 },
+              attachment,
+              ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
+              result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
+            },
+          }),
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
+  return { threadId, attachment, threadCreated, snapshot };
+};
+
+it.effect(
+  "keeps the binding epoch watermark on the stored row across rebinds, unbound writes, unrelated invalidations, and replay",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const replay = yield* ProjectionReplay.ProjectionReplay;
+      const now = yield* DateTime.now;
+      const { threadId, attachment, threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+      const projected = () =>
+        projections
+          .getThreadRecords(threadId, ["providerThreads"])
+          .pipe(
+            Effect.map((records) =>
+              records.providerThreads.find((entry) => entry.id === attachment.providerThreadId),
+            ),
+          );
+
+      yield* sink.write({ events: [threadCreated] });
+
+      // 1. Stale write before a fresh rebind contributes its other fields without restoring the cleared binding.
+      const delayedEpoch1BeforeRebind = snapshot({
+        id: "evt-delayed-1-before-rebind",
+        epoch: 1,
+        status: "idle",
+        lastRunOrdinal: 2,
+      });
+      yield* sink.write({
+        events: [snapshot({ id: "evt-orig-1", epoch: 1, status: "active", lastRunOrdinal: 1 })],
+      });
+      const [cleared1] = yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("evt-clear-1"),
+        threadId,
+        attachment,
+        throughEpoch: 1,
+        occurredAt: now,
+      });
+      assert.equal(
+        cleared1?.event.type === "provider-thread.updated"
+          ? cleared1.event.preserveActiveProviderThread
+          : undefined,
+        true,
+      );
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // An unbound update between clear and stale write must not wipe the stored epoch watermark.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-unbound-between",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 1,
+          }),
+        ],
+      });
+      yield* sink.write({ events: [delayedEpoch1BeforeRebind] });
+      const afterStaleBeforeRebind = yield* projected();
+      assert.isUndefined(afterStaleBeforeRebind?.contextPolicyBinding);
+      assert.equal(afterStaleBeforeRebind?.status, "idle");
+      assert.equal(afterStaleBeforeRebind?.lastRunOrdinal, 2);
+
+      // 2. Stale write after a fresh rebind contributes its other fields and leaves the newer binding intact.
+      yield* sink.write({
+        events: [snapshot({ id: "evt-rebind-2", epoch: 2, status: "active", lastRunOrdinal: 2 })],
+      });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 2);
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-delayed-1-after-rebind",
+            epoch: 1,
+            status: "idle",
+            lastRunOrdinal: 3,
+          }),
+        ],
+      });
+      const afterStaleAfterRebind = yield* projected();
+      assert.equal(afterStaleAfterRebind?.contextPolicyBinding?.epoch, 2);
+      assert.equal(afterStaleAfterRebind?.status, "idle");
+      assert.equal(afterStaleAfterRebind?.lastRunOrdinal, 3);
+
+      // 3. Stale writer held across 4,096 unrelated invalidations stays blocked (no FIFO eviction).
+      const heldEpoch3 = snapshot({
+        id: "evt-delayed-3",
+        epoch: 3,
+        status: "idle",
+        lastRunOrdinal: 4,
+      });
+      yield* sink.write({
+        events: [snapshot({ id: "evt-orig-3", epoch: 3, status: "active", lastRunOrdinal: 3 })],
+      });
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("evt-clear-3"),
+        threadId,
+        attachment,
+        throughEpoch: 3,
+        occurredAt: now,
+      });
+      for (let index = 0; index < 4_096; index += 1) {
+        yield* sink.invalidateContextPolicyBinding({
+          eventId: EventId.make(`evt-unrelated-clear-${index}`),
+          threadId,
+          attachment: {
+            providerSessionId: ProviderSessionId.make(`other-session-${index}`),
+            providerThreadId: ProviderThreadId.make(`other-provider-thread-${index}`),
+            nativeThreadId: `other-native-thread-${index}`,
+            generation: `other-generation-${index}`,
+          },
+          throughEpoch: 1,
+          occurredAt: now,
+        });
+      }
+      yield* sink.write({ events: [heldEpoch3] });
+      const afterManyUnrelated = yield* projected();
+      assert.isUndefined(afterManyUnrelated?.contextPolicyBinding);
+      assert.equal(afterManyUnrelated?.lastRunOrdinal, 4);
+
+      // 4. Rebuilding the projection from stored events preserves the row watermark.
+      yield* replay.rebuild;
+      yield* sink.write({
+        events: [snapshot({ id: "evt-delayed-3-after-replay", epoch: 3, lastRunOrdinal: 5 })],
+      });
+      const afterReplayStale = yield* projected();
+      assert.isUndefined(afterReplayStale?.contextPolicyBinding);
+      assert.equal(afterReplayStale?.lastRunOrdinal, 5);
+
+      // 5. Wire projection strips the server-internal watermark before delivery.
+      const wireCleared = projectDomainEventForWire(cleared1!.event);
+      assert.isUndefined(
+        wireCleared.type === "provider-thread.updated"
+          ? wireCleared.contextPolicyBindingEpoch
+          : "unexpected",
+      );
+
+      // 6. An older row with NULL context_policy_binding_epoch_json still derives its floor from its stored binding.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sink.write({
+        events: [snapshot({ id: "evt-rebind-4", epoch: 4, status: "active", lastRunOrdinal: 6 })],
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_provider_threads
+        SET context_policy_binding_epoch_json = NULL
+        WHERE provider_thread_id = ${attachment.providerThreadId}
+      `;
+      yield* sink.write({
+        events: [snapshot({ id: "evt-stale-against-legacy-row", epoch: 2, lastRunOrdinal: 7 })],
+      });
+      const afterLegacyCheck = yield* projected();
+      assert.equal(afterLegacyCheck?.contextPolicyBinding?.epoch, 4);
+      assert.equal(afterLegacyCheck?.lastRunOrdinal, 7);
+
+      // 7. Other providers' rows without a context policy leave the epoch column NULL.
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const codexProviderThreadId = ProviderThreadId.make("codex-provider-thread");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("evt-codex-thread-update"),
+            type: "provider-thread.updated",
+            threadId,
+            driver: codexDriver,
+            providerInstanceId: codexInstanceId,
+            occurredAt: now,
+            payload: {
+              id: codexProviderThreadId,
+              driver: codexDriver,
+              providerInstanceId: codexInstanceId,
+              providerSessionId: ProviderSessionId.make("codex-session"),
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: codexDriver,
+                nativeId: "codex-native",
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              pendingBackgroundTasks: [],
+              contextUsage: null,
+              nativeMetadata: null,
+              goal: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const codexEpochRows = yield* sql<{
+        readonly context_policy_binding_epoch_json: string | null;
+      }>`
+        SELECT context_policy_binding_epoch_json
+        FROM orchestration_v2_projection_provider_threads
+        WHERE provider_thread_id = ${codexProviderThreadId}
+      `;
+      assert.deepEqual(codexEpochRows, [{ context_policy_binding_epoch_json: null }]);
+
+      // 8. A leading unbound update followed by a stale bound snapshot inside one ordered
+      // EventSink.write batch produces the same unbound state and epoch floor as separate writes.
+      yield* sink.write({
+        events: [
+          snapshot({ id: "evt-batch-rebind-2", epoch: 5, status: "active", lastRunOrdinal: 8 }),
+        ],
+      });
+      const batched = yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-batch-leading-unbound",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 8,
+          }),
+          snapshot({
+            id: "evt-batch-trailing-stale",
+            epoch: 4,
+            status: "idle",
+            lastRunOrdinal: 9,
+          }),
+        ],
+      });
+      assert.isUndefined(
+        batched[0]?.event.type === "provider-thread.updated"
+          ? batched[0].event.payload.contextPolicyBinding
+          : "unexpected",
+      );
+      assert.isUndefined(
+        batched[1]?.event.type === "provider-thread.updated"
+          ? batched[1].event.payload.contextPolicyBinding
+          : "unexpected",
+      );
+      const afterBatchedUnboundAndStale = yield* projected();
+      assert.isUndefined(afterBatchedUnboundAndStale?.contextPolicyBinding);
+      assert.equal(afterBatchedUnboundAndStale?.lastRunOrdinal, 9);
+
+      // The epoch-5 floor remains distinct from the absent binding after the batch.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-after-batch-still-stale",
+            epoch: 4,
+            status: "idle",
+            lastRunOrdinal: 10,
+          }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // Separate writes produce the exact same unbound result.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-rebind-6",
+            epoch: 6,
+            status: "active",
+            lastRunOrdinal: 11,
+          }),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-unbound",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 11,
+          }),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-stale-5",
+            epoch: 5,
+            status: "idle",
+            lastRunOrdinal: 12,
+          }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // A leading unbound update followed by a newer epoch in the same batch still binds.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-batch-unbound-then-fresh-0",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 12,
+          }),
+          snapshot({
+            id: "evt-batch-unbound-then-fresh-7",
+            epoch: 7,
+            status: "active",
+            lastRunOrdinal: 13,
+          }),
+        ],
+      });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 7);
+    }).pipe(
+      Effect.provide(
+        ProjectionReplay.layer.pipe(
+          Layer.provideMerge(EventSink.layer),
+          Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+          Layer.provideMerge(Sqlite.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect("keeps the invalidated binding epoch watermark across a server restart", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "t3-eventsink-restart-",
+    });
+    const dbPath = path.join(directory, "statev2.sqlite");
+    const now = yield* DateTime.now;
+    const { threadId, attachment, threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+
+    const makeRuntimeLayer = () =>
+      EventSink.layer.pipe(
+        Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+        Layer.provide(Sqlite.layerFromPath(dbPath)),
+      );
+
+    const delayedAfterRestart = snapshot({
+      id: "evt-stale-after-restart",
+      epoch: 1,
+      status: "idle",
+      lastRunOrdinal: 2,
+    });
+
+    // Process 1: write epoch 1, then invalidate epoch 1.
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      yield* sink.write({ events: [threadCreated] });
+      yield* sink.write({
+        events: [snapshot({ id: "evt-before-restart", epoch: 1, status: "active" })],
+      });
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("evt-clear-before-restart"),
+        threadId,
+        attachment,
+        throughEpoch: 1,
+        occurredAt: now,
+      });
+    }).pipe(Effect.provide(makeRuntimeLayer()));
+
+    // Process 2 (fresh EventSink / ProjectionStore over the same SQLite database): stale epoch-1 write stays blocked.
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: [delayedAfterRestart] });
+      const row = (yield* projections.getThreadRecords(threadId, [
+        "providerThreads",
+      ])).providerThreads.find((entry) => entry.id === attachment.providerThreadId);
+      assert.isUndefined(row?.contextPolicyBinding);
+      assert.equal(row?.status, "idle");
+      assert.equal(row?.lastRunOrdinal, 2);
+
+      // A newer epoch still binds after the restart.
+      yield* sink.write({
+        events: [snapshot({ id: "evt-rebind-after-restart", epoch: 2, status: "idle" })],
+      });
+      const rebound = (yield* projections.getThreadRecords(threadId, [
+        "providerThreads",
+      ])).providerThreads.find((entry) => entry.id === attachment.providerThreadId);
+      assert.equal(rebound?.contextPolicyBinding?.epoch, 2);
+    }).pipe(Effect.provide(makeRuntimeLayer()));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -340,6 +340,10 @@ export function projectDomainEventForWire(
     const payload = projectRunForWire(event.payload);
     return payload === event.payload ? event : { ...event, payload };
   }
+  if (event.type === "provider-thread.updated" && event.contextPolicyBindingEpoch !== undefined) {
+    const { contextPolicyBindingEpoch: _internal, ...wireEvent } = event;
+    return wireEvent;
+  }
   return event.type === "turn-item.updated"
     ? { ...event, payload: projectTurnItemForWire(event.payload) }
     : event.type === "context-handoff.updated"

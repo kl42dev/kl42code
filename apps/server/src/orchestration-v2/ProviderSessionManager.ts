@@ -3454,6 +3454,49 @@ export const layerWithOptions = (
                     ))
                   )
                     return;
+                  // Binding invalidations clear only the stored binding and fence pre-invalidation writes.
+                  if (event.type === "context_policy_binding.invalidated") {
+                    const invalidation = event;
+                    yield* Effect.gen(function* () {
+                      const current = (yield* Ref.get(sessions)).get(
+                        sessionKey(entry.runtime.providerSessionId),
+                      );
+                      if (
+                        current?.runtime !== entry.runtime ||
+                        !current.attachedThreadIds.has(invalidation.threadId) ||
+                        invalidation.attachment.providerSessionId !==
+                          entry.runtime.providerSessionId ||
+                        invalidation.attachment.generation !== entry.continuationGeneration
+                      )
+                        return;
+                      const eventId = yield* idAllocator.allocate.event({
+                        threadId: invalidation.threadId,
+                        providerSessionId: entry.runtime.providerSessionId,
+                      });
+                      yield* eventSink.invalidateContextPolicyBinding({
+                        eventId,
+                        threadId: invalidation.threadId,
+                        attachment: invalidation.attachment,
+                        ...(invalidation.throughEpoch === undefined
+                          ? {}
+                          : { throughEpoch: invalidation.throughEpoch }),
+                        occurredAt: yield* DateTime.now,
+                      });
+                    }).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterEventStreamError({
+                            driver: entry.runtime.driver,
+                            providerSessionId: entry.runtime.providerSessionId,
+                            raisedByT3: true,
+                            cause,
+                          }),
+                      ),
+                      entry.requestEventPermit.withPermits(1),
+                    );
+                    yield* releaseLiveOutput;
+                    return;
+                  }
                   // Requests and recovered background commands can arrive before a run subscribes.
                   const threadId = sessionScopedArtifactThreadId(event);
                   if (threadId !== undefined) {

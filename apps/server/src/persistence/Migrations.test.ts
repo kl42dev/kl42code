@@ -132,6 +132,7 @@ describe("runMigrations", () => {
               [115, "ProviderHostQueueHolds"],
               [116, "PiDurableDeliveryRecovery"],
               [123, "PiDurableSteerHandoff"],
+              [125, "ProviderThreadContextPolicyBindingEpoch"],
             ],
           );
           assert.deepStrictEqual(

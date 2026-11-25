@@ -1,4 +1,6 @@
 import {
+  CLAUDE_FIRST_PARTY_ENDPOINT,
+  isClaudeContextPolicyRouteQualified,
   isolatesClaudeHomeAccount,
   readClaudeEndpointStatus,
   resolveClaudeEndpointFlags,
@@ -6,6 +8,7 @@ import {
 import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { claudeManagedSkillRoots, discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
 import { ClaudeSettings } from "@t3tools/contracts";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -30,6 +33,8 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import {
   createClaudeAdapterV2,
   claudeStaticCapabilities,
+  claudeThreadContextPolicyCapabilityFor,
+  type ClaudeContextPolicyQualification,
   readClaudeLaunchArgSettings,
   type ClaudeAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -132,6 +137,46 @@ export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
   sizeLimit: { kind: "unknown" },
 };
 
+// Populate only after the installed-version gate proves the actual trigger, reserve, and reset.
+const verifiedClaudeContextPolicies: ReadonlyMap<
+  string,
+  Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
+> = new Map();
+
+export function qualifyClaudeContextPolicy(
+  snapshot: ProviderSnapshot,
+  verified: ReadonlyMap<
+    string,
+    Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
+  > = verifiedClaudeContextPolicies,
+): ClaudeContextPolicyQualification | undefined {
+  const endpoint = CLAUDE_FIRST_PARTY_ENDPOINT;
+  const cliVersion = snapshot.version;
+  if (
+    !snapshot.enabled ||
+    !snapshot.installed ||
+    snapshot.status !== "ready" ||
+    cliVersion === null ||
+    !isClaudeContextPolicyRouteQualified({
+      route: snapshot.contextPolicyRoute,
+      expectedEndpoint: endpoint,
+      requireFirstPartyApiProvider: true,
+    })
+  )
+    return undefined;
+  const match = verified.get(cliVersion);
+  return match === undefined
+    ? undefined
+    : {
+        cliVersion,
+        endpoint,
+        ...(snapshot.contextPolicyRoute === undefined
+          ? {}
+          : { route: snapshot.contextPolicyRoute }),
+        ...match,
+      };
+}
+
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
@@ -142,6 +187,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
   configSchema: ClaudeSettings,
   defaultConfig: (): ClaudeSettings => decodeClaudeSettings({}),
   getStaticCapabilities: () => claudeStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot }) => {
+    const qualification = qualifyClaudeContextPolicy(snapshot);
+    return qualification === undefined
+      ? undefined
+      : claudeThreadContextPolicyCapabilityFor(qualification);
+  },
   usage: claudeUsageReader,
   create: Effect.fn("ClaudeDriver.create")(function* ({
     instanceId,
@@ -246,6 +297,27 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((provider) => provider.version),
         ),
+        contextPolicyQualification: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map(qualifyClaudeContextPolicy),
+        ),
+        recheckContextPolicyApiProvider: (cwd, launch) =>
+          probeClaudeCapabilities(
+            effectiveConfig,
+            launch?.environment ?? processEnv,
+            cwd ?? undefined,
+            false,
+            launch === undefined
+              ? undefined
+              : {
+                  launchSettings: launch.launchSettings,
+                  providerFlagSettings: launch.providerFlagSettings,
+                },
+          ).pipe(
+            Effect.map((capabilities) => capabilities.apiProvider),
+            Effect.orElseSucceed(() => undefined),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
       },
     ).pipe(
       Effect.mapError(
