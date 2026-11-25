@@ -60,6 +60,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 import * as Sse from "effect/encoding/Sse";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -420,13 +421,25 @@ describe("ThreadTasksService", () => {
       const threadId = ThreadId.make("thread:tasks-receipt-owner");
       const otherThreadId = ThreadId.make("thread:tasks-receipt-neighbor");
       const otherReads = yield* Ref.make(0);
+      const ownerReads = yield* Ref.make(0);
       const operationId = "00000000-0000-4000-8000-000000009101" as ThreadTaskRequestId;
       const scheduleOperationId = "00000000-0000-4000-8000-000000009102" as ThreadTaskRequestId;
+      const composerOperationId = "00000000-0000-4000-8000-000000009103" as ThreadTaskRequestId;
       const layerStore = ThreadTaskStopStore.layer.pipe(Layer.provide(Sqlite.layerMemory));
       const harness = makeHarness({
-        receiptReader: ThreadTasksService.layerReceiptReader.pipe(Layer.provide(layerStore)),
+        receiptReader: ThreadTasksService.layerReceiptReader.pipe(
+          Layer.provide(
+            Layer.merge(
+              layerStore,
+              Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
+                enabled: Effect.succeed(true),
+                changes: Stream.empty,
+              }),
+            ),
+          ),
+        ),
         onScheduleRead: (id) =>
-          id === otherThreadId ? Ref.update(otherReads, (n) => n + 1) : Effect.void,
+          Ref.update(id === otherThreadId ? otherReads : ownerReads, (n) => n + 1),
       });
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
@@ -529,6 +542,39 @@ describe("ThreadTasksService", () => {
         assert(initial?.kind === "receipt", "the mounted owner starts with its accepted receipt");
         assert.strictEqual(initial.receipt.totals.accepted, 1);
 
+        const beforeComposer = yield* Ref.get(ownerReads);
+        yield* store.insertOperation({
+          ...baseOperation,
+          operationId: composerOperationId,
+          operationKind: "composer",
+          targets: [
+            {
+              ...baseTarget,
+              action: "interruptTurn",
+              targetKind: "composer",
+              outcome: { state: "accepted" },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+        assert.strictEqual(
+          yield* Ref.get(ownerReads),
+          beforeComposer,
+          "composer commit must not reread Tasks",
+        );
+        yield* store.recordOutcome({
+          operationId: composerOperationId,
+          ordinal: 0,
+          outcome: { state: "confirmed", disposition: "interrupted" },
+          source: "evidence",
+        });
+        yield* TestClock.adjust("1 second");
+        assert.strictEqual(
+          yield* Ref.get(ownerReads),
+          beforeComposer,
+          "composer outcome must not reread Tasks",
+        );
+
         const before = yield* eventSink.latestSequence({ threadId });
         const result = yield* store.recordOutcome({
           operationId,
@@ -570,6 +616,143 @@ describe("ThreadTasksService", () => {
           );
         }
       }).pipe(Effect.provide(Layer.merge(harness, layerStore)));
+    }),
+  );
+
+  it.effect("withholds Tasks receipt reads and wakes while the action gate is closed", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:tasks-receipt-gate");
+      const owner = { environmentId: envId, threadId };
+      const operationId = "00000000-0000-4000-8000-000000009104" as ThreadTaskRequestId;
+      const enabled = yield* Ref.make(false);
+      const gateChanges = yield* PubSub.unbounded<void>();
+      const reads = yield* Ref.make(0);
+      const gate = { enabled: Ref.get(enabled), changes: Stream.fromPubSub(gateChanges) };
+      const storeLayer = ThreadTaskStopStore.layer.pipe(Layer.provide(Sqlite.layerMemory));
+      const harness = makeHarness({
+        receiptReader: ThreadTasksService.layerReceiptReader.pipe(
+          Layer.provide(
+            Layer.merge(storeLayer, Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, gate)),
+          ),
+        ),
+        onScheduleRead: () => Ref.update(reads, (n) => n + 1),
+      });
+      yield* Effect.gen(function* () {
+        const tasks = yield* ThreadTasksService.ThreadTasksService;
+        const store = yield* ThreadTaskStopStore;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("e:receipt-gate"),
+              type: "thread.created",
+              threadId,
+              occurredAt: now,
+              payload: makeThread(threadId, now),
+            },
+          ],
+        });
+        yield* store.insertOperation({
+          operationId,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: ordinaryOperator.principal,
+          audience: "ordinary",
+          canonicalRequestDigest: "a".repeat(64),
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "b".repeat(64) as ThreadTaskKey,
+              action: "interruptTurn",
+              targetKind: "provider",
+              outcome: { state: "accepted" },
+            },
+          ],
+        });
+
+        const withoutReceipts = yield* ThreadTasksService.ThreadTasksService.pipe(
+          Effect.provide(makeHarness()),
+        );
+        const cut = Effect.fnUntraced(function* (
+          service: ThreadTasksService.ThreadTasksService["Service"],
+          authority: ThreadTasksService.ThreadTasksAuthority,
+        ) {
+          let statements = 0;
+          const frames = yield* service.subscribe({ owner, authority }).pipe(
+            Stream.takeUntil((frame) => frame.kind === "ready"),
+            Stream.runCollect,
+            Effect.provideService(Statement.CurrentTransformer, (statement) => {
+              statements++;
+              return Effect.succeed(statement);
+            }),
+          );
+          return { frames, statements };
+        });
+        for (const authority of [
+          ordinaryOperator,
+          teamHostViewer,
+          teamHostOperator,
+          linkedReader,
+        ]) {
+          const off = yield* cut(tasks, authority);
+          const base = yield* cut(withoutReceipts, authority);
+          assert.isFalse(
+            off.frames.some(
+              (frame) =>
+                frame.kind === "rows" && frame.entries.some((entry) => entry.kind === "receipt"),
+            ),
+            authority.audience,
+          );
+          assert.strictEqual(off.statements, base.statements, authority.audience);
+        }
+        const queue = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+          Stream.runForEach((frame) => Queue.offer(queue, frame)),
+          Effect.forkScoped,
+        );
+        const takeCut = () =>
+          Stream.fromQueue(queue).pipe(
+            Stream.takeUntil((frame) => frame.kind === "ready"),
+            Stream.runCollect,
+          );
+        yield* takeCut();
+        const beforeOutcome = yield* Ref.get(reads);
+        yield* store.recordOutcome({
+          operationId,
+          ordinal: 0,
+          outcome: { state: "confirmed", disposition: "interrupted" },
+          source: "evidence",
+        });
+        yield* TestClock.adjust("1 second");
+        assert.strictEqual(yield* Ref.get(reads), beforeOutcome);
+        yield* Ref.set(enabled, true);
+        yield* PubSub.publish(gateChanges, undefined);
+        yield* TestClock.adjust("250 millis");
+        const opened = yield* takeCut();
+        assert(
+          opened.some(
+            (frame) =>
+              frame.kind === "patch" &&
+              frame.upserts.some(
+                (entry) => entry.kind === "receipt" && entry.receipt.operationId === operationId,
+              ),
+          ),
+        );
+        yield* Ref.set(enabled, false);
+        yield* PubSub.publish(gateChanges, undefined);
+        yield* TestClock.adjust("250 millis");
+        assert(
+          (yield* takeCut()).some(
+            (frame) =>
+              frame.kind === "patch" &&
+              frame.removes.some((entry) => entry.kind === "receipt" && entry.key === operationId),
+          ),
+        );
+      }).pipe(Effect.provide(Layer.merge(harness, storeLayer)));
     }),
   );
 

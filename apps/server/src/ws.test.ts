@@ -3621,6 +3621,7 @@ it.effect(
             }),
             Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
               enabled: Ref.get(gateEnabledRef),
+              changes: Stream.empty,
             }),
             NodeServices.layer,
             NodeCrypto.layer,
