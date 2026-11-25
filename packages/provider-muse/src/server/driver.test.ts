@@ -215,7 +215,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
       }),
   );
 
-  it("withholds Muse runtime thread context policy while keeping static declaration and manual compaction", () => {
+  it("withholds Muse runtime thread context policy and keeps manual compaction without static autoCompaction", () => {
     const capabilities = MuseDriver.getStaticCapabilities!(MuseDriver.defaultConfig());
     const expected = {
       mode: "t3",
@@ -226,10 +226,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
       nativeMayCompactEarlier: true,
     } as const;
     expect(capabilities.context?.manualCompaction).toBe(true);
-    expect(capabilities.context?.autoCompaction).toEqual({
-      mode: "native",
-      threadPolicy: expected,
-    });
+    expect(capabilities.context?.autoCompaction).toBeUndefined();
     const assess = MuseDriver.assessNativeThreadContextPolicy;
     expect(assess).toBeDefined();
     const makeSnapshot = (status: "ready" | "warning" | "error", version: string | null) =>

@@ -868,7 +868,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         assert.equal(snap.providerThread.contextUsage?.usedTokens, 100_000);
         assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
 
-        // 2. Same-session rollback retires caller-supplied policyMeasurement on loaded.providerThread.
+        // 2. Same-session rollback returns a sanitized snapshot and leaves cached thread state without policyMeasurement.
         const rolledBack = yield* runtime.rollbackThread({
           providerThread: staleThread,
           target: {

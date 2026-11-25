@@ -1138,12 +1138,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state.goalRevision += 1;
       state.goalFresh = true;
       state.goalRefreshing = false;
-      const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
       state.providerThread = {
         ...state.providerThread,
-        ...(clearedUsage === state.providerThread.contextUsage
-          ? {}
-          : { contextUsage: clearedUsage }),
         goal:
           goal === null
             ? null
@@ -1623,16 +1619,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           updatedAt,
         };
         yield* emitProviderThread(state);
-      } else if (
-        status === "failed" &&
-        state.providerThread.contextUsage?.policyMeasurement !== undefined
-      ) {
-        state.providerThread = {
-          ...state.providerThread,
-          contextUsage: stripPolicyMeasurement(state.providerThread.contextUsage),
-          updatedAt,
-        };
-        yield* emitProviderThread(state);
       }
       if (status !== "running") turn.compaction = undefined;
     });
@@ -1894,12 +1880,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ) {
         return;
       }
-      const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
       state.providerThread = {
         ...state.providerThread,
-        ...(clearedUsage === state.providerThread.contextUsage
-          ? {}
-          : { contextUsage: clearedUsage }),
         pendingBackgroundTasks: allTasks,
         updatedAt: yield* DateTime.now,
       };
@@ -2521,13 +2503,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         return;
       }
-      const nextContextUsage =
-        state.providerThread.contextUsage?.policyMeasurement !== undefined
-          ? stripPolicyMeasurement(state.providerThread.contextUsage)
-          : undefined;
       state.providerThread = {
         ...state.providerThread,
-        ...(nextContextUsage === undefined ? {} : { contextUsage: nextContextUsage }),
         status: threadDisposition === "broken" ? "error" : "idle",
         updatedAt: completedAt,
       };
@@ -3167,10 +3144,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         ended: new Map(),
       };
       state.wakes.push(wake);
-      const clearedWakeUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
-      if (clearedWakeUsage !== state.providerThread.contextUsage) {
-        state.providerThread = { ...state.providerThread, contextUsage: clearedWakeUsage };
-      }
       yield* Effect.logInfo("OpenCode started a turn on its own; asking for a continuation.", {
         providerThreadId: state.providerThread.id,
       });
@@ -3603,12 +3576,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (event.type === "session.model.selected") state.model = event.data.model;
         const providerThread = withReportedModel(state.providerThread, event.data.model);
         if (providerThread !== state.providerThread) {
-          const clearedUsage = stripPolicyMeasurement(providerThread.contextUsage);
-          state.providerThread = {
-            ...providerThread,
-            ...(clearedUsage === providerThread.contextUsage ? {} : { contextUsage: clearedUsage }),
-            updatedAt: yield* DateTime.now,
-          };
+          state.providerThread = { ...providerThread, updatedAt: yield* DateTime.now };
           yield* emitProviderThread(state);
         }
       }
@@ -4254,6 +4222,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       directory: string,
     ) => {
       providerThread = withReportedModel(providerThread, native.model);
+      // OpenCode 1.x and 2.x share the opencode driver, so a thread stamped by a qualified 1.x runtime could be resumed by 2.x.
       const clearedRegisteredUsage = stripPolicyMeasurement(providerThread.contextUsage);
       const sanitizedProviderThread =
         clearedRegisteredUsage === providerThread.contextUsage
@@ -4436,6 +4405,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       });
       const lastUser = history.findLast((message) => message.type === "user")?.id;
       const state = threads.get(sessionId);
+      // OpenCode 1.x and 2.x share the opencode driver, so a thread stamped by a qualified 1.x runtime could be snapshotted by 2.x.
       const displayContextUsage = stripPolicyMeasurement(providerThread.contextUsage);
       return {
         providerThread: {
@@ -4624,12 +4594,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state.active = turn;
       state.sessionScopedBackground = false;
       yield* emitProviderTurn(state, turn, providerTurn);
-      const clearedContextUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
       state.providerThread = {
         ...state.providerThread,
-        ...(clearedContextUsage === state.providerThread.contextUsage
-          ? {}
-          : { contextUsage: clearedContextUsage }),
         status: "active",
         firstRunOrdinal: state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
         lastRunOrdinal: turnInput.runOrdinal,
@@ -5575,15 +5541,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             if (turn.ordinal > keptOrdinal) loaded?.providerTurns.delete(id);
           }
           const snapshot = yield* snapshotOf(providerThread, sessionId);
-          if (loaded !== undefined) {
-            const clearedUsage = stripPolicyMeasurement(loaded.providerThread.contextUsage);
-            if (clearedUsage !== loaded.providerThread.contextUsage) {
-              loaded.providerThread = {
-                ...loaded.providerThread,
-                contextUsage: clearedUsage,
-              };
-            }
-          }
           const kept = new Map(
             rollbackInput.providerThreadTurns
               .filter(

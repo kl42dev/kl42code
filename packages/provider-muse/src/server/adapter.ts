@@ -1,8 +1,6 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
-  type ContextPolicyCapability,
-  type ContextPolicyMeasurement,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -205,23 +203,10 @@ const MuseProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
-const MUSE_THREAD_CONTEXT_POLICY = {
-  mode: "t3",
-  thresholds: 1,
-  canDisableRoutine: false,
-  scope: "thread",
-  applies: "turnBoundary",
-  nativeMayCompactEarlier: true,
-} as const satisfies ContextPolicyCapability;
-
 export const museStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
   MuseProviderCapabilitiesV2,
   {
-    context: {
-      usageReporting: "live",
-      manualCompaction: true,
-      autoCompaction: { mode: "native", threadPolicy: MUSE_THREAD_CONTEXT_POLICY },
-    },
+    context: { usageReporting: "live", manualCompaction: true },
     usage: {
       tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
       costSource: "none",
@@ -264,14 +249,6 @@ interface ActiveTurn {
   flushScheduled: boolean;
   interruptRequested: boolean;
   compact: boolean;
-}
-
-function stripUsagePolicyMeasurement<
-  T extends { readonly policyMeasurement?: ContextPolicyMeasurement } | null | undefined,
->(usage: T): T {
-  if (usage == null || usage.policyMeasurement === undefined) return usage;
-  const { policyMeasurement: _discarded, ...rest } = usage;
-  return rest as T;
 }
 
 interface MuseRetryRow {
@@ -506,7 +483,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       });
       const updateThread = Effect.fnUntraced(function* (
         patch: Partial<OrchestrationV2ProviderThread>,
-        emitOptions?: { readonly sessionScoped?: boolean },
       ) {
         if (!thread) return;
         thread = { ...thread, ...patch, updatedAt: yield* DateTime.now };
@@ -514,7 +490,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           type: "provider_thread.updated",
           driver: MUSE_PROVIDER,
           providerThread: thread,
-          ...(emitOptions?.sessionScoped === true ? { sessionScoped: true } : {}),
         });
       });
       const itemIdentity = (turn: ActiveTurn, nativeId: string) =>
@@ -822,9 +797,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
       });
       const syncBackground = Effect.fnUntraced(function* () {
-        const clearedUsage = stripUsagePolicyMeasurement(thread?.contextUsage);
         yield* updateThread({
-          ...(clearedUsage === thread?.contextUsage ? {} : { contextUsage: clearedUsage }),
           pendingBackgroundTasks: [...observedChildren].flatMap(([itemId, owner]) => {
             const item = owner.items.get(itemId);
             const description = item?.objective ?? item?.entryId ?? item?.fallbackText;
@@ -1118,15 +1091,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         yield* settleRetries(turn, status === "completed" ? "completed" : "interrupted");
         for (const entry of pending.values())
           if (entry.request.providerTurnId !== null) yield* resolvePending(entry, "cancelled");
-        const clearedTurnUsage = stripUsagePolicyMeasurement(turn.providerTurn.tokenUsage);
-        turn.providerTurn = {
-          ...turn.providerTurn,
-          ...(clearedTurnUsage === turn.providerTurn.tokenUsage
-            ? {}
-            : { tokenUsage: clearedTurnUsage }),
-          status,
-          completedAt,
-        };
+        turn.providerTurn = { ...turn.providerTurn, status, completedAt };
         lastProviderTurn = turn.providerTurn;
         yield* emit({
           type: "provider_turn.updated",
@@ -1134,13 +1099,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           threadId: turn.input.threadId,
           providerTurn: turn.providerTurn,
         });
-        const clearedThreadUsage =
-          thread?.contextUsage?.policyMeasurement !== undefined
-            ? stripUsagePolicyMeasurement(thread.contextUsage)
-            : undefined;
         yield* updateThread({
           status: disposition === "broken" ? "error" : "idle",
-          ...(clearedThreadUsage === undefined ? {} : { contextUsage: clearedThreadUsage }),
           ...(!turn.compact && status === "completed"
             ? { nativeConversationHeadRef: nativeRef(turn.nativeId) }
             : {}),
@@ -1224,15 +1184,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             : "Muse transport failed.";
         if (turn) yield* finish(turn, "failed", detail, "broken");
         else {
-          const clearedUsage = stripUsagePolicyMeasurement(thread?.contextUsage);
-          const clearedPolicy = clearedUsage !== thread?.contextUsage;
-          yield* updateThread(
-            {
-              status: "error",
-              ...(clearedPolicy ? { contextUsage: clearedUsage } : {}),
-            },
-            clearedPolicy ? { sessionScoped: true } : undefined,
-          );
+          yield* updateThread({ status: "error" });
           yield* updateSession("error", detail);
         }
         yield* settleObservedChildren("failed");
@@ -1491,11 +1443,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           const usage = yield* decode(MuseContextUsage, params);
           const currentTurn = active?.providerTurn ?? lastProviderTurn;
           const updatedAt = DateTime.formatIso(yield* DateTime.now);
-          const baseUsage = stripUsagePolicyMeasurement(currentTurn?.tokenUsage);
           const tokenUsage = {
-            ...baseUsage,
+            ...currentTurn?.tokenUsage,
             usedTokens: usage.usedTokens,
-            maxTokens: usage.windowTokens ?? baseUsage?.maxTokens ?? undefined,
+            maxTokens: usage.windowTokens ?? currentTurn?.tokenUsage?.maxTokens ?? undefined,
             updatedAt,
           };
           yield* updateThread({ contextUsage: tokenUsage });
@@ -1536,12 +1487,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         ) {
           if (active && !active.compact) active.joined.add(params.turnId);
           else if (!active && !wake) {
-            if (thread?.contextUsage?.policyMeasurement !== undefined) {
-              yield* updateThread(
-                { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
-                { sessionScoped: true },
-              );
-            }
             const held = { nativeId: params.turnId, events: [] };
             wake = held;
             const notification = backgroundWorkNotification(finishedBackground.splice(0));
@@ -1693,13 +1638,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* settleRetries(turn, "completed");
             const previous = turn.providerTurn.turnTokenUsage;
             const contextUsage = thread?.contextUsage;
-            const baseTurnUsage = stripUsagePolicyMeasurement(turn.providerTurn.tokenUsage);
             turn.providerTurn = {
               ...turn.providerTurn,
               ...(contextUsage
                 ? {
                     tokenUsage: {
-                      ...baseTurnUsage,
+                      ...turn.providerTurn.tokenUsage,
                       usedTokens: contextUsage.usedTokens,
                       inputTokens: usage.usage.inputTokens,
                       outputTokens: usage.usage.outputTokens,
@@ -2030,13 +1974,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           thread &&
           (!requestedId || requestedId === nativeSessionId) &&
           thread.appThreadId === args.threadId
-        ) {
-          const clearedUsage = stripUsagePolicyMeasurement(thread.contextUsage);
-          if (clearedUsage !== thread.contextUsage) {
-            thread = { ...thread, contextUsage: clearedUsage };
-          }
+        )
           return thread;
-        }
         if (thread) return yield* protocolError("Open a new host to attach another Muse session");
         let missingNativeSession = false;
         return yield* Effect.gen(function* () {
@@ -2094,13 +2033,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               mode: museApprovalMode(args.runtimePolicy.runtimeMode),
             });
           const createdAt = yield* DateTime.now;
-          const clearedExistingUsage = stripUsagePolicyMeasurement(existing?.contextUsage);
           thread = existing
             ? {
                 ...existing,
-                ...(clearedExistingUsage === existing.contextUsage
-                  ? {}
-                  : { contextUsage: clearedExistingUsage }),
                 providerSessionId: input.providerSessionId,
                 nativeThreadRef: nativeRef(result.session.sessionId),
                 status: "idle",
@@ -2250,12 +2185,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             threadId: turnInput.threadId,
             providerTurn,
           });
-          const clearedThreadUsage = stripUsagePolicyMeasurement(thread.contextUsage);
           yield* updateThread({
             status: "active",
-            ...(clearedThreadUsage === thread.contextUsage
-              ? {}
-              : { contextUsage: clearedThreadUsage }),
             firstRunOrdinal: thread.firstRunOrdinal ?? turnInput.runOrdinal,
             lastRunOrdinal: turnInput.runOrdinal,
           });
@@ -2352,12 +2283,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           return yield* protocolError("Muse snapshot belongs to a different session");
         const items = result.history?.items ?? result.history?.snapshot?.state.items ?? [];
         const now = yield* DateTime.now;
-        const displayContextUsage = stripUsagePolicyMeasurement(current.contextUsage);
         return {
-          providerThread:
-            displayContextUsage === current.contextUsage
-              ? current
-              : { ...current, contextUsage: displayContextUsage },
+          providerThread: current,
           providerTurns: [],
           messages: items.flatMap((item): OrchestrationV2ConversationMessage[] =>
             item.kind === "agentMessage" || item.kind === "userMessage"
@@ -2492,15 +2419,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               args.requestRuntimeRestart === true &&
               observedChildren.size === 0 &&
               wake === undefined
-            ) {
-              if (thread?.contextUsage?.policyMeasurement !== undefined) {
-                yield* updateThread(
-                  { contextUsage: stripUsagePolicyMeasurement(thread.contextUsage) },
-                  { sessionScoped: true },
-                );
-              }
+            )
               return;
-            }
             if (
               !turn ||
               turn.providerTurn.id !== args.providerTurnId ||
