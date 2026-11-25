@@ -5602,7 +5602,12 @@ describe("ThreadTaskStopService integration", () => {
           readonly sqlText: string;
           readonly params: ReadonlyArray<unknown>;
         }> = [];
+        const capturedReleaseRunQueries: Array<{
+          readonly sqlText: string;
+          readonly params: ReadonlyArray<unknown>;
+        }> = [];
         let counting = false;
+        let captureReleaseRuns = false;
         let reactionSteerWait:
           | { readonly runId: RunId; readonly deferred: Deferred.Deferred<void> }
           | undefined;
@@ -5629,6 +5634,13 @@ describe("ThreadTaskStopService integration", () => {
                   );
                 }
                 if (!counting) return stmt;
+                if (
+                  captureReleaseRuns &&
+                  /^\s*SELECT\b/i.test(sqlText) &&
+                  sqlText.includes("FROM orchestration_v2_projection_runs")
+                ) {
+                  capturedReleaseRunQueries.push({ sqlText, params });
+                }
                 if (
                   sqlText.includes("FROM orchestration_v2_effect_outbox") &&
                   sqlText.includes("provider-turn.start")
@@ -6002,7 +6014,9 @@ describe("ThreadTaskStopService integration", () => {
           const completeNow = yield* DateTime.now;
           const reactionDone = yield* Deferred.make<void>();
           tableRowsRead.clear();
+          capturedReleaseRunQueries.length = 0;
           reactionSteerWait = { runId: laterRun.id, deferred: reactionDone };
+          captureReleaseRuns = true;
           counting = true;
           const completedLater = yield* eventSink.writeIfRunCurrent({
             threadId: tid,
@@ -6041,12 +6055,34 @@ describe("ThreadTaskStopService integration", () => {
           assert.isTrue(completedLater.committed);
           yield* Deferred.await(reactionDone);
           counting = false;
+          captureReleaseRuns = false;
           reactionSteerWait = undefined;
-          // Only the held queued runs from getHeldQueuedRuns may be read — NEVER all 36+ historical runs!
-          assert.isAtMost(
-            tableRowsRead.get("orchestration_v2_projection_runs") ?? 0,
-            heldTaskRuns.length,
+          // Explicit-only queue: candidate query seeks thread/status index without statistics,
+          // filters out tasks_stop in SQL, and returns 0 rows without hydrating history.
+          const candidateQuery = capturedReleaseRunQueries.find(
+            (entry) =>
+              entry.sqlText.includes("SELECT payload_json FROM orchestration_v2_projection_runs") &&
+              entry.sqlText.includes("status = 'queued'") &&
+              entry.sqlText.includes("$.queueHeld"),
           );
+          assert.isDefined(candidateQuery, "expected getHeldQueuedRuns candidate query");
+          const candidatePlan = (yield* sqlClient.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${candidateQuery.sqlText}`,
+            candidateQuery.params,
+          )).map((row) => row.detail);
+          assert.isTrue(
+            candidatePlan.some((line) =>
+              line.includes("orchestration_v2_projection_runs_thread_status_idx"),
+            ),
+            `expected thread_status_idx without statistics, got: ${candidatePlan.join(" | ")}`,
+          );
+          assert.isFalse(
+            candidatePlan.some((line) =>
+              line.includes("orchestration_v2_projection_runs_thread_ordinal_idx"),
+            ),
+            `must not walk thread_ordinal_idx, got: ${candidatePlan.join(" | ")}`,
+          );
+          assert.strictEqual(tableRowsRead.get("orchestration_v2_projection_runs") ?? 0, 0);
           assert.strictEqual(tableRowsRead.get("orchestration_v2_projection_messages") ?? 0, 0);
           const projAfterComplete = yield* orchestrator.getThreadProjection(tid);
           for (const heldRun of heldTaskRuns) {
@@ -6054,6 +6090,239 @@ describe("ThreadTaskStopService integration", () => {
             assert.strictEqual(after?.queueHeld, true);
             assert.strictEqual(after?.queueHoldReason, "tasks_stop");
           }
+
+          // 8. Mixed queue (tasks_stop hold + automatic hold) on the same long-history thread:
+          //    releaseUnattendedHolds must NOT hydrate all 40+ runs; it reads only the automatic
+          //    candidate, the indexed latest executed run, and the candidate's message, releasing
+          //    only the automatic sibling while preserving the Tasks hold.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("send:p2-7-mixed-complete"),
+            threadId: tid,
+            messageId: MessageId.make("msg:p2-7-mixed-complete"),
+            text: "mixed-completing-agent-run",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("send:p2-7-mixed-auto"),
+            threadId: tid,
+            messageId: MessageId.make("msg:p2-7-mixed-auto"),
+            text: "agent-queued-auto-hold",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const projBeforeMixed = yield* orchestrator.getThreadProjection(tid);
+          const autoHeldRun = projBeforeMixed.runs.find(
+            (r) => r.userMessageId === MessageId.make("msg:p2-7-mixed-auto"),
+          )!;
+          assert.strictEqual(autoHeldRun.status, "queued");
+          assert.strictEqual(autoHeldRun.queueHeld, true);
+          assert.isUndefined(autoHeldRun.queueHoldReason);
+          const mixedCompletingRun = projBeforeMixed.runs.find(
+            (r) => r.userMessageId === MessageId.make("msg:p2-7-mixed-complete"),
+          )!;
+          const mixedCompletingAttempt = projBeforeMixed.attempts.find(
+            (a) => a.id === mixedCompletingRun.activeAttemptId,
+          )!;
+          const mixedReactionDone = yield* Deferred.make<void>();
+          tableRowsRead.clear();
+          capturedReleaseRunQueries.length = 0;
+          reactionSteerWait = { runId: mixedCompletingRun.id, deferred: mixedReactionDone };
+          captureReleaseRuns = true;
+          counting = true;
+          const completedMixed = yield* eventSink.writeIfRunCurrent({
+            threadId: tid,
+            runId: mixedCompletingRun.id,
+            activeAttemptId: mixedCompletingAttempt.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make("p2-7-mixed-att-done"),
+                type: "run-attempt.updated",
+                threadId: tid,
+                runId: mixedCompletingRun.id,
+                occurredAt: completeNow,
+                payload: {
+                  ...mixedCompletingAttempt,
+                  status: "completed",
+                  startedAt: completeNow,
+                  completedAt: completeNow,
+                },
+              },
+              {
+                id: EventId.make("p2-7-mixed-run-done"),
+                type: "run.updated",
+                threadId: tid,
+                runId: mixedCompletingRun.id,
+                occurredAt: completeNow,
+                payload: {
+                  ...mixedCompletingRun,
+                  status: "completed",
+                  startedAt: completeNow,
+                  completedAt: completeNow,
+                },
+              },
+            ],
+          });
+          assert.isTrue(completedMixed.committed);
+          yield* Deferred.await(mixedReactionDone);
+          counting = false;
+          captureReleaseRuns = false;
+          reactionSteerWait = undefined;
+          // At most 1 automatic held row + 1 latest-executed run row — NEVER all 40+ runs!
+          assert.isAtMost(
+            tableRowsRead.get("orchestration_v2_projection_runs") ?? 0,
+            2,
+            `mixed-queue release hydrated too many runs: ${tableRowsRead.get("orchestration_v2_projection_runs")}`,
+          );
+          assert.strictEqual(tableRowsRead.get("orchestration_v2_projection_messages") ?? 0, 1);
+          const mixedLatestQuery = capturedReleaseRunQueries.find((entry) =>
+            entry.sqlText.includes("completed_at IS NULL DESC"),
+          );
+          assert.isDefined(mixedLatestQuery, "expected indexed latest-executed run query");
+          const mixedLatestPlan = (yield* sqlClient.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${mixedLatestQuery.sqlText}`,
+            mixedLatestQuery.params,
+          )).map((row) => row.detail);
+          assert.isTrue(
+            mixedLatestPlan.some((line) =>
+              line.includes("orchestration_v2_projection_runs_last_executed_idx"),
+            ),
+            `expected last_executed_idx without statistics, got: ${mixedLatestPlan.join(" | ")}`,
+          );
+          assert.isFalse(
+            mixedLatestPlan.some((line) =>
+              line.includes("orchestration_v2_projection_runs_thread_ordinal_idx"),
+            ),
+            `must not walk thread_ordinal_idx, got: ${mixedLatestPlan.join(" | ")}`,
+          );
+          const failedWorktreeQuery = capturedReleaseRunQueries.find((entry) =>
+            entry.sqlText.includes("$.workspacePreparation.type"),
+          );
+          assert.isDefined(failedWorktreeQuery, "expected failed-worktree existence check");
+          const failedWorktreePlan = (yield* sqlClient.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${failedWorktreeQuery.sqlText}`,
+            failedWorktreeQuery.params,
+          )).map((row) => row.detail);
+          assert.isTrue(
+            failedWorktreePlan.some((line) =>
+              line.includes("orchestration_v2_projection_runs_thread_status_idx"),
+            ),
+            `expected thread_status_idx for failed-worktree gate, got: ${failedWorktreePlan.join(" | ")}`,
+          );
+          const projAfterMixed = yield* orchestrator.getThreadProjection(tid);
+          const autoAfterMixed = projAfterMixed.runs.find((r) => r.id === autoHeldRun.id);
+          assert.strictEqual(autoAfterMixed?.queueHeld, false);
+          for (const heldRun of heldTaskRuns) {
+            const after = projAfterMixed.runs.find((r) => r.id === heldRun.id);
+            assert.strictEqual(after?.queueHeld, true);
+            assert.strictEqual(after?.queueHoldReason, "tasks_stop");
+          }
+
+          // 9. Failed-worktree gate preserved as a separate indexed existence check:
+          //    when worktreePath is null and an earlier run failed worktree preparation,
+          //    completing a later run does NOT release an automatic hold.
+          const wtTid = ThreadId.make("thread:p2-7-failed-worktree");
+          yield* createThread(wtTid);
+          yield* sendMessage(wtTid, "failed-wt-run", "start_immediately");
+          const wtProj0 = yield* orchestrator.getThreadProjection(wtTid);
+          const wtFailedRun = wtProj0.runs[0]!;
+          const wtFailedAttempt = wtProj0.attempts[0]!;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("p2-7-wt-fail-att"),
+                type: "run-attempt.updated",
+                threadId: wtTid,
+                runId: wtFailedRun.id,
+                occurredAt: completeNow,
+                payload: {
+                  ...wtFailedAttempt,
+                  status: "failed",
+                  startedAt: completeNow,
+                  completedAt: completeNow,
+                },
+              },
+              {
+                id: EventId.make("p2-7-wt-fail-run"),
+                type: "run.updated",
+                threadId: wtTid,
+                runId: wtFailedRun.id,
+                occurredAt: completeNow,
+                payload: {
+                  ...wtFailedRun,
+                  status: "failed",
+                  workspacePreparation: { type: "worktree", baseRef: "main" },
+                  startedAt: completeNow,
+                  completedAt: completeNow,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("send:p2-7-wt-queued"),
+            threadId: wtTid,
+            messageId: MessageId.make("msg:p2-7-wt-queued"),
+            text: "wt-queued-auto-hold",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("send:p2-7-wt-later"),
+            threadId: wtTid,
+            messageId: MessageId.make("msg:p2-7-wt-later"),
+            text: "wt-later-run",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const wtProj1 = yield* orchestrator.getThreadProjection(wtTid);
+          const wtQueuedRun = wtProj1.runs.find(
+            (r) => r.userMessageId === MessageId.make("msg:p2-7-wt-queued"),
+          )!;
+          const wtLaterRun = wtProj1.runs.find(
+            (r) => r.userMessageId === MessageId.make("msg:p2-7-wt-later"),
+          )!;
+          assert.strictEqual(wtQueuedRun.queueHeld, true);
+          const wtLaterDoneAt = DateTime.add(completeNow, { seconds: 1 });
+          const wtDone = yield* Deferred.make<void>();
+          reactionSteerWait = { runId: wtLaterRun.id, deferred: wtDone };
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("p2-7-wt-later-run-done"),
+                type: "run.updated",
+                threadId: wtTid,
+                runId: wtLaterRun.id,
+                occurredAt: wtLaterDoneAt,
+                payload: {
+                  ...wtLaterRun,
+                  status: "completed",
+                  startedAt: wtLaterDoneAt,
+                  completedAt: wtLaterDoneAt,
+                },
+              },
+            ],
+          });
+          yield* Deferred.await(wtDone);
+          reactionSteerWait = undefined;
+          const wtProjAfter = yield* orchestrator.getThreadProjection(wtTid);
+          assert.strictEqual(
+            wtProjAfter.runs.find((r) => r.id === wtQueuedRun.id)?.queueHeld,
+            true,
+            "failed worktree setup must keep automatic holds paused while worktreePath is null",
+          );
         }).pipe(Effect.provide(harness));
       }),
   );

@@ -3814,21 +3814,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const held = (yield* projectionStore.getHeldQueuedRuns(threadId)).filter(isAutomaticQueueHold);
     if (held.length === 0) return;
-    const projection = yield* projectionStore.getThreadRecords(
-      threadId,
-      ["runs", "messages", "turnItems"],
-      {
-        messageIds: held.map((run) => run.userMessageId),
-        turnItemTypes: ["run_interrupt_request"],
-        turnItemRunIds: [completedRunId],
-      },
-    );
+    const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
+      runStatuses: [],
+      includeLatestExecutedRun: true,
+      messageIds: held.map((run) => run.userMessageId),
+    });
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
     if (
       latestExecutedRun(projection.runs)?.id !== completedRunId ||
-      projection.turnItems.length > 0 ||
-      worktreeSetupPending(projection)
+      (yield* projectionStore.hasRunInterruptRequest(threadId, completedRunId)) ||
+      (projection.thread.worktreePath === null &&
+        (yield* projectionStore.hasFailedWorktreeSetup(threadId)))
     )
       return;
     const { messages } = projection;

@@ -856,6 +856,9 @@ export interface ProjectionStoreV2Shape {
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
+  readonly hasFailedWorktreeSetup: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
@@ -6768,11 +6771,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT payload_json FROM orchestration_v2_projection_runs
         WHERE thread_id = ${threadId} AND status = 'queued'
           AND json_extract(payload_json, '$.queueHeld') IS 1
-        ORDER BY ordinal ASC
+          AND COALESCE(json_extract(payload_json, '$.queueHoldReason'), 'automatic') = 'automatic'
+        ORDER BY +ordinal ASC
       `.pipe(
         Effect.flatMap(decodeRows(decodeRunPayload, threadId)),
         Effect.mapError(controlReadError(threadId)),
       );
+
+    const hasFailedWorktreeSetup: ProjectionStoreV2Shape["hasFailedWorktreeSetup"] = Effect.fn(
+      "ProjectionStore.hasFailedWorktreeSetup",
+    )(
+      function* (threadId) {
+        yield* requireThread(threadId);
+        const rows = yield* sql<{ readonly found: number }>`
+          SELECT 1 AS found FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId}
+            AND status IN ('failed', 'interrupted')
+            AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.workspacePreparation.type') = 'worktree'
+          LIMIT 1`;
+        return rows.length > 0;
+      },
+      (effect, threadId) =>
+        sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+    );
 
     const getMessageCount: ProjectionStoreV2Shape["getMessageCount"] = (threadId) =>
       sql<{
@@ -9929,6 +9951,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRun: readOnReader(getRun),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
+      hasFailedWorktreeSetup: readOnReader(hasFailedWorktreeSetup),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
       hasUnpairedRunInterruptRequest: readOnReader(hasUnpairedRunInterruptRequest),
       hasRunInterruptRequest: readOnReader(hasRunInterruptRequest),
