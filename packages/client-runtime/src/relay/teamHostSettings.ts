@@ -32,7 +32,6 @@ import { sameThreadStructure } from "../state/threadDetail.ts";
 import {
   advanceToolkitPolicySummaryTracker,
   createTeamHostThreadToolsAtoms,
-  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
   extractTeamHostLease,
   INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
   sameTeamHostLease,
@@ -289,7 +288,6 @@ export function createTeamHostSettings<R, E>(
           return entry.projection;
         }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-projection:${key}:${id}`)),
       );
-      const latestSummaryVersionKeys = new Map<ThreadId, string>();
       const toolsSummaryFamily = Atom.family((id: ThreadId) => {
         let tracker = INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER;
         return Atom.make((get): ToolkitPolicySummaryObservation => {
@@ -307,7 +305,6 @@ export function createTeamHostSettings<R, E>(
             detail: detailInput,
             shell: shellThread === null ? null : { source: shellThread, sequence: shellSequence },
           });
-          latestSummaryVersionKeys.set(id, tracker.observation.versionKey);
           return tracker.observation;
         }).pipe(Atom.withLabel(`team-host-tools-summary:${key}:${id}`));
       });
@@ -341,8 +338,6 @@ export function createTeamHostSettings<R, E>(
           ),
         ),
         toolsSummary: toolsSummaryFamily,
-        readSummaryVersionKey: (id: ThreadId) =>
-          latestSummaryVersionKeys.get(id) ?? EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION.versionKey,
       };
     };
     const createLeaseTools = (
@@ -357,7 +352,6 @@ export function createTeamHostSettings<R, E>(
         shellAtom: workspace.shell,
         detailProjectionAtom: workspace.detailProjection,
         summaryAtom: workspace.toolsSummary,
-        readSummaryVersionKey: workspace.readSummaryVersionKey,
         ...(options?.readThreadTools === undefined
           ? {}
           : { readThreadTools: options.readThreadTools }),

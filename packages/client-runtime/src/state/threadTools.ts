@@ -205,12 +205,26 @@ class TeamHostToolsUnsupportedError extends Schema.TaggedError<TeamHostToolsUnsu
   {},
 ) {}
 
+class TeamHostLeaseEndedError extends Schema.TaggedError<TeamHostLeaseEndedError>()(
+  "TeamHostLeaseEndedError",
+  {},
+) {}
+
 function isTeamHostToolsUnsupportedError(error: unknown): error is TeamHostToolsUnsupportedError {
   return (
     typeof error === "object" &&
     error !== null &&
     "_tag" in error &&
     error._tag === "TeamHostToolsUnsupportedError"
+  );
+}
+
+function isTeamHostLeaseEndedError(error: unknown): error is TeamHostLeaseEndedError {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "TeamHostLeaseEndedError"
   );
 }
 
@@ -803,6 +817,9 @@ function cancelActiveFiber<E>(slot: DestinationSlot<E>): void {
   const fiber = slot.activeFiber;
   slot.activeFiber = undefined;
   if (fiber !== undefined) {
+    // Advance requestGeneration before interrupting so the cancelled fiber's
+    // observer ignores its interrupt exit while un-superseded external interrupts still settle.
+    slot.requestGeneration += 1;
     Effect.runFork(Fiber.interrupt(fiber));
   }
 }
@@ -958,8 +975,14 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
           }
         };
         if (Exit.isFailure(exit)) {
-          if (Cause.hasInterruptsOnly(exit.cause)) return;
           const failureError = Option.getOrNull(Cause.findErrorOption(exit.cause));
+          if (isTeamHostLeaseEndedError(failureError)) {
+            slot.lastSnapshot = undefined;
+            clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
+            slot.state = withAttribution({ status: "loading" as const }, liveAttribution);
+            bumpVersion();
+            return;
+          }
           if (isTeamHostToolsUnsupportedError(failureError)) {
             slot.lastSnapshot = undefined;
             clearHighestAttachmentGeneration(environmentId, effectiveThreadId);
@@ -1745,7 +1768,6 @@ export function createTeamHostThreadToolsAtoms<R, E>(
       threadId: ThreadId,
     ) => Atom.Atom<OrchestrationV2ThreadProjection | null>;
     readonly summaryAtom: (threadId: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
-    readonly readSummaryVersionKey: (threadId: ThreadId) => string;
     readonly readThreadTools?: TeamHostThreadToolsReader;
   },
 ) {
@@ -2041,22 +2063,22 @@ export function createTeamHostThreadToolsAtoms<R, E>(
   );
 
   const read: ThreadToolsReadFn<
-    ThreadToolsReadFailure | ConnectionAttemptError | TeamHostToolsUnsupportedError | E
+    | ThreadToolsReadFailure
+    | ConnectionAttemptError
+    | TeamHostToolsUnsupportedError
+    | TeamHostLeaseEndedError
+    | E
   > = ({ input }, registry) => {
     const captured = activeSessionInfo;
     if (captured === null) {
-      return Effect.interrupt;
+      return Effect.fail(new TeamHostLeaseEndedError({}));
     }
-    const expectedSummaryVersionKey = options.readSummaryVersionKey(input.threadId);
     const reader = options.readThreadTools ?? defaultTeamHostReadThreadTools;
     return options.handle
       .run(
         Effect.gen(function* () {
-          if (
-            options.readSummaryVersionKey(input.threadId) !== expectedSummaryVersionKey ||
-            !(yield* captured.isCurrentLease)
-          ) {
-            return yield* Effect.interrupt;
+          if (!(yield* captured.isCurrentLease)) {
+            return yield* new TeamHostLeaseEndedError({});
           }
           const readRace = yield* Effect.raceFirst(
             reader({
@@ -2068,12 +2090,8 @@ export function createTeamHostThreadToolsAtoms<R, E>(
             }).pipe(Effect.map((outcome) => ({ _tag: "value" as const, outcome }))),
             captured.leaseEnded.pipe(Effect.as({ _tag: "ended" as const })),
           );
-          if (
-            readRace._tag === "ended" ||
-            options.readSummaryVersionKey(input.threadId) !== expectedSummaryVersionKey ||
-            !(yield* captured.isCurrentLease)
-          ) {
-            return yield* Effect.interrupt;
+          if (readRace._tag === "ended" || !(yield* captured.isCurrentLease)) {
+            return yield* new TeamHostLeaseEndedError({});
           }
           const { outcome } = readRace;
           switch (outcome.status) {

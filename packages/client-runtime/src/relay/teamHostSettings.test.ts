@@ -2428,4 +2428,177 @@ describe("team host settings", () => {
         }
       }),
   );
+
+  it.effect(
+    "settles Team Host manual Refresh when streams catch up to the loaded policy revision and supersedes Refresh on a newer policy change",
+    () =>
+      Effect.gen(function* () {
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const rev3Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 3,
+          off: ["devices"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const makeSnapshot = (
+          summary: ToolkitPolicySummary,
+          sampledAt: number,
+        ): ThreadToolsSnapshot => ({
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          threadId: v2ThreadId,
+          sampledAt,
+          policy: {
+            revision: summary.revision,
+            off: summary.off,
+            unknownOffCount: summary.unknownOffCount,
+            restrictedWork: summary.restrictedWork,
+            edit: "read_only",
+          },
+        });
+
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const secondReadStarted = yield* Deferred.make<void>();
+        const secondReadReply = yield* Deferred.make<ThreadToolsSnapshot>();
+        const thirdReadStarted = yield* Deferred.make<void>();
+        const thirdReadInterrupted = yield* Deferred.make<void>();
+        let calls = 0;
+
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          rpcReadThreadTools: () => {
+            calls += 1;
+            if (calls === 1) {
+              return Effect.succeed(makeSnapshot(rev2Summary, 1_700_000_801_000));
+            }
+            if (calls === 2) {
+              return Deferred.succeed(secondReadStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(secondReadReply)),
+              );
+            }
+            if (calls === 3) {
+              return Deferred.succeed(thirdReadStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(thirdReadInterrupted, undefined)),
+              );
+            }
+            return Effect.succeed(makeSnapshot(rev3Summary, 1_700_000_804_000));
+          },
+        });
+
+        yield* queueLease({ permissions: viewerAccess.permissions, shellItems, threadItems });
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+        const workspace = settings.workspace(registry, row)!;
+
+        // Initial streams have NO policy summary yet (absent:0).
+        yield* Queue.offer(shellItems, {
+          kind: "snapshot",
+          snapshot: { ...v2ShellSnapshot, snapshotSequence: 10, threads: [v2ThreadShell] },
+        });
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: v2Projection,
+        });
+        yield* AtomRegistry.mount(registry, workspace.shell);
+        yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+        yield* AtomRegistry.toStream(registry, workspace.shell).pipe(
+          Stream.filter((item) => item._tag === "Success" && item.value?.snapshotSequence === 10),
+          Stream.runHead,
+        );
+        yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
+          Stream.filter((item) => item._tag === "Success" && item.value !== null),
+          Stream.runHead,
+        );
+
+        const summaryAtom = workspace.toolsSummary(v2ThreadId);
+        yield* AtomRegistry.mount(registry, summaryAtom);
+        expect(registry.get(summaryAtom).versionKey).toBe("absent:0");
+
+        // Expand Tools: read #1 succeeds with rev 2 before streams catch up.
+        const toolsAtom = workspace.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(registry, toolsAtom);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(calls).toBe(1);
+
+        // Press Refresh while streams still report absent:0; hold read #2 in flight.
+        registry.refresh(toolsAtom);
+        yield* Deferred.await(secondReadStarted);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "loading"),
+          Stream.runHead,
+        );
+
+        // Detail catches up to rev 2 (matching the loaded sample) while Refresh is in flight.
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 20,
+          event: {
+            id: EventId.make("evt-catchup-20"),
+            type: "thread.metadata-updated",
+            threadId: v2ThreadId,
+            occurredAt: v2Now,
+            payload: {
+              ...v2Projection.thread,
+              toolkitPolicySummary: rev2Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+        yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+          Stream.filter((obs) => obs.present && obs.summary?.revision === 2),
+          Stream.runHead,
+        );
+
+        // Releasing read #2 MUST settle toolsAtom to ready (Refresh re-enabled), never leave it loading.
+        yield* Deferred.succeed(secondReadReply, makeSnapshot(rev2Summary, 1_700_000_802_000));
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_802_000,
+          ),
+          Stream.runHead,
+        );
+        expect(calls).toBe(2);
+
+        // A genuinely newer policy (rev 3) while another Refresh is in flight still supersedes Refresh.
+        registry.refresh(toolsAtom);
+        yield* Deferred.await(thirdReadStarted);
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 25,
+          event: {
+            id: EventId.make("evt-rev3-25"),
+            type: "thread.metadata-updated",
+            threadId: v2ThreadId,
+            occurredAt: v2Now,
+            payload: {
+              ...v2Projection.thread,
+              toolkitPolicySummary: rev3Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+        yield* Deferred.await(thirdReadInterrupted);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter(
+            (state) =>
+              state.status === "ready" &&
+              state.snapshot.policy.revision === 3 &&
+              state.snapshot.sampledAt === 1_700_000_804_000,
+          ),
+          Stream.runHead,
+        );
+        expect(calls).toBe(4);
+      }),
+  );
 });

@@ -2994,6 +2994,65 @@ describe("threadTools state", () => {
       }),
   );
 
+  it.effect(
+    "settles an un-superseded interrupted read to unavailable error instead of hanging in loading while ignoring controller cancellations",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const contextAtom = Atom.make(baseContext);
+        const firstInterrupted = yield* Deferred.make<void>();
+        const secondReply = yield* Deferred.make<ThreadToolsSnapshot>();
+        const thirdInterrupted = yield* Deferred.make<void>();
+        let calls = 0;
+
+        const tools = createThreadToolsAtoms({
+          contextAtom: () => contextAtom,
+          read: () => {
+            calls += 1;
+            if (calls === 1) {
+              // Un-superseded external interrupt while the slot stays mounted on the same request.
+              return Effect.interrupt.pipe(
+                Effect.onInterrupt(() => Deferred.succeed(firstInterrupted, undefined)),
+              );
+            }
+            if (calls === 2) {
+              return Deferred.await(secondReply);
+            }
+            // Third read is cancelled by a controller transition (grant downgrade -> forbidden).
+            return Effect.never.pipe(
+              Effect.onInterrupt(() => Deferred.succeed(thirdInterrupted, undefined)),
+            );
+          },
+        });
+
+        const atom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        yield* AtomRegistry.mount(registry, atom);
+        yield* Deferred.await(firstInterrupted);
+        expect(yield* awaitStatus(registry, atom, "error")).toEqual(
+          Option.some({ status: "error", reason: "unavailable" }),
+        );
+
+        // Manual refresh recovers cleanly to ready, then another un-superseded interrupt preserves previous.
+        registry.refresh(atom);
+        expect(registry.get(atom)).toEqual({ status: "loading" });
+        yield* Deferred.succeed(secondReply, ownerWarmSnapshot);
+        expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+        );
+
+        // Controller-initiated cancellation (forbidden) must NOT revert forbidden to error.
+        registry.refresh(atom);
+        expect(registry.get(atom)).toEqual({ status: "loading", previous: ownerWarmSnapshot });
+        registry.set(contextAtom, { ...baseContext, grant: "forbidden", grantGeneration: 2 });
+        yield* Deferred.await(thirdInterrupted);
+        expect(registry.get(atom)).toEqual({ status: "forbidden" });
+      }),
+  );
+
   it("formats valid timestamps and returns null for out-of-range or unformattable values", () => {
     expect(formatThreadToolsTimestamp(1_700_000_000_000, "en-US")).toEqual(expect.any(String));
     expect(formatThreadToolsTimestamp(8_640_000_000_000_000, "en-US")).toEqual(expect.any(String));
