@@ -2224,6 +2224,209 @@ describe("threadTools state", () => {
           );
           unmount();
         }
+
+        // 3. A newer attachmentGeneration reply whose policy is stale still advances the
+        //    per-target watermark before policy reconciliation starts a retry, so a lower
+        //    generation reply carrying the current policy cannot settle ready.
+        {
+          const policySummary: ToolkitPolicySummary = {
+            version: 1,
+            revision: 2,
+            off: ["browser"],
+            unknownOffCount: 1,
+            restrictedWork: "active",
+          };
+          const contextAtom = Atom.make({ ...baseContext, summary: policySummary });
+          const replies: ReadonlyArray<ThreadToolsSnapshot> = [
+            {
+              ...ownerWarmSnapshot,
+              attachmentGeneration: 6,
+              policy: { ...ownerWarmSnapshot.policy, revision: 1 },
+            },
+            {
+              ...revisionTwoSnapshot,
+              threadId: THREAD_ID,
+              attachmentGeneration: 5,
+            },
+          ];
+          let reads = 0;
+          const tools = createThreadToolsAtoms({
+            contextAtom: () => contextAtom,
+            read: () => Effect.sync(() => replies[Math.min(reads++, 1)]!),
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          const state = registry.get(atom);
+          expect(state.status).toBe("stale");
+          expect(reads).toBe(3);
+          unmount();
+        }
+
+        // 4. A shell-side provider instance / active provider-thread switch supersedes a pending
+        //    warm-detail read and withholds ready while shell and detail disagree, then settles
+        //    ready once warm detail catches up (while ordinary status/time ticks still cause nothing).
+        {
+          const oldProvider = ProviderInstanceId.make("old-provider");
+          const newProvider = ProviderInstanceId.make("new-provider");
+          const oldThread = ProviderThreadId.make("old-provider-thread");
+          const newThread = ProviderThreadId.make("new-provider-thread");
+          const makeShellRow = (
+            providerInstanceId: ProviderInstanceId,
+            activeProviderThreadId: ProviderThreadId,
+          ) =>
+            presentThreadShell(ENV_A, {
+              ...v2ThreadShell,
+              id: THREAD_ID,
+              providerInstanceId,
+              activeProviderThreadId,
+            });
+          const makeDetailRow = (
+            providerInstanceId: ProviderInstanceId,
+            activeProviderThreadId: ProviderThreadId,
+          ) =>
+            ({
+              ...v2Projection,
+              thread: {
+                ...v2Projection.thread,
+                id: THREAD_ID,
+                providerInstanceId,
+                activeProviderThreadId,
+              },
+            }) as unknown as ThreadStructure;
+          const shellAtom = Atom.make<EnvironmentThreadShell | null>(
+            makeShellRow(oldProvider, oldThread),
+          );
+          const detailAtom = Atom.make<ThreadStructure | null>(
+            makeDetailRow(oldProvider, oldThread),
+          );
+          const firstReply = yield* Deferred.make<ThreadToolsSnapshot>();
+          const firstInterrupted = yield* Deferred.make<void>();
+          const secondReply = yield* Deferred.make<ThreadToolsSnapshot>();
+          let calls = 0;
+          const tools = createEnvironmentThreadToolsAtoms(makeEmptyRuntime(), {
+            serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+            sessionStateAtom: () => Atom.make(allowedSession),
+            threadShellAtom: () => shellAtom,
+            threadStructureAtom: () => detailAtom,
+            read: () => {
+              calls += 1;
+              if (calls === 1) {
+                return Deferred.await(firstReply).pipe(
+                  Effect.onInterrupt(() => Deferred.succeed(firstInterrupted, undefined)),
+                );
+              }
+              if (calls === 2) {
+                return Deferred.await(secondReply);
+              }
+              return Effect.succeed({
+                ...ownerWarmSnapshot,
+                sampledAt: ownerWarmSnapshot.sampledAt + calls * 1_000,
+                attachmentGeneration: 6,
+              });
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(calls).toBe(1);
+
+          // Shell switches provider instance + active provider thread while warm detail still lags.
+          registry.set(shellAtom, makeShellRow(newProvider, newThread));
+          yield* Deferred.await(firstInterrupted);
+          yield* Deferred.succeed(firstReply, ownerWarmSnapshot);
+          expect(registry.get(atom).status).not.toBe("ready");
+          expect(calls).toBe(2);
+
+          // Even if the replacement read replies while shell and detail still disagree,
+          // the sample is withheld from ready until both streams agree.
+          yield* Deferred.succeed(secondReply, {
+            ...ownerWarmSnapshot,
+            sampledAt: ownerWarmSnapshot.sampledAt + 2_000,
+            attachmentGeneration: 5,
+          });
+          expect(yield* awaitStatus(registry, atom, "stale")).toEqual(
+            Option.some({
+              status: "stale",
+              snapshot: {
+                ...ownerWarmSnapshot,
+                sampledAt: ownerWarmSnapshot.sampledAt + 2_000,
+                attachmentGeneration: 5,
+              },
+            }),
+          );
+
+          // Once warm detail catches up to the new attachment identity, it fetches and settles ready.
+          registry.set(detailAtom, makeDetailRow(newProvider, newThread));
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({
+              status: "ready",
+              snapshot: {
+                ...ownerWarmSnapshot,
+                sampledAt: ownerWarmSnapshot.sampledAt + 3_000,
+                attachmentGeneration: 6,
+              },
+            }),
+          );
+          expect(calls).toBe(3);
+          unmount();
+        }
+
+        // 5. Generation watermarks live in collectible registry nodes with an explicit idle
+        //    lifetime rather than an unbounded Map, and are released when reclaimed on close.
+        {
+          const contextAtom = Atom.make({ ...baseContext, attachmentGeneration: undefined });
+          let replyGen = 6;
+          const tools = createThreadToolsAtoms({
+            contextAtom: () => contextAtom,
+            watermarkIdleTtlMs: 0,
+            read: () =>
+              Effect.sync(() => ({
+                ...ownerWarmSnapshot,
+                attachmentGeneration: replyGen,
+              })),
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(registry.get(atom)).toEqual({
+            status: "ready",
+            snapshot: { ...ownerWarmSnapshot, attachmentGeneration: 6 },
+          });
+
+          const watermarkReclaimed = yield* Deferred.make<void>();
+          const prevOnNodeRemoved = registry.onNodeRemoved;
+          registry.onNodeRemoved = (node) => {
+            prevOnNodeRemoved?.(node);
+            if (
+              node.atom.label?.[0] ===
+              `thread-tools:attachment-watermark:${ENV_A}\u0000${THREAD_ID}`
+            ) {
+              Deferred.doneUnsafe(watermarkReclaimed, Exit.void);
+            }
+          };
+          unmount();
+          yield* Deferred.await(watermarkReclaimed);
+          registry.onNodeRemoved = prevOnNodeRemoved;
+
+          // After the watermark node has been reclaimed, a fresh open starts with no stale entry.
+          replyGen = 4;
+          const remount = registry.mount(atom);
+          expect(registry.get(atom)).toEqual({
+            status: "ready",
+            snapshot: { ...ownerWarmSnapshot, attachmentGeneration: 4 },
+          });
+          remount();
+        }
       }),
   );
 

@@ -1903,7 +1903,13 @@ describe("team host settings", () => {
           snapshot: {
             ...v2ShellSnapshot,
             snapshotSequence: 10,
-            threads: [{ ...v2ThreadShell, activeProviderThreadId: nativeRowId }],
+            threads: [
+              {
+                ...v2ThreadShell,
+                providerInstanceId: instanceId,
+                activeProviderThreadId: nativeRowId,
+              },
+            ],
           },
         });
         yield* Queue.offer(threadItems, {
