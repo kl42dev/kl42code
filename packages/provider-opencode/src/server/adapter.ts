@@ -406,9 +406,7 @@ interface ActiveOpenCodeTurn {
   priorWakeSettled: Deferred.Deferred<void> | null;
   readonly isCompaction: boolean;
   readonly isContinuation: boolean;
-  compactionDispatched: boolean;
   summarizePending: boolean;
-  compactedObserved: boolean;
   interrupted: boolean;
   finalized: boolean;
   contextOverflow: OrchestrationV2ProviderFailure | null;
@@ -2794,9 +2792,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             priorWakeSettled: null,
             isCompaction: false,
             isContinuation: false,
-            compactionDispatched: false,
             summarizePending: false,
-            compactedObserved: false,
             interrupted: false,
             finalized: false,
             contextOverflow: null,
@@ -2944,7 +2940,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
         ) {
-          turn.compactedObserved = true;
           turn.contextOverflow = null;
           // OpenCode 1.x session.compacted carries no event ID or causal order; park policy
           // qualification for this turn while preserving legacy billing and display behavior.
@@ -3370,11 +3365,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             case "session.compacted": {
               const state = threads.get(event.properties.sessionID);
               if (state?.activeTurn !== undefined && state.activeTurn !== null) {
-                if (
-                  state.activeTurn.isCompaction &&
-                  state.activeTurn.policyActive &&
-                  (historicalRoot || !state.activeTurn.compactionDispatched)
-                ) {
+                // OpenCode 1.x session.compacted carries only sessionID with no operation ID;
+                // on a policy-active compact turn, the session.summarize RPC result is authoritative.
+                if (state.activeTurn.isCompaction && state.activeTurn.policyActive) {
                   return;
                 }
                 yield* recordNativeCompaction(state, state.activeTurn);
@@ -4173,9 +4166,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 priorWakeSettled: null,
                 isCompaction,
                 isContinuation: continuation,
-                compactionDispatched: false,
                 summarizePending: isCompaction && hasAdmittedContextPolicy(turnInput.contextPolicy),
-                compactedObserved: false,
                 interrupted: false,
                 finalized: false,
                 contextOverflow: null,
@@ -4301,11 +4292,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 }
               }
               if (isCompaction) {
-                yield* eventPermit.withPermit(
-                  Effect.sync(() => {
-                    turn.compactionDispatched = true;
-                  }),
-                );
                 yield* sdkCall(
                   "session.summarize",
                   { sessionID: sessionId, ...parsedModel, auto: false },
@@ -4351,11 +4337,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                             },
                           );
                         }
-                        if (
-                          turn.policyActive &&
-                          responseData === false &&
-                          !turn.compactedObserved
-                        ) {
+                        if (turn.policyActive && responseData === false) {
                           return yield* finalizeTurn(
                             state,
                             turn,

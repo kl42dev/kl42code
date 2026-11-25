@@ -688,15 +688,45 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             tokens: { input: 24_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
           }),
           event("session.execution.succeeded", { sessionID: SESSION }),
-          // Turn 4: explicit compact observing session.compaction.failed
+          // Turn 4: explicit compact observing owned session.compaction.failed
           out("session.compact", { sessionID: SESSION, id: "<any>" }),
           compactAccepted,
-          event("session.compaction.started", { sessionID: SESSION, reason: "manual", recent: "" }),
-          event("session.compaction.failed", {
-            sessionID: SESSION,
-            reason: "manual",
-            error: { type: "CompactionError", message: "Provider rejected summary request." },
-          }),
+          {
+            type: "emit_inbound",
+            frame: {
+              type: "sdk.event",
+              event: {
+                id: "evt_oc2_cmp_fail_start",
+                created: 1,
+                type: "session.compaction.started",
+                data: {
+                  sessionID: SESSION,
+                  reason: "manual",
+                  recent: "",
+                  inputID: `msg_t3_turn_${SESSION}:attempt:oc2-policy-4`,
+                },
+                durable: { aggregateID: SESSION, seq: 100, version: 1 },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            frame: {
+              type: "sdk.event",
+              event: {
+                id: "evt_oc2_cmp_fail_end",
+                created: 1,
+                type: "session.compaction.failed",
+                data: {
+                  sessionID: SESSION,
+                  reason: "manual",
+                  inputID: `msg_t3_turn_${SESSION}:attempt:oc2-policy-4`,
+                  error: { type: "CompactionError", message: "Provider rejected summary request." },
+                },
+                durable: { aggregateID: SESSION, seq: 101, version: 1 },
+              },
+            },
+          },
           event("session.execution.succeeded", { sessionID: SESSION }),
           // Turn 5: explicit compact native no-op (execution succeeds without compaction.ended)
           out("session.compact", { sessionID: SESSION, id: "<any>" }),
@@ -1320,6 +1350,24 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           reply("message.list", { data: messages, cursor: {} }),
         ];
 
+        const durableEvent = (
+          id: string,
+          seq: number,
+          type: string,
+          data: Record<string, unknown>,
+        ): ProviderReplayEntry => ({
+          type: "emit_inbound",
+          frame: {
+            type: "sdk.event",
+            event: {
+              id,
+              created: 1,
+              type,
+              data,
+              durable: { aggregateID: SESSION, seq, version: 1 },
+            },
+          },
+        });
         const gate = makeProviderReplayGate(["after-wake"]);
         const { runtime, thread: initialThread } = yield* resumed(
           [
@@ -1334,7 +1382,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
               { id: "msg_idle_p2_5_2", time: { created: 2 }, type: "idle", outcome: "succeeded" },
               { id: compactPromptId(2), time: { created: 1 }, text: "/compact", type: "user" },
             ]),
-            // Turn 3: reconnect backfill idle(succeeded) with completed compaction receipt succeeds.
+            // Turn 3: reconnect backfill idle(succeeded) with owned completed compaction receipt succeeds.
             out("session.compact", { sessionID: SESSION, id: compactPromptId(3) }),
             compactAccepted(3),
             ...reconnectWith([
@@ -1349,22 +1397,71 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
                 recent: "",
               },
             ]),
-            // Turn 4: events-before-ACK completes cleanly once compaction.ended + execution.succeeded arrive.
+            // Turn 4: events-before-ACK with matching inputID + advancing seq completes cleanly.
             out("session.compact", { sessionID: SESSION, id: compactPromptId(4) }),
-            event("session.compaction.started", {
+            durableEvent("evt_cmp_start_4", 40, "session.compaction.started", {
               sessionID: SESSION,
               reason: "manual",
               recent: "",
+              inputID: compactPromptId(4),
             }),
-            event("session.compaction.ended", {
+            durableEvent("evt_cmp_end_4", 41, "session.compaction.ended", {
               sessionID: SESSION,
               reason: "manual",
               text: "Events before ACK summary",
               recent: "",
             }),
-            event("session.execution.succeeded", { sessionID: SESSION }),
+            durableEvent("evt_exec_ok_4", 42, "session.execution.succeeded", {
+              sessionID: SESSION,
+            }),
             compactAccepted(4),
-            // Turn 5: native wake arrives during async preparation (permission update) before compact dispatch.
+            // Turn 5 (P2-3): foreign live compaction.started (mismatched inputID) + compaction.ended must fail.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(5) }),
+            compactAccepted(5),
+            durableEvent("evt_cmp_start_foreign", 50, "session.compaction.started", {
+              sessionID: SESSION,
+              reason: "manual",
+              recent: "",
+              inputID: "msg_foreign_compact_prompt",
+            }),
+            durableEvent("evt_cmp_end_foreign", 51, "session.compaction.ended", {
+              sessionID: SESSION,
+              reason: "manual",
+              text: "Foreign compaction summary",
+              recent: "",
+            }),
+            durableEvent("evt_exec_ok_5", 52, "session.execution.succeeded", {
+              sessionID: SESSION,
+            }),
+            // Turn 6 (P2-3): uncorrelated live compaction.ended (no matching started) must fail.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(6) }),
+            compactAccepted(6),
+            durableEvent("evt_cmp_end_uncorr", 60, "session.compaction.ended", {
+              sessionID: SESSION,
+              reason: "manual",
+              text: "Uncorrelated summary",
+              recent: "",
+            }),
+            durableEvent("evt_exec_ok_6", 61, "session.execution.succeeded", {
+              sessionID: SESSION,
+            }),
+            // Turn 7 (P2-3): reconnect backfill with foreign compaction row id !== promptId must fail.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(7) }),
+            compactAccepted(7),
+            ...reconnectWith([
+              { id: "msg_idle_p2_5_7", time: { created: 3 }, type: "idle", outcome: "succeeded" },
+              {
+                id: "msg_unrelated_compaction_receipt",
+                time: { created: 2 },
+                type: "compaction",
+                status: "completed",
+                reason: "manual",
+                summary: "Unrelated compaction row",
+                recent: "",
+              },
+              { id: compactPromptId(7), time: { created: 1 }, text: "/compact", type: "user" },
+            ]),
+            // Turn 8: native wake arrives during async preparation (permission update) before compact dispatch.
             out("agent.list", { "location[directory]": WORK }),
             reply("agent.list", agentList),
             out("session.update", { sessionID: SESSION, permissions: "<any>" }),
@@ -1426,6 +1523,18 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         assert.equal(t4.terminal.status, "completed");
         assert.equal(t4.compactions.filter((c) => c.status === "completed").length, 1);
 
+        const t5 = yield* runCompact(5);
+        assert.equal(t5.terminal.status, "failed");
+        assert.deepEqual(t5.compactions, []);
+
+        const t6 = yield* runCompact(6);
+        assert.equal(t6.terminal.status, "failed");
+        assert.deepEqual(t6.compactions, []);
+
+        const t7 = yield* runCompact(7);
+        assert.equal(t7.terminal.status, "failed");
+        assert.deepEqual(t7.compactions, []);
+
         const wakeObserved = yield* runtime.events.pipe(
           Stream.filter(
             (e) => e.type === "provider_thread.updated" && e.pendingBackgroundWork === true,
@@ -1434,21 +1543,21 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           Stream.runDrain,
           Effect.forkScoped,
         );
-        const t5Fiber = yield* runtime.compactThread!({
+        const t8Fiber = yield* runtime.compactThread!({
           ...turnInput(currentThread, bigPickle, "approval-required"),
-          runId: RunId.make("run:oc2-p2-5-5"),
-          runOrdinal: 5,
-          providerTurnOrdinal: 5,
-          attemptId: RunAttemptId.make("attempt:oc2-p2-5-5"),
-          rootNodeId: NodeId.make("node:oc2-p2-5-5"),
+          runId: RunId.make("run:oc2-p2-5-8"),
+          runOrdinal: 8,
+          providerTurnOrdinal: 8,
+          attemptId: RunAttemptId.make("attempt:oc2-p2-5-8"),
+          rootNodeId: NodeId.make("node:oc2-p2-5-8"),
           contextPolicy: policySnapshot,
           contextPolicyAttachment: { ...attachment, providerThreadId: currentThread.id },
         }).pipe(Effect.flip, Effect.forkScoped);
         yield* Fiber.join(wakeObserved);
         gate.release("after-wake");
-        const t5Error = yield* Fiber.join(t5Fiber);
-        assert(t5Error._tag === "ProviderAdapterProtocolError");
-        assert.equal(t5Error.reason, "previous_turn_active");
+        const t8Error = yield* Fiber.join(t8Fiber);
+        assert(t8Error._tag === "ProviderAdapterProtocolError");
+        assert.equal(t8Error.reason, "previous_turn_active");
       }),
   );
 

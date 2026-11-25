@@ -2817,6 +2817,27 @@ describe("OpenCodeAdapterV2", () => {
           nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root-p2-5" } }),
         );
         yield* Effect.promise(() => nativeEvents.push(status("idle", "root-p2-5")));
+
+        // 5. P2-3: Unidentifiable live session.compacted while summarize is pending must NOT override { data: false }.
+        const rpc5Started = promiseGate<void>();
+        const rpc5Result = promiseGate<{ data?: boolean; error?: unknown }>();
+        summarizeHandler = () => {
+          rpc5Started.resolve();
+          return rpc5Result.promise;
+        };
+        const h5 = yield* startCompact();
+        yield* Effect.promise(() => rpc5Started.promise);
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root-p2-5" } }),
+        );
+        // Pushing a follow-up event drains the prior session.compacted through the SSE loop deterministically.
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.idle", properties: { sessionID: "root-p2-5" } }),
+        );
+        rpc5Result.resolve({ data: false });
+        const r5 = yield* collectResult(h5);
+        assert.equal(r5.terminal.status, "failed");
+        assert.deepEqual(r5.compactions, []);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

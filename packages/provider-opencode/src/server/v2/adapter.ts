@@ -274,6 +274,7 @@ interface ActiveTurn {
   compactionFailed: string | undefined;
   before: string | null | undefined;
   compaction: { readonly nativeId: string; readonly startedAt: DateTime.Utc } | undefined;
+  ownedCompaction: { readonly aggregateID: string; readonly startSeq: number } | undefined;
   compactions: number;
   todoPlanId: PlanId | undefined;
   retry:
@@ -1769,6 +1770,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       compactionFailed: undefined,
       before: undefined,
       compaction: undefined,
+      ownedCompaction: undefined,
       compactions: 0,
       todoPlanId: undefined,
       retry: undefined,
@@ -3105,18 +3107,47 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.tools.delete(event.data.id);
           return;
         }
-        case "session.compaction.started":
+        case "session.compaction.started": {
+          if (turn.policyActive === true && turn.isCompactionTurn === true) {
+            const promptId = promptOf(turn.providerTurn);
+            if (
+              event.data.reason !== "manual" ||
+              promptId === undefined ||
+              event.data.inputID !== promptId
+            ) {
+              return;
+            }
+            turn.ownedCompaction = {
+              aggregateID: event.durable.aggregateID,
+              startSeq: event.durable.seq,
+            };
+          }
           turn.compaction = {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
           };
           return yield* emitCompaction(state, turn, "running");
+        }
         case "session.compaction.ended": {
           if (turn.policyActive !== true) {
             return yield* emitCompaction(state, turn, "completed", event.data.text);
           }
           const eventSeq = event.durable.seq;
           const terminalKey = `ended:${event.id}:${eventSeq}`;
+          if (turn.isCompactionTurn === true) {
+            const owned = turn.ownedCompaction;
+            if (
+              owned === undefined ||
+              event.data.reason !== "manual" ||
+              event.durable.aggregateID !== owned.aggregateID ||
+              eventSeq <= owned.startSeq
+            ) {
+              return;
+            }
+            turn.ownedCompaction = undefined;
+            turn.seenCompactionTerminals.add(terminalKey);
+            return yield* emitCompaction(state, turn, "completed", event.data.text);
+          }
           if (turn.compaction === undefined && turn.seenCompactionTerminals.has(terminalKey)) {
             return;
           }
@@ -3133,6 +3164,32 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           }
           const eventSeq = event.durable.seq;
           const terminalKey = `failed:${event.id}:${eventSeq}`;
+          if (turn.isCompactionTurn === true) {
+            const promptId = promptOf(turn.providerTurn);
+            const owned = turn.ownedCompaction;
+            const matchesInputId =
+              promptId !== undefined &&
+              event.data.inputID !== undefined &&
+              event.data.inputID === promptId;
+            const matchesOpenStart =
+              owned !== undefined &&
+              event.durable.aggregateID === owned.aggregateID &&
+              eventSeq > owned.startSeq &&
+              (event.data.inputID === undefined || event.data.inputID === promptId);
+            if (event.data.reason !== "manual" || (!matchesInputId && !matchesOpenStart)) {
+              return;
+            }
+            turn.ownedCompaction = undefined;
+            turn.seenCompactionTerminals.add(terminalKey);
+            if (matchesInputId) {
+              turn.compaction ??= {
+                nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
+                startedAt: yield* DateTime.now,
+              };
+            }
+            turn.compactionFailed = event.data.error.message;
+            return yield* emitCompaction(state, turn, "failed", event.data.error.message);
+          }
           if (turn.compaction === undefined && turn.seenCompactionTerminals.has(terminalKey)) {
             return;
           }
@@ -3830,13 +3887,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             yield* emitRetry(state, turn, "completed");
             turn.retry = undefined;
           }
+          const expectedCompactId =
+            turn.policyActive === true && turn.isCompactionTurn === true
+              ? promptOf(turn.providerTurn)
+              : undefined;
           for (const message of recent.toReversed()) {
             if (
-              turn.policyActive === true &&
-              turn.isCompactionTurn === true &&
+              expectedCompactId !== undefined &&
               message.type === "compaction" &&
               state.active === turn
             ) {
+              if (message.id !== expectedCompactId || message.reason !== "manual") {
+                continue;
+              }
               if (message.status === "completed" && !turn.compactionSucceeded) {
                 turn.compaction ??= {
                   nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
