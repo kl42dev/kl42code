@@ -1365,6 +1365,7 @@ it.each([
     using _observeSession = { [Symbol.dispose]: backend.registry.mount(sessionState) };
     await vi.waitFor(() => expect(backend.registry.get(sessionState)._tag).toBe("Success"));
     const sessionRequestsBeforeOpen = backend.sessionRequests.mock.calls.length;
+    using consoleError = vi.spyOn(console, "error");
     await using screen = await render(
       <RegistryContext.Provider value={backend.registry}>
         <ThreadTasksOverrideProvider
@@ -1419,6 +1420,7 @@ it.each([
     await expect
       .element(screen.getByRole("button", { name: "Tools", exact: true }))
       .toHaveAttribute("aria-expanded", "false");
+    expect(consoleError).not.toHaveBeenCalled();
   },
 );
 

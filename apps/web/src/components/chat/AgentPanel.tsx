@@ -377,7 +377,7 @@ export function LinkedAgentPanel({
     <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
       {supportsTasks ? (
         <LinkedAgentTasksSection
-          key={targetKey}
+          key={`tasks:${targetKey}`}
           viaEnvironmentId={target.viaEnvironmentId}
           environmentId={target.environmentId}
           threadId={target.threadId}
@@ -388,7 +388,7 @@ export function LinkedAgentPanel({
           focusOnMount={focusOnMount}
         />
       ) : null}
-      <LinkedAgentMetaSection key={targetKey} target={target} />
+      <LinkedAgentMetaSection key={`meta:${targetKey}`} target={target} />
     </ScrollArea>
   );
 }
