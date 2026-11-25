@@ -754,8 +754,9 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: MessageResolver): s
           );
     case "run_interrupt_request":
     case "run_interrupt_result":
-    case "system_notice":
       return item.message || null;
+    case "system_notice":
+      return systemNoticeMessage(item, resolve) || null;
     case "error":
       return item.failure.message;
     case "compaction":
@@ -904,7 +905,9 @@ function toFeedActivity(
         ? readPaths.join("\n") || null
         : item.type === "notification"
           ? item.detail?.trim() || null
-          : formatItemFullDetail(row, item),
+          : item.type === "system_notice" && item.noticeCode !== undefined
+            ? summary || null
+            : formatItemFullDetail(row, item),
   );
   const getCopyText = memoizeValue(() =>
     item.type === "proposed_plan"
