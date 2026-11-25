@@ -20225,6 +20225,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const cancelPendingStarts: Array<ThreadTaskPendingStartCancellation> = [];
         const outcomes: Array<ThreadTaskStopPlannedTargetOutcome> = [];
         const cancelledRunIds = new Set<RunId>();
+        const queueRunIds = new Set<RunId>();
         let preCommitAggregateStartMissed = false;
         const plannedCohortParentRunIds = new Set<RunId>(
           decision.targets.flatMap((target) =>
@@ -20346,6 +20347,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 break;
               }
 
+              queueRunIds.add(run.id);
               if (target.disposition === "hold") {
                 if (
                   run.queueHeld !== true ||
@@ -20526,6 +20528,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 cancelQueuedDelivery,
               });
               if (cancelQueuedDelivery && deliveryRun?.status === "queued") {
+                queueRunIds.add(deliveryRun.id);
                 cancelledRunIds.add(deliveryRun.id);
               }
               yield* syncProjectionFromPending();
@@ -20769,6 +20772,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId,
             events: emittedEvents,
             cancelPendingStarts,
+            queueRunIds: [...queueRunIds],
             writeReceipt: input.writeReceipt({ outcomes }),
             ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
           })
@@ -20781,8 +20785,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { status: "thread_deleted" } as const;
         }
 
-        // Start CAS missed: the attempted SQLite transaction rolled back completely.
-        // Still under the same thread lock, commit a receipt-only stale refusal under the original request ID.
+        // The plan rolled back, so the original request ID can record the refusal under the same lock.
         return yield* commitStaleRefusal();
       }),
     );
@@ -20969,6 +20972,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   commandId,
                   events: yield* Ref.get(eventsRef),
                   cancelPendingStarts: [],
+                  queueRunIds: [childRun.id],
                   ...(input.authorize !== undefined ? { verifyAuthorized: input.authorize() } : {}),
                   writeReceipt: input.commitReceiptInTx(outcome),
                   ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
@@ -20989,7 +20993,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
               return {
                 kind: "outcome",
-                outcome: { state: "refused", reason: "thread_deleted" },
+                outcome: {
+                  state: "refused",
+                  reason:
+                    committed.status === "queue_cas_missed" ? "stale_generation" : "thread_deleted",
+                },
               } as const;
             }
 

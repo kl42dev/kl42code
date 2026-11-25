@@ -76,15 +76,22 @@ interface ProtectedSteerRow {
   readonly disposition: ProtectedSteerDisposition | null;
 }
 
+export const protectedSteerSlotsQuery = (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+  runIds?: ReadonlyArray<RunId>,
+) => sql<{ readonly runId: RunId; readonly queueOrdinal: number }>`
+  SELECT follow_run_id AS runId, queue_ordinal AS queueOrdinal
+  FROM orchestration_v2_pi_durable_protected_steers WHERE thread_id = ${threadId}
+    AND (disposition IS NULL OR disposition = 'queued')
+    ${runIds === undefined ? sql`` : sql`AND follow_run_id IN (SELECT value FROM json_each(${JSON.stringify(runIds)}))`}
+`;
+
 export const pendingProtectedSteerSlots = Effect.fn(
   "PiDurableDeliveryStore.pendingProtectedSteerSlots",
 )(function* (threadId: ThreadId) {
   const sql = yield* SqlClient.SqlClient;
-  return yield* sql<{ readonly runId: RunId; readonly queueOrdinal: number }>`
-      SELECT follow_run_id AS runId, queue_ordinal AS queueOrdinal
-      FROM orchestration_v2_pi_durable_protected_steers WHERE thread_id = ${threadId}
-        AND (disposition IS NULL OR disposition = 'queued')
-    `.pipe(NodeSqliteClient.readOnly);
+  return yield* protectedSteerSlotsQuery(sql, threadId).pipe(NodeSqliteClient.readOnly);
 });
 
 export type PiDurableLinkedReadinessReason =
@@ -345,6 +352,22 @@ export const reserveProtectedSteer = Effect.fn("PiDurableDeliveryStore.reservePr
   },
 );
 
+const promotedFollowUpState = Effect.fn("PiDurableDeliveryStore.promotedFollowUpState")(function* ({
+  promoted,
+  delivery,
+  followUp,
+}: PiDurableProtectedSteerState) {
+  if (!promoted) return "available";
+  const sql = yield* SqlClient.SqlClient;
+  const [queued] = yield* sql<{ readonly explicit_hold: number }>`
+      SELECT COALESCE(json_extract(payload_json, '$.queueHoldReason'), 'automatic') <> 'automatic' AS explicit_hold
+      FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${delivery.threadId} AND run_id = ${followUp.runId} AND status = 'queued'
+        AND json_extract(payload_json, '$.activeAttemptId') = ${followUp.attemptId}
+    `.pipe(NodeSqliteClient.readOnly);
+  return queued === undefined ? "missing" : queued.explicit_hold === 1 ? "held" : "available";
+});
+
 export const authorizeProtectedSteer = Effect.fn("PiDurableDeliveryStore.authorizeProtectedSteer")(
   function* (claim: PiDurableClaim, owner: PiDurableRecoveryOwner) {
     const state = yield* getProtectedSteer(claim.effectId);
@@ -355,7 +378,8 @@ export const authorizeProtectedSteer = Effect.fn("PiDurableDeliveryStore.authori
       source.fence !== null ||
       source.owner?.epoch !== owner.epoch ||
       source.owner.controllerGeneration !== owner.controllerGeneration ||
-      (yield* queueStopSequence(delivery.threadId, delivery.instanceId)) !== stopSequence
+      (yield* queueStopSequence(delivery.threadId, delivery.instanceId)) !== stopSequence ||
+      (yield* promotedFollowUpState(state)) !== "available"
     )
       return false;
     const sql = yield* SqlClient.SqlClient;
@@ -1749,6 +1773,7 @@ export const checkUnsentProtectedSteer = Effect.fn(
   if (state?.delivery.phase !== "reserved" || state.delivery.envelope !== undefined) return;
   const { delivery, request, stopSequence } = state;
   const currentStop = yield* queueStopSequence(delivery.threadId, delivery.instanceId);
+  const followUp = yield* promotedFollowUpState(state);
   const sql = yield* SqlClient.SqlClient;
   const [closed] = yield* sql<{ readonly held: number }>`
     SELECT (
@@ -1767,7 +1792,7 @@ export const checkUnsentProtectedSteer = Effect.fn(
       AND outbox.lease_owner = ${claim.workerId} AND outbox.attempt_count = ${claim.attemptCount}
       AND run.thread_id = ${delivery.threadId}
       AND json_extract(run.payload_json, '$.activeAttemptId') = ${delivery.attemptId}
-      AND (held = 1 OR ${state.source.phase === "terminal" ? 1 : 0} = 1
+      AND (held = 1 OR ${state.source.phase === "terminal" || followUp !== "available" ? 1 : 0} = 1
         OR run.status IN ('completed', 'failed', 'interrupted', 'cancelled'))
   `.pipe(NodeSqliteClient.readOnly);
   if (closed === undefined) return;
@@ -1781,12 +1806,17 @@ export const checkUnsentProtectedSteer = Effect.fn(
     fingerprint: protectedSteerFingerprint(delivery.instanceId, delivery.binding, request),
     linkedStartKey: piDurableLinkedStartKey(claim.effectId),
   } satisfies PiDurableSteerSeal;
-  return { state, proof, held: closed.held === 1 };
+  return {
+    state,
+    proof,
+    held: closed.held === 1 || followUp === "held",
+    missingFollowUp: followUp === "missing",
+  };
 });
 
 export const recordUnsentProtectedSteer = Effect.fn(
   "PiDurableDeliveryStore.recordUnsentProtectedSteer",
-)(function* (proof: PiDurableSteerSeal) {
+)(function* (proof: PiDurableSteerSeal, disposition: "follow-up" | "withdrawn") {
   const sql = yield* SqlClient.SqlClient;
   const effectId = proof.identity.deliveryId;
   const now = DateTime.formatIso(yield* DateTime.now);
@@ -1804,7 +1834,7 @@ export const recordUnsentProtectedSteer = Effect.fn(
   `;
   yield* sql`
     UPDATE orchestration_v2_pi_durable_protected_steers
-    SET disposition = 'follow-up' WHERE effect_id = ${effectId}
+    SET disposition = ${disposition} WHERE effect_id = ${effectId}
   `;
 });
 

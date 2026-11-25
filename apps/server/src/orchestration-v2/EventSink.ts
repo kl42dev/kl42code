@@ -326,6 +326,9 @@ export type CommitThreadTaskStopResult<Receipt> =
       readonly status: "policy_denied";
     }
   | {
+      readonly status: "queue_cas_missed";
+    }
+  | {
       readonly status: "start_cas_missed";
       readonly missedRunId: RunId;
       readonly missedEffectId: string;
@@ -335,6 +338,7 @@ class TaskStopRollback extends Schema.TaggedError<TaskStopRollback>()("TaskStopR
   result: Schema.Union([
     Schema.Struct({ status: Schema.Literal("thread_deleted") }),
     Schema.Struct({ status: Schema.Literal("policy_denied") }),
+    Schema.Struct({ status: Schema.Literal("queue_cas_missed") }),
     Schema.Struct({
       status: Schema.Literal("start_cas_missed"),
       missedRunId: RunId,
@@ -643,6 +647,7 @@ export interface EventSinkV2Shape {
     readonly commandId: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+    readonly queueRunIds?: ReadonlyArray<RunId>;
     readonly verifyAuthorized?: Effect.Effect<boolean, E>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
     readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2056,6 +2061,7 @@ const layerBase: Layer.Layer<
       readonly commandId: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+      readonly queueRunIds?: ReadonlyArray<RunId>;
       readonly verifyAuthorized?: Effect.Effect<boolean, E>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
       readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
@@ -2063,12 +2069,20 @@ const layerBase: Layer.Layer<
       commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
-          const threadRows = yield* sql<{ readonly deleted_at: string | null }>`
-            SELECT deleted_at
+          const queueRunIds = input.queueRunIds ?? [];
+          const occupiedSlot =
+            queueRunIds.length === 0
+              ? sql`0`
+              : sql`EXISTS (${PiDurableDeliveryStore.protectedSteerSlotsQuery(sql, input.threadId, queueRunIds)})`;
+          const [thread] = yield* sql<{
+            readonly deleted_at: string | null;
+            readonly occupied_slot: number;
+          }>`
+            SELECT deleted_at, ${occupiedSlot} AS occupied_slot
             FROM orchestration_v2_projection_threads
             WHERE thread_id = ${input.threadId}
           `;
-          if (threadRows.length === 0 || threadRows[0]!.deleted_at !== null) {
+          if (thread === undefined || thread.deleted_at !== null) {
             return yield* new TaskStopRollback({ result: { status: "thread_deleted" } });
           }
 
@@ -2081,6 +2095,10 @@ const layerBase: Layer.Layer<
             if (!authorized) {
               return yield* new TaskStopRollback({ result: { status: "policy_denied" } });
             }
+          }
+
+          if (thread.occupied_slot === 1) {
+            return yield* new TaskStopRollback({ result: { status: "queue_cas_missed" } });
           }
 
           const cancelledEffectIds: Array<string> = [];
@@ -2728,7 +2746,20 @@ const layerBase: Layer.Layer<
               Effect.mapError(protectedSteerWriterError),
             );
             if (checked === undefined) return "conflict" as const;
-            const { state, proof, held } = checked;
+            const { state, proof, held, missingFollowUp } = checked;
+            if (missingFollowUp) {
+              yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof, "withdrawn").pipe(
+                Effect.mapError(protectedSteerWriterError),
+              );
+              yield* settleProtectedMailbox({
+                threadId: state.delivery.threadId,
+                messageId: MessageId.make(state.request.identity.messageId),
+                effectId: claim.effectId,
+                disposition: "disposed",
+              }).pipe(Effect.mapError(protectedSteerWriterError));
+              yield* publishProtectedSteerProgress(claim.effectId, true, true);
+              return "committed" as const;
+            }
             const handoff = yield* work(state, proof, held).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
@@ -2737,7 +2768,7 @@ const layerBase: Layer.Layer<
                 new PiDurableDeliveryStore.PiDurableDeliveryConflict({ effectId: claim.effectId }),
               );
             yield* recordProtectedSteerHandoff(state, proof, handoff);
-            yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof).pipe(
+            yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof, "follow-up").pipe(
               Effect.mapError(protectedSteerWriterError),
             );
             yield* publishProtectedSteerProgress(claim.effectId, true, true);
