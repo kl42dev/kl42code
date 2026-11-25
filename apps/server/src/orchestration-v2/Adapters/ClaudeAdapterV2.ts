@@ -14579,14 +14579,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               policyLive,
               null,
             );
-            // Cancel a policy-only reopen only when the reloaded selection still matches the live process.
+            // Cancel a policy-only reopen only when the reloaded selection and launch settings
+            // still match the live process; when retaining it, publish its initial plan.
             if (
               reusable !== null &&
               compiledSelection.queryIdentity === initialSelection.queryIdentity &&
+              Equal.equals(launchArgSettings, reusable.launchArgSettings) &&
               (contextPolicyPlan === undefined ||
                 contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow)
             ) {
-              return yield* reuseQuery(reusable, contextPolicyPlan);
+              return yield* reuseQuery(reusable, initialContextPolicyPlan);
             }
           }
 

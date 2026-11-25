@@ -6903,10 +6903,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             "on",
           );
 
-          // 2. Ordinarily reusable query reassesses a policy-only reopen after reload:
-          // if reloaded --settings parks compaction, keep the live query instead of reopening.
+          // 2. When a policy-only reload changes --settings on the same model (QA same-model probe:
+          // autoCompactEnabled true -> false), complete the replacement so providerDisabled matches
+          // the process that actually executes; Turn 3 then reuses the replacement.
           const policySettingsPath = path.join(settingsDir, "policy-settings.json");
-          yield* fileSystem.writeFileString(policySettingsPath, JSON.stringify({}));
+          yield* fileSystem.writeFileString(
+            policySettingsPath,
+            JSON.stringify({ autoCompactEnabled: true }),
+          );
           const policyHarness = yield* makeWakeHarnessWithOptions({
             settings: {
               ...DEFAULT_CLAUDE_SETTINGS,
@@ -6917,32 +6921,61 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             freshQueueOnReopen: true,
             close: Queue.shutdown,
           });
-          yield* policyHarness.runtime.startTurn(plainTurn(policyHarness, 1));
+          const sameModelPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: settingsDir,
+          });
+          const sameModelDesired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* policyHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: policyHarness.threadId,
+              providerThread: policyHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-same-model-1"),
+              text: "Turn 1 with autoCompactEnabled=true.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: sameModelPolicy,
+            }),
+          );
           yield* result(policyHarness, 1);
           assert.lengthOf(policyHarness.openedQueries, 1);
+          assert.equal(
+            (policyHarness.openedQueries[0]?.settings as { autoCompactEnabled?: boolean })
+              ?.autoCompactEnabled,
+            true,
+          );
 
           yield* fileSystem.writeFileString(
             policySettingsPath,
             JSON.stringify({ autoCompactEnabled: false }),
           );
           yield* policyHarness.runtime.startTurn(
-            turn(
-              policyHarness,
-              now,
-              2,
-              policy(1, fixed(100_000), {
-                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-                windowTokens: 200_000,
-              }),
-              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                cwd: settingsDir,
-              }),
-            ),
+            turn(policyHarness, now, 2, sameModelDesired, sameModelPolicy),
           );
           yield* result(policyHarness, 2);
-          assert.lengthOf(policyHarness.openedQueries, 1);
+          assert.lengthOf(policyHarness.openedQueries, 2);
+          assert.equal(
+            (policyHarness.openedQueries[1]?.settings as { autoCompactEnabled?: boolean })
+              ?.autoCompactEnabled,
+            false,
+          );
+          assert.isUndefined(launchWindow(policyHarness.getOpenedOptions()));
+          assert.deepEqual(binding(policyHarness)?.result, {
+            status: "parked",
+            reason: "providerDisabled",
+          });
+
+          yield* policyHarness.runtime.startTurn(
+            turn(policyHarness, now, 3, sameModelDesired, sameModelPolicy),
+          );
+          yield* result(policyHarness, 3);
+          assert.lengthOf(policyHarness.openedQueries, 2);
           assert.deepEqual(binding(policyHarness)?.result, {
             status: "parked",
             reason: "providerDisabled",
@@ -7083,6 +7116,54 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             [model],
           );
           assert.deepEqual(binding(fallbackHarness)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+
+          // 5. Same-model --settings change with a late fallback retaining the original process
+          // must publish the initial plan for its actual autoCompactEnabled=true settings.
+          const sameModelFallbackSettings = path.join(settingsDir, "same-model-fallback.json");
+          const sameModelPromptFile = path.join(settingsDir, "same-model-prompt.md");
+          yield* fileSystem.writeFileString(
+            sameModelFallbackSettings,
+            JSON.stringify({ autoCompactEnabled: true }),
+          );
+          yield* fileSystem.writeFileString(sameModelPromptFile, "Same-model prompt.");
+          const sameModelFallbackHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(sameModelFallbackSettings)} --append-system-prompt-file ${JSON.stringify(sameModelPromptFile)}`,
+            },
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* sameModelFallbackHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: sameModelFallbackHarness.threadId,
+              providerThread: sameModelFallbackHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-same-model-fallback-1"),
+              text: "Turn 1 retained on autoCompactEnabled=true.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: sameModelPolicy,
+            }),
+          );
+          yield* result(sameModelFallbackHarness, 1);
+          yield* fileSystem.writeFileString(
+            sameModelFallbackSettings,
+            JSON.stringify({ autoCompactEnabled: false }),
+          );
+          yield* fileSystem.remove(sameModelPromptFile);
+          yield* sameModelFallbackHarness.runtime.startTurn(
+            turn(sameModelFallbackHarness, now, 2, sameModelDesired, sameModelPolicy),
+          );
+          yield* result(sameModelFallbackHarness, 2);
+          assert.lengthOf(sameModelFallbackHarness.openedQueries, 1);
+          assert.deepEqual(binding(sameModelFallbackHarness)?.result, {
             status: "pending",
             reason: "safeSession",
           });
