@@ -50,8 +50,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments, workspaceConnections } from "../../state/workspace";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
 import { steadyThreadListShells } from "../../state/threads";
-import type { MobileThreadRouteDraft } from "../threads/startMobileThread";
-import { draftRouteIdentity } from "../threads/thread-route-state";
+import { draftRouteIdentity, type NewTaskDraftRouteParams } from "../threads/thread-route-state";
 
 const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
@@ -240,7 +239,7 @@ export function useMobileChatEnvironments() {
 
 async function startMobileChatOnEnvironment(
   environmentId: EnvironmentId,
-  openDraft: (draft: MobileThreadRouteDraft) => void,
+  openDraft: (draft: NewTaskDraftRouteParams) => void,
 ): Promise<boolean> {
   const result = await runAtomCommand(
     appAtomRegistry,
@@ -292,7 +291,7 @@ function resolveCurrentMobileChatResolution(
   });
 }
 
-export function requestMobileChatDraft(openDraft: (draft: MobileThreadRouteDraft) => void): void {
+export function requestMobileChatDraft(openDraft: (draft: NewTaskDraftRouteParams) => void): void {
   const chooseDestination = (chosenPrimary: ChatEnvironmentCandidate | null) => {
     const resolution = resolveCurrentMobileChatResolution(chosenPrimary);
     if (resolution.status === "ready") {
