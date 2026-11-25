@@ -16,7 +16,9 @@ export type MockReply =
   | { readonly result: Record<string, unknown> }
   | { readonly error: { readonly code: string; readonly message: string } }
   /** Never answered, so the client's cancel or timeout path runs. */
-  | { readonly hang: true };
+  | { readonly hang: true }
+  /** Ends the connection instead of answering, as WSurf quitting mid-request does. */
+  | { readonly drop: true };
 
 export interface MockHostBridge {
   readonly socketPath: string;
@@ -96,6 +98,10 @@ export const startMockHostBridge = async (
         requests.push(request);
         const reply = replies.shift() ?? { result: {} };
         if ("hang" in reply) continue;
+        if ("drop" in reply) {
+          socket.destroy();
+          return;
+        }
         write(
           socket,
           "error" in reply

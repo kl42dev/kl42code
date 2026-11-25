@@ -748,7 +748,7 @@ it.effect(
       yield* respondAs(
         "selected",
         { preferred: true, selected: true },
-        { supportedOperations: ["status", "open", "click"] },
+        { supportedOperations: ["status", "open", "click", "resize"] },
       );
       yield* Effect.yieldNow;
 
@@ -767,6 +767,16 @@ it.effect(
         .invoke<string>({ scope, operation: "recordingStart", input: {} })
         .pipe(Effect.flip);
       expect(unsupported).toBeInstanceOf(PreviewAutomationNoAvailableHostError);
+      // The server browser owns this tab but cannot resize, so the selected host never sees it.
+      const foreignTab = yield* broker
+        .invoke<string>({
+          scope,
+          tabId: PreviewTabId.make("server-tab"),
+          operation: "resize",
+          input: {},
+        })
+        .pipe(Effect.flip);
+      expect(foreignTab).toBeInstanceOf(PreviewAutomationNoAvailableHostError);
     }),
 );
 

@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off - the fixture's socket folder permissions.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 import { describe, expect, it } from "@effect/vitest";
 
 import {
@@ -70,6 +74,20 @@ describe("HostBridgeConnection", () => {
       }
     },
   );
+
+  it("does not send the token to a socket in a folder others can write to", async () => {
+    const bridge = await startMockHostBridge();
+    try {
+      NodeFS.chmodSync(NodePath.dirname(bridge.socketPath), 0o777);
+      const error = await rejection(
+        HostBridgeConnection.connect({ socketPath: bridge.socketPath, token: MOCK_TOKEN }),
+      );
+      expect(error.message).toContain("did not send the pairing token");
+      expect(bridge.hellos).toEqual([]);
+    } finally {
+      await bridge.close();
+    }
+  });
 
   it("correlates replies by id, cancels one request, and delivers events in order", async () => {
     const bridge = await startMockHostBridge();

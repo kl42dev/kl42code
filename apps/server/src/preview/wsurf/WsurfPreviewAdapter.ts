@@ -1,17 +1,23 @@
-import type { PreviewAutomationRequest, PreviewAutomationResponse } from "@t3tools/contracts";
+import type {
+  PreviewAutomationRequest,
+  PreviewAutomationResponse,
+  WsurfPreviewHostAccess,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 import {
   bridgeError,
   HostBridgeConnection,
+  type HostBridgeError,
   isHostBridgeError,
   type HostBridgeEvent,
+  type HostBridgeOwner,
   type HostBridgeResult,
   readTabs,
 } from "./HostBridgeClient.ts";
 import {
   emptyStatus,
-  OBSERVING_OPERATIONS,
+  isObserving,
   toHostCapabilities,
   toInvokePreview,
   toStatus,
@@ -25,13 +31,13 @@ const isUnsupportedInput = Schema.is(WsurfUnsupportedInput);
 export interface WsurfBridgeConfig {
   readonly socketPath: string;
   readonly token: string;
+  readonly access: WsurfPreviewHostAccess;
 }
 
 export interface WsurfPreviewAdapterOptions {
   /** Rejects with a HostBridgeError when WSurf is not configured. */
   readonly config: () => Promise<WsurfBridgeConfig>;
   readonly handshakeTimeoutMs?: number;
-  readonly onWarning?: (message: string, cause: unknown) => void;
 }
 
 type ResponseError = NonNullable<PreviewAutomationResponse["error"]>;
@@ -40,7 +46,15 @@ type Outcome =
   | { readonly ok: false; readonly error: ResponseError };
 
 const CLOSE_TIMEOUT_MS = 5_000;
+const LIST_TIMEOUT_MS = 2_000;
 const STATUS_SHAPED = new Set(["status", "open", "navigate", "dialog"]);
+/** Closing cannot succeed later for these, so retrying cleanup would only repeat them. */
+const SETTLED_CLOSE_CODES: ReadonlySet<string> = new Set([
+  "notFound",
+  "humanControl",
+  "unavailable",
+  "unauthorized",
+]);
 
 const controlError = (reason: string, message: string): ResponseError => ({
   _tag: "PreviewAutomationControlInterruptedError",
@@ -66,7 +80,16 @@ const toResponseError = (cause: unknown): ResponseError => {
     case "notFound":
       return { _tag: "PreviewAutomationTabNotFoundError", message: cause.message };
     case "timedOut":
-      return { _tag: "PreviewAutomationTimeoutError", message: cause.message };
+      return {
+        _tag: "PreviewAutomationTimeoutError",
+        message: cause.message,
+        detail: { reason: cause.message },
+      };
+    case "forbidden":
+      return {
+        _tag: "Wsurf.forbidden",
+        message: `WSurf: ${cause.message} The site's assistant setting in WSurf, or the WSurf access tier in T3 Settings, does not allow this. A window keeps its tier until it closes.`,
+      };
     case "unavailable":
     case "unauthorized":
     case "closed":
@@ -80,31 +103,45 @@ const toResponseError = (cause: unknown): ResponseError => {
   }
 };
 
+const readOwner = (value: unknown): HostBridgeOwner | undefined =>
+  value === "agent" || value === "human" || value === "unclaimed" ? value : undefined;
+
 /** Serves T3 preview requests from WSurf Agent Micro Windows over one host bridge connection. */
 export class WsurfPreviewAdapter {
   private readonly options: WsurfPreviewAdapterOptions;
+  // Kept across reconnects: WSurf keeps the windows, and the agent's last observation still counts.
   private readonly controls = new Map<string, WsurfThreadControl>();
   private connection: HostBridgeConnection | null = null;
   private connecting: Promise<HostBridgeConnection> | null = null;
+  /** Read with the connection; changing it in Settings resets the adapter. */
+  private access: WsurfPreviewHostAccess = "control";
   private epoch = 0;
 
   constructor(options: WsurfPreviewAdapterOptions) {
     this.options = options;
   }
 
-  control(threadId: string): WsurfThreadControl | undefined {
-    return this.controls.get(threadId);
-  }
-
-  ownsTab(threadId: string, tabId: string): boolean {
-    const control = this.controls.get(threadId);
-    return (
+  /** Whether a tab belongs to the thread's window, asking WSurf when T3 has not seen it. */
+  async ownsTab(threadId: string, tabId: string): Promise<boolean> {
+    const known = (control = this.controls.get(threadId)) =>
       control !== undefined &&
-      (control.tabId === tabId || control.tabs.some((tab) => tab.tabId === tabId))
-    );
+      (control.tabId === tabId || control.tabs.some((tab) => tab.tabId === tabId));
+    if (known()) return true;
+    try {
+      const connection = await this.connect();
+      const listed = await connection.request(
+        "listTabs",
+        { threadId },
+        { timeoutMs: LIST_TIMEOUT_MS },
+      );
+      this.learnTabs(threadId, readTabs(listed.tabs));
+    } catch {
+      return false;
+    }
+    return known();
   }
 
-  /** Drops the connection and everything learned from it; the next request reconnects. */
+  /** A new pairing or socket is another WSurf client: forget everything learned from the old one. */
   reset(): void {
     this.epoch++;
     this.connecting = null;
@@ -122,30 +159,84 @@ export class WsurfPreviewAdapter {
     }
   }
 
-  /** Closes the thread's window; a missing window or one the user took over stays as it is. */
+  /**
+   * Closes the thread's window. A missing window, one the user took over, or WSurf being
+   * unavailable is final; other failures reject so thread cleanup can retry.
+   */
   async closeThread(threadId: string): Promise<void> {
     try {
       const connection = await this.connect();
       await connection.request("closeAgentWindow", { threadId }, { timeoutMs: CLOSE_TIMEOUT_MS });
       this.controls.delete(threadId);
     } catch (cause) {
-      if (isHostBridgeError(cause)) {
+      if (isHostBridgeError(cause) && SETTLED_CLOSE_CODES.has(cause.code)) {
         if (cause.code === "notFound") this.controls.delete(threadId);
-        if (["notFound", "humanControl", "unavailable", "unauthorized"].includes(cause.code)) {
-          return;
-        }
+        return;
       }
-      this.options.onWarning?.("could not close the WSurf Agent Micro Window", cause);
+      throw cause;
     }
   }
 
   private async run(request: PreviewAutomationRequest): Promise<unknown> {
-    const { operation } = request;
+    const { operation, threadId } = request;
     const connection = await this.connect();
     const capabilities = toHostCapabilities(connection.capabilities, undefined);
-    const invoke = toInvokePreview(operation, request.input);
-    const observing = OBSERVING_OPERATIONS.has(operation);
-    const control = this.controls.get(request.threadId);
+    const explicitTabId = request.tabIdExplicit === true ? request.tabId : undefined;
+    const input = (request.input ?? {}) as Record<string, unknown>;
+    // WSurf's open always reuses the window's active tab, so a named tab is loaded and read directly.
+    if (operation === "open" && explicitTabId !== undefined) {
+      if (input.url !== undefined) {
+        await this.invoke(connection, request, "navigate", { url: input.url }, explicitTabId);
+      }
+      return this.status(connection, request, explicitTabId, capabilities);
+    }
+    const invoke = toInvokePreview(operation, input, this.access);
+    const result = await this.invoke(connection, request, invoke.operation, invoke.params);
+    if (result === null) return emptyStatus(capabilities);
+    if (operation === "close") {
+      if (result.windowClosed === true) this.controls.delete(threadId);
+      return toToolResult(operation, result, input);
+    }
+    if (!STATUS_SHAPED.has(operation)) return toToolResult(operation, result, input);
+    if (operation === "navigate" || operation === "dialog") {
+      // These replies are partial; a status read completes them without re-syncing the agent.
+      const tabId = typeof result.tabId === "string" ? result.tabId : undefined;
+      return this.status(connection, { ...request, background: true }, tabId, capabilities);
+    }
+    return toStatus(
+      result,
+      this.controls.get(threadId),
+      toHostCapabilities(connection.capabilities, result.capabilities),
+    );
+  }
+
+  private async status(
+    connection: HostBridgeConnection,
+    request: PreviewAutomationRequest,
+    tabId: string | undefined,
+    capabilities: ReturnType<typeof toHostCapabilities>,
+  ) {
+    const result = await this.invoke(connection, request, "status", {}, tabId, "status");
+    if (result === null) return emptyStatus(capabilities);
+    return toStatus(
+      result,
+      this.controls.get(request.threadId),
+      toHostCapabilities(connection.capabilities, result.capabilities),
+    );
+  }
+
+  /** One `invokePreview`, with T3's ownership guard; `null` when an untargeted status finds no window. */
+  private async invoke(
+    connection: HostBridgeConnection,
+    request: PreviewAutomationRequest,
+    operation: string,
+    params: Record<string, unknown>,
+    tabId: string | undefined = request.tabId,
+    t3Operation: PreviewAutomationRequest["operation"] = request.operation,
+  ): Promise<HostBridgeResult | null> {
+    const { threadId } = request;
+    const observing = isObserving(t3Operation, operation === "status" ? {} : request.input);
+    const control = this.controls.get(threadId);
     if (!observing && control?.owner === "human") {
       throw bridgeError("humanControl", "Window is under human control.");
     }
@@ -155,109 +246,116 @@ export class WsurfPreviewAdapter {
         "This WSurf window has no agent owner. Ask the user to hand it back in WSurf.",
       );
     }
-    const call = (tabId: string | undefined) =>
+    const call = (target: string | undefined) =>
       connection.request(
         "invokePreview",
         {
-          threadId: request.threadId,
-          ...(tabId === undefined ? {} : { tabId }),
+          threadId,
+          ...(target === undefined ? {} : { tabId: target }),
           // Reads re-sync the agent; actions fail once after any Take Over or Hand Back.
-          ...(!observing && control ? { expectedGeneration: control.observedGeneration } : {}),
-          operation: invoke.operation,
-          params: invoke.params,
+          // Closing uses no page refs, so it needs no fresh look first.
+          ...(!observing && t3Operation !== "close" && control
+            ? { expectedGeneration: control.observedGeneration }
+            : {}),
+          operation,
+          params,
         },
         { timeoutMs: request.timeoutMs },
       );
-    const isNotFound = (cause: unknown) => isHostBridgeError(cause) && cause.code === "notFound";
-    // A tab the agent did not name may have closed; WSurf then uses the window's active tab.
-    const retryUntargeted = request.tabId !== undefined && request.tabIdExplicit !== true;
-    const result: HostBridgeResult | null = await call(request.tabId)
-      .catch((cause: unknown) => {
-        if (isNotFound(cause) && retryUntargeted) return call(undefined);
+    const isNotFound = (cause: unknown): cause is HostBridgeError =>
+      isHostBridgeError(cause) && cause.code === "notFound";
+    const explicit = request.tabIdExplicit === true && tabId === request.tabId;
+    let result: HostBridgeResult;
+    try {
+      result = await call(tabId);
+    } catch (cause) {
+      if (!isNotFound(cause)) throw cause;
+      // A remembered tab may have closed; WSurf then uses the window's active tab.
+      if (tabId !== undefined && !explicit) {
+        try {
+          result = await call(undefined);
+        } catch (retryCause) {
+          if (!isNotFound(retryCause) || operation !== "status") throw retryCause;
+          this.controls.delete(threadId);
+          return null;
+        }
+      } else if (tabId === undefined && operation === "status") {
+        this.controls.delete(threadId);
+        return null;
+      } else {
         throw cause;
-      })
-      .catch((cause: unknown) => {
-        if (isNotFound(cause) && operation === "status") return null;
-        throw cause;
-      });
-    if (result === null) {
-      this.controls.delete(request.threadId);
-      return emptyStatus(capabilities);
+      }
     }
-    this.learn(request.threadId, result, observing);
-    if (operation === "close") {
-      if (result.windowClosed === true) this.controls.delete(request.threadId);
-      return toToolResult(operation, result, request.input);
-    }
-    if (!STATUS_SHAPED.has(operation)) return toToolResult(operation, result, request.input);
-    // Navigate and dialog replies are partial; a status read completes them.
-    const status =
-      operation === "navigate" || operation === "dialog"
-        ? await connection
-            .request(
-              "invokePreview",
-              {
-                threadId: request.threadId,
-                ...(typeof result.tabId === "string" ? { tabId: result.tabId } : {}),
-                operation: "status",
-              },
-              { timeoutMs: request.timeoutMs },
-            )
-            .catch(() => result)
-        : result;
-    return toStatus(
-      status,
-      this.controls.get(request.threadId),
-      toHostCapabilities(connection.capabilities, status.capabilities ?? result.capabilities),
-    );
+    this.learn(threadId, result, observing && request.background !== true);
+    return result;
   }
 
-  private learn(threadId: string, result: HostBridgeResult, observing: boolean) {
+  private learn(threadId: string, result: HostBridgeResult, observed: boolean) {
     const previous = this.controls.get(threadId);
-    const generation =
-      typeof result.generation === "number" ? result.generation : previous?.generation;
     const windowId = typeof result.windowId === "string" ? result.windowId : previous?.windowId;
-    if (generation === undefined || windowId === undefined) return;
-    const owner =
-      result.owner === "agent" || result.owner === "human" || result.owner === "unclaimed"
-        ? result.owner
-        : (previous?.owner ?? "agent");
-    const next: WsurfThreadControl = {
+    const reported = typeof result.generation === "number" ? result.generation : undefined;
+    if (windowId === undefined || (reported === undefined && previous === undefined)) return;
+    const sameWindow = previous?.windowId === windowId;
+    // A reply sent before a newer ownerChanged must not roll the owner back.
+    const current =
+      sameWindow && reported !== undefined && reported < previous.generation ? undefined : reported;
+    const generation = current ?? previous!.generation;
+    this.controls.set(threadId, {
       windowId,
       tabId: typeof result.tabId === "string" ? result.tabId : (previous?.tabId ?? null),
-      owner,
+      owner:
+        (current !== undefined ? readOwner(result.owner) : undefined) ??
+        (sameWindow ? previous.owner : "agent"),
       generation,
-      observedGeneration: observing || !previous ? generation : previous.observedGeneration,
-      tabs: previous?.tabs ?? [],
-    };
-    this.controls.set(threadId, next);
+      observedGeneration: observed || !sameWindow ? generation : previous.observedGeneration,
+      tabs: sameWindow ? previous.tabs : [],
+    });
+  }
+
+  private learnTabs(threadId: string, tabs: ReturnType<typeof readTabs>) {
+    const previous = this.controls.get(threadId);
+    const first = tabs[0];
+    if (previous) {
+      this.controls.set(threadId, { ...previous, tabs });
+      return;
+    }
+    if (!first?.windowId || typeof first.generation !== "number") return;
+    // Learned without the agent looking, so its first action re-reads before acting.
+    this.controls.set(threadId, {
+      windowId: first.windowId,
+      tabId: tabs.find((tab) => tab.active)?.tabId ?? first.tabId,
+      owner: first.owner ?? "agent",
+      generation: first.generation,
+      observedGeneration: first.generation - 1,
+      tabs,
+    });
   }
 
   private onEvent(epoch: number, event: HostBridgeEvent) {
     if (epoch !== this.epoch) return;
-    const previous = this.controls.get(event.payload.threadId);
+    const { threadId } = event.payload;
+    const previous = this.controls.get(threadId);
     switch (event.event) {
-      case "ownerChanged":
-        this.controls.set(event.payload.threadId, {
+      case "ownerChanged": {
+        const sameWindow = previous?.windowId === event.payload.windowId;
+        if (sameWindow && event.payload.generation < previous.generation) return;
+        this.controls.set(threadId, {
           windowId: event.payload.windowId,
-          tabId: event.payload.tabId || previous?.tabId || null,
+          tabId: event.payload.tabId || (sameWindow ? previous.tabId : null),
           owner: event.payload.owner,
           generation: event.payload.generation,
-          observedGeneration: previous?.observedGeneration ?? event.payload.generation,
-          tabs: previous?.tabs ?? [],
+          observedGeneration: sameWindow
+            ? previous.observedGeneration
+            : event.payload.generation - 1,
+          tabs: sameWindow ? previous.tabs : [],
         });
         return;
+      }
       case "tabsChanged":
-        if (!previous) return;
-        this.controls.set(event.payload.threadId, {
-          ...previous,
-          tabs: readTabs(event.payload.tabs),
-        });
+        this.learnTabs(threadId, event.payload.tabs);
         return;
       case "windowClosed":
-        if (previous?.windowId === event.payload.windowId) {
-          this.controls.delete(event.payload.threadId);
-        }
+        if (previous?.windowId === event.payload.windowId) this.controls.delete(threadId);
         return;
     }
   }
@@ -266,8 +364,12 @@ export class WsurfPreviewAdapter {
     if (this.connection && !this.connection.closed) return Promise.resolve(this.connection);
     if (this.connecting) return this.connecting;
     const epoch = this.epoch;
-    const connecting = this.options.config().then((config) =>
-      HostBridgeConnection.connect({
+    const stale = () => bridgeError("closed", "The WSurf preview host was reconfigured.");
+    const connecting = this.options.config().then((config) => {
+      // A settings change while the token was read must not open the old socket.
+      if (epoch !== this.epoch) throw stale();
+      this.access = config.access;
+      return HostBridgeConnection.connect({
         socketPath: config.socketPath,
         token: config.token,
         host: "t3-code",
@@ -276,20 +378,17 @@ export class WsurfPreviewAdapter {
           : { handshakeTimeoutMs: this.options.handshakeTimeoutMs }),
         onEvent: (event) => this.onEvent(epoch, event),
         onClose: () => {
-          if (epoch !== this.epoch) return;
-          // Ownership may change while disconnected; relearn it from WSurf.
-          this.connection = null;
-          this.controls.clear();
+          if (epoch === this.epoch) this.connection = null;
         },
-      }),
-    );
+      });
+    });
     this.connecting = connecting;
     return connecting.then(
       (connection) => {
         if (this.connecting === connecting) this.connecting = null;
         if (epoch !== this.epoch) {
           connection.close();
-          throw bridgeError("closed", "The WSurf preview host was reconfigured.");
+          throw stale();
         }
         this.connection = connection;
         return connection;

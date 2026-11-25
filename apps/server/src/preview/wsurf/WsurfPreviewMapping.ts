@@ -2,6 +2,7 @@ import type {
   PreviewAutomationHostCapabilities,
   PreviewAutomationOperation,
   PreviewAutomationStatus,
+  WsurfPreviewHostAccess,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -27,12 +28,11 @@ export class WsurfUnsupportedInput extends Schema.TaggedError<WsurfUnsupportedIn
 
 const unsupported = (message: string) => new WsurfUnsupportedInput({ message });
 
-/** Operations that read or (re)open without needing the agent's last-seen generation. */
-export const OBSERVING_OPERATIONS: ReadonlySet<PreviewAutomationOperation> = new Set([
-  "status",
-  "open",
-  "snapshot",
-]);
+/** Reads that show the agent the window's current state, so they re-sync its generation. */
+export const isObserving = (operation: PreviewAutomationOperation, input: unknown) =>
+  operation === "status" ||
+  operation === "snapshot" ||
+  (operation === "open" && asRecord(input).url === undefined);
 
 const ACT_OPERATIONS: ReadonlySet<PreviewAutomationOperation> = new Set([
   "click",
@@ -134,6 +134,7 @@ const navigateUrl = (input: Record<string, unknown>): string => {
 export const toInvokePreview = (
   operation: PreviewAutomationOperation,
   rawInput: unknown,
+  access: WsurfPreviewHostAccess,
 ): { readonly operation: string; readonly params: Record<string, unknown> } => {
   const input = asRecord(rawInput);
   if (ACT_OPERATIONS.has(operation)) {
@@ -141,13 +142,18 @@ export const toInvokePreview = (
   }
   switch (operation) {
     case "open":
-      // T3 browser profiles do not exist in WSurf, so the window uses WSurf's default profile.
+      if (input.profileId !== undefined) {
+        throw unsupported(
+          "WSurf Micro Window uses WSurf's own profile. Omit profileId, or turn off the WSurf preview host to use T3 browser profiles.",
+        );
+      }
       return {
         operation: "open",
         params: {
           ...optional("url", input.url),
           ...optional("open", input.open),
           ...optional("reuseExistingTab", input.reuseExistingTab),
+          access,
         },
       };
     case "navigate":
@@ -162,9 +168,20 @@ export const toInvokePreview = (
     case "snapshot":
       return { operation: "snapshot", params: { includeImage: input.pixelsRequired !== false } };
     case "evaluate":
+      if (input.awaitPromise === false) {
+        throw unsupported(
+          "WSurf Micro Window always awaits a returned promise. Omit awaitPromise.",
+        );
+      }
       return { operation: "evaluate", params: { expression: input.expression } };
     case "waitFor": {
       const element = (input.locator ?? input.selector) as string | undefined;
+      const conditions = [input.urlIncludes, element, input.text].filter((c) => c !== undefined);
+      if (conditions.length > 1) {
+        throw unsupported(
+          "WSurf Micro Window waits for one condition at a time. Call preview_wait_for once per condition.",
+        );
+      }
       return {
         operation: "wait_for",
         params: {
@@ -238,7 +255,7 @@ export const toStatus = (
   capabilities: PreviewAutomationHostCapabilities,
 ): PreviewAutomationStatus => {
   const viewport = asRecord(result.viewport);
-  const dialog = asRecord(result.dialog);
+  const dialog = asRecord(result.pendingDialog);
   const tabId = stringOrNull(result.tabId) ?? control?.tabId ?? null;
   const owner = control?.owner ?? "agent";
   return {
@@ -253,15 +270,14 @@ export const toStatus = (
           control: { owner, ownedByCaller: owner === "agent", generation: control.generation },
         }
       : {}),
-    ...(typeof dialog.message === "string"
-      ? {
-          dialog: {
+    dialog:
+      typeof dialog.message === "string"
+        ? {
             type: typeof dialog.type === "string" ? dialog.type : "alert",
             message: dialog.message,
             defaultValue: "",
-          },
-        }
-      : {}),
+          }
+        : null,
     ...(Number.isInteger(viewport.width) &&
     Number.isInteger(viewport.height) &&
     (viewport.width as number) > 0 &&
@@ -270,10 +286,12 @@ export const toStatus = (
       : {}),
     ...(control && control.tabs.length > 0
       ? {
+          // Take Over and Hand Back apply to the whole window.
           tabs: control.tabs.map((tab) => ({
             tabId: tab.tabId,
             url: tab.url ?? null,
-            ...(tab.owner ? { owner: tab.owner, ownedByCaller: tab.owner === "agent" } : {}),
+            owner,
+            ownedByCaller: owner === "agent",
           })),
         }
       : {}),

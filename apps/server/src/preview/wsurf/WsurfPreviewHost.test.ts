@@ -35,6 +35,7 @@ import {
   type MockReply,
   startMockHostBridge,
 } from "./HostBridgeClient.testkit.ts";
+import { WsurfPreviewAdapter } from "./WsurfPreviewAdapter.ts";
 import * as WsurfPreviewHost from "./WsurfPreviewHost.ts";
 
 const environmentId = EnvironmentId.make("environment-wsurf");
@@ -88,7 +89,12 @@ const withBridge = <A, E, R>(
   ).pipe(Effect.flatMap(use));
 
 const layerFor = (
-  wsurfPreviewHost: { enabled: boolean; socketPath: string; pairingToken: string },
+  wsurfPreviewHost: {
+    enabled: boolean;
+    socketPath: string;
+    pairingToken: string;
+    access?: "control" | "development" | "developer";
+  },
   capabilities: ReadonlyArray<"preview"> = ["preview"],
 ) =>
   WsurfPreviewHost.layer.pipe(
@@ -155,6 +161,12 @@ const step = (bridge: MockHostBridge, replies: ReadonlyArray<MockReply>) =>
     const result = yield* callTool(name, input);
     return { result, sent: bridge.requests.slice(before) };
   });
+
+/** Events and replies share the socket, so any answered request means earlier events arrived. */
+const processedEvents = Effect.fn(function* (bridge: MockHostBridge) {
+  bridge.reply({ result: { tabs: [] } });
+  yield* (yield* WsurfPreviewHost.WsurfPreviewHost).ownsTab(threadId, "event-barrier");
+});
 
 const invokeParams = (sent: ReadonlyArray<{ readonly op: string; readonly params: unknown }>) =>
   sent.map(({ op, params }) => ({ op, params }));
@@ -269,6 +281,7 @@ describe("WsurfPreviewHost", () => {
           title: "App",
           loading: false,
           control: { owner: "agent", ownedByCaller: true, generation: 1 },
+          dialog: null,
           backend: "wsurf-micro",
           mcpAllowed: true,
           capabilities: {
@@ -285,7 +298,12 @@ describe("WsurfPreviewHost", () => {
             params: {
               threadId,
               operation: "open",
-              params: { url: "http://localhost:3000", open: false, reuseExistingTab: true },
+              params: {
+                url: "http://localhost:3000",
+                open: false,
+                reuseExistingTab: true,
+                access: "control",
+              },
             },
           },
         ]);
@@ -361,7 +379,10 @@ describe("WsurfPreviewHost", () => {
               op: "invokePreview",
               params: { threadId, tabId: TAB, expectedGeneration: 1, operation, params },
             },
-            { op: "invokePreview", params: { threadId, tabId: TAB, operation: "status" } },
+            {
+              op: "invokePreview",
+              params: { threadId, tabId: TAB, operation: "status", params: {} },
+            },
           ]);
           expect(result).toMatchObject({ tabId: TAB, backend: "wsurf-micro", title: "App" });
         }
@@ -394,7 +415,7 @@ describe("WsurfPreviewHost", () => {
         expect(invokeParams(bridge.requests.slice(before))).toEqual([
           {
             op: "invokePreview",
-            params: { threadId, tabId: TAB, expectedGeneration: 1, operation: "close", params: {} },
+            params: { threadId, tabId: TAB, operation: "close", params: {} },
           },
         ]);
         expect(yield* (yield* WsurfPreviewHost.WsurfPreviewHost).ownsTab(threadId, TAB)).toBe(
@@ -441,6 +462,7 @@ describe("WsurfPreviewHost", () => {
           owner: "agent",
           generation: 3,
         });
+        yield* processedEvents(bridge);
         // The agent last saw generation 2, so WSurf refuses its old refs once.
         const stale = yield* step(bridge, [
           {
@@ -507,11 +529,240 @@ describe("WsurfPreviewHost", () => {
         expect(invokeParams(bridge.requests)).toEqual(
           Array.from({ length: 3 }, () => ({ op: "closeAgentWindow", params: { threadId } })),
         );
+        // Anything else may pass, so cleanup fails and runs again.
+        bridge.reply({ error: { code: "internalError", message: "Could not close." } });
+        const transient = yield* host.closeThread(threadId).pipe(Effect.flip);
+        expect(transient.code).toBe("internalError");
       }).pipe(
         Effect.provide(
           layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
         ),
       ),
+    ),
+  );
+
+  it.live("still closes a thread's window after WSurf is turned off", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        yield* (yield* WsurfPreviewHost.WsurfPreviewHost).closeThread(threadId);
+        expect(invokeParams(bridge.requests)).toEqual([
+          { op: "closeAgentWindow", params: { threadId } },
+        ]);
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: false, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("loads a URL into the named tab instead of the window's active tab", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        yield* step(bridge, [opened()])("preview_open", {});
+        const other = "11111111-2222-4333-8444-555555555555";
+        const reopened = yield* step(bridge, [
+          { result: { tabId: other, generation: 1 } },
+          { result: { ...statusReply("agent", 1).result, tabId: other } },
+        ])("preview_open", { tabId: other, url: "http://localhost:3000/b" });
+        expect(invokeParams(reopened.sent)).toEqual([
+          {
+            op: "invokePreview",
+            params: {
+              threadId,
+              tabId: other,
+              expectedGeneration: 1,
+              operation: "navigate",
+              params: { url: "http://localhost:3000/b" },
+            },
+          },
+          {
+            op: "invokePreview",
+            params: { threadId, tabId: other, operation: "status", params: {} },
+          },
+        ]);
+        expect(reopened.result).toMatchObject({ tabId: other });
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("asks WSurf for the access tier chosen in Settings", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        const open = yield* step(bridge, [opened()])("preview_open", {});
+        expect(open.sent[0]?.params).toMatchObject({ params: { access: "developer" } });
+        const forbidden = yield* step(bridge, [
+          { error: { code: "forbidden", message: "Assistant access is off for this website." } },
+        ])("preview_evaluate", { expression: "1" });
+        expect(String(forbidden.result.message)).toContain("WSurf access tier in T3 Settings");
+      }).pipe(
+        Effect.provide(
+          layerFor({
+            enabled: true,
+            socketPath: bridge.socketPath,
+            pairingToken: MOCK_TOKEN,
+            access: "developer",
+          }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("keeps the agent's generation guard across reconnects and background reads", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        yield* step(bridge, [opened()])("preview_open", {});
+        // WSurf keeps its windows when the bridge drops, so T3 keeps what the agent last saw.
+        const dropped = yield* step(bridge, [{ drop: true }])("preview_status", {});
+        expect(dropped).toMatchObject({ result: { _tag: "PreviewAutomationExecutionError" } });
+        // The activity-icon status read sees a newer generation the agent never looked at.
+        const acted = yield* step(bridge, [
+          { result: { ok: true, tabId: TAB, generation: 1 } },
+          statusReply("agent", 3),
+        ])("preview_act", { action: "click", locator: "e3" });
+        expect(bridge.hellos).toHaveLength(2);
+        expect(acted.sent[0]?.params).toMatchObject({ expectedGeneration: 1 });
+        expect(acted.sent[1]?.params).toMatchObject({ operation: "status" });
+        const next = yield* step(bridge, [
+          { error: { code: "staleGeneration", message: "Tab generation 3 does not match." } },
+        ])("preview_act", { action: "click", locator: "e3" });
+        expect(next.sent[0]?.params).toMatchObject({ expectedGeneration: 1 });
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("does not let an older reply undo a newer Take Over", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        yield* step(bridge, [opened()])("preview_open", {});
+        bridge.push("ownerChanged", {
+          windowId: WINDOW,
+          tabId: TAB,
+          threadId,
+          owner: "human",
+          generation: 2,
+        });
+        const late = yield* step(bridge, [statusReply("agent", 1)])("preview_status", {});
+        expect(late.result.control).toEqual({
+          owner: "human",
+          ownedByCaller: false,
+          generation: 2,
+        });
+        const blocked = yield* step(bridge, [])("preview_act", { action: "click", locator: "e3" });
+        expect(blocked.sent).toEqual([]);
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live(
+    "reports pending dialogs, refuses combined waits, and keeps a missing named tab an error",
+    () =>
+      withBridge((bridge) =>
+        Effect.gen(function* () {
+          yield* step(bridge, [opened()])("preview_open", {});
+          const prompted = yield* step(bridge, [
+            {
+              result: {
+                ...statusReply("agent", 1).result,
+                pendingDialog: { dialogID: "d1", type: "prompt", message: "Name?" },
+              },
+            },
+          ])("preview_status", {});
+          expect(prompted.result.dialog).toEqual({
+            type: "prompt",
+            message: "Name?",
+            defaultValue: "",
+          });
+          const combined = yield* step(bridge, [])("preview_wait_for", {
+            urlIncludes: "/done",
+            text: "Saved",
+          });
+          expect(combined.sent).toEqual([]);
+          expect(String(combined.result.message)).toContain("one condition at a time");
+          const missing = "99999999-2222-4333-8444-555555555555";
+          const named = yield* step(bridge, [
+            { error: { code: "notFound", message: "Tab not found." } },
+          ])("preview_status", { tabId: missing });
+          expect(named.result).toMatchObject({ _tag: "PreviewAutomationTabNotFoundError" });
+          expect(named.sent).toHaveLength(1);
+          expect(yield* (yield* WsurfPreviewHost.WsurfPreviewHost).ownsTab(threadId, TAB)).toBe(
+            true,
+          );
+        }).pipe(
+          Effect.provide(
+            layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+          ),
+        ),
+      ),
+  );
+
+  it.live("finds a WSurf tab T3 has not seen yet before closing it", () =>
+    withBridge((bridge) =>
+      Effect.gen(function* () {
+        const host = yield* WsurfPreviewHost.WsurfPreviewHost;
+        bridge.reply({
+          result: {
+            tabs: [
+              {
+                tabId: TAB,
+                windowId: WINDOW,
+                threadId,
+                owner: "agent",
+                generation: 4,
+                active: true,
+              },
+            ],
+          },
+        });
+        expect(yield* host.ownsTab(threadId, TAB)).toBe(true);
+        expect(yield* host.ownsTab(threadId, "not-a-wsurf-tab")).toBe(false);
+        expect(invokeParams(bridge.requests).map(({ op }) => op)).toEqual(["listTabs", "listTabs"]);
+      }).pipe(
+        Effect.provide(
+          layerFor({ enabled: true, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
+        ),
+      ),
+    ),
+  );
+
+  it.live("never opens the old socket when settings change while the token is read", () =>
+    withBridge((bridge) =>
+      Effect.promise(async () => {
+        let release: (config: {
+          socketPath: string;
+          token: string;
+          access: "control";
+        }) => void = () => {};
+        const adapter = new WsurfPreviewAdapter({
+          config: () =>
+            new Promise((resolve) => {
+              release = resolve;
+            }),
+        });
+        const pending = adapter.handle({
+          requestId: "r1",
+          threadId,
+          operation: "status",
+          input: {},
+          timeoutMs: 1_000,
+        });
+        adapter.reset();
+        release({ socketPath: bridge.socketPath, token: MOCK_TOKEN, access: "control" });
+        expect(await pending).toMatchObject({ ok: false, error: { _tag: "WsurfUnavailable" } });
+        expect(bridge.hellos).toEqual([]);
+      }),
     ),
   );
 
@@ -557,15 +808,12 @@ describe("WsurfPreviewHost", () => {
           ),
         );
         expect(denied).toMatchObject({ _tag: "PreviewAutomationUnavailableError" });
-        yield* Effect.gen(function* () {
-          yield* (yield* WsurfPreviewHost.WsurfPreviewHost).closeThread(threadId);
-          const status = yield* callTool("preview_status", {});
-          expect(status).toMatchObject({ _tag: "PreviewAutomationNoAvailableHostError" });
-        }).pipe(
+        const status = yield* callTool("preview_status", {}).pipe(
           Effect.provide(
             layerFor({ enabled: false, socketPath: bridge.socketPath, pairingToken: MOCK_TOKEN }),
           ),
         );
+        expect(status).toMatchObject({ _tag: "PreviewAutomationNoAvailableHostError" });
         expect(bridge.hellos).toEqual([]);
         expect(bridge.requests).toEqual([]);
       }),

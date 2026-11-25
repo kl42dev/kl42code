@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off - socket callbacks run outside the Effect runtime.
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -200,6 +201,34 @@ export const readTabs = (value: unknown): ReadonlyArray<HostBridgeTab> =>
       })
     : [];
 
+/**
+ * The token goes only to a socket this user owns, in a folder others cannot write to, so a
+ * listener another user planted at the predictable /tmp path never receives it.
+ */
+const assertTrustedSocket = async (socketPath: string) => {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  const missing = () =>
+    bridgeError("unavailable", "WSurf is not running, or its host bridge is not listening.");
+  const untrusted = () =>
+    bridgeError(
+      "unavailable",
+      "The host bridge socket is not owned by this user, or its folder is writable by others, so T3 did not send the pairing token.",
+    );
+  const socket = await NodeFS.promises.lstat(socketPath).catch(() => null);
+  if (socket === null) throw missing();
+  if (!socket.isSocket() || socket.uid !== uid) throw untrusted();
+  const folder = await NodeFS.promises.lstat(NodePath.dirname(socketPath)).catch(() => null);
+  if (
+    folder === null ||
+    !folder.isDirectory() ||
+    folder.uid !== uid ||
+    (folder.mode & 0o022) !== 0
+  ) {
+    throw untrusted();
+  }
+};
+
 interface Pending {
   readonly resolve: (result: HostBridgeResult) => void;
   readonly reject: (error: HostBridgeError) => void;
@@ -231,7 +260,8 @@ export class HostBridgeConnection {
     return this.closedWith !== null;
   }
 
-  static connect(options: HostBridgeConnectOptions): Promise<HostBridgeConnection> {
+  static async connect(options: HostBridgeConnectOptions): Promise<HostBridgeConnection> {
+    await assertTrustedSocket(options.socketPath);
     return new Promise((resolve, reject) => {
       const socket = NodeNet.createConnection({ path: options.socketPath });
       let buffer = "";

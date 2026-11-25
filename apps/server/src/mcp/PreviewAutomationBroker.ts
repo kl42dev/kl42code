@@ -560,19 +560,21 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
       const selected = Array.from(current.clients.values()).find(
         (host) => host.selected && host.environmentId === input.scope.environmentId,
       );
+      // Another host's tab stays with that host; if it cannot run the operation, nothing does.
       const explicitTabOwner =
         selected && input.tabId !== undefined
           ? Array.from(current.clients.values()).find(
               (host) =>
                 host !== selected &&
                 host.environmentId === input.scope.environmentId &&
-                supportsOperation(host, input.operation) &&
                 ownsTargetTab(host),
             )
           : undefined;
-      const connection = selected
-        ? (explicitTabOwner ??
-          (supportsOperation(selected, input.operation) ? selected : undefined))
+      const selectedTarget = explicitTabOwner ?? selected;
+      const connection = selectedTarget
+        ? supportsOperation(selectedTarget, input.operation)
+          ? selectedTarget
+          : undefined
         : hasLiveAssignment && supportsOperation(assignedConnection, input.operation)
           ? assignedConnection
           : hasLiveAssignment
@@ -674,6 +676,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             tabId: requestContext.tabId,
             tabIdExplicit: input.tabId !== undefined,
             agentSessionId: hostAssignmentKey(input.scope),
+            ...(input.updateCurrentTab === false ? { background: true } : {}),
             operation: input.operation,
             input: input.input,
             timeoutMs,

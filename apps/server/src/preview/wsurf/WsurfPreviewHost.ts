@@ -16,7 +16,12 @@ import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import * as PreviewAutomationBroker from "../../mcp/PreviewAutomationBroker.ts";
 import { requireSettingsSecret } from "../../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../../serverSettings.ts";
-import { bridgeError, isHostBridgeError, resolveHostBridgeSocketPath } from "./HostBridgeClient.ts";
+import {
+  bridgeError,
+  type HostBridgeError,
+  isHostBridgeError,
+  resolveHostBridgeSocketPath,
+} from "./HostBridgeClient.ts";
 import { WsurfPreviewAdapter } from "./WsurfPreviewAdapter.ts";
 
 const RECONNECT_DELAY = "1 second";
@@ -25,7 +30,7 @@ const RECONNECT_DELAY = "1 second";
 export class WsurfPreviewHost extends Context.Reference<{
   readonly ownsTab: (threadId: string, tabId: string) => Effect.Effect<boolean>;
   /** Closes the thread's Agent Micro Window; a window the user took over stays open. */
-  readonly closeThread: (threadId: string) => Effect.Effect<void>;
+  readonly closeThread: (threadId: string) => Effect.Effect<void, HostBridgeError>;
 }>("t3/preview/wsurf/WsurfPreviewHost", {
   // Without the layer, WSurf is never selected.
   defaultValue: () => ({
@@ -44,12 +49,12 @@ const make = Effect.gen(function* () {
   const runPromise = Effect.runPromiseWith(yield* Effect.context<never>());
 
   const readConfig = Effect.gen(function* () {
-    const { socketPath, pairingToken } = (yield* settings.getSettings).wsurfPreviewHost;
+    const { socketPath, pairingToken, access } = (yield* settings.getSettings).wsurfPreviewHost;
     const token = yield* requireSettingsSecret(resolver, pairingToken);
     if (token === "") {
       return yield* bridgeError("unauthorized", "No WSurf pairing token is saved in Settings.");
     }
-    return { socketPath: resolveHostBridgeSocketPath(socketPath), token };
+    return { socketPath: resolveHostBridgeSocketPath(socketPath), token, access };
   }).pipe(
     Effect.mapError((cause) =>
       isHostBridgeError(cause)
@@ -64,12 +69,6 @@ const make = Effect.gen(function* () {
       if (Result.isFailure(config)) throw config.failure;
       return config.success;
     },
-    onWarning: (message, cause) =>
-      void runPromise(
-        Effect.logWarning(message, {
-          code: isHostBridgeError(cause) ? cause.code : "unknown",
-        }),
-      ),
   });
   yield* Effect.addFinalizer(() => Effect.sync(() => adapter.reset()));
 
@@ -140,17 +139,18 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  const enabled = settings.getSettings.pipe(
-    Effect.map((value) => value.wsurfPreviewHost.enabled),
-    Effect.orElseSucceed(() => false),
-  );
-
   return {
     ownsTab: (threadId: string, tabId: string) =>
-      Effect.sync(() => adapter.ownsTab(threadId, tabId)),
+      Effect.promise(() => adapter.ownsTab(threadId, tabId)),
+    // Runs even after WSurf is turned off: its windows outlive the setting.
     closeThread: Effect.fn("WsurfPreviewHost.closeThread")(function* (threadId: string) {
-      if (!(yield* enabled)) return;
-      yield* Effect.promise(() => adapter.closeThread(threadId));
+      yield* Effect.tryPromise({
+        try: () => adapter.closeThread(threadId),
+        catch: (cause) =>
+          isHostBridgeError(cause)
+            ? cause
+            : bridgeError("internalError", "The WSurf window could not be closed."),
+      });
     }),
   } satisfies typeof WsurfPreviewHost.Service;
 });
