@@ -366,9 +366,9 @@ vi.mock("../../state/threadTasks", () => ({
   }),
   useThreadTaskActionPending: (key: string | null) =>
     mocks.pending || (key !== null && mocks.pendingByKey.has(key)),
-  useThreadTaskActionFeedback: (key: string | null) => {
+  useThreadTaskActionFeedback: (key: string | null, authorityKey?: string | null) => {
     const byKey = useAtomValue(feedbackByKeyAtom);
-    return key === null ? null : (byKey.get(key) ?? mocks.feedback);
+    return key === null || authorityKey === null ? null : (byKey.get(key) ?? mocks.feedback);
   },
   useApplyThreadTaskAction:
     () =>
@@ -864,7 +864,6 @@ describe("AgentTasksSection fixtures and interactions", () => {
       threadId: owner.threadId,
       expectedAccessKey: "test-session-access",
       selection: selectionA,
-      freshRequestId: true,
     });
 
     // 3. Definite stale refusal hides Try again; pressing main Remove uses the new generation B.
@@ -2445,7 +2444,7 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     );
   });
 
-  it("uses shared receipt targets for captured mobile row presentation and Retry with freshRequestId, and rejects uncaptured inline Retry (R2-6)", async () => {
+  it("uses shared receipt targets for captured mobile row presentation and Retry with a fresh request ID, and rejects uncaptured inline Retry (R2-6)", async () => {
     const owner = threadTasksFixtures.local.owner;
     const initialState = reduceThreadTasksFixture(threadTasksFixtures.local);
     const queuedRowA = selectThreadTasks(initialState).rows.find(
@@ -2559,14 +2558,13 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     const retryBtn = buttonByLabel(/Try again/);
     expect(retryBtn).toBeDefined();
 
-    // Pressing Try again MUST dispatch captured selectionA with freshRequestId: true.
+    // Pressing Try again MUST dispatch captured selectionA without a reused request ID.
     mocks.applyTaskAction.mockClear();
     mocks.applyTaskAction.mockResolvedValueOnce({ kind: "skipped" });
     await act(async () => retryBtn!.click());
     expect(mocks.applyTaskAction).toHaveBeenCalledWith(
       expect.objectContaining({
         selection: selectionA,
-        freshRequestId: true,
         expectedAccessKey: "test-session-access",
       }),
     );

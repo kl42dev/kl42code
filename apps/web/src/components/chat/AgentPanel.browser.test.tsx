@@ -1547,7 +1547,8 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
   await stopButton.click();
   await expect.element(screen.getByRole("alert")).toBeVisible();
 
-  await stopButton.click();
+  const retryButton = screen.getByRole("button", { name: "Retry", exact: true });
+  await retryButton.click();
   expect(seenRequestIds).toHaveLength(2);
   expect(seenRequestIds[1]).toBe(seenRequestIds[0]);
   await expect
@@ -1560,7 +1561,7 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
   expect(seenRequestIds[2]).not.toBe(seenRequestIds[1]);
   await expect.element(screen.getByRole("alert")).toBeVisible();
 
-  await stopButton.click();
+  await retryButton.click();
   expect(seenRequestIds).toHaveLength(4);
   expect(seenRequestIds[3]).not.toBe(seenRequestIds[2]);
 });

@@ -163,7 +163,6 @@ export function useApplyThreadTaskAction() {
     readonly sourceKey?: ThreadTaskKey;
     readonly expectedAccessKey: string | null;
     readonly requestId?: ThreadTaskRequestId;
-    readonly freshRequestId?: boolean;
   }): Promise<ApplyThreadTaskActionOutcome> =>
     executeThreadTaskAction({
       registry,
@@ -174,7 +173,6 @@ export function useApplyThreadTaskAction() {
       expectedAccessKey: input.expectedAccessKey,
       accessSnapshotAtom: threadTasksEnvironment.accessSnapshotAtom(input.environmentId),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
-      ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
       createRequestId: () => ThreadTaskRequestId.make(uuidv4()),
       run: async (payload, session) => {
         const result = await applyAction({

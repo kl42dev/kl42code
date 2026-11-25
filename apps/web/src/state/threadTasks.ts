@@ -380,7 +380,6 @@ export function useDispatchThreadTaskAction() {
     readonly sourceKey?: ThreadTaskKey;
     readonly expectedAccessKey: string | null;
     readonly requestId?: ThreadTaskRequestId;
-    readonly freshRequestId?: boolean;
   }): Promise<ThreadTaskDispatchOutcome> => {
     const mockDispatch = override?.dispatchAction;
     const mockAccess =
@@ -416,7 +415,6 @@ export function useDispatchThreadTaskAction() {
       expectedAccessKey: input.expectedAccessKey,
       accessSnapshotAtom,
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
-      ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
       createRequestId: () => ThreadTaskRequestId.make(randomUUID()),
       run: async (payload, session) => {
         if (mockDispatch !== undefined) {

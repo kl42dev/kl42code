@@ -224,7 +224,10 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const readAccess = useThreadTasksReadAccess(props.mode === "direct" ? props.environmentId : null);
   const readAuthorityKey = threadTasksReadAuthorityKey(state);
   const sessionAccessKey =
-    props.mode === "direct" && readAccess.readable && readAuthorityKey !== null
+    props.mode === "direct" &&
+    readAccess.readable &&
+    view.accessKey === readAccess.accessKey &&
+    readAuthorityKey !== null
       ? readAccess.accessKey
       : null;
   const hasReadAccess =
@@ -262,14 +265,20 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     sessionAccessKey === null ? null : stopAllPendingKey,
     sessionAccessKey,
   );
+  const lastStopAllOnThread =
+    lastStopAll !== null &&
+    lastStopAll.pendingKey ===
+      threadTaskSelectionPendingKey(props.environmentId, props.threadId, lastStopAll.selection)
+      ? lastStopAll
+      : null;
   const lastStopAllFeedback = useThreadTaskActionFeedback(
-    lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null,
+    lastStopAllOnThread?.pendingKey ?? null,
     sessionAccessKey,
   );
   const rawStopAllFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
   const liveStopAllReceipt =
-    lastStopAllMatchesAuthority && lastStopAll.operationId !== undefined
-      ? (view.receipts.get(lastStopAll.operationId) ?? null)
+    sessionAccessKey !== null && lastStopAllOnThread?.operationId !== undefined
+      ? (view.receipts.get(lastStopAllOnThread.operationId) ?? null)
       : null;
   const stopAllFeedback: ThreadTaskActionFeedback | null =
     rawStopAllFeedback?.kind === "receipt"
@@ -279,11 +288,11 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         }
       : rawStopAllFeedback !== null
         ? rawStopAllFeedback
-        : liveStopAllReceipt !== null && lastStopAllMatchesAuthority
+        : liveStopAllReceipt !== null
           ? {
               kind: "receipt",
               receipt: liveStopAllReceipt,
-              selection: lastStopAll.selection,
+              ...(lastStopAllMatchesAuthority ? { selection: lastStopAll.selection } : {}),
               authorityKey: sessionAccessKey,
             }
           : null;
@@ -363,7 +372,6 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     readonly selection: ThreadTaskRowSelectionV1;
     readonly sourceKey?: ThreadTaskKey;
     readonly requestId?: ThreadTaskRequestId;
-    readonly freshRequestId?: boolean;
   }) => {
     if (
       props.mode !== "direct" ||
@@ -388,7 +396,6 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       expectedAccessKey: view.accessKey,
       ...(input.sourceKey === undefined ? {} : { sourceKey: input.sourceKey }),
       ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
-      ...(input.freshRequestId ? { freshRequestId: true } : {}),
     });
     if (result.kind === "discarded") {
       setLastRowAction((current) =>
@@ -438,7 +445,10 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const inspectSubagent =
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
   const activeLastRowAction =
-    scopeAuthorityKey !== null && lastRowAction?.authorityKey === scopeAuthorityKey
+    sessionAccessKey !== null &&
+    lastRowAction !== null &&
+    lastRowAction.pendingKey ===
+      threadTaskSelectionPendingKey(props.environmentId, props.threadId, lastRowAction.selection)
       ? lastRowAction
       : null;
   const lastRowFeedback = useThreadTaskActionFeedback(
@@ -553,9 +563,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       threadId: props.threadId,
       selection: stopAllRetry.selection,
       expectedAccessKey: view.accessKey,
-      ...(stopAllRetry.mode === "replay"
-        ? { requestId: stopAllRetry.requestId }
-        : { freshRequestId: true }),
+      ...(stopAllRetry.mode === "replay" ? { requestId: stopAllRetry.requestId } : {}),
     });
     if (outcome.kind === "discarded") {
       setLastStopAll((current) => (current?.pendingKey === submittedKey ? null : current));
@@ -595,7 +603,9 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
             },
           )}`
         : lastRowFeedback !== null
-          ? `${activeLastRowAction.title}: ${threadTaskFeedbackMessage(lastRowFeedback, messages)}`
+          ? lastRowFeedback.kind === "unknown"
+            ? threadTaskFeedbackMessage(lastRowFeedback, messages)
+            : `${activeLastRowAction.title}: ${threadTaskFeedbackMessage(lastRowFeedback, messages)}`
           : null
       : null;
   const submittedRowOperationId =
@@ -622,7 +632,10 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       )}`;
     }
     if (lastRowFeedback !== null) {
-      return `${activeLastRowAction.title}: ${threadTaskFeedbackMessage(lastRowFeedback, messages)}`;
+      const message = threadTaskFeedbackMessage(lastRowFeedback, messages);
+      return lastRowFeedback.kind === "unknown"
+        ? message
+        : `${activeLastRowAction.title}: ${message}`;
     }
     return null;
   })();
@@ -1066,7 +1079,6 @@ function TaskRow(props: {
     readonly selection: ThreadTaskRowSelectionV1;
     readonly sourceKey?: ThreadTaskKey;
     readonly requestId?: ThreadTaskRequestId;
-    readonly freshRequestId?: boolean;
   }) => Promise<
     | { readonly kind: "receipt"; readonly receipt: ThreadTaskStopSummaryV1 }
     | { readonly kind: "ambiguous"; readonly request: { readonly requestId: ThreadTaskRequestId } }
@@ -1106,8 +1118,14 @@ function TaskRow(props: {
     props.accessKey === null ? null : pendingKey,
     props.accessKey,
   );
+  const lastSubmittedOnThread =
+    lastSubmitted !== null &&
+    lastSubmitted.pendingKey ===
+      threadTaskSelectionPendingKey(props.environmentId, props.threadId, lastSubmitted.selection)
+      ? lastSubmitted
+      : null;
   const lastFeedback = useThreadTaskActionFeedback(
-    lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null,
+    lastSubmittedOnThread?.pendingKey ?? null,
     props.accessKey,
   );
   const rawLocalFeedback = currentFeedback ?? lastFeedback;
@@ -1315,9 +1333,7 @@ function TaskRow(props: {
       pendingKey: submittedKey,
       selection: retryAction.selection,
       ...(row.sourceKey === undefined ? {} : { sourceKey: row.sourceKey }),
-      ...(retryAction.mode === "replay"
-        ? { requestId: retryAction.requestId }
-        : { freshRequestId: true }),
+      ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
     });
     if (result.kind === "discarded") {
       setLastSubmitted((current) => (current?.pendingKey === submittedKey ? null : current));

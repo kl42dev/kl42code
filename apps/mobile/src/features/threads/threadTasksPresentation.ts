@@ -711,7 +711,7 @@ export function threadTaskFeedbackMessage(
       ...(feedback.selection?.kind === "row" ? { action: feedback.selection.action } : {}),
     });
   }
-  if (feedback.kind === "ambiguous") {
+  if (feedback.kind === "ambiguous" || feedback.kind === "unknown") {
     return resolve(
       msg("Connection dropped before confirmation. It will check again on reconnect."),
     );
