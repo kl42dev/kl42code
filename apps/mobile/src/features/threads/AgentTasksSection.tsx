@@ -1017,8 +1017,8 @@ function TaskRow(props: {
   );
   const rawLocalFeedback = currentFeedback ?? lastFeedback;
   const liveRowReceipt =
-    lastSubmittedMatchesAuthority && lastSubmitted.operationId !== undefined
-      ? (props.receipts.get(lastSubmitted.operationId) ?? null)
+    props.accessKey !== null && lastSubmittedOnThread?.operationId !== undefined
+      ? (props.receipts.get(lastSubmittedOnThread.operationId) ?? null)
       : null;
   const localFeedback: ThreadTaskActionFeedback | null =
     rawLocalFeedback?.kind === "receipt"
@@ -1028,11 +1028,11 @@ function TaskRow(props: {
         }
       : rawLocalFeedback !== null
         ? rawLocalFeedback
-        : liveRowReceipt !== null && lastSubmittedMatchesAuthority
+        : liveRowReceipt !== null
           ? {
               kind: "receipt",
               receipt: liveRowReceipt,
-              selection: lastSubmitted.selection,
+              ...(lastSubmittedMatchesAuthority ? { selection: lastSubmitted.selection } : {}),
               authorityKey: props.accessKey,
             }
           : null;
@@ -1070,7 +1070,7 @@ function TaskRow(props: {
       ? row.stop.operationId === localFeedback.receipt.operationId
       : localFeedback?.kind === "ambiguous"
         ? row.stop.operationId === localFeedback.request.requestId
-        : localFeedback?.kind === "error"
+        : localFeedback?.kind === "error" || localFeedback?.kind === "unknown"
           ? false
           : capturedSelectionForRetry === selection)
       ? row.stop.outcome

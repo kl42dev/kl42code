@@ -52,6 +52,11 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     exhausted: false,
     canAct: true,
     canEditSchedule: true,
+    readAccess: {
+      readable: true,
+      accessKey: "test-session-access" as string | null,
+      actionsSupported: true,
+    },
     ownConnectedEnvironments: new Set<string>(),
     linkedPeerLabels: new Map<string, string>(),
     pending: false,
@@ -361,11 +366,7 @@ vi.mock("../../state/threadTasks", () => ({
     };
   },
   useThreadTaskActionPermission: () => mocks.canAct,
-  useThreadTasksReadAccess: () => ({
-    readable: true,
-    accessKey: "test-session-access",
-    actionsSupported: true,
-  }),
+  useThreadTasksReadAccess: () => mocks.readAccess,
   useThreadTaskActionPending: (key: string | null) =>
     mocks.pending || (key !== null && mocks.pendingByKey.has(key)),
   useThreadTaskActionFeedback: (key: string | null, authorityKey?: string | null) => {
@@ -454,6 +455,11 @@ beforeEach(() => {
   mocks.exhausted = false;
   mocks.canAct = true;
   mocks.canEditSchedule = true;
+  mocks.readAccess = {
+    readable: true,
+    accessKey: "test-session-access",
+    actionsSupported: true,
+  };
   mocks.ownConnectedEnvironments.clear();
   mocks.linkedPeerLabels.clear();
   mocks.pending = false;
@@ -2053,6 +2059,150 @@ describe("AgentTasksSection fixtures and interactions", () => {
       registry.set(directStateAtom, makeCut([makeRow(keyA, "Row A", 1)], 5));
     });
     expect(mocks.setAccessibilityFocus).not.toHaveBeenCalled();
+  });
+
+  it("keeps unknown status over an unrelated row.stop and shows the reconciled receipt on a surviving row after session replacement", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const epoch = "a6d495b8-ed9c-4fda-a43d-dd447a8665d0";
+    const rowKey = "1".repeat(64) as ThreadTasksRowV1["key"];
+    const genA = "a".repeat(64);
+    const opA = "55555555-5555-4555-8555-555555555554" as ThreadTaskStopSummaryV1["operationId"];
+    const unrelatedOp =
+      "55555555-5555-4555-8555-555555555599" as ThreadTaskStopSummaryV1["operationId"];
+    const selectionA = {
+      kind: "row" as const,
+      action: "removeQueued" as const,
+      locator: { kind: "run" as const, runId: RunId.make("run-q-1") },
+      expectedGeneration: genA,
+    };
+    const makeRow = (stop?: ThreadTasksRowV1["stop"]): ThreadTasksRowV1 => ({
+      key: rowKey,
+      kind: "queue",
+      status: "waiting",
+      origin: "human",
+      ordinal: 1,
+      requestedAt: DateTime.makeUnsafe("2026-01-01T10:00:00.000Z"),
+      title: "Queued work",
+      ...(stop === undefined ? {} : { stop }),
+      control: selectionA,
+    });
+    const makeCut = (
+      accessKey: string,
+      revision: number,
+      row: ThreadTasksRowV1,
+      receipts: ReadonlyArray<ThreadTaskStopSummaryV1> = [],
+    ) =>
+      reduceFixture(
+        {
+          owner,
+          mode: "direct",
+          frames: [
+            {
+              version: 1,
+              epoch,
+              revision,
+              kind: "reset",
+              ownerAvailability: "complete",
+              totalCount: 1,
+            },
+            {
+              version: 1,
+              epoch,
+              revision,
+              kind: "rows",
+              index: 0,
+              entries: [
+                { kind: "row", row },
+                ...receipts.map((receipt) => ({ kind: "receipt" as const, receipt })),
+              ],
+            },
+            { version: 1, epoch, revision, kind: "ready", totalCount: 1, finalChunkIndex: 0 },
+          ],
+        },
+        `conn-${revision}`,
+        accessKey,
+      );
+
+    mocks.readAccess = { readable: true, accessKey: "session-A", actionsSupported: true };
+    const key = threadTaskSelectionPendingKey(owner.environmentId, owner.threadId, selectionA);
+    act(() => {
+      registry.set(directStateAtom, makeCut("session-A", 1, makeRow()));
+      registry.set(feedbackByKeyAtom, new Map());
+    });
+    mocks.applyTaskAction.mockResolvedValueOnce({
+      kind: "ambiguous",
+      request: {
+        environmentId: owner.environmentId,
+        threadId: owner.threadId,
+        selection: selectionA,
+        requestId: opA,
+        authorityKey: "session-A",
+      },
+      reason: "unavailable",
+    });
+
+    await act(async () => {
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      );
+    });
+    await act(async () => buttonByLabel("Remove Queued work")!.click());
+
+    // Step 1: Replacement session B shows unknown status and ignores an unrelated earlier row.stop.
+    mocks.readAccess = { readable: true, accessKey: "session-B", actionsSupported: true };
+    act(() => {
+      registry.set(feedbackByKeyAtom, new Map([[key, { kind: "unknown", operationId: opA }]]));
+      registry.set(
+        directStateAtom,
+        makeCut(
+          "session-B",
+          2,
+          makeRow({
+            operationId: unrelatedOp,
+            outcome: { state: "refused", reason: "stale_generation" },
+          }),
+        ),
+      );
+    });
+    expect(container.textContent).not.toContain("Changed before stop could run");
+    expect(container.textContent).toContain("Connection dropped before confirmation");
+    expect(buttonByLabel(/Try again/)).toBeUndefined();
+
+    // Step 2: Same unknown status without row.stop stays non-actionable.
+    act(() => {
+      registry.set(directStateAtom, makeCut("session-B", 2, makeRow()));
+    });
+    expect(container.textContent).toContain("Connection dropped before confirmation");
+    expect(buttonByLabel(/Try again/)).toBeUndefined();
+
+    // Step 3: Session B cut publishes opA's receipt and reconciles the unknown entry on the surviving row.
+    const reconciledReceipt: ThreadTaskStopSummaryV1 = {
+      operationId: opA,
+      revision: 3,
+      selectionKind: "row",
+      settled: true,
+      requestedAt: DateTime.makeUnsafe("2026-01-01T10:00:00.000Z"),
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 1,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    act(() => {
+      registry.set(feedbackByKeyAtom, new Map());
+      registry.set(directStateAtom, makeCut("session-B", 3, makeRow(), [reconciledReceipt]));
+    });
+    expect(container.textContent).toContain("1 target already ended");
   });
 });
 
