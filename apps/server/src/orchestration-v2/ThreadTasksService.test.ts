@@ -30,6 +30,7 @@ import {
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import type { ProviderAdapterV2SessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -3027,5 +3028,115 @@ describe("ThreadTasksService", () => {
           yield* Fiber.interrupt(subFiber);
         }).pipe(Effect.provide(testLayer));
       }),
+  );
+
+  it.effect("performs a single local active-work cut when syncing remote peer observers", () =>
+    Effect.gen(function* () {
+      const peerEnv = EnvironmentId.make("env:single-cut-peer");
+      const remoteChildId = ThreadId.make("thread:single-cut-remote-child");
+      const singleCutThread = ThreadId.make("thread:single-cut-owner");
+      const singleCutOwner = { environmentId: envId, threadId: singleCutThread };
+      let activeWorkReads = 0;
+
+      yield* Effect.gen(function* () {
+        const baseStore = yield* ProjectionStore.ProjectionStoreV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("e:single-cut:thread"),
+              type: "thread.created",
+              threadId: singleCutThread,
+              occurredAt: now,
+              payload: makeThread(singleCutThread, now),
+            },
+            {
+              id: EventId.make("e:single-cut:sub"),
+              type: "subagent.updated",
+              threadId: singleCutThread,
+              occurredAt: now,
+              payload: {
+                id: NodeId.make("sub:single-cut:remote"),
+                threadId: singleCutThread,
+                runId: null,
+                parentNodeId: NodeId.make("node:single-cut:root"),
+                childThreadId: null,
+                origin: "app_owned",
+                createdBy: "agent",
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: instanceId,
+                providerThreadId: null,
+                nativeTaskRef: null,
+                title: "Remote child",
+                prompt: "do remote work",
+                model: null,
+                status: "running",
+                result: null,
+                remoteChild: {
+                  environmentId: peerEnv,
+                  threadId: remoteChildId,
+                  label: "Peer Box",
+                  title: "Remote child",
+                  stoppedThere: false,
+                },
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+
+        const countedStore = ProjectionStore.ProjectionStoreV2.of({
+          ...baseStore,
+          getThreadActiveWork: (tid, opts) =>
+            Effect.sync(() => {
+              if (tid === singleCutThread) activeWorkReads += 1;
+            }).pipe(Effect.andThen(baseStore.getThreadActiveWork(tid, opts))),
+        });
+        const localTasksCtx = yield* Layer.build(
+          Layer.fresh(ThreadTasksService.layer).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(ProjectionStore.ProjectionStoreV2, countedStore),
+                Layer.succeed(EventSink.EventSinkV2, sink),
+                Layer.succeed(EffectOutbox.EffectOutboxV2, yield* EffectOutbox.EffectOutboxV2),
+                Layer.succeed(
+                  ProviderSessionManager.ProviderSessionManagerV2,
+                  yield* ProviderSessionManager.ProviderSessionManagerV2,
+                ),
+                Layer.succeed(
+                  ScheduledTaskService.ScheduledTaskService,
+                  yield* ScheduledTaskService.ScheduledTaskService,
+                ),
+                NodeCrypto.layer,
+                Layer.succeed(ThreadTasksService.ThreadTasksRemoteChildObserver, {
+                  observeBatch: () => Stream.never,
+                }),
+              ),
+            ),
+          ),
+        );
+        const localTasks = Context.get(localTasksCtx, ThreadTasksService.ThreadTasksService);
+        const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        const fiber = yield* localTasks
+          .subscribe({ owner: singleCutOwner, authority: ordinaryOperator })
+          .pipe(
+            Stream.runForEach((frame) => Queue.offer(frames, frame)),
+            Effect.forkScoped,
+          );
+        for (;;) {
+          const frame = yield* Queue.take(frames);
+          if (frame.kind === "ready") break;
+        }
+        assert.strictEqual(
+          activeWorkReads,
+          1,
+          "initial cut with remote peer observer sync must execute only ONE local active-work cut",
+        );
+        yield* Fiber.interrupt(fiber);
+      }).pipe(Effect.provide(makeHarness()));
+    }),
   );
 });

@@ -10,13 +10,10 @@ import {
   type AuthSessionId,
   type EnvironmentId,
   type OrchestrationV2PendingBackgroundTask,
-  type OrchestrationV2ProviderSession,
-  type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
-  type OrchestrationV2RunAttempt,
-  type OrchestrationV2Subagent,
   type PeerThreadChildStatusV1,
+  type ProviderSessionId,
   type ProviderThreadId,
   type SubscribeThreadTasksInputV1,
   type ThreadId,
@@ -47,7 +44,6 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
@@ -166,13 +162,6 @@ const ACTIVE_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
 
 function locatorFits(locator: ThreadTaskLocator): boolean {
   return threadTasksJsonBytes(locator) <= THREAD_TASKS_MAX_LOCATOR_BYTES;
-}
-
-function isPersistentDynamicToolInput(input: unknown): boolean {
-  return (
-    Predicate.isObject(input) &&
-    (Reflect.get(input, "persistent") === true || Reflect.get(input, "monitor") === true)
-  );
 }
 
 function classifyQueueOrigin(
@@ -374,24 +363,12 @@ const make = Effect.gen(function* () {
 
   const peekSessions = Effect.fnUntraced(function* (
     threadId: ThreadId,
-    providerSessions: ReadonlyArray<OrchestrationV2ProviderSession>,
-    providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>,
-    providerLiveness: ReadonlyArray<ProjectionStore.ProjectionThreadProviderLiveness>,
+    providerSessionIds: ReadonlyArray<ProviderSessionId>,
+    providerThreads: ReadonlyArray<ProjectionStore.ProjectionActiveWorkProviderThread>,
   ) {
-    const sessionIds = new Set<OrchestrationV2ProviderSession["id"]>();
-    for (const session of providerSessions) sessionIds.add(session.id);
-    for (const pt of providerThreads) {
-      if (pt.providerSessionId !== null) sessionIds.add(pt.providerSessionId);
-    }
-    for (const hint of providerLiveness) {
-      if (hint.providerSessionId !== null) sessionIds.add(hint.providerSessionId);
-    }
-    const liveRuntimes = new Map<
-      OrchestrationV2ProviderSession["id"],
-      ProviderAdapterV2SessionRuntime
-    >();
+    const liveRuntimes = new Map<ProviderSessionId, ProviderAdapterV2SessionRuntime>();
     const handles: Array<ProviderAdapterV2ExactWorkHandle> = [];
-    for (const sessionId of sessionIds) {
+    for (const sessionId of providerSessionIds) {
       const runtime = yield* sessionManager.peek(sessionId);
       if (Option.isNone(runtime)) continue;
       liveRuntimes.set(sessionId, runtime.value);
@@ -412,15 +389,12 @@ const make = Effect.gen(function* () {
     return { liveRuntimes, handles };
   });
 
-  const assembleNormalized = Effect.fn("ThreadTasksService.assembleNormalized")(function* (input: {
+  const readLocalInputs = Effect.fn("ThreadTasksService.readLocalInputs")(function* (input: {
     readonly owner: ThreadTaskOwner;
     readonly authority: ThreadTasksAuthority;
-    readonly peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>;
     readonly targets?: ReadonlyArray<ThreadTaskLocator>;
   }) {
     const { owner, authority, targets } = input;
-    const redact = isTeamHostAudience(authority.audience);
-
     const activeWorkOptions: ProjectionStore.ProjectionThreadActiveWorkOptions | undefined =
       targets === undefined
         ? undefined
@@ -452,18 +426,90 @@ const make = Effect.gen(function* () {
     const { liveRuntimes, handles } =
       activeWorkOptions?.includeProviderDetails === false
         ? {
-            liveRuntimes: new Map<
-              OrchestrationV2ProviderSession["id"],
-              ProviderAdapterV2SessionRuntime
-            >(),
+            liveRuntimes: new Map<ProviderSessionId, ProviderAdapterV2SessionRuntime>(),
             handles: [] as ReadonlyArray<ProviderAdapterV2ExactWorkHandle>,
           }
         : yield* peekSessions(
             owner.threadId,
-            activeWork.providerSessions,
+            activeWork.providerSessionIds,
             activeWork.providerThreads,
-            activeWork.providerLiveness,
           );
+
+    const boundSchedules: Option.Option<
+      ReadonlyArray<ScheduledTaskService.BoundThreadScheduleSummary>
+    > | null =
+      !needSchedules || isTeamHostAudience(authority.audience)
+        ? null
+        : yield* scheduledTasks.listForThread(owner.threadId).pipe(Effect.option);
+
+    const localChildIds = new Set<ThreadId>();
+    const remotePeerGroups = new Map<
+      EnvironmentId,
+      { readonly label: string; readonly childThreadIds: Array<ThreadId> }
+    >();
+    const seenRemoteChildKeys = new Set<string>();
+    for (const subagent of activeWork.subagents) {
+      if (subagent.origin !== "app_owned") continue;
+      if (subagent.childThreadId !== null) {
+        localChildIds.add(subagent.childThreadId);
+      } else if (subagent.remoteChild !== undefined) {
+        const remote = subagent.remoteChild;
+        const groupKey = `${remote.environmentId}:${remote.threadId}`;
+        if (seenRemoteChildKeys.has(groupKey)) continue;
+        seenRemoteChildKeys.add(groupKey);
+        const existing = remotePeerGroups.get(remote.environmentId);
+        if (existing === undefined) {
+          remotePeerGroups.set(remote.environmentId, {
+            label: remote.label,
+            childThreadIds: [remote.threadId],
+          });
+        } else {
+          existing.childThreadIds.push(remote.threadId);
+        }
+      }
+    }
+
+    let nearestScheduleExpiryAt: DateTime.Utc | null = null;
+    if (boundSchedules !== null && Option.isSome(boundSchedules)) {
+      for (const schedule of boundSchedules.value) {
+        const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
+        if (status === "paused" && schedule.expiresAt != null) {
+          if (
+            nearestScheduleExpiryAt === null ||
+            DateTime.toEpochMillis(schedule.expiresAt) <
+              DateTime.toEpochMillis(nearestScheduleExpiryAt)
+          ) {
+            nearestScheduleExpiryAt = schedule.expiresAt;
+          }
+        }
+      }
+    }
+
+    return {
+      activeWork,
+      liveRuntimes,
+      handles,
+      needSchedules,
+      boundSchedules,
+      remotePeerGroups,
+      localChildIds: [...localChildIds],
+      watchedProviderThreadIds: activeWork.providerThreads.map((pt) => pt.id),
+      nearestScheduleExpiryAt,
+    };
+  });
+
+  const projectNormalized = (
+    input: {
+      readonly owner: ThreadTaskOwner;
+      readonly authority: ThreadTasksAuthority;
+      readonly targets?: ReadonlyArray<ThreadTaskLocator>;
+    },
+    local: Effect.Success<ReturnType<typeof readLocalInputs>>,
+    peerStates?: ReadonlyMap<EnvironmentId, RemotePeerState>,
+  ): ThreadTaskActiveWork => {
+    const { owner, authority } = input;
+    const { activeWork, liveRuntimes, handles, needSchedules, boundSchedules } = local;
+    const redact = isTeamHostAudience(authority.audience);
 
     const rows: Array<ThreadTasksRowV1> = [];
     const sources: Array<ThreadTasksSourceV1> = [];
@@ -480,29 +526,22 @@ const make = Effect.gen(function* () {
       { host: string; repository: string; number: number }
     >();
 
-    const attemptsById = new Map<OrchestrationV2RunAttempt["id"], OrchestrationV2RunAttempt>(
-      activeWork.attempts.map((attempt) => [attempt.id, attempt]),
-    );
-    const providerThreadsById = new Map<ProviderThreadId, OrchestrationV2ProviderThread>(
-      activeWork.providerThreads.map((pt) => [pt.id, pt]),
-    );
+    const attemptsById = new Map<
+      ProjectionStore.ProjectionActiveWorkAttempt["id"],
+      ProjectionStore.ProjectionActiveWorkAttempt
+    >(activeWork.attempts.map((attempt) => [attempt.id, attempt]));
+    const providerThreadsById = new Map<
+      ProviderThreadId,
+      ProjectionStore.ProjectionActiveWorkProviderThread
+    >(activeWork.providerThreads.map((pt) => [pt.id, pt]));
     const providerTurnsById = new Map<
-      OrchestrationV2ProviderTurn["id"],
-      OrchestrationV2ProviderTurn
+      ProjectionStore.ProjectionActiveWorkProviderTurn["id"],
+      ProjectionStore.ProjectionActiveWorkProviderTurn
     >(activeWork.providerTurns.map((turn) => [turn.id, turn]));
     const queuedMessagesById = new Map(activeWork.queuedMessages.map((msg) => [msg.id, msg]));
     const runsById = new Map(activeWork.runs.map((run) => [run.id, run]));
 
-    const unresponsiveRunIds = new Set<OrchestrationV2Run["id"]>();
-    for (const item of activeWork.turnItems) {
-      if (
-        item.type === "run_interrupt_request" &&
-        item.unresponsiveAt !== undefined &&
-        item.runId !== null
-      ) {
-        unresponsiveRunIds.add(item.runId);
-      }
-    }
+    const unresponsiveRunIds = activeWork.unresponsiveRunIds;
 
     const pendingStartsByRunId = new Map<OrchestrationV2Run["id"], Array<string>>();
     for (const eff of activeWork.pendingStartEffects) {
@@ -841,11 +880,11 @@ const make = Effect.gen(function* () {
       const owningPtId = subagent.providerThreadId ?? run?.providerThreadId ?? null;
       const owningPt = owningPtId === null ? undefined : providerThreadsById.get(owningPtId);
 
-      // Match nativeTaskRef.nativeId ONLY to a roster subagent's taskId under the same owner.
-      if (owningPt !== undefined && subagent.nativeTaskRef?.nativeId) {
+      // Match nativeTaskId ONLY to a roster subagent's taskId under the same owner.
+      if (owningPt !== undefined && subagent.nativeTaskId !== null) {
         const ownerRoster = rosterEntriesByOwner.get(owningPt.id) ?? [];
         for (const task of ownerRoster) {
-          if (task.kind === "subagent" && task.taskId === subagent.nativeTaskRef.nativeId) {
+          if (task.kind === "subagent" && task.taskId === subagent.nativeTaskId) {
             matchedRosterKeys.add(`${owningPt.id}:${task.taskId}`);
           }
         }
@@ -859,7 +898,7 @@ const make = Effect.gen(function* () {
       // and audience permits. Always preserve `subagent` locator on the row for correlation.
       const inspectPt =
         run?.providerThreadId == null ? undefined : providerThreadsById.get(run.providerThreadId);
-      const nativeTaskId = subagent.nativeTaskRef?.nativeId;
+      const nativeTaskId = subagent.nativeTaskId;
       let navigation: ThreadTasksRowV1["navigation"];
       if (subagent.childThreadId !== null) {
         navigation = {
@@ -930,10 +969,10 @@ const make = Effect.gen(function* () {
         });
       }
 
-      const activePhase = sanitizeTasksTitle(subagent.workflow?.phases.at(-1)?.title, {
+      const activePhase = sanitizeTasksTitle(subagent.workflowActivePhaseTitle, {
         redactTeamHost: redact,
       });
-      const title = sanitizeTasksTitle(subagent.title ?? subagent.workflow?.name, {
+      const title = sanitizeTasksTitle(subagent.title ?? subagent.workflowName, {
         redactTeamHost: redact,
       });
       const status =
@@ -943,7 +982,7 @@ const make = Effect.gen(function* () {
       const row: ThreadTasksRowV1 = {
         key,
         kind: "native",
-        work: subagent.workflow !== undefined ? "workflow" : "subagent",
+        work: subagent.workflowName !== null ? "workflow" : "subagent",
         status,
         ...(subagentFits ? { subagent: subagentLocator } : {}),
         ...(title === undefined ? {} : { title }),
@@ -965,10 +1004,7 @@ const make = Effect.gen(function* () {
 
     // 5. Open turn items (foreground tools vs detached background items) + roster join
     const openToolItems = activeWork.turnItems.filter(
-      (item) =>
-        item.type !== "run_interrupt_request" &&
-        item.type !== "link_request" &&
-        item.type !== "secret_request",
+      (item) => item.type !== "link_request" && item.type !== "secret_request",
     );
 
     // Precompute roster indexes by (owner, explicit T3 itemId) and (owner, runId, nativeItemId).
@@ -1056,7 +1092,7 @@ const make = Effect.gen(function* () {
       }
 
       const isMonitor = item.type === "command_execution" && item.monitor === true;
-      const isPersistent = item.type === "dynamic_tool" && isPersistentDynamicToolInput(item.input);
+      const isPersistent = item.type === "dynamic_tool" && item.isPersistentDynamicTool;
       const isActiveForeground =
         item.runId !== null &&
         activeForegroundRunIds.has(item.runId) &&
@@ -1264,14 +1300,17 @@ const make = Effect.gen(function* () {
     }
 
     // 8. App-owned delegations (local children & remote children grouped by destination+child)
-    const localChildTasks = new Map<ThreadId, Array<OrchestrationV2Subagent>>();
+    const localChildTasks = new Map<
+      ThreadId,
+      Array<ProjectionStore.ProjectionActiveWorkSubagent>
+    >();
     const remoteChildTasks = new Map<
       string,
       {
         readonly environmentId: EnvironmentId;
         readonly threadId: ThreadId;
         readonly label: string;
-        readonly tasks: Array<OrchestrationV2Subagent>;
+        readonly tasks: Array<ProjectionStore.ProjectionActiveWorkSubagent>;
       }
     >();
 
@@ -1413,7 +1452,7 @@ const make = Effect.gen(function* () {
     };
 
     for (const group of remoteChildTasks.values()) {
-      const peerState = input.peerStates?.get(group.environmentId);
+      const peerState = peerStates?.get(group.environmentId);
       const liveOrOwedTasks = group.tasks.filter(
         (task) =>
           isOrchestrationV2WorkActive(task.status) ||
@@ -1602,33 +1641,32 @@ const make = Effect.gen(function* () {
     }
 
     // 10. Active PR watches by normalized key
-    for (const link of activeWork.thread.pullRequests ?? []) {
-      if (link.source === "stack-dismissed" || link.watch === undefined) continue;
+    for (const watch of activeWork.watches) {
       const key = threadTasksSha256([
         "watch",
         owner.environmentId,
         owner.threadId,
-        link.host,
-        link.repository,
-        link.number,
+        watch.host,
+        watch.repository,
+        watch.number,
       ]);
       const watchLocator: ThreadTaskLocator = {
         kind: "watch",
-        host: link.host,
-        repository: link.repository,
-        number: link.number,
+        host: watch.host,
+        repository: watch.repository,
+        number: watch.number,
       };
       const watchFits = locatorFits(watchLocator);
       watchKeyByRowKey.set(key, {
-        host: link.host,
-        repository: link.repository,
-        number: link.number,
+        host: watch.host,
+        repository: watch.repository,
+        number: watch.number,
       });
-      const startedAt = Option.getOrUndefined(DateTime.make(link.watch.startedAt));
+      const startedAt = Option.getOrUndefined(DateTime.make(watch.startedAt));
       const title = sanitizeTasksTitle(
-        link.snapshot?.title
-          ? `${link.repository}#${link.number} · ${link.snapshot.title}`
-          : `${link.repository}#${link.number}`,
+        watch.title
+          ? `${watch.repository}#${watch.number} · ${watch.title}`
+          : `${watch.repository}#${watch.number}`,
         { redactTeamHost: redact },
       );
       const watchRow: ThreadTasksRowV1 = {
@@ -1648,7 +1686,6 @@ const make = Effect.gen(function* () {
     }
 
     // 11. Bound schedules (withheld for Team Host viewer and trusted-operator!)
-    let nearestScheduleExpiryAt: DateTime.Utc | null = null;
     if (needSchedules) {
       const schedulesSourceKey = threadTasksSha256([
         "source",
@@ -1662,71 +1699,57 @@ const make = Effect.gen(function* () {
           kind: "schedules",
           availability: "permission_denied",
         });
+      } else if (boundSchedules === null || Option.isNone(boundSchedules)) {
+        sources.push({
+          key: schedulesSourceKey,
+          kind: "schedules",
+          availability: "incomplete",
+        });
       } else {
-        const boundSchedules = yield* scheduledTasks
-          .listForThread(owner.threadId)
-          .pipe(Effect.option);
-        if (Option.isNone(boundSchedules)) {
+        if (boundSchedules.value.length > 0) {
           sources.push({
             key: schedulesSourceKey,
             kind: "schedules",
-            availability: "incomplete",
+            availability: "complete",
           });
-        } else {
-          if (boundSchedules.value.length > 0) {
-            sources.push({
-              key: schedulesSourceKey,
-              kind: "schedules",
-              availability: "complete",
-            });
-          }
-          for (const schedule of boundSchedules.value) {
-            const key = threadTasksSha256([
-              "schedule",
-              owner.environmentId,
-              owner.threadId,
-              schedule.id,
-            ]);
-            const scheduleLocator: ThreadTaskLocator = {
-              kind: "schedule",
-              scheduleId: schedule.id,
-            };
-            const scheduleFits = locatorFits(scheduleLocator);
-            scheduleIdByRowKey.set(key, schedule.id);
-            const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
-            if (status === "paused" && schedule.expiresAt != null) {
-              if (
-                nearestScheduleExpiryAt === null ||
-                DateTime.toEpochMillis(schedule.expiresAt) <
-                  DateTime.toEpochMillis(nearestScheduleExpiryAt)
-              ) {
-                nearestScheduleExpiryAt = schedule.expiresAt;
-              }
-            }
-            const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
-            const scheduleRow: ThreadTasksRowV1 = {
-              key,
-              sourceKey: schedulesSourceKey,
-              kind: "schedule",
-              status,
-              trigger: schedule.trigger,
-              ...(schedule.dispatching ? { dispatching: true } : {}),
-              ...(schedule.nextRunAt !== null ? { nextRunAt: schedule.nextRunAt } : {}),
-              ...(title === undefined ? {} : { title }),
-              control: {
-                kind: "readOnly",
-                reason: !scheduleFits
-                  ? "locator_too_long"
-                  : status === "expired"
-                    ? "schedule_expired"
-                    : defaultReadOnlyReason(authority, "read_only"),
-              },
-              ...(scheduleFits && authority.audience === "ordinary"
-                ? { navigation: scheduleLocator }
-                : {}),
-            };
-            rows.push(enforceThreadTasksRowBudget(scheduleRow));
-          }
+        }
+        for (const schedule of boundSchedules.value) {
+          const key = threadTasksSha256([
+            "schedule",
+            owner.environmentId,
+            owner.threadId,
+            schedule.id,
+          ]);
+          const scheduleLocator: ThreadTaskLocator = {
+            kind: "schedule",
+            scheduleId: schedule.id,
+          };
+          const scheduleFits = locatorFits(scheduleLocator);
+          scheduleIdByRowKey.set(key, schedule.id);
+          const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
+          const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
+          const scheduleRow: ThreadTasksRowV1 = {
+            key,
+            sourceKey: schedulesSourceKey,
+            kind: "schedule",
+            status,
+            trigger: schedule.trigger,
+            ...(schedule.dispatching ? { dispatching: true } : {}),
+            ...(schedule.nextRunAt !== null ? { nextRunAt: schedule.nextRunAt } : {}),
+            ...(title === undefined ? {} : { title }),
+            control: {
+              kind: "readOnly",
+              reason: !scheduleFits
+                ? "locator_too_long"
+                : status === "expired"
+                  ? "schedule_expired"
+                  : defaultReadOnlyReason(authority, "read_only"),
+            },
+            ...(scheduleFits && authority.audience === "ordinary"
+              ? { navigation: scheduleLocator }
+              : {}),
+          };
+          rows.push(enforceThreadTasksRowBudget(scheduleRow));
         }
       }
     }
@@ -1743,56 +1766,35 @@ const make = Effect.gen(function* () {
             watchKeyByRowKey,
           );
 
-    const remotePeerGroups = new Map<
-      EnvironmentId,
-      { readonly label: string; readonly childThreadIds: Array<ThreadId> }
-    >();
-    for (const group of remoteChildTasks.values()) {
-      const existing = remotePeerGroups.get(group.environmentId);
-      if (existing === undefined) {
-        remotePeerGroups.set(group.environmentId, {
-          label: group.label,
-          childThreadIds: [group.threadId],
-        });
-      } else {
-        existing.childThreadIds.push(group.threadId);
-      }
-    }
-
     return {
-      activeWork: {
-        owner,
-        ownerAvailability: "complete" as const,
-        sources: filtered.sources,
-        rows: filtered.rows,
-        candidates,
-        backgroundOwners,
-      } satisfies ThreadTaskActiveWork,
-      remotePeerGroups,
-      localChildIds: Array.from(localChildTasks.keys()),
-      watchedProviderThreadIds: activeWork.providerThreads.map((pt) => pt.id),
-      nearestScheduleExpiryAt,
-    };
-  });
+      owner,
+      ownerAvailability: "complete" as const,
+      sources: filtered.sources,
+      rows: filtered.rows,
+      candidates,
+      backgroundOwners,
+    } satisfies ThreadTaskActiveWork;
+  };
 
   const readLocal: ThreadTasksService["Service"]["readLocal"] = Effect.fn(
     "ThreadTasksService.readLocal",
   )(function* (input) {
-    const { activeWork } = yield* assembleNormalized(input);
-    return activeWork;
+    const local = yield* readLocalInputs(input);
+    return projectNormalized(input, local);
   });
 
   const readSnapshot: ThreadTasksService["Service"]["readSnapshot"] = Effect.fn(
     "ThreadTasksService.readSnapshot",
   )(function* (input) {
-    const [{ activeWork }, receipts] = yield* Effect.all([
-      assembleNormalized(input),
+    const [local, receipts] = yield* Effect.all([
+      readLocalInputs(input),
       receiptReader
         .recent({ owner: input.owner, authority: input.authority })
         .pipe(
           Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>)),
         ),
     ]);
+    const activeWork = projectNormalized(input, local);
     return {
       owner: activeWork.owner,
       ownerAvailability: activeWork.ownerAvailability,
@@ -1990,18 +1992,8 @@ const make = Effect.gen(function* () {
         const loadCut = Effect.fnUntraced(function* () {
           for (;;) {
             const posBefore = tasksReader.position();
-            const peerStates = yield* Ref.get(peerStatesRef);
-            const [
-              {
-                activeWork,
-                remotePeerGroups,
-                localChildIds,
-                watchedProviderThreadIds,
-                nearestScheduleExpiryAt,
-              },
-              receipts,
-            ] = yield* Effect.all([
-              assembleNormalized({ ...input, peerStates }),
+            const [local, receipts] = yield* Effect.all([
+              readLocalInputs(input),
               receiptReader
                 .recent({ owner: input.owner, authority: input.authority })
                 .pipe(
@@ -2011,21 +2003,17 @@ const make = Effect.gen(function* () {
                 ),
             ]);
             yield* tasksReader.setInterest({
-              threadIds: [input.owner.threadId, ...localChildIds],
-              providerThreadIds: watchedProviderThreadIds,
+              threadIds: [input.owner.threadId, ...local.localChildIds],
+              providerThreadIds: local.watchedProviderThreadIds,
             });
             if (tasksReader.position() > posBefore) {
               yield* tasksReader.clearDirty;
               continue;
             }
-            yield* syncScheduleExpiryTimer(nearestScheduleExpiryAt);
-            yield* syncPeerObservers(remotePeerGroups);
-            const refreshedPeerStates = yield* Ref.get(peerStatesRef);
-            const finalWork =
-              refreshedPeerStates === peerStates
-                ? activeWork
-                : (yield* assembleNormalized({ ...input, peerStates: refreshedPeerStates }))
-                    .activeWork;
+            yield* syncScheduleExpiryTimer(local.nearestScheduleExpiryAt);
+            yield* syncPeerObservers(local.remotePeerGroups);
+            const peerStates = yield* Ref.get(peerStatesRef);
+            const finalWork = projectNormalized(input, local, peerStates);
             return {
               owner: finalWork.owner,
               ownerAvailability: finalWork.ownerAvailability,
