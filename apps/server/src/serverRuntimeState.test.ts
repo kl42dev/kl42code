@@ -277,6 +277,46 @@ describe("server ownership", () => {
         ),
       );
     });
+
+    it.effect.each([
+      { kind: "hold", change: "unlink" },
+      { kind: "hold", change: "replace" },
+      { kind: "acquire", change: "unlink" },
+    ] as const)("refuses $kind when lock file is $change during acquisition", ({ kind, change }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-owner-race-change-" });
+        const statePath = path.join(root, "server-runtime.json");
+        const lockPath = path.join(root, "server-owner.sqlite");
+        const replacement = path.join(root, "replacement.sqlite");
+        yield* fs.writeFileString(lockPath, "");
+        if (change === "replace") yield* fs.writeFileString(replacement, "");
+        const exec = NodeSqlite.DatabaseSync.prototype.exec;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(NodeSqlite.DatabaseSync.prototype, "exec").mockImplementationOnce(function (
+              this: NodeSqlite.DatabaseSync,
+              sql: string,
+            ) {
+              exec.call(this, sql);
+              if (change === "unlink") {
+                NodeFS.unlinkSync(lockPath);
+              } else {
+                NodeFS.renameSync(replacement, lockPath);
+              }
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const refused = yield* Effect.scoped(
+          kind === "hold"
+            ? ServerOwnership.holdServerOwnershipLock(statePath)
+            : ServerOwnership.acquireServerOwnership(statePath),
+        ).pipe(Effect.flip);
+        assert.equal(refused._tag, "ServerAlreadyRunningError");
+      }).pipe(Effect.provide(layerOwnership)),
+    );
   });
 
   it.effect("refuses beside a live pre-lock server and ignores a stale record", () =>
