@@ -624,6 +624,65 @@ describe("thread execution presentation", () => {
       ],
     };
     expect(canResumeThread(repeatedFailureQueued, null, true)).toBe(true);
+
+    // An applicable unresolved host hold blocks queue and composer release even before per-run
+    // recovery arrives or while a queued row still carries a reconciled failure marker.
+    const unresolvedHost = {
+      phase: "recovery-required" as const,
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+      countsKnown: false,
+      recovery: {
+        state: "recovering" as const,
+        blocker: "linux-teardown-unverified" as const,
+      },
+    };
+    const unresolvedHostWithEpoch = {
+      ...unresolvedHost,
+      epoch: "11111111-1111-4111-8111-111111111111",
+    };
+    const reconciledStoppedHost = {
+      phase: "stopped" as const,
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    };
+    for (const candidate of [reconciled, repeatedFailureQueued]) {
+      for (const host of [unresolvedHost, unresolvedHostWithEpoch]) {
+        expect(selectThreadQueueActionAvailability(candidate, host).allowed).toBe(false);
+        expect(canResumeThread(candidate, null, true, host)).toBe(false);
+        expect(selectThreadResumeActionState(candidate, null, true, undefined, host)).toEqual({
+          visible: true,
+          canResume: false,
+          blockedReason:
+            "Work is held until the previous Linux host's processes are confirmed stopped.",
+        });
+      }
+      expect(selectThreadQueueActionAvailability(candidate, reconciledStoppedHost).allowed).toBe(
+        true,
+      );
+      expect(
+        selectThreadResumeActionState(candidate, null, true, undefined, reconciledStoppedHost),
+      ).toEqual({
+        visible: true,
+        canResume: true,
+        blockedReason: null,
+      });
+    }
+    const stoppingHostNoRecovery = {
+      phase: "stopping" as const,
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    };
+    expect(
+      selectThreadResumeActionState(reconciled, null, true, undefined, stoppingHostNoRecovery),
+    ).toEqual({
+      visible: true,
+      canResume: false,
+      blockedReason: "Stopping",
+    });
   });
 
   it("does not expose a queued-only run as interruptible", () => {

@@ -8,15 +8,15 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import {
-  managedHostPresentation,
+  isManagedHostHoldUnresolved,
   managedHostQueueHeldUntilRecoveryFinishesDescription,
   managedHostQueueHeldUntilRecoveryResolvedDescription,
   managedHostQueueReleaseDescription,
+  managedHostUnresolvedHoldDetail,
   managedRecoveryPresentation,
 } from "../managedProviderHost.ts";
 import type { ThreadStructure } from "./models.ts";
@@ -56,6 +56,8 @@ export interface ThreadQueueWorkflowState {
   readonly canSendNow: boolean;
   /** Unresolved managed-host recovery blocking queue dispatch, steering, or resume. */
   readonly queueActionBlockedRecovery: ManagedProviderRunRecovery | null;
+  /** Applicable unresolved managed host blocking queue dispatch, steering, or resume. */
+  readonly queueActionBlockedHost?: ManagedProviderHost | null;
 }
 
 export interface HeldThreadQueuePresentation {
@@ -63,9 +65,13 @@ export interface HeldThreadQueuePresentation {
   readonly release: string;
 }
 
-/** Finds the managed host whose authoritative Stop hold applies to a thread's held queue. */
+/**
+ * Finds the managed host whose authoritative hold applies to a thread's held queued run.
+ * Conservative: ties host evidence strictly to a held queued run for that provider instance,
+ * leaving unrelated threads and non-managed rows generic until per-thread evidence arrives.
+ */
 export function findHeldManagedHost(
-  projection: Pick<Projection, "thread" | "runs"> | null | undefined,
+  projection: Pick<Projection, "runs"> | null | undefined,
   providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "managedHost">> | null | undefined,
 ): ManagedProviderHost | null {
   if (projection == null || providers == null || providers.length === 0) return null;
@@ -80,14 +86,14 @@ export function findHeldManagedHost(
     }
   }
   if (heldHosts.size === 0) return null;
+  let matched: ManagedProviderHost | null = null;
   for (const run of heldRuns) {
     const host = heldHosts.get(run.providerInstanceId);
-    if (host !== undefined) return host;
+    if (host === undefined) continue;
+    if (isManagedHostHoldUnresolved(host)) return host;
+    matched ??= host;
   }
-  const threadHost = heldHosts.get(projection.thread.providerInstanceId);
-  if (threadHost !== undefined) return threadHost;
-  const latest = latestExecutedRun(projection.runs);
-  return latest === null ? null : (heldHosts.get(latest.providerInstanceId) ?? null);
+  return matched;
 }
 
 /**
@@ -96,7 +102,9 @@ export function findHeldManagedHost(
  */
 export function presentHeldThreadQueue(
   workflow:
-    | Pick<ThreadQueueWorkflowState, "isHeld" | "queueActionBlockedRecovery" | "queuedRuns">
+    | (Pick<ThreadQueueWorkflowState, "isHeld" | "queueActionBlockedRecovery" | "queuedRuns"> & {
+        readonly queueActionBlockedHost?: ManagedProviderHost | null;
+      })
     | null
     | undefined,
   resolve: MFunctionType = mFallback,
@@ -115,6 +123,13 @@ export function presentHeldThreadQueue(
       ),
     };
   }
+  const unresolvedHost = managedHostUnresolvedHoldDetail(
+    workflow.queueActionBlockedHost ?? heldManagedHost,
+    resolve,
+  );
+  if (unresolvedHost !== null) {
+    return unresolvedHost;
+  }
   const heldRecovery = workflow.queuedRuns.find(
     ({ run }) => run.queueHeld === true && run.managedHostRecovery !== undefined,
   )?.run.managedHostRecovery;
@@ -126,28 +141,6 @@ export function presentHeldThreadQueue(
     };
   }
   if (heldManagedHost?.queueHeld === true) {
-    if (heldManagedHost.recovery !== undefined) {
-      const detail = managedRecoveryPresentation(heldManagedHost.recovery, resolve);
-      return {
-        reason: detail.reason ?? detail.status,
-        release: resolve(
-          heldManagedHost.recovery.state === "blocked"
-            ? managedHostQueueHeldUntilRecoveryResolvedDescription
-            : managedHostQueueHeldUntilRecoveryFinishesDescription,
-        ),
-      };
-    }
-    if (heldManagedHost.phase === "recovery-required" || heldManagedHost.phase === "stopping") {
-      const detail = managedHostPresentation(heldManagedHost, true, resolve);
-      return {
-        reason: detail.reason ?? detail.status,
-        release: resolve(
-          heldManagedHost.phase === "recovery-required"
-            ? managedHostQueueHeldUntilRecoveryResolvedDescription
-            : managedHostQueueHeldUntilRecoveryFinishesDescription,
-        ),
-      };
-    }
     return {
       reason: resolve(msg("Queue held after Stop")),
       release: resolve(managedHostQueueReleaseDescription),
@@ -269,6 +262,7 @@ export function getUserQueuedThreadRuns(
 export function deriveThreadQueueWorkflowState(
   projection: Projection,
   resolve: MFunctionType = mFallback,
+  heldManagedHost?: ManagedProviderHost | null,
 ): ThreadQueueWorkflowState {
   const activeRun = resolveActiveThreadRun(projection);
   const session = resolveThreadProviderSession(projection);
@@ -296,7 +290,7 @@ export function deriveThreadQueueWorkflowState(
     };
   });
 
-  const queueAvailability = selectThreadQueueActionAvailability(projection);
+  const queueAvailability = selectThreadQueueActionAvailability(projection, heldManagedHost);
   const isHeld = projection.runs.some((run) => run.status === "queued" && run.queueHeld === true);
   const threadOpen = projection.thread.archivedAt == null && projection.thread.deletedAt == null;
 
@@ -318,6 +312,7 @@ export function deriveThreadQueueWorkflowState(
             capabilities?.supportsSteeringByInterruptRestart === true))),
     promoteSkipsCompaction,
     queueActionBlockedRecovery: queueAvailability.recovery,
+    queueActionBlockedHost: queueAvailability.host,
   };
 }
 

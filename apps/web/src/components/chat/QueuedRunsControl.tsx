@@ -132,20 +132,22 @@ export function QueuedRunsControl({
     props.environmentId,
     queuedImageAttachmentResources,
   );
-  const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
+  const isHeld =
+    projection?.runs.some((run) => run.status === "queued" && run.queueHeld === true) === true;
   const providers = useAtomValue(
-    workflow?.isHeld === true
-      ? providersIgnoringCheckedAtAtom(props.environmentId)
-      : EMPTY_PROVIDERS_ATOM,
+    isHeld ? providersIgnoringCheckedAtAtom(props.environmentId) : EMPTY_PROVIDERS_ATOM,
   );
+  const heldManagedHost = isHeld && projection ? findHeldManagedHost(projection, providers) : null;
+  const workflow = projection
+    ? deriveThreadQueueWorkflowState(projection, messages, heldManagedHost)
+    : null;
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
   const queueBlockedReason = threadQueueActionBlockedReason(
     workflow?.queueActionBlockedRecovery,
     messages,
+    workflow?.queueActionBlockedHost,
   );
-  const heldManagedHost =
-    workflow?.isHeld === true && projection ? findHeldManagedHost(projection, providers) : null;
   const heldQueue = presentHeldThreadQueue(workflow, messages, heldManagedHost);
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean) =>

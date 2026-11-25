@@ -656,10 +656,106 @@ describe("thread workflows", () => {
       countsKnown: false,
       recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
     } as const;
-    expect(presentHeldThreadQueue(piStopHold, undefined, unresolvedStopHost)).toEqual({
+    const unresolvedWithEpoch = {
+      ...unresolvedStopHost,
+      epoch: "11111111-1111-4111-8111-111111111111",
+    } as const;
+    const unresolvedHostWorkflow = deriveThreadQueueWorkflowState(
+      piStopProjection,
+      undefined,
+      unresolvedStopHost,
+    );
+    expect(unresolvedHostWorkflow.canResumeQueue).toBe(false);
+    expect(unresolvedHostWorkflow.canSendNow).toBe(false);
+    expect(unresolvedHostWorkflow.canPromoteToSteer).toBe(false);
+    expect(unresolvedHostWorkflow.queueActionBlockedRecovery).toEqual(unresolvedStopHost.recovery);
+    expect(presentHeldThreadQueue(unresolvedHostWorkflow, undefined, unresolvedStopHost)).toEqual({
       reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
       release: "Queued messages stay held until recovery finishes.",
     });
+    expect(
+      presentHeldThreadQueue(
+        deriveThreadQueueWorkflowState(piStopProjection, undefined, unresolvedWithEpoch),
+        undefined,
+        unresolvedWithEpoch,
+      ),
+    ).toEqual({
+      reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+
+    // Applicable unresolved host evidence takes precedence over a stale reconciled-failure row
+    // and blocks release controls in lockstep with the wait copy.
+    const staleRepeatedFailureProjection = {
+      thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "piDurable", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "piDurable",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    const staleHostBlockedWorkflow = deriveThreadQueueWorkflowState(
+      staleRepeatedFailureProjection,
+      undefined,
+      unresolvedStopHost,
+    );
+    expect(staleHostBlockedWorkflow.canResumeQueue).toBe(false);
+    expect(staleHostBlockedWorkflow.canSendNow).toBe(false);
+    expect(staleHostBlockedWorkflow.canPromoteToSteer).toBe(false);
+    expect(presentHeldThreadQueue(staleHostBlockedWorkflow, undefined, unresolvedStopHost)).toEqual(
+      {
+        reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+        release: "Queued messages stay held until recovery finishes.",
+      },
+    );
+    expect(
+      presentHeldThreadQueue(
+        deriveThreadQueueWorkflowState(staleRepeatedFailureProjection),
+        undefined,
+        unresolvedStopHost,
+      ),
+    ).toEqual({
+      reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+
+    // Conservative host applicability: a held Codex row on a thread whose default/prior provider
+    // is Pi Durable does not inherit Pi Durable's host hold.
+    const switchedToCodexProjection = {
+      thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
+      runs: [
+        { id: "prior-pi", providerInstanceId: "piDurable", status: "interrupted", ordinal: 1 },
+        {
+          id: "queued-codex",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Codex follow up" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    expect(
+      findHeldManagedHost(switchedToCodexProjection, [
+        { instanceId: "codex" as never },
+        { instanceId: "piDurable" as never, managedHost: unresolvedStopHost },
+      ]),
+    ).toBeNull();
 
     const repeatedFailureHold = deriveThreadQueueWorkflowState({
       thread: { id: "thread", activeProviderThreadId: null },

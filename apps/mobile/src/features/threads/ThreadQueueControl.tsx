@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
 import {
+  deriveThreadQueueWorkflowState,
   findHeldManagedHost,
   presentHeldThreadQueue,
 } from "@t3tools/client-runtime/state/thread-workflows";
@@ -152,7 +153,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const insets = useSafeAreaInsets();
   const gt = useGT();
   const m = useMessages();
-  const workflow = useThreadQueueWorkflow(target);
+  const baseWorkflow = useThreadQueueWorkflow(target);
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -173,23 +174,28 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
-  const queuedRuns = workflow?.queuedRuns ?? [];
   const providers = useAtomValue(
-    workflow?.isHeld === true
+    baseWorkflow?.isHeld === true
       ? serverEnvironment.providersValueAtom(target.environmentId)
       : EMPTY_PROVIDERS_ATOM,
   );
   const quietThread = useAtomValue(
-    workflow?.isHeld === true
+    baseWorkflow?.isHeld === true
       ? environmentThreadDetails.quietThreadAtom(target)
       : EMPTY_QUIET_THREAD_ATOM,
   );
+  const heldManagedHost =
+    baseWorkflow?.isHeld === true ? findHeldManagedHost(quietThread?.projection, providers) : null;
+  const workflow =
+    baseWorkflow !== null && heldManagedHost !== null && quietThread?.projection != null
+      ? deriveThreadQueueWorkflowState(quietThread.projection, m, heldManagedHost)
+      : baseWorkflow;
+  const queuedRuns = workflow?.queuedRuns ?? [];
   const queueBlockedReason = threadQueueActionBlockedReason(
     workflow?.queueActionBlockedRecovery,
     m,
+    workflow?.queueActionBlockedHost,
   );
-  const heldManagedHost =
-    workflow?.isHeld === true ? findHeldManagedHost(quietThread?.projection, providers) : null;
   const heldQueue = presentHeldThreadQueue(workflow, m, heldManagedHost);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);

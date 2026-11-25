@@ -218,6 +218,25 @@ it("explains recovery dependency on unresolved holds and release actions only wh
       queueHeld: true,
     }),
   ).toBe("Queued messages stay held until recovery is resolved.");
+  const unresolvedWithEpoch = {
+    phase: "recovery-required",
+    activeCount: 0,
+    parkedCount: 0,
+    queueHeld: true,
+    countsKnown: false,
+    recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
+    epoch,
+  } as const satisfies ManagedProviderHost;
+  expect(canStopManagedHost(unresolvedWithEpoch)).toBe(true);
+  expect(managedHostSettingsDescription(unresolvedWithEpoch)).toBe(
+    "Queued messages stay held until recovery finishes.",
+  );
+  expect(
+    managedHostSettingsDescription({
+      ...unresolvedWithEpoch,
+      recovery: { state: "blocked", blocker: "receipt-unverified" },
+    }),
+  ).toBe("Queued messages stay held until recovery is resolved.");
   expect(
     managedHostSettingsDescription({
       phase: "stopped",

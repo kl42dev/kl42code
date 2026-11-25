@@ -12,7 +12,10 @@ import { useAtomValue } from "@effect/atom-react";
 import { compactBeforeSendTokens } from "@t3tools/client-runtime/state/context-window";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { threadSteersDuringCompaction } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  findHeldManagedHost,
+  threadSteersDuringCompaction,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolvePendingHandoff } from "@t3tools/client-runtime/handoff";
 import {
   announcedRun,
@@ -459,6 +462,10 @@ export function useThreadComposerState(input: {
   // A stop or a restart holds the queue, completion wakes included, until it
   // is resumed; the queue sheet lists only the user's own messages.
   const queueHeld = queueWorkflow?.isHeld === true;
+  const heldManagedHost =
+    queueHeld && selectedThreadProjection
+      ? findHeldManagedHost(selectedThreadProjection.projection, serverConfig?.providers)
+      : null;
   const resumableRunId = selectedThreadProjection
     ? deriveResumableRunId(selectedThreadProjection.projection, selectedThreadRuntime)
     : null;
@@ -468,6 +475,7 @@ export function useThreadComposerState(input: {
         selectedThreadRuntime,
         queueHeld,
         resolve,
+        heldManagedHost,
       )
     : { visible: queueHeld, canResume: queueHeld, blockedReason: null };
   const canResume = resumeAction.canResume;

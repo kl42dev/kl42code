@@ -331,24 +331,56 @@ export const managedHostQueueHeldUntilRecoveryFinishesDescription = msg(
   "Queued messages stay held until recovery finishes.",
 );
 
+/** True when a managed host reports an unresolved recovery or stop state holding its queue. */
+export function isManagedHostHoldUnresolved(
+  host: ManagedProviderHost | null | undefined,
+): host is ManagedProviderHost {
+  return (
+    host?.queueHeld === true &&
+    (host.recovery !== undefined || host.phase === "recovery-required" || host.phase === "stopping")
+  );
+}
+
+/**
+ * Reason and recovery-wait guidance for an unresolved managed-host hold, shared across Settings
+ * and thread queues so release controls and copy never contradict each other.
+ */
+export function managedHostUnresolvedHoldDetail(
+  host: ManagedProviderHost | null | undefined,
+  resolve: MFunctionType = mFallback,
+): { readonly reason: string; readonly release: string } | null {
+  if (!isManagedHostHoldUnresolved(host)) return null;
+  if (host.recovery !== undefined) {
+    const detail = managedRecoveryPresentation(host.recovery, resolve);
+    return {
+      reason: detail.reason ?? detail.status,
+      release: resolve(
+        host.recovery.state === "blocked"
+          ? managedHostQueueHeldUntilRecoveryResolvedDescription
+          : managedHostQueueHeldUntilRecoveryFinishesDescription,
+      ),
+    };
+  }
+  const detail = managedHostPresentation(host, true, resolve);
+  return {
+    reason: detail.reason ?? detail.status,
+    release: resolve(
+      host.phase === "recovery-required"
+        ? managedHostQueueHeldUntilRecoveryResolvedDescription
+        : managedHostQueueHeldUntilRecoveryFinishesDescription,
+    ),
+  };
+}
+
 export function managedHostSettingsDescription(
   host: ManagedProviderHost,
   stopping = false,
   resolve: MFunctionType = mFallback,
 ): string | null {
+  const unresolvedHold = managedHostUnresolvedHoldDetail(host, resolve);
+  if (unresolvedHold !== null) return unresolvedHold.release;
   if (host.epoch !== undefined || stopping) return resolve(managedHostStopDescription);
-  if (host.queueHeld === true) {
-    if (
-      host.recovery?.state === "blocked" ||
-      (host.recovery === undefined && host.phase === "recovery-required")
-    ) {
-      return resolve(managedHostQueueHeldUntilRecoveryResolvedDescription);
-    }
-    if (host.recovery !== undefined || host.phase === "stopping") {
-      return resolve(managedHostQueueHeldUntilRecoveryFinishesDescription);
-    }
-    return resolve(managedHostQueueReleaseDescription);
-  }
+  if (host.queueHeld === true) return resolve(managedHostQueueReleaseDescription);
   return null;
 }
 

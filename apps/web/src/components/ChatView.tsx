@@ -109,6 +109,7 @@ import {
   workflowOpeningParentThreadId,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
+  findHeldManagedHost,
   getUserQueuedThreadRuns,
   threadSteersDuringCompaction,
   threadSupportsProviderHandoff,
@@ -899,6 +900,10 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread &&
     serverProjection?.runs.some((run) => run.status === "queued" && run.queueHeld === true) ===
       true;
+  const heldManagedHost =
+    hasHeldQueuedRuns && serverProjection !== null
+      ? findHeldManagedHost(serverProjection, providersByEnvironment.get(environmentId))
+      : null;
   const resumableRunId =
     !isServerThread || serverProjection === null
       ? null
@@ -906,7 +911,13 @@ export default function ChatView(props: ChatViewProps) {
   const resumeAction =
     serverProjection === null
       ? { visible: false, canResume: false, blockedReason: null }
-      : selectThreadResumeActionState(serverProjection, serverRuntime, hasHeldQueuedRuns, messages);
+      : selectThreadResumeActionState(
+          serverProjection,
+          serverRuntime,
+          hasHeldQueuedRuns,
+          messages,
+          heldManagedHost,
+        );
   const canResume = resumeAction.canResume;
   const parentSubagentThreadId =
     activeThread?.lineage.relationshipToParent === "subagent"
