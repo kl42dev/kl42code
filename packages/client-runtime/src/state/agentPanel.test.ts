@@ -1,10 +1,15 @@
 import {
+  CommandId,
+  DEFAULT_SERVER_SETTINGS,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   TurnItemId,
+  type ContextPolicyBinding,
+  type ContextPolicyCapability,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ThreadProjection,
@@ -18,12 +23,30 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   agentPanelCompactionBlocked,
+  contextPolicyBoundsForScale,
+  convertContextPointUnit,
+  formatContextPointForInput,
+  parseContextPointInput,
+  projectContextPolicyFitPreviews,
+  readStoredProjectContextPolicy,
   selectAgentPanel,
   selectAgentPanelCompaction,
   selectAgentPanelThreadCosts,
+  selectContextMeterMarkers,
+  validateProjectContextPolicyDraft,
+  validateThreadContextPolicyDraft,
   type AgentPanelConfig,
 } from "./agentPanel.ts";
-import { formatAgentPanelCosts, presentAgentPanel } from "./agentPanelCopy.ts";
+import {
+  CUSTOM_THRESHOLD_SWITCH_HELP,
+  describeContextPointParseError,
+  describeContextPolicyValidationError,
+  formatAgentPanelCosts,
+  formatContextPoint,
+  formatSavedContextPolicy,
+  presentAgentPanel,
+  presentContextPolicy,
+} from "./agentPanelCopy.ts";
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
 
 const activeInstance = ProviderInstanceId.make("codex-work");
@@ -671,5 +694,723 @@ describe("selectAgentPanel", () => {
         },
       }),
     ).toEqual({ value: "Not supported by this provider", coverageNote: null });
+  });
+
+  describe("context policy", () => {
+    const sessionId = ProviderSessionId.make("sess-policy-1");
+    const policyAttachment = {
+      providerSessionId: sessionId,
+      providerThreadId: activeThreadId,
+      nativeThreadId: "native-work",
+      generation: "gen-1",
+    };
+    const nativeOneThreshold: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+    };
+    const nativeTwoThresholdsWithOff: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 2,
+      canDisableRoutine: true,
+      scope: "request",
+      applies: "nextRequest",
+      limits: { minTokens: 10_000, windowReserveTokens: 5_000 },
+    };
+    const acpNegotiatedCap: ContextPolicyCapability = {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+      requiresSessionCheck: true,
+      nativeMayCompactEarlier: true,
+    };
+    const unsupportedCap: ContextPolicyCapability = {
+      mode: "none",
+      thresholds: 0,
+      canDisableRoutine: false,
+    };
+
+    const targetSelection = { ...selection, options: [{ id: "effort", value: "high" }] };
+
+    function policyConfig(
+      threadPolicy: ContextPolicyCapability | undefined,
+      overrides?: {
+        readonly capabilityEnabled?: boolean;
+        readonly driver?: string;
+        readonly settings?: AgentPanelConfig["settings"];
+      },
+    ): AgentPanelConfig {
+      const driver = ProviderDriverKind.make(overrides?.driver ?? "codex");
+      return {
+        environment: {
+          capabilities: {
+            threadUsageTotals: true,
+            ...(overrides?.capabilityEnabled === false ? {} : { threadContextPolicy: true }),
+          },
+        },
+        providers: [
+          {
+            ...config.providers[0]!,
+            driver,
+            capabilities: {
+              context: {
+                usageReporting: "live",
+                manualCompaction: true,
+                ...(threadPolicy === undefined
+                  ? {}
+                  : { autoCompaction: { mode: threadPolicy.mode, threadPolicy } }),
+              },
+            },
+          },
+          config.providers[1]!,
+        ],
+        ...(overrides?.settings === undefined ? {} : { settings: overrides.settings }),
+      };
+    }
+
+    function policyProjection(overrides?: {
+      readonly thread?: Partial<OrchestrationV2ThreadProjection["thread"]>;
+      readonly providerThread?: Partial<OrchestrationV2ProviderThread>;
+      readonly effectiveContextPolicy?: OrchestrationV2ThreadProjection["effectiveContextPolicy"];
+      readonly usedTokens?: number;
+      readonly maxTokens?: number;
+      readonly observedThreshold?: number;
+    }): OrchestrationV2ThreadProjection {
+      const pt: OrchestrationV2ProviderThread = {
+        ...providerThread,
+        providerSessionId: sessionId,
+        contextUsage:
+          overrides?.maxTokens === undefined
+            ? null
+            : {
+                usedTokens: overrides.usedTokens ?? 50_000,
+                maxTokens: overrides.maxTokens,
+                ...(overrides.observedThreshold === undefined
+                  ? {}
+                  : { autoCompactThreshold: overrides.observedThreshold }),
+              },
+        ...overrides?.providerThread,
+      };
+      return {
+        ...projection,
+        thread: {
+          ...projection.thread,
+          providerInstanceId: activeInstance,
+          modelSelection: targetSelection,
+          activeProviderThreadId: activeThreadId,
+          ...overrides?.thread,
+        },
+        providerThreads: [retiredThread, pt],
+        ...(overrides?.effectiveContextPolicy === undefined
+          ? {}
+          : { effectiveContextPolicy: overrides.effectiveContextPolicy }),
+      };
+    }
+
+    it("returns null on older servers and older linked peers so the panel stays unchanged", () => {
+      const olderDirect = select(
+        policyProjection(),
+        policyConfig(nativeOneThreshold, { capabilityEnabled: false }),
+      )!;
+      expect(olderDirect.context.policy).toBeNull();
+      expect(presentAgentPanel(olderDirect, "en", mFallback).contextPolicy).toBeNull();
+
+      const olderLinked = selectAgentPanel({
+        connection: "linked",
+        environmentLabel: "Older peer",
+        projection: policyProjection(),
+      })!;
+      expect(olderLinked.context.policy).toBeNull();
+    });
+
+    it("honestly reports parked/unsupported on native harnesses with empty qualification tables and puts no fake marker on the meter", () => {
+      const proj = policyProjection({
+        maxTokens: 200_000,
+        observedThreshold: 170_000,
+        effectiveContextPolicy: {
+          key: { source: "project", projectId: projection.thread.projectId, revision: "rev-1" },
+          policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_500 } },
+        },
+      });
+      const panel = select(proj, policyConfig(unsupportedCap))!;
+      expect(panel.context.policy?.status).toEqual({
+        kind: "parked",
+        reason: "unsupportedThreshold",
+      });
+      expect(panel.context.policy?.source).toBe("project");
+      expect(panel.context.policy?.editable.canSaveThreshold).toBe(false);
+      expect(panel.context.policy?.editable.canSaveOff).toBe(false);
+      expect(panel.context.policy?.canBypassToProviderDefaults).toBe(true);
+      expect(panel.context.policy?.editable.canWriteAnyAction).toBe(true);
+      expect(panel.context.meterMarkers).toEqual([
+        { percent: 85, tokens: 170_000, kinds: ["observed"] },
+      ]);
+      const presented = presentAgentPanel(panel, "en", mFallback);
+      expect(presented.contextPolicy?.badgeLabel).toBe("Saved, not applied");
+      expect(presented.contextPolicy?.badgeTone).toBe("warning");
+      expect(presented.contextPolicy?.statusDetail).toContain("does not support custom");
+    });
+
+    it("never promises T3 turn-boundary compaction on ACP while G3b is absent", () => {
+      const baseProj = policyProjection({
+        maxTokens: 200_000,
+        thread: {
+          contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+          contextPolicyRevision: CommandId.make("cmd-acp"),
+        },
+        effectiveContextPolicy: {
+          key: { source: "thread", revision: CommandId.make("cmd-acp") },
+          policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+        },
+      });
+
+      const beforeCheck = select(baseProj, policyConfig(acpNegotiatedCap))!;
+      expect(beforeCheck.context.policy?.status).toEqual({
+        kind: "pending",
+        reason: "sessionCheck",
+      });
+      expect(beforeCheck.context.policy?.editable.canSaveThreshold).toBe(false);
+      expect(beforeCheck.context.policy?.editable.cannotEditReason).toBe("sessionCheck");
+
+      const afterCheck = select(
+        policyProjection({
+          maxTokens: 200_000,
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+            contextPolicyRevision: CommandId.make("cmd-acp"),
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-acp") },
+            policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+          },
+          providerThread: {
+            contextPolicyNegotiation: {
+              attachment: policyAttachment,
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              canCompact: true,
+            },
+          },
+        }),
+        policyConfig(acpNegotiatedCap),
+      )!;
+      expect(afterCheck.context.policy?.status).toEqual({
+        kind: "pending",
+        reason: "turnBoundaryUnavailable",
+        resolvedTarget: { mode: "threshold", atTokens: 160_000 },
+      });
+      expect(afterCheck.context.policy?.editable.canSaveThreshold).toBe(true);
+      expect(afterCheck.context.policy?.editable.showCustomThresholdSwitch).toBe(true);
+      expect(afterCheck.context.meterMarkers).toEqual([]);
+      const presented = presentContextPolicy(afterCheck.context.policy!, "en", mFallback);
+      expect(presented.badgeLabel).toBe("Saved, not applied");
+      expect(presented.statusDetail).toBe(
+        "Automatic turn-boundary compaction is not active in this release.",
+      );
+      expect(presented.timingNote).toBeNull();
+    });
+
+    it("renders applied 1-marker, 2-marker, coincident-marker, and Off states from binding fixtures", () => {
+      const cmdId = CommandId.make("cmd-applied");
+      const appliedTwo = select(
+        policyProjection({
+          maxTokens: 200_000,
+          observedThreshold: 170_000,
+          thread: {
+            contextPolicy: {
+              mode: "threshold",
+              at: { unit: "tokens", value: 160_000 },
+              backgroundAt: { unit: "tokens", value: 120_000 },
+            },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: {
+              mode: "threshold",
+              at: { unit: "tokens", value: 160_000 },
+              backgroundAt: { unit: "tokens", value: 120_000 },
+            },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: {
+                status: "applied",
+                target: { mode: "threshold", atTokens: 160_000, backgroundAtTokens: 120_000 },
+              },
+            },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff),
+      )!;
+      expect(appliedTwo.context.policy?.status).toMatchObject({
+        kind: "applied",
+        target: { mode: "threshold", atTokens: 160_000, backgroundAtTokens: 120_000 },
+        backgroundPointInactive: false,
+      });
+      expect(appliedTwo.context.meterMarkers).toEqual([
+        { percent: 60, tokens: 120_000, kinds: ["appliedBackground"] },
+        { percent: 80, tokens: 160_000, kinds: ["applied"] },
+      ]);
+      expect(presentAgentPanel(appliedTwo, "en", mFallback).contextPolicy?.badgeLabel).toBe(
+        "Applied",
+      );
+
+      const coincident = select(
+        policyProjection({
+          maxTokens: 200_000,
+          observedThreshold: 160_000,
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 160_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 160_000 } },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: {
+                status: "applied",
+                target: { mode: "threshold", atTokens: 160_000 },
+              },
+            },
+          },
+        }),
+        policyConfig(acpNegotiatedCap),
+      )!;
+      expect(coincident.context.meterMarkers).toEqual([
+        { percent: 80, tokens: 160_000, kinds: ["applied", "observed"] },
+      ]);
+      const presentedCoincident = presentAgentPanel(coincident, "en", mFallback);
+      expect(presentedCoincident.contextMeter.ticks).toEqual([80]);
+      expect(presentedCoincident.contextMeter.markers[0]?.label).toContain(
+        "Applied compaction threshold",
+      );
+      expect(presentedCoincident.contextMeter.markers[0]?.label).toContain(
+        "Provider auto-compaction threshold",
+      );
+      expect(presentedCoincident.contextPolicy?.nativeMayCompactEarlierNote).toContain(
+        "may still run earlier",
+      );
+
+      const appliedOff = select(
+        policyProjection({
+          maxTokens: 200_000,
+          observedThreshold: 170_000,
+          thread: {
+            contextPolicy: { mode: "off" },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "off" },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: { status: "applied", target: { mode: "off" } },
+            },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff),
+      )!;
+      expect(appliedOff.context.meterMarkers).toEqual([]);
+      expect(
+        presentAgentPanel(appliedOff, "en", mFallback).contextRows.find(
+          (row) => row.id === "threshold",
+        ),
+      ).toBeUndefined();
+    });
+
+    it("keeps previousApplied visible while a newer edit or reset to defaults is pending", () => {
+      const oldCmd = CommandId.make("cmd-old");
+      const newCmd = CommandId.make("cmd-new");
+      const pendingEdit = select(
+        policyProjection({
+          maxTokens: 200_000,
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 140_000 } },
+            contextPolicyRevision: newCmd,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: newCmd },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 140_000 } },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: oldCmd },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: {
+                status: "applied",
+                target: { mode: "threshold", atTokens: 160_000 },
+              },
+            },
+          },
+        }),
+        policyConfig(nativeOneThreshold),
+      )!;
+      expect(pendingEdit.context.policy?.status).toMatchObject({
+        kind: "pending",
+        reason: "safeSession",
+      });
+      expect(pendingEdit.context.policy?.activeApplied?.target).toEqual({
+        mode: "threshold",
+        atTokens: 160_000,
+      });
+      expect(pendingEdit.context.meterMarkers).toEqual([
+        { percent: 80, tokens: 160_000, kinds: ["applied"] },
+      ]);
+      const presentedEdit = presentContextPolicy(pendingEdit.context.policy!, "en", mFallback);
+      expect(presentedEdit.activeAppliedNote).toContain("160,000 tokens");
+
+      const pendingReset = select(
+        policyProjection({
+          maxTokens: 200_000,
+          thread: {
+            contextPolicyRevision: newCmd,
+          },
+          effectiveContextPolicy: {
+            key: { source: "baseline" },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: oldCmd },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: {
+                status: "applied",
+                target: { mode: "threshold", atTokens: 160_000 },
+              },
+            },
+          },
+        }),
+        policyConfig(nativeOneThreshold),
+      )!;
+      expect(pendingReset.context.policy?.status).toEqual({
+        kind: "pending",
+        reason: "safeSession",
+      });
+      expect(pendingReset.context.policy?.activeApplied?.target).toEqual({
+        mode: "threshold",
+        atTokens: 160_000,
+      });
+    });
+
+    it("surfaces binding failure/parked reasons and Claude idle compaction honesty", () => {
+      const cmdId = CommandId.make("cmd-claude");
+      const claudeSettings: AgentPanelConfig["settings"] = {
+        ...DEFAULT_SERVER_SETTINGS,
+        idleCompaction: "onReturn",
+      };
+      const makeClaudePanel = (result: ContextPolicyBinding["result"]) =>
+        select(
+          policyProjection({
+            maxTokens: 200_000,
+            thread: {
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: cmdId,
+            },
+            effectiveContextPolicy: {
+              key: { source: "thread", revision: cmdId },
+              policy: { mode: "off" },
+            },
+            providerThread: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              contextPolicyBinding: {
+                key: { source: "thread", revision: cmdId },
+                basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+                attachment: policyAttachment,
+                result,
+              },
+            },
+          }),
+          policyConfig(nativeTwoThresholdsWithOff, {
+            driver: "claudeAgent",
+            settings: claudeSettings,
+          }),
+        )!;
+
+      const parkedOff = makeClaudePanel({ status: "parked", reason: "unsupportedOff" });
+      expect(parkedOff.context.policy?.claudeLegacyIdleCompaction).toEqual({
+        mode: "onReturn",
+        suppressedByAppliedPolicy: false,
+      });
+      expect(
+        presentContextPolicy(parkedOff.context.policy!, "en", mFallback).claudeIdleCompactionNote,
+      ).toContain("still active because Off is not applied");
+
+      const failed = makeClaudePanel({ status: "failed", reason: "bindingFailed" });
+      const presentedFailed = presentContextPolicy(failed.context.policy!, "en", mFallback);
+      expect(presentedFailed.badgeTone).toBe("error");
+      expect(presentedFailed.badgeLabel).toBe("Saved, failed to apply");
+
+      const appliedOff = makeClaudePanel({ status: "applied", target: { mode: "off" } });
+      expect(appliedOff.context.policy?.claudeLegacyIdleCompaction).toEqual({
+        mode: "onReturn",
+        suppressedByAppliedPolicy: true,
+      });
+      expect(
+        presentContextPolicy(appliedOff.context.policy!, "en", mFallback).claudeIdleCompactionNote,
+      ).toContain("paused while this applied policy is active");
+    });
+
+    it("handles divergent provider/model handoff without borrowing old session window or capabilities", () => {
+      const cmdId = CommandId.make("cmd-handoff");
+      const divergent = select(
+        policyProjection({
+          maxTokens: 200_000,
+          thread: {
+            providerInstanceId: previousInstance,
+            modelSelection: { instanceId: previousInstance, model: "other-model" },
+            contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 7_000 } },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff),
+      )!;
+      expect(divergent.context.policy?.target.divergentFromLive).toBe(true);
+      expect(divergent.context.policy?.target.liveProviderName).toBe("Work Codex");
+      expect(divergent.context.policy?.editable.scaleWindowTokens).toBeUndefined();
+      expect(divergent.context.policy?.status).toEqual({
+        kind: "parked",
+        reason: "unsupportedThreshold",
+      });
+      expect(
+        presentContextPolicy(divergent.context.policy!, "en", mFallback).divergenceNote,
+      ).toContain("current session is Work Codex");
+    });
+
+    it("handles linked previews honestly without local provider substitution and blocks subagents", () => {
+      const cmdId = CommandId.make("cmd-linked");
+      const linkedUnknown = selectAgentPanel({
+        connection: "linked",
+        environmentLabel: "Remote Box",
+        projection: policyProjection({
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+          },
+        }),
+      })!;
+      expect(linkedUnknown.context.policy?.status).toEqual({ kind: "unknown" });
+      expect(linkedUnknown.context.policy?.editable.isDirect).toBe(false);
+      expect(linkedUnknown.context.policy?.editable.canWriteAnyAction).toBe(false);
+      expect(presentContextPolicy(linkedUnknown.context.policy!, "en", mFallback).badgeLabel).toBe(
+        "Saved · Status unknown",
+      );
+
+      const linkedApplied = selectAgentPanel({
+        connection: "linked",
+        environmentLabel: "Remote Box",
+        projection: policyProjection({
+          maxTokens: 200_000,
+          thread: {
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 150_000 } },
+            contextPolicyRevision: cmdId,
+          },
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: cmdId },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 150_000 } },
+          },
+          providerThread: {
+            contextPolicyBinding: {
+              key: { source: "thread", revision: cmdId },
+              basis: { modelSelection: targetSelection, windowTokens: 200_000 },
+              attachment: policyAttachment,
+              result: {
+                status: "applied",
+                target: { mode: "threshold", atTokens: 150_000 },
+              },
+            },
+          },
+        }),
+      })!;
+      expect(linkedApplied.context.policy?.status).toMatchObject({ kind: "applied" });
+      expect(linkedApplied.context.policy?.editable.canWriteAnyAction).toBe(false);
+
+      const subagent = select(
+        policyProjection({
+          thread: {
+            lineage: {
+              ...projection.thread.lineage,
+              relationshipToParent: "subagent",
+            },
+          },
+        }),
+        policyConfig(nativeTwoThresholdsWithOff),
+      )!;
+      expect(subagent.context.policy?.editable.blockedByThreadState).toBe(true);
+      expect(subagent.context.policy?.editable.canWriteAnyAction).toBe(false);
+      expect(subagent.context.policy?.editable.cannotEditReason).toBe("subagentOrDeleted");
+    });
+
+    it("parses, converts, bounds, validates, and previews context points accurately", () => {
+      expect(parseContextPointInput("tokens", "160,000")).toEqual({
+        ok: true,
+        point: { unit: "tokens", value: 160_000 },
+      });
+      expect(parseContextPointInput("tokens", "0")).toEqual({ ok: false, error: "outOfRange" });
+      expect(parseContextPointInput("windowShare", "82.5%")).toEqual({
+        ok: true,
+        point: { unit: "windowShare", basisPoints: 8_250 },
+      });
+      expect(parseContextPointInput("windowShare", "100")).toEqual({
+        ok: false,
+        error: "outOfRange",
+      });
+      expect(formatContextPointForInput({ unit: "windowShare", basisPoints: 8_250 })).toBe("82.5");
+      expect(formatContextPointForInput({ unit: "windowShare", basisPoints: 8_000 })).toBe("80");
+
+      expect(
+        convertContextPointUnit({ unit: "windowShare", basisPoints: 8_000 }, "tokens", 200_000),
+      ).toEqual({ unit: "tokens", value: 160_000 });
+      expect(
+        convertContextPointUnit({ unit: "tokens", value: 150_000 }, "windowShare", 200_000),
+      ).toEqual({ unit: "windowShare", basisPoints: 7_500 });
+
+      expect(contextPolicyBoundsForScale(nativeOneThreshold, 200_000)).toEqual({
+        minTokens: 10_000,
+        maxTokens: 194_999,
+        minBasisPoints: 500,
+        maxBasisPoints: 9_749,
+      });
+
+      expect(
+        validateThreadContextPolicyDraft({
+          policy: {
+            mode: "threshold",
+            at: { unit: "tokens", value: 120_000 },
+            backgroundAt: { unit: "tokens", value: 120_000 },
+          },
+          capability: nativeTwoThresholdsWithOff,
+          windowTokens: 200_000,
+          sessionQualified: true,
+        }),
+      ).toEqual({ valid: false, field: "backgroundAt", reason: "backgroundNotLower" });
+      expect(
+        validateThreadContextPolicyDraft({
+          policy: { mode: "threshold", at: { unit: "tokens", value: 198_000 } },
+          capability: nativeOneThreshold,
+          windowTokens: 200_000,
+          sessionQualified: true,
+        }),
+      ).toEqual({ valid: false, field: "at", reason: "outOfRange" });
+      expect(
+        validateThreadContextPolicyDraft({
+          policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+          capability: nativeOneThreshold,
+          windowTokens: undefined,
+          sessionQualified: false,
+        }),
+      ).toEqual({ valid: true, pendingUnknownWindow: true });
+      expect(
+        validateThreadContextPolicyDraft({
+          policy: { mode: "providerDefaults" },
+          capability: unsupportedCap,
+          windowTokens: undefined,
+          sessionQualified: false,
+        }),
+      ).toEqual({ valid: true, pendingUnknownWindow: false });
+
+      expect(
+        validateProjectContextPolicyDraft({
+          mode: "threshold",
+          at: { unit: "tokens", value: 100_000 },
+          backgroundAt: { unit: "tokens", value: 120_000 },
+        }),
+      ).toEqual({ valid: false, field: "backgroundAt", reason: "backgroundNotLower" });
+
+      expect(
+        readStoredProjectContextPolicy({
+          contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+        }),
+      ).toEqual({
+        effective: undefined,
+        revision: undefined,
+        unstampedRaw: { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } },
+      });
+      expect(
+        readStoredProjectContextPolicy({
+          contextPolicy: { mode: "off" },
+          contextPolicyRevision: "rev-1",
+        }),
+      ).toEqual({
+        effective: { mode: "off" },
+        revision: "rev-1",
+        unstampedRaw: undefined,
+      });
+
+      expect(
+        projectContextPolicyFitPreviews({
+          mode: "threshold",
+          at: { unit: "tokens", value: 250_000 },
+          backgroundAt: { unit: "tokens", value: 180_000 },
+        }),
+      ).toEqual([
+        {
+          windowTokens: 200_000,
+          atTokens: 250_000,
+          backgroundAtTokens: 180_000,
+          exceedsWindow: true,
+          collapsed: false,
+        },
+        {
+          windowTokens: 1_000_000,
+          atTokens: 250_000,
+          backgroundAtTokens: 180_000,
+          exceedsWindow: false,
+          collapsed: false,
+        },
+      ]);
+
+      expect(
+        selectContextMeterMarkers({
+          windowMaxTokens: 200_000,
+          observedThreshold: 170_000,
+          policy: null,
+        }),
+      ).toEqual([{ percent: 85, tokens: 170_000, kinds: ["observed"] }]);
+
+      expect(CUSTOM_THRESHOLD_SWITCH_HELP).toBe(
+        "Turning this off returns to the provider's own automatic compaction. Compaction can still happen.",
+      );
+      expect(
+        describeContextPolicyValidationError(
+          "outOfRange",
+          mFallback,
+          { minTokens: 10_000, windowReserveTokens: 5_000, windowTokens: 200_000 },
+          "en",
+        ),
+      ).toBe("Threshold must be between 10,000 and 194,999 tokens.");
+      expect(describeContextPointParseError("empty", "tokens", mFallback)).toBe("Enter a value.");
+      expect(formatContextPoint({ unit: "windowShare", basisPoints: 8_000 }, "en", mFallback)).toBe(
+        "80% of window",
+      );
+      expect(formatSavedContextPolicy({ mode: "off" }, "en", mFallback)).toBe(
+        "Off (disable automatic compaction)",
+      );
+    });
   });
 });

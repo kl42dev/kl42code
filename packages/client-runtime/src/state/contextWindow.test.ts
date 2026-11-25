@@ -1,9 +1,13 @@
 import {
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RunId,
+  type ContextPolicyBinding,
+  type ContextPolicyEffectiveKey,
   type ServerProvider,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -14,7 +18,10 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import {
+  compactBeforeSendTokens,
+  isLegacyIdleCompactionSuppressedByPolicy,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -259,6 +266,163 @@ describe("compactBeforeSendTokens", () => {
   ] as const)("$name", ({ name: _name, expected, ...overrides }) => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected ? 293_611 : null,
+    );
+  });
+
+  it.each([
+    {
+      name: "suppresses legacy idle compaction when a matching threshold policy is applied",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-1"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: {
+        status: "applied" as const,
+        target: { mode: "threshold" as const, atTokens: 160_000 },
+      },
+      expectedSuppressed: true,
+    },
+    {
+      name: "suppresses legacy idle compaction when a matching Off policy is applied",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-off"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: { status: "applied" as const, target: { mode: "off" as const } },
+      expectedSuppressed: true,
+    },
+    {
+      name: "suppresses legacy idle compaction when an inherited project threshold is applied",
+      effectiveKey: {
+        source: "project",
+        projectId: v2Projection.thread.projectId,
+        revision: "rev-proj-1",
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: {
+        status: "applied" as const,
+        target: { mode: "threshold" as const, atTokens: 150_000 },
+      },
+      expectedSuppressed: true,
+    },
+    {
+      name: "keeps legacy idle compaction active when Off is parked (not applied)",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-off"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: { status: "parked" as const, reason: "unsupportedOff" as const },
+      expectedSuppressed: false,
+    },
+    {
+      name: "keeps legacy idle compaction active when a threshold is pending",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-pend"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: { status: "pending" as const, reason: "safeSession" as const },
+      expectedSuppressed: false,
+    },
+    {
+      name: "keeps legacy idle compaction active when a threshold failed to bind",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-fail"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: { status: "failed" as const, reason: "bindingFailed" as const },
+      expectedSuppressed: false,
+    },
+    {
+      name: "keeps legacy idle compaction active when providerDefaults is applied",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-def"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: { status: "applied" as const, target: { mode: "defaults" as const } },
+      expectedSuppressed: false,
+    },
+    {
+      name: "keeps legacy idle compaction active when an applied binding is for a stale revision",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-2"),
+      } as ContextPolicyEffectiveKey,
+      bindingKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-1"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: { status: "applied" as const, target: { mode: "off" as const } },
+      expectedSuppressed: false,
+    },
+    {
+      name: "keeps legacy idle compaction active when an applied binding is for a different model",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-1"),
+      } as ContextPolicyEffectiveKey,
+      bindingModel: "claude-sonnet-4-6",
+      bindingStatus: { status: "applied" as const, target: { mode: "off" as const } },
+      expectedSuppressed: false,
+    },
+    {
+      name: "keeps legacy idle compaction active when Off is saved with no binding record",
+      effectiveKey: {
+        source: "thread",
+        revision: CommandId.make("cmd-no-bind"),
+      } as ContextPolicyEffectiveKey,
+      bindingStatus: undefined,
+      expectedSuppressed: false,
+    },
+  ])("$name", ({ effectiveKey, bindingKey, bindingModel, bindingStatus, expectedSuppressed }) => {
+    const input = sendInput();
+    const sessionId = ProviderSessionId.make("sess-1");
+    const activeId = ProviderThreadId.make("provider-thread-current");
+    const binding: ContextPolicyBinding | undefined =
+      bindingStatus === undefined
+        ? undefined
+        : {
+            key: bindingKey ?? effectiveKey,
+            basis: {
+              modelSelection: {
+                instanceId: claude,
+                model: bindingModel ?? "claude-opus-4-6",
+              },
+              windowTokens: 200_000,
+            },
+            attachment: {
+              providerSessionId: sessionId,
+              providerThreadId: activeId,
+              nativeThreadId: "native-claude-1",
+              generation: "gen-1",
+            },
+            result: bindingStatus,
+          };
+    const projection = {
+      ...input.projection,
+      effectiveContextPolicy: {
+        key: effectiveKey,
+        policy: { mode: "off" as const },
+      },
+      providerThreads: input.projection.providerThreads.map((pt) =>
+        pt.id === activeId
+          ? {
+              ...pt,
+              status: "idle" as const,
+              providerSessionId: sessionId,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                nativeId: "native-claude-1",
+                strength: "strong" as const,
+              },
+              ...(binding === undefined ? {} : { contextPolicyBinding: binding }),
+            }
+          : pt,
+      ),
+    };
+    expect(isLegacyIdleCompactionSuppressedByPolicy(projection, input.selection)).toBe(
+      expectedSuppressed,
+    );
+    expect(compactBeforeSendTokens({ ...input, projection })).toBe(
+      expectedSuppressed ? null : 293_611,
     );
   });
 });
