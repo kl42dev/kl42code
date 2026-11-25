@@ -11,6 +11,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-tasks-fixtures";
 import {
   EnvironmentId,
+  NodeId,
   ProviderDriverKind,
   RunId,
   RuntimeRequestId,
@@ -30,10 +31,12 @@ import {
   canShowRecentStopsControl,
   isLegacyLineageSubagentStopEligible,
   isLegacyLineageWorkflowStopEligible,
+  presentLinkedRecentStopsHint,
   presentThreadTaskOutcome,
   presentThreadTaskReadOnlyReason,
   presentThreadTaskRow,
   presentThreadTaskStopSummary,
+  presentThreadTasksStaleNotice,
   presentThreadTasksStopAll,
   presentThreadTasksUnavailable,
   promotePendingRequest,
@@ -495,5 +498,81 @@ describe("agentTasks.logic", () => {
     expect(
       presentThreadTasksUnavailable("unsupported", "direct", m, { exhausted: true }),
     ).toContain("unavailable");
+  });
+
+  it("gates action-promising Tasks notices on action capability and row control", () => {
+    const linkedStopDetailsCases = [
+      {
+        access: { readable: true, actionsSupported: true },
+        expected: "Connect directly to inspect per-item stop details.",
+      },
+      { access: { readable: true, actionsSupported: false }, expected: null },
+      { access: { readable: false, actionsSupported: true }, expected: null },
+    ] as const;
+    for (const testCase of linkedStopDetailsCases) {
+      expect(presentLinkedRecentStopsHint(testCase.access, m)).toBe(testCase.expected);
+    }
+
+    const staleNoticeCases = [
+      {
+        input: { mode: "direct" as const, actionsSupported: true, exhausted: false },
+        expected: "Showing last complete list while reconnecting; stop actions are paused.",
+      },
+      {
+        input: { mode: "direct" as const, actionsSupported: true, exhausted: true },
+        expected: "Showing last complete list; stop actions are paused.",
+      },
+      {
+        input: { mode: "direct" as const, actionsSupported: false, exhausted: false },
+        expected: "Showing last complete list while reconnecting.",
+      },
+      {
+        input: { mode: "direct" as const, actionsSupported: false, exhausted: true },
+        expected: "Showing last complete list.",
+      },
+      {
+        input: { mode: "linked" as const, actionsSupported: true, exhausted: false },
+        expected: "Showing last complete list while reconnecting.",
+      },
+      {
+        input: { mode: "linked" as const, actionsSupported: true, exhausted: true },
+        expected: "Showing last complete list.",
+      },
+    ] as const;
+    for (const testCase of staleNoticeCases) {
+      expect(presentThreadTasksStaleNotice(testCase.input, m)).toBe(testCase.expected);
+    }
+
+    const baseNativeRow = {
+      key: key(103),
+      kind: "native" as const,
+      work: "subagent" as const,
+      status: "running" as const,
+      phase: "running tools",
+      disposesNestedWork: true as const,
+    };
+    const nativeNoteCases: ReadonlyArray<{
+      readonly control: ThreadTasksRowV1["control"];
+      readonly expectedDetail: string;
+    }> = [
+      {
+        control: {
+          kind: "row",
+          action: "stopNativeChild",
+          locator: { kind: "subagent", taskId: NodeId.make("omp-1") },
+          expectedGeneration: key(103),
+        },
+        expectedDetail: "running tools · Stopping this child also stops its nested work.",
+      },
+      {
+        control: { kind: "readOnly", reason: "read_only" },
+        expectedDetail: "running tools",
+      },
+    ];
+    for (const testCase of nativeNoteCases) {
+      expect(presentThreadTaskRow({ ...baseNativeRow, control: testCase.control }, m).detail).toBe(
+        testCase.expectedDetail,
+      );
+    }
   });
 });

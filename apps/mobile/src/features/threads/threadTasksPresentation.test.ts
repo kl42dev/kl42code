@@ -13,6 +13,7 @@ import deTranslations from "../../i18n/translations/de.json";
 import {
   threadTaskFeedbackMessage,
   threadTaskReceiptSummaryLabel,
+  threadTasksStaleNotice,
   threadTasksStopAllPolicyNote,
 } from "./threadTasksPresentation";
 
@@ -199,5 +200,37 @@ describe("threadTasksPresentation Stop all preview and receipt summaries", () =>
     const notice = deTranslations["8ad1091388836d5a"];
     expect(notice).not.toBe("Aufgaben erfordert einen neueren Server.");
     expect(notice).toBe("Für die Aufgabenansicht ist eine neuere Serverversion erforderlich.");
+  });
+
+  it("mentions paused actions in stale notices only when direct and action-capable", () => {
+    const cases = [
+      {
+        input: { mode: "direct" as const, actionsSupported: true, exhausted: false },
+        expected: "Reconnecting… Actions are paused until Tasks refreshes.",
+      },
+      {
+        input: { mode: "direct" as const, actionsSupported: true, exhausted: true },
+        expected: "Showing last complete list; actions are paused.",
+      },
+      {
+        input: { mode: "direct" as const, actionsSupported: false, exhausted: false },
+        expected: "Showing last complete list while reconnecting.",
+      },
+      {
+        input: { mode: "direct" as const, actionsSupported: false, exhausted: true },
+        expected: "Showing last complete list.",
+      },
+      {
+        input: { mode: "linked" as const, actionsSupported: true, exhausted: false },
+        expected: "Showing last complete list while reconnecting.",
+      },
+      {
+        input: { mode: "linked" as const, actionsSupported: true, exhausted: true },
+        expected: "Showing last complete list.",
+      },
+    ] as const;
+    for (const testCase of cases) {
+      expect(threadTasksStaleNotice(testCase.input)).toBe(testCase.expected);
+    }
   });
 });

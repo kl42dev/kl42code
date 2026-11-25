@@ -585,8 +585,9 @@ describe("AgentTasksSection fixtures and interactions", () => {
         </RegistryContext.Provider>,
       ),
     );
-    expect(container.textContent).toContain("Read-only view on Remote Mac");
-    expect(buttonByLabel("Connect to interact")).toBeDefined();
+    expect(container.textContent).toContain("Read-only view of work on Remote Mac.");
+    expect(container.textContent).not.toContain("stop or manage");
+    expect(buttonByLabel("Connect to Remote Mac to manage work")).toBeDefined();
     expect(buttonByLabel("Stop all")).toBeUndefined();
     expect(buttonByLabel("Inspect OMP child for inspection")).toBeUndefined();
     expect(buttonByLabel("Inspect OMP native child")).toBeUndefined();
@@ -658,7 +659,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
       actionsSupported: true,
     };
 
-    // Stale offline cut retains rows but suspends every action control.
+    // Stale offline cut retains rows, suspends controls, and mentions paused actions only when action-capable.
     const localReady = reduceThreadTasksFixture(threadTasksFixtures.local);
     const staleOffline = reduceThreadTasks(localReady, {
       kind: "unavailable",
@@ -671,6 +672,64 @@ describe("AgentTasksSection fixtures and interactions", () => {
     );
     expect(buttonByLabel("Stop all")).toBeUndefined();
     expect(buttonByLabel("Stop OMP native child")).toBeUndefined();
+
+    mocks.readAccess = {
+      readable: true,
+      accessKey: "test-session-access",
+      actionsSupported: false,
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={threadTasksFixtures.local.owner.environmentId}
+            threadId={threadTasksFixtures.local.owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(container.textContent).toContain("Showing last complete list while reconnecting.");
+    expect(container.textContent).not.toMatch(/actions are paused/i);
+
+    // Read-only native row (or missing action permission) hides the nested-work stop disposal note.
+    const readOnlyNativeCut = reduceThreadTasksFixture({
+      ...threadTasksFixtures.local,
+      frames: threadTasksFixtures.local.frames.map((frame) =>
+        frame.kind !== "rows"
+          ? frame
+          : {
+              ...frame,
+              entries: frame.entries.map((entry) =>
+                entry.kind === "row" && entry.row.kind === "native"
+                  ? {
+                      ...entry,
+                      row: {
+                        ...entry.row,
+                        disposesNestedWork: true as const,
+                        control: { kind: "readOnly" as const, reason: "read_only" as const },
+                      },
+                    }
+                  : entry,
+              ),
+            },
+      ),
+    });
+    mocks.readAccess = {
+      readable: true,
+      accessKey: "test-session-access",
+      actionsSupported: true,
+    };
+    act(() => registry.set(directStateAtom, readOnlyNativeCut));
+    expect(container.textContent).not.toContain(
+      "Stopping this subagent also disposes its nested work.",
+    );
+    mocks.canAct = false;
+    act(() => registry.set(directStateAtom, localReady));
+    expect(container.textContent).not.toContain(
+      "Stopping this subagent also disposes its nested work.",
+    );
+    mocks.canAct = true;
 
     // Older server without Tasks capability renders clear unsupported notice.
     const unsupported = reduceThreadTasks(
@@ -2365,7 +2424,7 @@ describe("AgentInspector Tasks availability and streaming isolation", () => {
     );
 
     expect(container.textContent).toContain("Tasks");
-    expect(container.textContent).toContain("Read-only view on Remote Mac");
+    expect(container.textContent).toContain("Read-only view of work on Remote Mac.");
     expect(container.textContent).toContain("Agent details are unavailable.");
     const rendersAfterMount = mocks.linkedTasksRenderCount;
     expect(rendersAfterMount).toBe(1);

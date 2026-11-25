@@ -797,6 +797,25 @@ export function threadTasksStopAllPolicyNote(
   return `${includesNote} ${queueNote} ${excluded}`;
 }
 
+export function threadTasksStaleNotice(
+  input: {
+    readonly mode: "direct" | "linked";
+    readonly actionsSupported: boolean;
+    readonly exhausted: boolean;
+  },
+  resolve: MessageResolver = m,
+): string {
+  const actionsPaused = input.mode === "direct" && input.actionsSupported;
+  if (input.exhausted) {
+    return actionsPaused
+      ? resolve(msg("Showing last complete list; actions are paused."))
+      : resolve(msg("Showing last complete list."));
+  }
+  return actionsPaused
+    ? resolve(msg("Reconnecting… Actions are paused until Tasks refreshes."))
+    : resolve(msg("Showing last complete list while reconnecting."));
+}
+
 export function threadTaskNativeDisposesNestedWorkNote(resolve: MessageResolver = m): string {
   return resolve(msg("Stopping this subagent also disposes its nested work."));
 }
