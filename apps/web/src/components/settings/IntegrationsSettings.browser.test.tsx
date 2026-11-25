@@ -247,7 +247,7 @@ it("shows the WSurf Micro Window toggle at environment scope", async () => {
   expect(isInert(toggle.element())).toBe(false);
 });
 
-it("discards an unsaved WSurf pairing token draft when destinations change or another environment reconnects", async () => {
+it("discards unsaved WSurf token drafts and open pickers when destinations change or another environment reconnects", async () => {
   setup([
     makeEnvironment(environmentId, "Desk", {
       settings: {
@@ -269,8 +269,10 @@ it("discards an unsaved WSurf pairing token draft when destinations change or an
   await userEvent.click(document.body);
   expect(state.updateSettings).not.toHaveBeenCalled();
   await expect.element(tokenInput).toHaveValue("desk-only-secret");
+  await userEvent.click(screen.getByRole("combobox", { name: "WSurf access" }));
+  await expect.element(page.getByRole("option", { name: /Developer/ })).toBeInTheDocument();
 
-  // Reconnecting a second environment under All environments discards the draft.
+  // Reconnecting a second environment under All environments discards the draft and closes the picker.
   state.environments = [
     ...state.environments,
     makeEnvironment(secondEnvironmentId, "Studio", {
@@ -280,6 +282,7 @@ it("discards an unsaved WSurf pairing token draft when destinations change or an
     }),
   ];
   await screen.rerender(renderAll());
+  await expect.element(page.getByRole("option", { name: /Developer/ })).not.toBeInTheDocument();
   await expect.element(screen.getByLabelText("WSurf pairing token")).toHaveValue("");
   await userEvent.click(screen.getByLabelText("WSurf pairing token"));
   await userEvent.keyboard("{Enter}");

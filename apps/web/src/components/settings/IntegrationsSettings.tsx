@@ -1336,6 +1336,7 @@ function WsurfPreviewHostSetting() {
             }
             control={
               <Select
+                key={destinationKey}
                 value={summary.accessMixed ? null : wsurf.access}
                 onValueChange={(value) => {
                   const next = WsurfPreviewHostAccess.literals.find((literal) => literal === value);
@@ -1359,7 +1360,7 @@ function WsurfPreviewHostSetting() {
                   {WsurfPreviewHostAccess.literals.map((option) => {
                     const { label, description } = WSURF_ACCESS_OPTIONS[option];
                     return (
-                      <SelectItem key={option} value={option} hideIndicator>
+                      <SelectItem key={option} value={option}>
                         <span className="grid min-w-0 gap-0.5 py-0.5">
                           <span className="font-medium text-foreground">{m(label)}</span>
                           <span className="text-xs leading-4 text-muted-foreground">
