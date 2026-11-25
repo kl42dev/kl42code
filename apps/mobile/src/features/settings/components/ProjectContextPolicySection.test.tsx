@@ -224,4 +224,25 @@ describe("ProjectContextPolicySection scope boundaries", () => {
     clickButton("Save project default");
     expect(onSave).toHaveBeenCalledWith(null);
   });
+
+  it("parses decimal-comma window shares without stripping the comma into a 10x value", () => {
+    const onSave = vi.fn<(policy: ContextPolicy | null) => void>();
+    act(() => {
+      root.render(
+        <ProjectContextPolicySection
+          scopeKey="project-locale|env-1:proj-1"
+          state={emptySupportedState}
+          disabled={false}
+          onSave={onSave}
+        />,
+      );
+    });
+    clickButton("Custom threshold");
+    setInputValue("Compact at (% of window)", "7,5");
+    clickButton("Save project default");
+    expect(onSave).toHaveBeenCalledWith({
+      mode: "threshold",
+      at: { unit: "windowShare", basisPoints: 750 },
+    });
+  });
 });

@@ -226,21 +226,25 @@ export type ContextPointParseResult =
   | { readonly ok: true; readonly point: ContextPoint }
   | { readonly ok: false; readonly error: "empty" | "invalidNumber" | "outOfRange" };
 
+const TOKENS_INPUT_PATTERN =
+  /^(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,3}(?:[ \u00A0\u202F]\d{3})+|\d+(?:_\d+)+)$/;
+const WINDOW_SHARE_INPUT_PATTERN = /^\d+(?:[.,]\d{1,2})?$/;
+
 export function parseContextPointInput(
   unit: ContextPoint["unit"],
   raw: string,
 ): ContextPointParseResult {
-  const trimmed = raw.trim().replaceAll(",", "").replaceAll("_", "");
+  const trimmed = raw.trim();
   if (trimmed.length === 0) return { ok: false, error: "empty" };
   if (unit === "tokens") {
-    if (!/^\d+$/.test(trimmed)) return { ok: false, error: "invalidNumber" };
-    const value = Number(trimmed);
+    if (!TOKENS_INPUT_PATTERN.test(trimmed)) return { ok: false, error: "invalidNumber" };
+    const value = Number(trimmed.replace(/[,_ \u00A0\u202F]/g, ""));
     if (!Number.isSafeInteger(value) || value < 1) return { ok: false, error: "outOfRange" };
     return { ok: true, point: { unit: "tokens", value } };
   }
   const stripped = trimmed.endsWith("%") ? trimmed.slice(0, -1).trim() : trimmed;
-  if (!/^\d+(?:\.\d{1,2})?$/.test(stripped)) return { ok: false, error: "invalidNumber" };
-  const [wholePart = "0", fracPart = ""] = stripped.split(".");
+  if (!WINDOW_SHARE_INPUT_PATTERN.test(stripped)) return { ok: false, error: "invalidNumber" };
+  const [wholePart = "0", fracPart = ""] = stripped.replace(",", ".").split(".");
   const basisPoints = Number(wholePart) * 100 + Number(fracPart.padEnd(2, "0"));
   if (!Number.isSafeInteger(basisPoints) || basisPoints < 1 || basisPoints > 9_999) {
     return { ok: false, error: "outOfRange" };

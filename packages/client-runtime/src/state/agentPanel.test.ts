@@ -1430,10 +1430,70 @@ describe("selectAgentPanel", () => {
         ok: true,
         point: { unit: "tokens", value: 160_000 },
       });
+      expect(parseContextPointInput("tokens", "160 000")).toEqual({
+        ok: true,
+        point: { unit: "tokens", value: 160_000 },
+      });
+      expect(parseContextPointInput("tokens", "160\u202F000")).toEqual({
+        ok: true,
+        point: { unit: "tokens", value: 160_000 },
+      });
+      expect(parseContextPointInput("tokens", "160_000")).toEqual({
+        ok: true,
+        point: { unit: "tokens", value: 160_000 },
+      });
+      expect(parseContextPointInput("tokens", "7,5")).toEqual({
+        ok: false,
+        error: "invalidNumber",
+      });
+      expect(parseContextPointInput("tokens", "100.5")).toEqual({
+        ok: false,
+        error: "invalidNumber",
+      });
       expect(parseContextPointInput("tokens", "0")).toEqual({ ok: false, error: "outOfRange" });
       expect(parseContextPointInput("windowShare", "82.5%")).toEqual({
         ok: true,
         point: { unit: "windowShare", basisPoints: 8_250 },
+      });
+      expect(parseContextPointInput("windowShare", "7,5")).toEqual({
+        ok: true,
+        point: { unit: "windowShare", basisPoints: 750 },
+      });
+      expect(parseContextPointInput("windowShare", "0,5")).toEqual({
+        ok: true,
+        point: { unit: "windowShare", basisPoints: 50 },
+      });
+      expect(parseContextPointInput("windowShare", "80,5")).toEqual({
+        ok: true,
+        point: { unit: "windowShare", basisPoints: 8_050 },
+      });
+      expect(parseContextPointInput("windowShare", "82,5%")).toEqual({
+        ok: true,
+        point: { unit: "windowShare", basisPoints: 8_250 },
+      });
+      expect(parseContextPointInput("windowShare", "1,200")).toEqual({
+        ok: false,
+        error: "invalidNumber",
+      });
+      expect(parseContextPointInput("windowShare", "1,2.3")).toEqual({
+        ok: false,
+        error: "invalidNumber",
+      });
+      expect(parseContextPointInput("windowShare", "80_5")).toEqual({
+        ok: false,
+        error: "invalidNumber",
+      });
+      expect(parseContextPointInput("windowShare", "80 5")).toEqual({
+        ok: false,
+        error: "invalidNumber",
+      });
+      expect(parseContextPointInput("windowShare", "0,0")).toEqual({
+        ok: false,
+        error: "outOfRange",
+      });
+      expect(parseContextPointInput("windowShare", "100,0")).toEqual({
+        ok: false,
+        error: "outOfRange",
       });
       expect(parseContextPointInput("windowShare", "100")).toEqual({
         ok: false,
