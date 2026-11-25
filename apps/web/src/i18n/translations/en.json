@@ -1192,7 +1192,6 @@
   "ba1727ddc7a0a0b6": "{count, plural, one {{count} agent done} other {{count} agents done}}",
   "82be4b0c1ea79aa6": "Queued messages stay held until recovery is resolved.",
   "1411ea06eece8a8c": "Queued messages stay held until recovery finishes.",
-  "6261a088888413c2": "Queue held after a failed turn",
   "4dd09c829329a994": "Queued message",
   "3f0b962160edbe6d": "Could not synchronize the thread.",
   "752b4d69669b0019": "Could not load earlier activity.",

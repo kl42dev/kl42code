@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import {
@@ -7,6 +8,7 @@ import {
 import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
 import {
   deriveThreadQueueWorkflowState,
+  findHeldManagedHost,
   presentHeldThreadQueue,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
@@ -21,6 +23,7 @@ import {
   type EnvironmentId,
   type MessageId,
   type RunId,
+  type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
@@ -35,6 +38,7 @@ import {
   XIcon,
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
@@ -43,6 +47,7 @@ import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entities";
 import { useEnvironment } from "../../state/environments";
+import { providersIgnoringCheckedAtAtom } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
 import { cn } from "~/lib/utils";
@@ -65,6 +70,9 @@ export interface EditQueuedRunRequest {
 
 // A longer queue shows its first messages and a button that shows the rest.
 const QUEUE_VISIBLE_ROWS = 3;
+const EMPTY_PROVIDERS_ATOM = Atom.make<ReadonlyArray<ServerProvider>>([]).pipe(
+  Atom.withLabel("web-queued-runs-providers:empty"),
+);
 
 export interface QueuedRunsControlHandle {
   steerNext: (repeat: boolean) => boolean;
@@ -125,13 +133,20 @@ export function QueuedRunsControl({
     queuedImageAttachmentResources,
   );
   const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
+  const providers = useAtomValue(
+    workflow?.isHeld === true
+      ? providersIgnoringCheckedAtAtom(props.environmentId)
+      : EMPTY_PROVIDERS_ATOM,
+  );
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
   const queueBlockedReason = threadQueueActionBlockedReason(
     workflow?.queueActionBlockedRecovery,
     messages,
   );
-  const heldQueue = presentHeldThreadQueue(workflow, messages);
+  const heldManagedHost =
+    workflow?.isHeld === true && projection ? findHeldManagedHost(projection, providers) : null;
+  const heldQueue = presentHeldThreadQueue(workflow, messages, heldManagedHost);
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean) =>
     queueBlockedReason === null &&

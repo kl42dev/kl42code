@@ -4,6 +4,7 @@ import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
+  findHeldManagedHost,
   getUserQueuedThreadRuns,
   presentHeldThreadQueue,
   resolveLatestMergeBackRun,
@@ -505,37 +506,105 @@ describe("thread workflows", () => {
     expect(reconciledFailureHold.queueActionBlockedRecovery).toBeNull();
   });
 
-  it("explains why a held queue is held and what releases it", () => {
-    const stoppedHold = deriveThreadQueueWorkflowState({
-      thread: { id: "thread", activeProviderThreadId: null },
+  it("keeps ordinary held queues unchanged when gate-closed and explains managed-host holds with server provenance", () => {
+    const ordinaryCompletedProjection = {
+      thread: { id: "thread", providerInstanceId: "codex", activeProviderThreadId: null },
       runs: [
-        { id: "original", status: "interrupted", ordinal: 1 },
-        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+        { id: "original", providerInstanceId: "codex", status: "completed", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    const ordinaryCompletedHold = deriveThreadQueueWorkflowState(ordinaryCompletedProjection);
+    expect(presentHeldThreadQueue(ordinaryCompletedHold)).toBeNull();
+    // Even if another Pi Durable instance has a Stop hold, an unrelated Codex thread stays untouched.
+    const stoppedPiHost = {
+      phase: "stopped",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    } as const;
+    const providersWithStoppedPi = [
+      { instanceId: "codex" as never },
+      { instanceId: "piDurable" as never, managedHost: stoppedPiHost },
+    ];
+    expect(findHeldManagedHost(ordinaryCompletedProjection, providersWithStoppedPi)).toBeNull();
+    expect(
+      presentHeldThreadQueue(
+        ordinaryCompletedHold,
+        undefined,
+        findHeldManagedHost(ordinaryCompletedProjection, providersWithStoppedPi),
+      ),
+    ).toBeNull();
+
+    const ordinaryFailedHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", providerInstanceId: "codex", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "codex", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
       ],
       messages: [{ id: "message", text: "Later" }],
       providerThreads: [],
       providerTurns: [],
       providerSessions: [],
     } as never);
-    expect(presentHeldThreadQueue(stoppedHold)).toEqual({
+    expect(presentHeldThreadQueue(ordinaryFailedHold)).toBeNull();
+
+    const piStopProjection = {
+      thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "piDurable", status: "interrupted", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "piDurable",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    const piStopHold = deriveThreadQueueWorkflowState(piStopProjection);
+    expect(presentHeldThreadQueue(piStopHold)).toBeNull();
+    const matchedStopHost = findHeldManagedHost(piStopProjection, providersWithStoppedPi);
+    expect(matchedStopHost).toEqual(stoppedPiHost);
+    expect(presentHeldThreadQueue(piStopHold, undefined, matchedStopHost)).toEqual({
       reason: "Queue held after Stop",
       release: "Use Resume, Send now, or send a new message to release the queue.",
     });
 
-    const failedHold = deriveThreadQueueWorkflowState({
-      thread: { id: "thread", activeProviderThreadId: null },
-      runs: [
-        { id: "original", status: "failed", ordinal: 1 },
-        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
-      ],
-      messages: [{ id: "message", text: "Later" }],
-      providerThreads: [],
-      providerTurns: [],
-      providerSessions: [],
-    } as never);
-    expect(presentHeldThreadQueue(failedHold)).toEqual({
-      reason: "Queue held after a failed turn",
-      release: "Use Resume, Send now, or send a new message to release the queue.",
+    const unresolvedStopHost = {
+      phase: "recovery-required",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+      countsKnown: false,
+      recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
+    } as const;
+    expect(presentHeldThreadQueue(piStopHold, undefined, unresolvedStopHost)).toEqual({
+      reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+      release: "Queued messages stay held until recovery finishes.",
     });
 
     const repeatedFailureHold = deriveThreadQueueWorkflowState({

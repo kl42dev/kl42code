@@ -1192,7 +1192,6 @@
   "ba1727ddc7a0a0b6": "{count, plural, one {{count} Agent fertig} other {{count} Agenten fertig}}",
   "82be4b0c1ea79aa6": "Nachrichten in der Warteschlange bleiben angehalten, bis die Wiederherstellung abgeschlossen ist.",
   "1411ea06eece8a8c": "Nachrichten in der Warteschlange bleiben angehalten, bis die Wiederherstellung beendet ist.",
-  "6261a088888413c2": "Warteschlange nach fehlgeschlagener Runde angehalten",
   "4dd09c829329a994": "Eingereihte Nachricht",
   "3f0b962160edbe6d": "Der Thread konnte nicht synchronisiert werden.",
   "752b4d69669b0019": "Frühere Aktivitäten konnten nicht geladen werden.",

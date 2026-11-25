@@ -1192,7 +1192,6 @@
   "ba1727ddc7a0a0b6": "{count, plural, one {{count} agente concluído} other {{count} agentes concluídos}}",
   "82be4b0c1ea79aa6": "As mensagens na fila ficam retidas até a recuperação ser resolvida.",
   "1411ea06eece8a8c": "As mensagens na fila ficam retidas até a recuperação terminar.",
-  "6261a088888413c2": "Fila suspensa após um turno com falha",
   "4dd09c829329a994": "Mensagem na fila",
   "3f0b962160edbe6d": "Não foi possível sincronizar a thread.",
   "752b4d69669b0019": "Não foi possível carregar a atividade anterior.",

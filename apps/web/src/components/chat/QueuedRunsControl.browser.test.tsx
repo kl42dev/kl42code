@@ -22,6 +22,7 @@ import { page } from "vite-plus/test/browser";
 
 const state = vi.hoisted(() => ({
   threadState: null as unknown as Atom.Writable<AsyncResult.AsyncResult<EnvironmentThreadState>>,
+  providersAtom: null as unknown as Atom.Writable<ReadonlyArray<unknown>>,
   workflow: null as unknown,
   commandResult: undefined as unknown,
 }));
@@ -52,6 +53,15 @@ vi.mock(import("../../state/query"), async (importOriginal) => ({
     data: { tasks: [{ id: "task:webhook", title: "PR dispatcher" }] },
   })) as never,
 }));
+
+vi.mock(import("../../state/server"), async (importOriginal) => {
+  const { Atom } = await import("effect/reactivity");
+  state.providersAtom = Atom.make<ReadonlyArray<unknown>>([]).pipe(Atom.keepAlive);
+  return {
+    ...(await importOriginal()),
+    providersIgnoringCheckedAtAtom: (() => state.providersAtom) as never,
+  };
+});
 
 // The thread detail atoms are real, fed by one state atom the test writes.
 vi.mock(import("../../state/threads"), async (importOriginal) => {
@@ -478,12 +488,38 @@ it("shows Send now as disabled with the recovery reason and blocks steerNext dur
   expect(ref.current?.steerNext(false)).toBe(false);
 });
 
-it("explains why a Stop-held queue is held and how to release it", async () => {
+it("keeps an ordinary held queue clean and explains a reconciled Pi Durable Stop hold", async () => {
   setup();
+  const base = makeThreadProjectionFixture();
+  const registry = AtomRegistry.make();
+  await using stack = new AsyncDisposableStack();
+  stack.defer(() => registry.dispose());
+
+  // Ordinary held queue with no managed-host provenance renders nothing extra.
+  registry.set(
+    state.threadState,
+    AsyncResult.success({
+      ...EMPTY_ENVIRONMENT_THREAD_STATE,
+      data: Option.some({
+        ...base,
+        runs: [
+          {
+            id: "run:queued",
+            threadId: base.thread.id,
+            ordinal: 2,
+            providerInstanceId: "codex",
+            userMessageId: "message:queued",
+            status: "queued",
+            queueHeld: true,
+          } as never,
+        ],
+      }),
+    }),
+  );
+  registry.set(state.providersAtom, [{ instanceId: "codex" }]);
   state.workflow = {
     activeRun: null,
     isHeld: true,
-    heldCause: "stop",
     canResumeQueue: true,
     canSendNow: true,
     canPromoteToSteer: false,
@@ -491,13 +527,64 @@ it("explains why a Stop-held queue is held and how to release it", async () => {
     queueActionBlockedRecovery: null,
     queuedRuns: [
       {
-        run: { id: "run:queued", userMessageId: "message:queued", queueHeld: true },
-        text: "Run after stop",
+        run: {
+          id: "run:queued",
+          userMessageId: "message:queued",
+          providerInstanceId: "codex",
+          queueHeld: true,
+        },
+        text: "Ordinary held follow up",
         attachments: [],
       },
     ],
   };
-  await using _screen = await renderQueue();
+  await using screen = await renderUi(
+    <RegistryContext.Provider value={registry}>
+      <QueuedRunsControl {...baseProps} />
+    </RegistryContext.Provider>,
+  );
+
+  await expect.element(page.getByText("Ordinary held follow up")).toBeVisible();
+  await expect.element(page.getByText("Queue held after Stop")).not.toBeInTheDocument();
+  await expect
+    .element(page.getByText("Use Resume, Send now, or send a new message to release the queue."))
+    .not.toBeInTheDocument();
+
+  // Reconciled Pi Durable Stop hold supplies authoritative host provenance.
+  await act(() => {
+    registry.set(
+      state.threadState,
+      AsyncResult.success({
+        ...EMPTY_ENVIRONMENT_THREAD_STATE,
+        data: Option.some({
+          ...base,
+          thread: { ...base.thread, providerInstanceId: "piDurable" as never },
+          runs: [
+            {
+              id: "run:queued",
+              threadId: base.thread.id,
+              ordinal: 2,
+              providerInstanceId: "piDurable",
+              userMessageId: "message:queued",
+              status: "queued",
+              queueHeld: true,
+            } as never,
+          ],
+        }),
+      }),
+    );
+    registry.set(state.providersAtom, [
+      {
+        instanceId: "piDurable",
+        managedHost: { phase: "stopped", activeCount: 0, parkedCount: 0, queueHeld: true },
+      },
+    ]);
+  });
+  await screen.rerender(
+    <RegistryContext.Provider value={registry}>
+      <QueuedRunsControl {...baseProps} />
+    </RegistryContext.Provider>,
+  );
 
   await expect.element(page.getByText("Queue held after Stop")).toBeVisible();
   await expect

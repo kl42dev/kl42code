@@ -12,9 +12,18 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
-import { presentHeldThreadQueue } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  findHeldManagedHost,
+  presentHeldThreadQueue,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
-import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
+import type {
+  ChatAttachment,
+  EnvironmentId,
+  RunId,
+  ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { Image } from "expo-image";
 import * as Haptics from "expo-haptics";
@@ -55,6 +64,12 @@ const REMOVE_ACTION_WIDTH = 76;
 const THUMBNAIL_LIMIT = 3;
 const EMPTY_QUEUED_COUNT_ATOM = Atom.make(0).pipe(
   Atom.withLabel("mobile-thread-queue-count:empty"),
+);
+const EMPTY_PROVIDERS_ATOM = Atom.make<ReadonlyArray<ServerProvider> | null>(null).pipe(
+  Atom.withLabel("mobile-thread-queue-providers:empty"),
+);
+const EMPTY_QUIET_THREAD_ATOM = Atom.make<null>(null).pipe(
+  Atom.withLabel("mobile-thread-queue-thread:empty"),
 );
 
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
@@ -159,11 +174,23 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const providers = useAtomValue(
+    workflow?.isHeld === true
+      ? serverEnvironment.providersValueAtom(target.environmentId)
+      : EMPTY_PROVIDERS_ATOM,
+  );
+  const quietThread = useAtomValue(
+    workflow?.isHeld === true
+      ? environmentThreadDetails.quietThreadAtom(target)
+      : EMPTY_QUIET_THREAD_ATOM,
+  );
   const queueBlockedReason = threadQueueActionBlockedReason(
     workflow?.queueActionBlockedRecovery,
     m,
   );
-  const heldQueue = presentHeldThreadQueue(workflow, m);
+  const heldManagedHost =
+    workflow?.isHeld === true ? findHeldManagedHost(quietThread?.projection, providers) : null;
+  const heldQueue = presentHeldThreadQueue(workflow, m, heldManagedHost);
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -244,18 +271,24 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       contentContainerClassName="px-5 pb-6"
       contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
     >
-      {heldQueue !== null && queuedRuns.length > 0 ? (
+      {workflow?.isHeld && queuedRuns.length > 0 ? (
         <View className="gap-2 py-3">
-          <View className="gap-0.5" accessibilityLiveRegion="polite">
-            <Text className="font-t3-medium text-sm text-foreground">{heldQueue.reason}</Text>
-            <Text className="text-sm text-foreground-muted">{heldQueue.release}</Text>
-          </View>
+          {heldQueue !== null ? (
+            <View className="gap-0.5" accessibilityLiveRegion="polite">
+              <Text className="font-t3-medium text-sm text-foreground">{heldQueue.reason}</Text>
+              <Text className="text-sm text-foreground-muted">{heldQueue.release}</Text>
+            </View>
+          ) : (
+            <Text className="text-sm text-foreground-muted">
+              <T>Queue paused</T>
+            </Text>
+          )}
           <Button
             label={gt("Resume queue")}
             accessibilityHint={queueBlockedReason ?? undefined}
-            disabled={resuming || busyRunId !== null || workflow?.canResumeQueue !== true}
+            disabled={resuming || busyRunId !== null || workflow.canResumeQueue !== true}
             onPress={async () => {
-              if (busyRef.current || workflow?.canResumeQueue !== true) return;
+              if (busyRef.current || workflow.canResumeQueue !== true) return;
               busyRef.current = true;
               setResuming(true);
               const result = await resumeHeldQueue({

@@ -1,9 +1,11 @@
 import {
   type ChatAttachment,
   isCompactionCommandMessage,
+  type ManagedProviderHost,
   type ManagedProviderRunRecovery,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderCapabilities,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -11,6 +13,7 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import {
+  managedHostPresentation,
   managedHostQueueReleaseDescription,
   managedRecoveryPresentation,
 } from "../managedProviderHost.ts";
@@ -44,7 +47,6 @@ export interface ThreadQueueWorkflowState {
   readonly activeRun: Run | null;
   readonly queuedRuns: ReadonlyArray<QueuedThreadRun>;
   readonly isHeld: boolean;
-  readonly heldCause?: "stop" | "failure";
   readonly canResumeQueue: boolean;
   readonly canPromoteToSteer: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
@@ -59,16 +61,44 @@ export interface HeldThreadQueuePresentation {
   readonly release: string;
 }
 
-/** Explains why a held queue is held and what releases it across web and mobile. */
+/** Finds the managed host whose authoritative Stop hold applies to a thread's held queue. */
+export function findHeldManagedHost(
+  projection: Pick<Projection, "thread" | "runs"> | null | undefined,
+  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "managedHost">> | null | undefined,
+): ManagedProviderHost | null {
+  if (projection == null || providers == null || providers.length === 0) return null;
+  const heldRuns = projection.runs.filter(
+    (run) => run.status === "queued" && run.queueHeld === true,
+  );
+  if (heldRuns.length === 0) return null;
+  const heldHosts = new Map<string, ManagedProviderHost>();
+  for (const provider of providers) {
+    if (provider.managedHost?.queueHeld === true) {
+      heldHosts.set(provider.instanceId, provider.managedHost);
+    }
+  }
+  if (heldHosts.size === 0) return null;
+  for (const run of heldRuns) {
+    const host = heldHosts.get(run.providerInstanceId);
+    if (host !== undefined) return host;
+  }
+  const threadHost = heldHosts.get(projection.thread.providerInstanceId);
+  if (threadHost !== undefined) return threadHost;
+  const latest = latestExecutedRun(projection.runs);
+  return latest === null ? null : (heldHosts.get(latest.providerInstanceId) ?? null);
+}
+
+/**
+ * Explains why a managed-host held queue is held and what releases it across web and mobile.
+ * Returns null without authoritative managed-host hold context from the server.
+ */
 export function presentHeldThreadQueue(
   workflow:
-    | Pick<
-        ThreadQueueWorkflowState,
-        "isHeld" | "heldCause" | "queueActionBlockedRecovery" | "queuedRuns"
-      >
+    | Pick<ThreadQueueWorkflowState, "isHeld" | "queueActionBlockedRecovery" | "queuedRuns">
     | null
     | undefined,
   resolve: MFunctionType = mFallback,
+  heldManagedHost?: ManagedProviderHost | null,
 ): HeldThreadQueuePresentation | null {
   if (workflow == null || !workflow.isHeld) return null;
   if (workflow.queueActionBlockedRecovery !== null) {
@@ -93,14 +123,35 @@ export function presentHeldThreadQueue(
       release: resolve(managedHostQueueReleaseDescription),
     };
   }
-  return {
-    reason: resolve(
-      workflow.heldCause === "failure"
-        ? msg("Queue held after a failed turn")
-        : msg("Queue held after Stop"),
-    ),
-    release: resolve(managedHostQueueReleaseDescription),
-  };
+  if (heldManagedHost?.queueHeld === true) {
+    if (heldManagedHost.recovery !== undefined) {
+      const detail = managedRecoveryPresentation(heldManagedHost.recovery, resolve);
+      return {
+        reason: detail.reason ?? detail.status,
+        release: resolve(
+          heldManagedHost.recovery.state === "blocked"
+            ? msg("Queued messages stay held until recovery is resolved.")
+            : msg("Queued messages stay held until recovery finishes."),
+        ),
+      };
+    }
+    if (heldManagedHost.phase === "recovery-required" || heldManagedHost.phase === "stopping") {
+      const detail = managedHostPresentation(heldManagedHost, true, resolve);
+      return {
+        reason: detail.reason ?? detail.status,
+        release: resolve(
+          heldManagedHost.phase === "recovery-required"
+            ? msg("Queued messages stay held until recovery is resolved.")
+            : msg("Queued messages stay held until recovery finishes."),
+        ),
+      };
+    }
+    return {
+      reason: resolve(msg("Queue held after Stop")),
+      release: resolve(managedHostQueueReleaseDescription),
+    };
+  }
+  return null;
 }
 
 export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Run | null {
@@ -245,18 +296,12 @@ export function deriveThreadQueueWorkflowState(
 
   const queueAvailability = selectThreadQueueActionAvailability(projection);
   const isHeld = projection.runs.some((run) => run.status === "queued" && run.queueHeld === true);
-  const heldCause = isHeld
-    ? latestExecutedRun(projection.runs)?.status === "failed"
-      ? ("failure" as const)
-      : ("stop" as const)
-    : undefined;
   const threadOpen = projection.thread.archivedAt == null && projection.thread.deletedAt == null;
 
   return {
     activeRun,
     queuedRuns,
     isHeld,
-    ...(heldCause === undefined ? {} : { heldCause }),
     canResumeQueue: isHeld && queueAvailability.allowed && threadOpen,
     canSendNow: activeRun === null && queueAvailability.allowed && threadOpen,
     canPromoteToSteer:

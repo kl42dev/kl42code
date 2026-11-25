@@ -1192,7 +1192,6 @@
   "ba1727ddc7a0a0b6": "{count, plural, one {{count} agente terminado} other {{count} agentes terminados}}",
   "82be4b0c1ea79aa6": "Los mensajes en cola permanecen retenidos hasta que se resuelva la recuperación.",
   "1411ea06eece8a8c": "Los mensajes en cola permanecen retenidos hasta que termine la recuperación.",
-  "6261a088888413c2": "Cola en pausa tras un turno fallido",
   "4dd09c829329a994": "Mensaje en cola",
   "3f0b962160edbe6d": "No se pudo sincronizar el hilo.",
   "752b4d69669b0019": "No se pudo cargar la actividad anterior.",

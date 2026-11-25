@@ -1192,7 +1192,6 @@
   "ba1727ddc7a0a0b6": "{count, plural, one {{count} agent terminé} other {{count} agents terminés}}",
   "82be4b0c1ea79aa6": "Les messages en file d’attente restent suspendus jusqu’à ce que la récupération soit résolue.",
   "1411ea06eece8a8c": "Les messages en file d’attente restent suspendus jusqu’à la fin de la récupération.",
-  "6261a088888413c2": "File d’attente suspendue après un tour en échec",
   "4dd09c829329a994": "Message en file d’attente",
   "3f0b962160edbe6d": "Impossible de synchroniser le fil.",
   "752b4d69669b0019": "Impossible de charger l’activité antérieure.",
