@@ -18,6 +18,7 @@ import type {
   EnvironmentId,
   NodeId,
   RuntimeRequestId,
+  ScopedThreadRef,
   ThreadId,
   ThreadTaskAction,
   ThreadTaskKey,
@@ -33,8 +34,11 @@ import { useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, ChevronRightIcon, PlugIcon } from "lucide-react";
 import { memo, useEffect, useId, useRef, useState } from "react";
 
+import { openLinkedThreadRead } from "../../lib/sideChatPane";
 import { isWorkspaceElementVisible } from "../../lib/workspaceFocus";
 import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
+import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../../state/environments";
+import { useLinkedEnvironments } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import {
   useDirectThreadTasks,
@@ -47,6 +51,7 @@ import {
   useThreadTaskActionPermission,
   useThreadTasksReadAccess,
 } from "../../state/threadTasks";
+import { buildThreadRouteParams } from "../../threadRoutes";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { AgentElapsed } from "./AgentElapsed";
@@ -61,6 +66,7 @@ import {
   presentThreadTaskStopSummary,
   presentThreadTaskStopTarget,
   presentThreadTasksUnavailable,
+  resolveTaskThreadNavigation,
   resolveTasksFocusFallback,
   selectedTasksEmptyState,
   selectThreadTasksUnavailableReason,
@@ -88,6 +94,7 @@ export interface LinkedAgentTasksSectionProps {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly environmentLabel: string;
+  readonly panelRef?: ScopedThreadRef | null | undefined;
   readonly visible?: boolean | undefined;
   readonly onConnect?: (() => void) | undefined;
   readonly focusOnMount?: boolean | undefined;
@@ -464,6 +471,12 @@ const taskRowItemKey = (item: FlatThreadTaskRowItem) => item.row.key;
 
 const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly environmentId: EnvironmentId;
+  readonly viaEnvironmentId?: EnvironmentId | undefined;
+  readonly environmentLabel?: string | undefined;
+  readonly panelRef?: ScopedThreadRef | null | undefined;
+  readonly savedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly linkedPeers: ReadonlyMap<EnvironmentId, string>;
   readonly threadId: ThreadId;
   readonly scopeKey: string;
   readonly ready: boolean;
@@ -570,6 +583,23 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const inspectTaskId = nativeChildInspectionTaskId(row);
   const scheduleNav = row.navigation?.kind === "schedule" ? row.navigation : null;
   const threadNav = row.navigation?.kind === "thread" ? row.navigation : null;
+  const resolvedThreadNav =
+    threadNav === null
+      ? { kind: "none" as const }
+      : resolveTaskThreadNavigation({
+          mode: props.mode,
+          ownerEnvironmentId: environmentId,
+          viaEnvironmentId: props.viaEnvironmentId,
+          ownerEnvironmentLabel: props.environmentLabel,
+          target: {
+            environmentId: threadNav.environmentId,
+            threadId: threadNav.threadId,
+            title: presentation.title,
+          },
+          savedEnvironmentIds: props.savedEnvironmentIds,
+          connectedEnvironmentIds: props.connectedEnvironmentIds,
+          linkedPeers: props.linkedPeers,
+        });
   const watchNav = row.navigation?.kind === "watch" ? row.navigation : null;
   const requestNav = row.navigation?.kind === "request" ? row.navigation : null;
   const matchingRowStopOutcome =
@@ -837,12 +867,32 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
               {gt("Edit schedule")}
             </Button>
           ) : null}
-          {threadNav !== null && props.onOpenThread ? (
+          {resolvedThreadNav.kind !== "none" ? (
             <Button
               type="button"
               variant="ghost"
               size="xs"
-              onClick={() => props.onOpenThread?.(threadNav.threadId, threadNav.environmentId)}
+              onClick={() => {
+                if (resolvedThreadNav.kind === "linked") {
+                  openLinkedThreadRead({
+                    panelRef: props.panelRef ?? null,
+                    target: resolvedThreadNav.target,
+                    intent: "primary",
+                    navigate,
+                  });
+                  return;
+                }
+                if (props.onOpenThread) {
+                  props.onOpenThread(resolvedThreadNav.threadId, resolvedThreadNav.environmentId);
+                  return;
+                }
+                void navigate({
+                  to: "/$environmentId/$threadId",
+                  params: buildThreadRouteParams(
+                    scopeThreadRef(resolvedThreadNav.environmentId, resolvedThreadNav.threadId),
+                  ),
+                });
+              }}
             >
               {gt("Open thread")}
             </Button>
@@ -894,6 +944,8 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
 
 function AgentTasksSectionBody(props: {
   readonly environmentId: EnvironmentId;
+  readonly viaEnvironmentId?: EnvironmentId | undefined;
+  readonly panelRef?: ScopedThreadRef | null | undefined;
   readonly threadId: ThreadId;
   readonly state: ThreadTasksState;
   readonly readAccess: ThreadTasksReadAccess;
@@ -1181,8 +1233,29 @@ function AgentTasksSectionBody(props: {
     props.state,
     selected,
   );
+  const environmentIdentities = useEnvironmentIdentities();
+  const connectedIds = useConnectedEnvironmentIds();
+  const savedEnvironmentIds = new Set(
+    environmentIdentities.map((environment) => environment.environmentId),
+  );
+  const connectedEnvironmentIds = new Set(connectedIds);
+  const hasForeignThreadNav = flatRows.some(
+    (item) =>
+      item.row.navigation?.kind === "thread" &&
+      item.row.navigation.environmentId !== props.environmentId &&
+      !connectedEnvironmentIds.has(item.row.navigation.environmentId),
+  );
+  const linkedSourceEnvironmentId =
+    props.state.mode === "linked" ? (props.viaEnvironmentId ?? null) : props.environmentId;
+  const linkedPeers = useLinkedEnvironments(hasForeignThreadNav ? linkedSourceEnvironmentId : null);
   const rowInputs = {
     environmentId: props.environmentId,
+    viaEnvironmentId: props.viaEnvironmentId,
+    environmentLabel: props.environmentLabel,
+    panelRef: props.panelRef,
+    savedEnvironmentIds,
+    connectedEnvironmentIds,
+    linkedPeers,
     threadId: props.threadId,
     scopeKey,
     ready: cutReady,
@@ -1407,6 +1480,12 @@ function AgentTasksSectionBody(props: {
             renderItem={({ item }) => (
               <TaskRowItem
                 environmentId={props.environmentId}
+                viaEnvironmentId={props.viaEnvironmentId}
+                environmentLabel={props.environmentLabel}
+                panelRef={props.panelRef}
+                savedEnvironmentIds={savedEnvironmentIds}
+                connectedEnvironmentIds={connectedEnvironmentIds}
+                linkedPeers={linkedPeers}
                 threadId={props.threadId}
                 scopeKey={scopeKey}
                 ready={cutReady}
@@ -1464,6 +1543,7 @@ export const DirectAgentTasksSection = memo(function DirectAgentTasksSection({
   return (
     <AgentTasksSectionBody
       environmentId={environmentId}
+      panelRef={threadRef}
       threadId={threadId}
       state={state}
       readAccess={readAccess}
@@ -1483,6 +1563,7 @@ export function LinkedAgentTasksSection({
   environmentId,
   threadId,
   environmentLabel,
+  panelRef,
   visible,
   onConnect,
   focusOnMount,
@@ -1499,6 +1580,8 @@ export function LinkedAgentTasksSection({
   return (
     <AgentTasksSectionBody
       environmentId={environmentId}
+      viaEnvironmentId={viaEnvironmentId}
+      panelRef={panelRef ?? null}
       threadId={threadId}
       state={state}
       readAccess={{

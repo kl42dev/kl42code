@@ -16,6 +16,7 @@ import {
   type IssueDetail,
   type IssueRef,
   type ThreadIssueLink,
+  type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
@@ -1430,4 +1431,208 @@ it("/side sends the draft's attachments and context, and keeps them when it does
       "/side what is this?",
     ]),
   );
+});
+
+it("selects a non-first pending request on Respond and opens linked-only children via authorized peer links from direct and linked Tasks (P2-3)", async () => {
+  await page.viewport(1280, 800);
+  const baseThread = threadWithQuestion("tasks-p23", "First question?");
+  const secondBase = threadWithQuestion("tasks-p23-second", "Second question?");
+  const firstRequest = baseThread.runtimeRequests![0]!;
+  const secondRequest = secondBase.runtimeRequests![0]!;
+  const secondRequestId = secondRequest.id;
+  const firstQuestionItem = baseThread.items.find((item) => item.type === "user_input_request");
+  const secondBaseQuestionItem = secondBase.items.find(
+    (item) => item.type === "user_input_request",
+  );
+  if (
+    !firstQuestionItem ||
+    firstQuestionItem.type !== "user_input_request" ||
+    !secondBaseQuestionItem ||
+    secondBaseQuestionItem.type !== "user_input_request"
+  ) {
+    throw new Error("missing question items");
+  }
+  const secondQuestionItem = {
+    ...secondBaseQuestionItem,
+    threadId: firstQuestionItem.threadId,
+    runId: firstQuestionItem.runId,
+    sequence: 3,
+  };
+  const thread = {
+    ...baseThread,
+    items: [...baseThread.items, secondQuestionItem],
+    runtimeRequests: [firstRequest, secondRequest],
+  };
+  const peerEnv = EnvironmentId.make("linked-only-peer");
+  const linkedChild = threadWithHistory("linked-child-p23", 1);
+  const linkedGrandchild = threadWithHistory("linked-grandchild-p23", 1);
+  const epoch = "e".repeat(64);
+  const directTasksFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: 2,
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "rows",
+      index: 0,
+      entries: [
+        {
+          kind: "row",
+          row: {
+            key: "1".repeat(64),
+            kind: "request",
+            request: "question",
+            title: "Second question row",
+            control: { kind: "readOnly", reason: "awaiting_input" },
+            navigation: { kind: "request", requestId: secondRequestId },
+          },
+        },
+        {
+          kind: "row",
+          row: {
+            key: "2".repeat(64),
+            kind: "child",
+            status: "active",
+            title: "Linked peer child",
+            control: { kind: "readOnly", reason: "read_only" },
+            navigation: { kind: "thread", environmentId: peerEnv, threadId: linkedChild.id },
+          },
+        },
+      ],
+    },
+    {
+      version: 1,
+      epoch,
+      revision: 1,
+      kind: "ready",
+      totalCount: 2,
+      finalChunkIndex: 0,
+    },
+  ];
+  const linkedTasksFrames: ReadonlyArray<ThreadTasksFrameV1> = [
+    {
+      version: 1,
+      epoch: "f".repeat(64),
+      revision: 1,
+      kind: "reset",
+      ownerAvailability: "complete",
+      totalCount: 1,
+    },
+    {
+      version: 1,
+      epoch: "f".repeat(64),
+      revision: 1,
+      kind: "rows",
+      index: 0,
+      entries: [
+        {
+          kind: "row",
+          row: {
+            key: "3".repeat(64),
+            kind: "child",
+            status: "active",
+            title: "Linked peer grandchild",
+            control: { kind: "readOnly", reason: "read_only" },
+            navigation: { kind: "thread", environmentId: peerEnv, threadId: linkedGrandchild.id },
+          },
+        },
+      ],
+    },
+    {
+      version: 1,
+      epoch: "f".repeat(64),
+      revision: 1,
+      kind: "ready",
+      totalCount: 1,
+      finalChunkIndex: 0,
+    },
+  ];
+
+  using _environment = installFakeEnvironment([thread], {
+    capabilities: {
+      peerLinks: true,
+      threadTasksV1: true,
+      peerThreadTasksRelayV1: true,
+    },
+  });
+  using _peerNames = answerRpc(WS_METHODS.peerLinksNames, () =>
+    Effect.succeed({
+      links: [{ environmentId: peerEnv, label: "Build Host" }],
+    }),
+  );
+  using _directTasks = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, () =>
+    Stream.concat(Stream.fromIterable(directTasksFrames), Stream.never),
+  );
+  using _linkedThread = answerRpc(
+    WS_METHODS.peerLinksSubscribeThread,
+    (input: { readonly threadId: ThreadId }) => {
+      const target = input.threadId === linkedGrandchild.id ? linkedGrandchild : linkedChild;
+      return Stream.concat(
+        Stream.make(
+          {
+            kind: "snapshot" as const,
+            snapshotSequence: 1,
+            projection: projectionOf(target),
+          },
+          { kind: "synchronized" as const },
+        ),
+        Stream.never,
+      );
+    },
+  );
+  using _linkedTasks = answerRpc(WS_METHODS.peerLinksSubscribeThreadTasks, () =>
+    Stream.concat(Stream.fromIterable(linkedTasksFrames), Stream.never),
+  );
+
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+
+  // Initially the first pending question is active in the composer.
+  await expect.element(screen.getByText("First question?")).toBeVisible();
+
+  // Open the Agent panel (Tasks) and click Respond on the SECOND pending request.
+  await act(() => {
+    useRightPanelStore
+      .getState()
+      .openAgentSection(scopeThreadRef(ENVIRONMENT_ID, thread.id), "tasks");
+  });
+  await expect.element(screen.getByText("Second question row")).toBeVisible();
+  await screen.getByRole("button", { name: "Respond", exact: true }).click();
+
+  // The second pending request MUST now be active and focused!
+  await expect.element(screen.getByText("Second question?")).toBeVisible();
+  await vi.waitFor(() => {
+    const active = document.activeElement;
+    expect(active).not.toBeNull();
+    expect(
+      active?.closest(`[data-pending-user-input-request-id="${secondRequestId}"]`),
+    ).not.toBeNull();
+  });
+
+  // Clicking Open thread on the linked-only peer child MUST open it via the authorized peer link!
+  await screen.getByRole("button", { name: "Open thread", exact: true }).click();
+  await expect.element(screen.getByText(`Answer 0 for ${linkedChild.id}.`)).toBeVisible();
+
+  // Open the linked thread's Agent panel and open the grandchild from linked Tasks!
+  await screen.getByRole("button", { name: "Open agent panel" }).click();
+  await expect.element(screen.getByText("Linked peer grandchild")).toBeVisible();
+  await screen.getByRole("button", { name: "Open thread", exact: true }).click();
+  await expect.element(screen.getByText(`Answer 0 for ${linkedGrandchild.id}.`)).toBeVisible();
 });

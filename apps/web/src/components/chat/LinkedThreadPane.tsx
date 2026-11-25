@@ -191,6 +191,7 @@ export function LinkedThread(props: {
   const agentPanel = showAgent ? (
     <LinkedAgentPanel
       target={surface}
+      panelRef={panelRef}
       visible={props.visible}
       onConnect={connectStable}
       focusOnMount

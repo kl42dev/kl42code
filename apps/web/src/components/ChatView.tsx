@@ -89,6 +89,7 @@ import {
   ProviderInteractionMode,
   resolveIdleCompaction,
   RuntimeMode,
+  type RuntimeRequestId,
 } from "@t3tools/contracts";
 import {
   canResumeThread,
@@ -1463,6 +1464,24 @@ export default function ChatView(props: ChatViewProps) {
     setLocalServerErrorsByThreadKey,
     setLocalDraftErrorsByDraftId,
   });
+  const [focusedPendingRequest, setFocusedPendingRequest] = useState<{
+    readonly threadKey: string;
+    readonly requestId: RuntimeRequestId;
+    readonly sequence: number;
+  } | null>(null);
+  const activeFocusedPendingRequest =
+    focusedPendingRequest !== null && focusedPendingRequest.threadKey === routeThreadKey
+      ? focusedPendingRequest
+      : null;
+  const lastHandledPendingRequestFocusRef = useRef(0);
+  const focusPendingRequest = (requestId: RuntimeRequestId) => {
+    setFocusedPendingRequest((current) => ({
+      threadKey: routeThreadKey,
+      requestId,
+      sequence: (current?.sequence ?? 0) + 1,
+    }));
+  };
+  const focusPendingRequestStable = useStableCallback(focusPendingRequest);
   const {
     pendingApprovals,
     pendingUserInputs,
@@ -1487,6 +1506,7 @@ export default function ChatView(props: ChatViewProps) {
     promptRef,
     composerRef,
     setThreadError,
+    focusedRequestId: activeFocusedPendingRequest?.requestId ?? null,
   });
   const [heldApprovalRequestIds, setHeldApprovalRequestIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -3428,6 +3448,50 @@ export default function ChatView(props: ChatViewProps) {
     runShellCommand: runSideChatShellCommandStable,
   };
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the specific pending approval or question selected from Tasks Respond after React commits its promoted state
+  useEffect(() => {
+    if (!activeThread || activeFocusedPendingRequest === null) return;
+    if (lastHandledPendingRequestFocusRef.current === activeFocusedPendingRequest.sequence) return;
+    lastHandledPendingRequestFocusRef.current = activeFocusedPendingRequest.sequence;
+    const escapedId = CSS.escape(activeFocusedPendingRequest.requestId);
+    const approvalElement = document.querySelector<HTMLElement>(
+      `[data-pending-request-id="${escapedId}"]`,
+    );
+    if (approvalElement !== null) {
+      approvalElement.scrollIntoView({ block: "nearest" });
+      const targetControl =
+        approvalElement.querySelector<HTMLElement>("button:not([disabled]), [tabindex='0']") ??
+        approvalElement;
+      targetControl.focus({ preventScroll: true });
+      return;
+    }
+    const questionElement = document.querySelector<HTMLElement>(
+      `[data-pending-user-input-request-id="${escapedId}"]`,
+    );
+    if (questionElement !== null) {
+      questionElement.scrollIntoView({ block: "nearest" });
+      const activeQuestion = activePendingUserInput?.questions[0];
+      if (activeQuestion?.allowCustomAnswer === false) {
+        const optionControl = questionElement.querySelector<HTMLElement>(
+          "button:not([disabled]):not([data-pending-user-input-toggle]):not([data-pending-user-input-dismiss]), [tabindex='0']",
+        );
+        if (optionControl !== null) {
+          optionControl.focus({ preventScroll: true });
+          return;
+        }
+      }
+      focusComposerStable();
+      return;
+    }
+    scheduleComposerFocusStable();
+  }, [
+    activeFocusedPendingRequest,
+    activePendingUserInput,
+    activeThread,
+    focusComposerStable,
+    scheduleComposerFocusStable,
+  ]);
+
   if (!activeThread) {
     return embedded ? null : <NoActiveThreadState />;
   }
@@ -3459,7 +3523,7 @@ export default function ChatView(props: ChatViewProps) {
         compactTarget: pendingHandoffSelection,
         onCompact: onAgentCompactContext,
         onOpenThread: onOpenRelatedThreadStable,
-        onFocusRequest: scheduleComposerFocusStable,
+        onFocusRequest: focusPendingRequestStable,
       }}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,

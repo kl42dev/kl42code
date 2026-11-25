@@ -13,6 +13,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   type ThreadTaskKey,
   type ThreadTasksFrameV1,
@@ -31,6 +32,8 @@ import {
   presentThreadTaskRow,
   presentThreadTaskStopSummary,
   presentThreadTasksStopAll,
+  promotePendingRequest,
+  resolveTaskThreadNavigation,
   resolveTasksFocusFallback,
   selectThreadTasksUnavailableReason,
   selectedTasksEmptyState,
@@ -326,5 +329,90 @@ describe("agentTasks.logic", () => {
     expect(presentThreadTaskStopSummary(heldReceipt, m, { targets: [heldTarget] }).counts).toBe(
       "1 held",
     );
+  });
+
+  it("routes Tasks child threads via direct or authorized peer link and promotes named pending requests (P2-3)", () => {
+    const localEnv = EnvironmentId.make("local");
+    const peerEnv = EnvironmentId.make("peer");
+    const otherEnv = EnvironmentId.make("other");
+    const childThread = ThreadId.make("child-1");
+
+    // Direct mode: linked-only peer opens via linked read rather than broken direct route.
+    expect(
+      resolveTaskThreadNavigation({
+        mode: "direct",
+        ownerEnvironmentId: localEnv,
+        target: { environmentId: peerEnv, threadId: childThread, title: "Peer child" },
+        savedEnvironmentIds: new Set([localEnv]),
+        connectedEnvironmentIds: new Set([localEnv]),
+        linkedPeers: new Map([[peerEnv, "Build host"]]),
+      }),
+    ).toEqual({
+      kind: "linked",
+      target: {
+        viaEnvironmentId: localEnv,
+        environmentId: peerEnv,
+        threadId: childThread,
+        label: "Build host",
+        title: "Peer child",
+      },
+    });
+
+    // Direct mode: unlinked, unsaved foreign environment is hidden ("none").
+    expect(
+      resolveTaskThreadNavigation({
+        mode: "direct",
+        ownerEnvironmentId: localEnv,
+        target: { environmentId: otherEnv, threadId: childThread, title: "Unknown child" },
+        savedEnvironmentIds: new Set([localEnv]),
+        connectedEnvironmentIds: new Set([localEnv]),
+        linkedPeers: new Map(),
+      }),
+    ).toEqual({ kind: "none" });
+
+    // Linked mode: child on the same linked environment opens via the intermediary.
+    expect(
+      resolveTaskThreadNavigation({
+        mode: "linked",
+        ownerEnvironmentId: peerEnv,
+        viaEnvironmentId: localEnv,
+        ownerEnvironmentLabel: "Build host",
+        target: { environmentId: peerEnv, threadId: childThread, title: "Grandchild" },
+        savedEnvironmentIds: new Set([localEnv]),
+        connectedEnvironmentIds: new Set([localEnv]),
+        linkedPeers: new Map(),
+      }),
+    ).toEqual({
+      kind: "linked",
+      target: {
+        viaEnvironmentId: localEnv,
+        environmentId: peerEnv,
+        threadId: childThread,
+        label: "Build host",
+        title: "Grandchild",
+      },
+    });
+
+    // Linked mode: directly connected target upgrades to direct.
+    expect(
+      resolveTaskThreadNavigation({
+        mode: "linked",
+        ownerEnvironmentId: peerEnv,
+        viaEnvironmentId: localEnv,
+        ownerEnvironmentLabel: "Build host",
+        target: { environmentId: peerEnv, threadId: childThread, title: "Grandchild" },
+        savedEnvironmentIds: new Set([localEnv, peerEnv]),
+        connectedEnvironmentIds: new Set([localEnv, peerEnv]),
+        linkedPeers: new Map(),
+      }),
+    ).toEqual({ kind: "direct", environmentId: peerEnv, threadId: childThread });
+
+    // Promoting a non-first pending request moves it to index 0; already-first keeps reference.
+    const req1 = { requestId: RuntimeRequestId.make("req-1") };
+    const req2 = { requestId: RuntimeRequestId.make("req-2") };
+    const list = [req1, req2];
+    expect(promotePendingRequest(list, req1.requestId)).toBe(list);
+    expect(promotePendingRequest(list, req2.requestId)).toEqual([req2, req1]);
+    expect(promotePendingRequest(list, RuntimeRequestId.make("missing"))).toBe(list);
   });
 });

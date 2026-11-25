@@ -1,9 +1,16 @@
+import {
+  resolveLinkedThreadOpen,
+  type LinkedThreadTarget,
+} from "@t3tools/client-runtime/linked-thread";
 import type { MessageResolver } from "~/i18n/messages";
 import type { ThreadTasksView } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
+  EnvironmentId,
   OrchestrationV2Subagent,
   ProviderDriverKind,
   RunId,
+  RuntimeRequestId,
+  ThreadId,
   ThreadTaskAction,
   ThreadTaskKey,
   ThreadTaskOutcomeV1,
@@ -839,4 +846,129 @@ export function canShowRecentStopsControl(input: {
     return false;
   }
   return selected.ownerAvailability === "complete" || receiptCount > 0;
+}
+
+export type ResolvedTaskThreadNavigation =
+  | {
+      readonly kind: "direct";
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }
+  | {
+      readonly kind: "linked";
+      readonly target: LinkedThreadTarget;
+    }
+  | { readonly kind: "none" };
+
+/**
+ * Resolves how a Tasks child thread link should open according to the client's direct connection
+ * and the host environment's authorized peer links. Never falls back to an unauthorized direct
+ * route for a linked-only or unlinked foreign environment.
+ */
+export function resolveTaskThreadNavigation(input: {
+  readonly mode: "direct" | "linked" | "targeted";
+  readonly ownerEnvironmentId: EnvironmentId;
+  readonly viaEnvironmentId?: EnvironmentId | undefined;
+  readonly ownerEnvironmentLabel?: string | undefined;
+  readonly target: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly title: string | null;
+  };
+  readonly savedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly linkedPeers: ReadonlyMap<EnvironmentId, string>;
+}): ResolvedTaskThreadNavigation {
+  const { target } = input;
+  const own = input.savedEnvironmentIds.has(target.environmentId)
+    ? { connected: input.connectedEnvironmentIds.has(target.environmentId) }
+    : undefined;
+
+  if (input.mode === "linked") {
+    const viaEnv = input.viaEnvironmentId;
+    if (viaEnv === undefined) return { kind: "none" };
+    if (own?.connected === true) {
+      return { kind: "direct", environmentId: target.environmentId, threadId: target.threadId };
+    }
+    if (target.environmentId === input.ownerEnvironmentId) {
+      return {
+        kind: "linked",
+        target: {
+          viaEnvironmentId: viaEnv,
+          environmentId: target.environmentId,
+          threadId: target.threadId,
+          label:
+            input.ownerEnvironmentLabel ??
+            input.linkedPeers.get(target.environmentId) ??
+            target.environmentId,
+          title: target.title,
+        },
+      };
+    }
+    const linkedLabel = input.linkedPeers.get(target.environmentId);
+    const route = resolveLinkedThreadOpen({
+      environmentId: target.environmentId,
+      viaEnvironmentId: viaEnv,
+      own,
+      linked: linkedLabel !== undefined,
+    });
+    if (route === "direct") {
+      return { kind: "direct", environmentId: target.environmentId, threadId: target.threadId };
+    }
+    if (route === "linked" && linkedLabel !== undefined) {
+      return {
+        kind: "linked",
+        target: {
+          viaEnvironmentId: viaEnv,
+          environmentId: target.environmentId,
+          threadId: target.threadId,
+          label: linkedLabel,
+          title: target.title,
+        },
+      };
+    }
+    return { kind: "none" };
+  }
+
+  if (target.environmentId === input.ownerEnvironmentId) {
+    return { kind: "direct", environmentId: target.environmentId, threadId: target.threadId };
+  }
+  const linkedLabel = input.linkedPeers.get(target.environmentId);
+  const route = resolveLinkedThreadOpen({
+    environmentId: target.environmentId,
+    viaEnvironmentId: input.ownerEnvironmentId,
+    own,
+    linked: linkedLabel !== undefined,
+  });
+  if (route === "direct") {
+    return { kind: "direct", environmentId: target.environmentId, threadId: target.threadId };
+  }
+  if (route === "linked" && linkedLabel !== undefined) {
+    return {
+      kind: "linked",
+      target: {
+        viaEnvironmentId: input.ownerEnvironmentId,
+        environmentId: target.environmentId,
+        threadId: target.threadId,
+        label: linkedLabel,
+        title: target.title,
+      },
+    };
+  }
+  return { kind: "none" };
+}
+
+/**
+ * Moves a targeted pending request to index 0 so the composer and approval surfaces activate that
+ * specific request when multiple pending requests exist. Returns the input array unchanged when
+ * no reorder is needed.
+ */
+export function promotePendingRequest<T extends { readonly requestId: RuntimeRequestId }>(
+  items: T[],
+  focusedRequestId: RuntimeRequestId | null,
+): T[] {
+  if (focusedRequestId === null || items.length <= 1) return items;
+  const index = items.findIndex((item) => item.requestId === focusedRequestId);
+  if (index <= 0) return items;
+  return [items[index]!, ...items.slice(0, index), ...items.slice(index + 1)];
 }
