@@ -3073,6 +3073,452 @@ describe("threadTools state", () => {
       }),
   );
 
+  it("rejects deleted owning threads and deleted intermediate ancestors as unattributable", () => {
+    const deletedOwnerId = ThreadId.make("deleted-owner");
+    const liveOwnerId = ThreadId.make("live-owner");
+    const deletedIntermediateId = ThreadId.make("deleted-intermediate");
+    const childOfDeletedOwnerId = ThreadId.make("child-of-deleted-owner");
+    const grandchildOfDeletedMidId = ThreadId.make("grandchild-of-deleted-mid");
+
+    const rows = new Map<ThreadId, Record<string, unknown>>([
+      [
+        deletedOwnerId,
+        {
+          id: deletedOwnerId,
+          title: "Deleted owner",
+          creationSource: "web",
+          lineage: {
+            rootThreadId: deletedOwnerId,
+            parentThreadId: null,
+            relationshipToParent: null,
+          },
+          deletedAt: v2Now,
+        },
+      ],
+      [
+        liveOwnerId,
+        {
+          id: liveOwnerId,
+          title: "Live owner",
+          creationSource: "web",
+          lineage: { rootThreadId: liveOwnerId, parentThreadId: null, relationshipToParent: null },
+          deletedAt: null,
+        },
+      ],
+      [
+        deletedIntermediateId,
+        {
+          id: deletedIntermediateId,
+          title: "Deleted intermediate",
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: liveOwnerId,
+            parentThreadId: liveOwnerId,
+            relationshipToParent: "subagent",
+          },
+          deletedAt: v2Now,
+        },
+      ],
+      [
+        childOfDeletedOwnerId,
+        {
+          id: childOfDeletedOwnerId,
+          title: "Child of deleted owner",
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: deletedOwnerId,
+            parentThreadId: deletedOwnerId,
+            relationshipToParent: "subagent",
+          },
+          deletedAt: null,
+        },
+      ],
+      [
+        grandchildOfDeletedMidId,
+        {
+          id: grandchildOfDeletedMidId,
+          title: "Grandchild of deleted mid",
+          creationSource: "provider",
+          lineage: {
+            rootThreadId: liveOwnerId,
+            parentThreadId: deletedIntermediateId,
+            relationshipToParent: "subagent",
+          },
+          deletedAt: null,
+        },
+      ],
+    ]);
+    const lookup = (id: ThreadId) =>
+      rows.get(id) as Parameters<typeof resolveThreadToolsTarget>[1] extends (
+        id: ThreadId,
+      ) => infer R
+        ? R
+        : never;
+
+    expect(resolveThreadToolsTarget(childOfDeletedOwnerId, lookup)).toEqual({
+      kind: "unattributable",
+    });
+    expect(resolveThreadToolsTarget(grandchildOfDeletedMidId, lookup)).toEqual({
+      kind: "unattributable",
+    });
+  });
+
+  it.effect(
+    "reactively tracks a direct warm-only owning thread across mount, unmount, and deletion tombstone without taking ownership",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const ownerId = v2ThreadId;
+        const childId = ThreadId.make("direct-warm-only-child");
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const ownerShell = {
+          ...v2ThreadShell,
+          id: ownerId,
+          title: "Warm-only direct owner",
+          toolkitPolicySummary: rev2Summary,
+        } as typeof v2ThreadShell;
+        const childShell = {
+          ...v2ThreadShell,
+          id: childId,
+          title: "Warm-only direct child",
+          creationSource: "provider" as const,
+          lineage: {
+            rootThreadId: ownerId,
+            parentThreadId: ownerId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const childItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        let ownerItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        let ownerStreamClosed = yield* Deferred.make<void>();
+        const subscribeThreadIds: Array<ThreadId> = [];
+        const unmountRefreshStarted = yield* Deferred.make<void>();
+        const unmountRefreshInterrupted = yield* Deferred.make<void>();
+        const deleteRefreshStarted = yield* Deferred.make<void>();
+        const deleteRefreshInterrupted = yield* Deferred.make<void>();
+        let reads = 0;
+
+        const target = new PrimaryConnectionTarget({
+          environmentId: ENV_A,
+          label: "Direct Warm Host",
+          httpBaseUrl: "https://direct-warm.example.test",
+          wsBaseUrl: "wss://direct-warm.example.test",
+        });
+        const prepared: PreparedConnection = {
+          environmentId: ENV_A,
+          label: target.label,
+          httpBaseUrl: target.httpBaseUrl,
+          socketUrl: target.wsBaseUrl,
+          httpAuthorization: null,
+          target,
+        };
+        const supportedConfig = {
+          environment: {
+            environmentId: ENV_A,
+            label: "Direct Warm Host",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "1.0.0",
+            capabilities: { threadToolsReadVersion: 1 },
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const rpcSession = {
+          client: {
+            [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromQueue(shellItems),
+            [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: ({
+              threadId,
+            }: {
+              readonly threadId: ThreadId;
+            }) => {
+              subscribeThreadIds.push(threadId);
+              if (threadId === childId) return Stream.fromQueue(childItems);
+              const currentOwnerClosed = ownerStreamClosed;
+              return Stream.fromQueue(ownerItems).pipe(
+                Stream.ensuring(Deferred.succeed(currentOwnerClosed, undefined)),
+              );
+            },
+          },
+          initialConfig: Effect.succeed(supportedConfig),
+          subscribeServerConfig: () => Stream.never,
+          ready: Effect.void,
+          probe: Effect.void,
+          inboundFrames: Effect.succeed(0),
+          closed: Effect.never,
+        } as unknown as RpcSession;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target,
+          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+            generation: 1,
+          }),
+          session: yield* SubscriptionRef.make(Option.some(rpcSession)),
+          prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const envRegistryService: Partial<EnvironmentRegistry.EnvironmentRegistry["Service"]> = {
+          run: (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          followStream: (_id, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        };
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(
+              EnvironmentRegistry.EnvironmentRegistry,
+              envRegistryService as EnvironmentRegistry.EnvironmentRegistry["Service"],
+            ),
+            Layer.succeed(Persistence.EnvironmentCacheStore, {
+              loadShell: () => Effect.succeedNone,
+              saveShell: () => Effect.void,
+              loadThread: () => Effect.succeedNone,
+              saveThread: () => Effect.void,
+              removeThread: () => Effect.void,
+            } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+            Layer.succeed(ShellSnapshotLoader.ShellSnapshotLoader, {
+              load: () => Effect.succeedNone,
+            }),
+            Layer.succeed(ThreadSnapshotLoader.ThreadSnapshotLoader, {
+              load: () => Effect.succeed({ _tag: "unavailable" as const }),
+            }),
+          ),
+        );
+
+        const envShell = createEnvironmentShellAtoms(runtime);
+        const envThreads = createEnvironmentThreadStateAtoms(runtime);
+        const envDetails = createEnvironmentThreadDetailAtoms(envThreads.stateAtom, {
+          warmStateAtom: envThreads.warmStateAtom,
+        });
+
+        const allowedSession = AsyncResult.success({
+          authenticated: true,
+          sessionMethod: "bearer",
+          permissions: AuthStandardClientScopes,
+        } as unknown as AuthSessionState);
+        const structureAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(
+            envDetails.quietThreadAtom({ environmentId: ENV_A, threadId: id }),
+            (entry) => entry?.projection ?? null,
+          ).pipe(Atom.setIdleTTL(0)),
+        );
+        const warmStructureAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(
+            envDetails.warmQuietThreadAtom({ environmentId: ENV_A, threadId: id }),
+            (entry) => entry?.projection ?? null,
+          ).pipe(Atom.setIdleTTL(0)),
+        );
+        const shellRowAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(envShell.stateValueAtom(ENV_A), (state) => {
+            const raw =
+              Option.getOrNull(state.snapshot)?.threads.find((candidate) => candidate.id === id) ??
+              null;
+            return raw === null ? null : presentThreadShell(ENV_A, raw);
+          }).pipe(Atom.setIdleTTL(0)),
+        );
+        const shellSeqAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.map(envShell.stateValueAtom(ENV_A), (state) => state.threadSequences?.get(id)).pipe(
+            Atom.setIdleTTL(0),
+          ),
+        );
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(allowedSession),
+          threadStructureAtom: (ref) => structureAtomFamily(ref.threadId),
+          warmThreadStructureAtom: (ref) => warmStructureAtomFamily(ref.threadId),
+          warmThreadDeletedAtom: envDetails.warmDeletedAtom,
+          threadShellAtom: (ref) => shellRowAtomFamily(ref.threadId),
+          threadSequenceAtom: envDetails.threadRowSequenceAtom,
+          warmThreadSequenceAtom: envDetails.warmThreadRowSequenceAtom,
+          threadShellSequenceAtom: (ref) => shellSeqAtomFamily(ref.threadId),
+          read: ({ input }) => {
+            reads += 1;
+            if (reads === 2) {
+              return Deferred.succeed(unmountRefreshStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(unmountRefreshInterrupted, undefined)),
+              );
+            }
+            if (reads === 4) {
+              return Deferred.succeed(deleteRefreshStarted, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(deleteRefreshInterrupted, undefined)),
+              );
+            }
+            return Effect.succeed<ThreadToolsSnapshot>({
+              ...ownerWarmSnapshot,
+              threadId: input.threadId,
+              sampledAt: 1_700_000_950_000 + reads * 1_000,
+              policy: {
+                revision: rev2Summary.revision,
+                off: rev2Summary.off,
+                unknownOffCount: rev2Summary.unknownOffCount,
+                restrictedWork: rev2Summary.restrictedWork,
+                edit: "read_only",
+              },
+            });
+          },
+        });
+
+        // Bounded shell intentionally OMITS ownerId.
+        yield* Queue.offer(shellItems, {
+          kind: "snapshot",
+          snapshot: { ...v2ShellSnapshot, snapshotSequence: 10, threads: [childShell] },
+        });
+        yield* Queue.offer(childItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              id: childId,
+              title: childShell.title,
+              creationSource: "provider",
+              lineage: childShell.lineage,
+            },
+          },
+        });
+
+        const childRef = { environmentId: ENV_A, threadId: childId };
+        const sessionGenAtom = environmentSessionGenerationAtom(runtime, ENV_A);
+        yield* AtomRegistry.mount(registry, sessionGenAtom);
+        yield* AtomRegistry.toStream(registry, sessionGenAtom).pipe(
+          Stream.filter((generation) => generation >= 1),
+          Stream.runHead,
+        );
+        yield* AtomRegistry.mount(registry, envShell.stateAtom(ENV_A));
+        yield* AtomRegistry.mount(registry, envThreads.stateAtom(ENV_A, childId));
+        yield* AtomRegistry.toStream(registry, envShell.stateValueAtom(ENV_A)).pipe(
+          Stream.filter((state) => Option.getOrNull(state.snapshot)?.snapshotSequence === 10),
+          Stream.runHead,
+        );
+        yield* AtomRegistry.toStream(registry, envDetails.sequenceAtom(childRef)).pipe(
+          Stream.filter((sequence) => sequence === 10),
+          Stream.runHead,
+        );
+
+        const targetAtom = tools.targetAtom(childRef);
+        const summaryAtom = tools.summaryAtom(childRef);
+        const directAtom = tools.directAtom({ ...childRef, expanded: true });
+        yield* AtomRegistry.mount(registry, targetAtom);
+        yield* AtomRegistry.mount(registry, summaryAtom);
+        yield* AtomRegistry.mount(registry, directAtom);
+
+        // Starts unattributable with 0 owner subscriptions and 0 reads.
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(registry.get(summaryAtom).present).toBe(false);
+        expect(registry.get(directAtom)).toEqual({ status: "unattributable" });
+        expect(subscribeThreadIds).toEqual([childId]);
+        expect(reads).toBe(0);
+
+        // Inverse transition: mount warm owner elsewhere (NO shell tick) -> resolves, updates badge, runs 1 read.
+        yield* Queue.offer(ownerItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              title: ownerShell.title,
+              toolkitPolicySummary: rev2Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+        const unmountOwner1 = registry.mount(envThreads.stateAtom(ENV_A, ownerId));
+        yield* AtomRegistry.toStream(registry, directAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(registry.get(targetAtom)).toEqual({
+          kind: "owning_thread",
+          targetThreadId: ownerId,
+          ownerTitle: ownerShell.title,
+        });
+        expect(registry.get(summaryAtom).summary).toEqual(rev2Summary);
+        expect(reads).toBe(1);
+
+        // Start a deferred Refresh, then unmount the warm owner (NO shell tick):
+        // owner stream MUST close (zero ownership taken), pending read MUST interrupt, attribution MUST clear.
+        registry.refresh(directAtom);
+        yield* Deferred.await(unmountRefreshStarted);
+        unmountOwner1();
+        yield* Deferred.await(ownerStreamClosed);
+        yield* Deferred.await(unmountRefreshInterrupted);
+        expect(registry.get(directAtom)).toEqual({ status: "unattributable" });
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(registry.get(summaryAtom).present).toBe(false);
+
+        // Remount warm owner, also add a stale shell row for owner, start deferred Refresh,
+        // then deliver thread.deleted on owner detail (NO shell removal) -> detail tombstone overrides stale shell.
+        ownerItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        ownerStreamClosed = yield* Deferred.make<void>();
+        yield* Queue.offer(ownerItems, {
+          kind: "snapshot",
+          snapshotSequence: 30,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              title: ownerShell.title,
+              toolkitPolicySummary: rev2Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+        const unmountOwner2 = registry.mount(envThreads.stateAtom(ENV_A, ownerId));
+        yield* AtomRegistry.toStream(registry, directAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(reads).toBe(3);
+
+        yield* Queue.offer(shellItems, {
+          kind: "thread.updated",
+          location: "active",
+          sequence: 35,
+          thread: ownerShell,
+        });
+        yield* AtomRegistry.toStream(registry, envShell.stateValueAtom(ENV_A)).pipe(
+          Stream.filter((state) => Option.getOrNull(state.snapshot)?.snapshotSequence === 35),
+          Stream.runHead,
+        );
+
+        registry.refresh(directAtom);
+        yield* Deferred.await(deleteRefreshStarted);
+        yield* Queue.offer(ownerItems, {
+          kind: "event",
+          sequence: 40,
+          event: {
+            id: EventId.make("evt-direct-owner-deleted-40"),
+            type: "thread.deleted",
+            threadId: ownerId,
+            occurredAt: v2Now,
+            payload: {
+              ...v2Projection.thread,
+              deletedAt: v2Now,
+            },
+          },
+        });
+        yield* Deferred.await(deleteRefreshInterrupted);
+        yield* AtomRegistry.toStream(registry, directAtom).pipe(
+          Stream.filter((state) => state.status === "unattributable"),
+          Stream.runHead,
+        );
+        expect(registry.get(targetAtom)).toEqual({ kind: "unattributable" });
+        expect(registry.get(summaryAtom).present).toBe(false);
+        unmountOwner2();
+        yield* Deferred.await(ownerStreamClosed);
+      }),
+  );
+
   it("formats valid timestamps and returns null for out-of-range or unformattable values", () => {
     expect(formatThreadToolsTimestamp(1_700_000_000_000, "en-US")).toEqual(expect.any(String));
     expect(formatThreadToolsTimestamp(8_640_000_000_000_000, "en-US")).toEqual(expect.any(String));

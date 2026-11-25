@@ -19,11 +19,7 @@ import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { environmentShell } from "../../state/shell";
-import {
-  environmentThreadDetails,
-  environmentThreads,
-  environmentThreadShells,
-} from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 import {
   useRemoteEnvironmentRuntime,
   useSavedRemoteConnection,
@@ -49,6 +45,14 @@ const mobileThreadStructureAtom = Atom.family((key: string) => {
   ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:structure:${key}`));
 });
 
+const mobileWarmThreadStructureAtom = Atom.family((key: string) => {
+  const ref = parseScopedKey(key);
+  return Atom.map(
+    environmentThreadDetails.warmQuietThreadAtom(ref),
+    (entry) => entry?.projection ?? null,
+  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`mobile-agent-tools:warm-structure:${key}`));
+});
+
 const mobileArchivedThreadRowAtom = Atom.family((key: string) => {
   const ref = parseScopedKey(key);
   return Atom.map(
@@ -71,14 +75,12 @@ const mobileThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntim
   serverConfigAtom: serverEnvironment.configValueAtom,
   sessionStateAtom: environmentSession.sessionStateAtom,
   threadStructureAtom: (ref) => mobileThreadStructureAtom(scopedKey(ref)),
+  warmThreadStructureAtom: (ref) => mobileWarmThreadStructureAtom(scopedKey(ref)),
+  warmThreadDeletedAtom: environmentThreadDetails.warmDeletedAtom,
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
-  peekWarmThreadStructure: (ref, registry) => {
-    const stateAtom = environmentThreads.stateAtom(ref.environmentId, ref.threadId);
-    if (!registry.getNodes().has(stateAtom)) return null;
-    return registry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null;
-  },
   archivedThreadRowAtom: (ref) => mobileArchivedThreadRowAtom(scopedKey(ref)),
   threadSequenceAtom: environmentThreadDetails.threadRowSequenceAtom,
+  warmThreadSequenceAtom: environmentThreadDetails.warmThreadRowSequenceAtom,
   threadShellSequenceAtom: (ref) => mobileThreadShellSequenceAtom(scopedKey(ref)),
 });
 

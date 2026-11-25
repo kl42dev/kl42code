@@ -116,9 +116,14 @@ export type ThreadToolsLineageLookupRow = {
   readonly title?: string | null | undefined;
   readonly lineage?: OrchestrationV2AppThread["lineage"] | undefined;
   readonly creationSource?: OrchestrationV2AppThread["creationSource"] | undefined;
+  readonly deletedAt?: OrchestrationV2AppThread["deletedAt"] | string | null | undefined;
 };
 
 const MAX_THREAD_TOOLS_ANCESTOR_DEPTH = 16;
+
+function isDeletedLineageRow(row: ThreadToolsLineageLookupRow): boolean {
+  return row.deletedAt !== null && row.deletedAt !== undefined;
+}
 
 function isNativeSubagentRow(row: ThreadToolsLineageLookupRow | null | undefined): boolean {
   if (row === null || row === undefined) return false;
@@ -153,6 +158,7 @@ export function resolveThreadToolsTarget(
     if (
       ancestor === null ||
       ancestor === undefined ||
+      isDeletedLineageRow(ancestor) ||
       (ancestor.id !== undefined && ancestor.id !== parentId) ||
       ancestor.lineage === undefined ||
       ancestor.creationSource === undefined
@@ -1372,15 +1378,14 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       environmentId: EnvironmentId,
     ) => Atom.Atom<AsyncResult.AsyncResult<AuthSessionState, unknown>>;
     readonly threadStructureAtom: (ref: ScopedThreadRef) => Atom.Atom<ThreadStructure | null>;
+    readonly warmThreadStructureAtom?: (ref: ScopedThreadRef) => Atom.Atom<ThreadStructure | null>;
+    readonly warmThreadDeletedAtom?: (ref: ScopedThreadRef) => Atom.Atom<boolean>;
     readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
-    readonly peekWarmThreadStructure?: (
-      ref: ScopedThreadRef,
-      registry: AtomRegistry.AtomRegistry,
-    ) => ThreadStructure | null;
     readonly archivedThreadRowAtom?: (
       ref: ScopedThreadRef,
     ) => Atom.Atom<ThreadToolsLineageLookupRow | null>;
     readonly threadSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
+    readonly warmThreadSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
     readonly threadShellSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number | undefined>;
     readonly read?: ThreadToolsReadFn;
   },
@@ -1485,8 +1490,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     if (allowColdDetail) {
       return get(options.threadStructureAtom(ref));
     }
-    if (options.peekWarmThreadStructure !== undefined) {
-      return options.peekWarmThreadStructure(ref, get.registry);
+    if (options.warmThreadStructureAtom !== undefined) {
+      return get(options.warmThreadStructureAtom(ref));
     }
     const structureAtom = options.threadStructureAtom(ref);
     return get.registry.getNodes().has(structureAtom) ? get(structureAtom) : null;
@@ -1509,12 +1514,14 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
           : null;
       const shellSource = shell?.source ?? archivedRow;
       // Read sequences non-reactively via `get.once` so streaming ticks never churn the observer.
+      const detailSequenceAtom = allowColdDetail
+        ? options.threadSequenceAtom
+        : (options.warmThreadSequenceAtom ?? options.threadSequenceAtom);
       const detailSequence =
         projection === null
           ? undefined
-          : ((options.threadSequenceAtom !== undefined
-              ? get.once(options.threadSequenceAtom(ref))
-              : undefined) ?? (projection as { readonly sequence?: number }).sequence);
+          : ((detailSequenceAtom !== undefined ? get.once(detailSequenceAtom(ref)) : undefined) ??
+            (projection as { readonly sequence?: number }).sequence);
       const shellSequence =
         shellSource === null
           ? undefined
@@ -1540,6 +1547,13 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     return Atom.make((get): ThreadToolsTargetResolution => {
       const lookupRow = (id: ThreadId) => {
         const ref: ScopedThreadRef = { environmentId, threadId: id };
+        if (
+          id !== threadId &&
+          options.warmThreadDeletedAtom !== undefined &&
+          get(options.warmThreadDeletedAtom(ref))
+        ) {
+          return null;
+        }
         const structure = readStructure(get, ref, id === threadId);
         const shell = get(options.threadShellAtom(ref));
         const archived =

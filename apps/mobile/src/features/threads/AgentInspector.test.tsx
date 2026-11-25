@@ -8,6 +8,7 @@ import {
   type EnvironmentShellState,
 } from "@t3tools/client-runtime/state/shell";
 import {
+  createEnvironmentThreadDetailAtoms,
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadState,
 } from "@t3tools/client-runtime/state/threads";
@@ -83,6 +84,22 @@ const { mocks } = vi.hoisted(() => {
     string,
     Atom.Writable<AsyncResult.AsyncResult<EnvironmentThreadState>>
   >();
+  const backingThreadStateAtoms = new Map<
+    string,
+    Atom.Writable<AsyncResult.AsyncResult<EnvironmentThreadState>>
+  >();
+  const warmThreadStateAtoms = new Map<string, Atom.Atom<EnvironmentThreadState | null>>();
+  const warmEntriesByRegistry = new WeakMap<
+    AtomRegistry.AtomRegistry,
+    Map<
+      string,
+      {
+        owner: object | undefined;
+        state: EnvironmentThreadState | null;
+        readonly listeners: Set<(value: EnvironmentThreadState | null) => void>;
+      }
+    >
+  >();
   const linkedViewAtoms = new Map<string, Atom.Writable<LinkedThreadView | null>>();
 
   return {
@@ -93,6 +110,9 @@ const { mocks } = vi.hoisted(() => {
       detailStructureAtoms,
       detailSequenceAtoms,
       threadStateAtoms,
+      backingThreadStateAtoms,
+      warmThreadStateAtoms,
+      warmEntriesByRegistry,
       linkedViewAtoms,
       detailStructures: new Map<string, EnvironmentThreadStructure>(),
       directEnvironmentCalls: [] as Array<EnvironmentId>,
@@ -171,14 +191,103 @@ function getDetailSequenceAtom(ref: ScopedThreadRef) {
   return atom;
 }
 
+function getWarmEntry(registry: AtomRegistry.AtomRegistry, key: string) {
+  let entries = mocks.warmEntriesByRegistry.get(registry);
+  if (entries === undefined) {
+    entries = new Map();
+    mocks.warmEntriesByRegistry.set(registry, entries);
+  }
+  let entry = entries.get(key);
+  if (entry === undefined) {
+    entry = { owner: undefined, state: null, listeners: new Set() };
+    entries.set(key, entry);
+  }
+  return entry;
+}
+
+function publishWarmThreadState(
+  registry: AtomRegistry.AtomRegistry,
+  key: string,
+  owner: object,
+  nextState: EnvironmentThreadState,
+) {
+  const entry = mocks.warmEntriesByRegistry.get(registry)?.get(key);
+  if (entry === undefined || entry.owner !== owner || entry.state === nextState) return;
+  entry.state = nextState;
+  for (const listener of Array.from(entry.listeners)) listener(nextState);
+}
+
+function clearWarmThreadState(registry: AtomRegistry.AtomRegistry, key: string, owner: object) {
+  const entry = mocks.warmEntriesByRegistry.get(registry)?.get(key);
+  if (entry === undefined || entry.owner !== owner) return;
+  entry.owner = undefined;
+  if (entry.state !== null) {
+    entry.state = null;
+    for (const listener of Array.from(entry.listeners)) listener(null);
+  }
+  if (entry.listeners.size === 0) {
+    mocks.warmEntriesByRegistry.get(registry)?.delete(key);
+  }
+}
+
 function getThreadStateAtom(environmentId: EnvironmentId, threadId: ThreadId) {
   const key = `${environmentId}:${threadId}`;
   let atom = mocks.threadStateAtoms.get(key);
   if (atom === undefined) {
-    atom = Atom.make<AsyncResult.AsyncResult<EnvironmentThreadState>>(
-      AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE),
-    );
+    let backing = mocks.backingThreadStateAtoms.get(key);
+    if (backing === undefined) {
+      backing = Atom.make<AsyncResult.AsyncResult<EnvironmentThreadState>>(
+        AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE),
+      );
+      mocks.backingThreadStateAtoms.set(key, backing);
+    }
+    const lifecycleAtom = Atom.make((get) => {
+      const registry = get.registry;
+      const owner = {};
+      const entry = getWarmEntry(registry, key);
+      entry.owner = owner;
+      get.addFinalizer(() => clearWarmThreadState(registry, key, owner));
+      return owner;
+    }).pipe(Atom.setIdleTTL(0));
+    atom = Atom.writable(
+      (get) => {
+        const owner = get(lifecycleAtom);
+        const result = get(backing);
+        publishWarmThreadState(
+          get.registry,
+          key,
+          owner,
+          AsyncResult.getOrElse(result, () => EMPTY_ENVIRONMENT_THREAD_STATE),
+        );
+        return result;
+      },
+      (ctx, next) => {
+        ctx.set(backing, next);
+      },
+    ).pipe(Atom.setIdleTTL(0));
     mocks.threadStateAtoms.set(key, atom);
+  }
+  return atom;
+}
+
+function getWarmThreadStateAtom(environmentId: EnvironmentId, threadId: ThreadId) {
+  const key = `${environmentId}:${threadId}`;
+  let atom = mocks.warmThreadStateAtoms.get(key);
+  if (atom === undefined) {
+    atom = Atom.make((get): EnvironmentThreadState | null => {
+      const registry = get.registry;
+      const entry = getWarmEntry(registry, key);
+      const notify = (value: EnvironmentThreadState | null) => get.setSelf(value);
+      entry.listeners.add(notify);
+      get.addFinalizer(() => {
+        entry.listeners.delete(notify);
+        if (entry.owner === undefined && entry.state === null && entry.listeners.size === 0) {
+          mocks.warmEntriesByRegistry.get(registry)?.delete(key);
+        }
+      });
+      return entry.state;
+    }).pipe(Atom.setIdleTTL(0));
+    mocks.warmThreadStateAtoms.set(key, atom);
   }
   return atom;
 }
@@ -367,25 +476,36 @@ vi.mock("../../state/use-remote-environment-registry", () => ({
   useRemoteEnvironmentRuntime: () => null,
   useSavedRemoteConnection: () => ({ environmentLabel: "Mac Studio" }),
 }));
-vi.mock("../../state/threads", () => ({
-  environmentThreadShells: {
-    environmentThreadIndexAtom: (environmentId: EnvironmentId) => getIndexAtom(environmentId),
-    quietThreadShellAtom: (ref: ScopedThreadRef) =>
-      Atom.map(getIndexAtom(ref.environmentId), (index) => {
-        const raw = index.get(ref.threadId) ?? null;
-        return raw === null ? null : presentThreadShell(ref.environmentId, raw);
-      }),
-  },
-  environmentThreadDetails: {
-    quietThreadAtom: (ref: ScopedThreadRef) => getDetailStructureAtom(ref),
-    sequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
-    threadRowSequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
-  },
-  environmentThreads: {
-    stateAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
-      getThreadStateAtom(environmentId, threadId),
-  },
-}));
+vi.mock("../../state/threads", () => {
+  const warmDetails = createEnvironmentThreadDetailAtoms(getThreadStateAtom, {
+    warmStateAtom: getWarmThreadStateAtom,
+  });
+  return {
+    environmentThreadShells: {
+      environmentThreadIndexAtom: (environmentId: EnvironmentId) => getIndexAtom(environmentId),
+      quietThreadShellAtom: (ref: ScopedThreadRef) =>
+        Atom.map(getIndexAtom(ref.environmentId), (index) => {
+          const raw = index.get(ref.threadId) ?? null;
+          return raw === null ? null : presentThreadShell(ref.environmentId, raw);
+        }),
+    },
+    environmentThreadDetails: {
+      quietThreadAtom: (ref: ScopedThreadRef) => getDetailStructureAtom(ref),
+      warmQuietThreadAtom: (ref: ScopedThreadRef) => warmDetails.warmQuietThreadAtom(ref),
+      warmDeletedAtom: (ref: ScopedThreadRef) => warmDetails.warmDeletedAtom(ref),
+      sequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
+      threadRowSequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
+      warmThreadRowSequenceAtom: (ref: ScopedThreadRef) =>
+        warmDetails.warmThreadRowSequenceAtom(ref),
+    },
+    environmentThreads: {
+      stateAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
+        getThreadStateAtom(environmentId, threadId),
+      warmStateAtom: (environmentId: EnvironmentId, threadId: ThreadId) =>
+        getWarmThreadStateAtom(environmentId, threadId),
+    },
+  };
+});
 vi.mock("../../state/shell", () => ({
   environmentShell: {
     stateValueAtom: (environmentId: EnvironmentId) => getShellStateAtom(environmentId),
@@ -533,6 +653,8 @@ function setupMocks() {
   mocks.detailStructureAtoms.clear();
   mocks.detailSequenceAtoms.clear();
   mocks.threadStateAtoms.clear();
+  mocks.backingThreadStateAtoms.clear();
+  mocks.warmThreadStateAtoms.clear();
   mocks.linkedViewAtoms.clear();
   mocks.detailStructures.clear();
   mocks.directEnvironmentCalls = [];
@@ -1207,7 +1329,8 @@ it("resolves provider-native child attribution through the real resolver and blo
   expect(calls.slice(callsBeforeRemoval).every((call) => call.expanded === false)).toBe(true);
   expect(screen.container.textContent).toContain("attribution is unavailable");
 
-  // An already-warm parent detail projection still resolves attribution when the bounded shell omits the owner.
+  // An already-warm parent detail projection reactively resolves attribution and drops it on a
+  // detail-only deletion tombstone without any shell event (D third-review arrival + withdrawal).
   const warmOwnerAtom = getThreadStateAtom(environmentId, ownerThreadId);
   const releaseWarmOwner = screen.registry.mount(warmOwnerAtom);
   try {
@@ -1220,20 +1343,6 @@ it("resolves provider-native child attribution through the real resolver and blo
           data: Option.some(warmOwnerProjection),
         }),
       );
-      screen.setThreadDetail({ environmentId, threadId: ownerThreadId }, ownerThread, 2);
-      screen.setEnvironmentThreads(environmentId, {
-        threads: [
-          childThread,
-          nestedIntermediateThread,
-          nestedGrandChildThread,
-          strandedGrandChildThread,
-          orphanThread,
-          cycleAThread,
-          cycleBThread,
-        ],
-        archivedThreads: [archivedOwnerThread],
-        sequence: 2,
-      });
     });
     const warmDisclosure = screen.container.querySelector(
       'button[aria-expanded="false"]',
@@ -1241,6 +1350,24 @@ it("resolves provider-native child attribution through the real resolver and blo
     expect(warmDisclosure?.getAttribute("aria-label")).toBe("Tools, 2 off");
     act(() => warmDisclosure!.click());
     expect(calls.at(-1)).toEqual({ environmentId, threadId: childThreadId, expanded: true });
+    expect(screen.container.textContent).toContain("Active T3 tool connection");
+
+    // Detail-only deletion tombstone clears attribution and releases the expanded read without a shell tick.
+    act(() => {
+      const deletedProjection = makeThreadProjection(ownerThread);
+      screen.registry.set(
+        warmOwnerAtom,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          data: Option.some({
+            ...deletedProjection,
+            thread: { ...deletedProjection.thread, deletedAt: sampleTimestamp },
+          }),
+        }),
+      );
+    });
+    expect(calls.at(-1)).toEqual({ environmentId, threadId: childThreadId, expanded: false });
+    expect(screen.container.textContent).not.toContain("Active T3 tool connection");
   } finally {
     releaseWarmOwner();
   }
@@ -1536,5 +1663,139 @@ it("resolves mobile native-child Tools through the shared controller without ope
     );
   } finally {
     unmountSessionGen();
+  }
+});
+
+it("reactively clears and restores warm-only native-child attribution on owner unmount, remount, and deletion without a shell tick", async () => {
+  using screen = setupMocks();
+  const environmentId = EnvironmentId.make("tools-mobile-warm-only");
+  const ownerId = ThreadId.make("mobile-warm-only-owner");
+  const childId = ThreadId.make("mobile-warm-only-child");
+  const childRef = { environmentId, threadId: childId };
+  const restrictedSummary: ToolkitPolicySummary = {
+    version: 1,
+    revision: 2,
+    off: ["browser"],
+    unknownOffCount: 0,
+    restrictedWork: "active",
+  };
+  const ownerShell = makeThreadShell({
+    id: ownerId,
+    title: "Warm-only owner",
+    toolkitPolicySummary: restrictedSummary,
+  });
+  const childShell = makeThreadShell({
+    id: childId,
+    title: "Warm-only child",
+    creationSource: "provider",
+    lineage: { rootThreadId: ownerId, parentThreadId: ownerId, relationshipToParent: "subagent" },
+  });
+
+  // Shell intentionally OMITS ownerId.
+  screen.setEnvironmentThreads(environmentId, {
+    threads: [childShell],
+    sequence: 10,
+  });
+  screen.setThreadDetail(childRef, childShell, 10);
+
+  const fixturePort = makeFixturePort(threadToolsReadFixtures.scopedDirect);
+  screen.render(
+    <AgentInspector
+      threadRef={childRef}
+      projectPath="/repo"
+      compactDisabled
+      onSendCommand={async () => null}
+      directToolsPort={fixturePort.port}
+    />,
+  );
+
+  // Starts unattributable while warm owner is not mounted.
+  const disclosure = () =>
+    screen.container.querySelector("button[aria-expanded]") as HTMLButtonElement | null;
+  expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
+
+  // Inverse transition: mount warm owner elsewhere (NO shell tick) -> badge & attribution appear!
+  const warmOwnerAtom = getThreadStateAtom(environmentId, ownerId);
+  const releaseOwner1 = screen.registry.mount(warmOwnerAtom);
+  try {
+    act(() => {
+      screen.registry.set(
+        warmOwnerAtom,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          status: "live",
+          sequence: 10,
+          threadRowSequence: 10,
+          data: Option.some(makeThreadProjection(ownerShell)),
+        }),
+      );
+    });
+    expect(disclosure()?.getAttribute("aria-label")).toBe("Tools, 1 off");
+    act(() => disclosure()!.click());
+    expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
+    expect(screen.container.textContent).toContain(
+      "Follows the owning thread's read-only tool gate.",
+    );
+    expect(screen.container.textContent).not.toContain("attribution is unavailable");
+  } finally {
+    // Unmount warm owner WITHOUT any shell tick -> must reactively drop sample, badge, and attribution
+    // without retaining ownership of the owner detail atom.
+    await act(async () => {
+      releaseOwner1();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+  expect(screen.registry.getNodes().has(warmOwnerAtom)).toBe(false);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
+  expect(screen.container.textContent).not.toContain(
+    "Follows the owning thread's read-only tool gate.",
+  );
+  act(() => disclosure()!.click());
+  expect(screen.container.textContent).toContain("attribution is unavailable");
+  act(() => disclosure()!.click());
+
+  // Remount warm owner (NO shell tick), expand Tools, then deliver a deletion tombstone (even with a stale shell row) -> must clear and release read!
+  const releaseOwner2 = screen.registry.mount(warmOwnerAtom);
+  try {
+    act(() => {
+      screen.registry.set(
+        warmOwnerAtom,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          status: "live",
+          sequence: 20,
+          threadRowSequence: 20,
+          data: Option.some(makeThreadProjection(ownerShell)),
+        }),
+      );
+    });
+    expect(disclosure()?.getAttribute("aria-label")).toBe("Tools, 1 off");
+    act(() => disclosure()!.click());
+    expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
+    act(() => {
+      screen.setEnvironmentThreads(environmentId, {
+        threads: [ownerShell, childShell],
+        sequence: 20,
+      });
+    });
+
+    act(() => {
+      screen.registry.set(
+        warmOwnerAtom,
+        AsyncResult.success({
+          ...EMPTY_ENVIRONMENT_THREAD_STATE,
+          status: "deleted",
+          sequence: 25,
+          threadRowSequence: 25,
+          data: Option.none(),
+        }),
+      );
+    });
+    expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+    expect(disclosure()?.getAttribute("aria-label")).toBe("Tools");
+  } finally {
+    releaseOwner2();
   }
 });

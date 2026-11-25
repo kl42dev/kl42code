@@ -24,7 +24,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
-import { Atom } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
@@ -1241,6 +1241,65 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     E
   >,
 ) {
+  // Producer-pushed passive mirror keyed per registry so warm observers react to
+  // mount/update/delete/unmount without subscribing to or retaining `stateAtom`.
+  interface WarmThreadEntry {
+    owner: object | undefined;
+    state: EnvironmentThreadState | null;
+    readonly listeners: Set<(value: EnvironmentThreadState | null) => void>;
+  }
+  const warmEntriesByRegistry = new WeakMap<
+    AtomRegistry.AtomRegistry,
+    Map<string, WarmThreadEntry>
+  >();
+  const getWarmEntries = (registry: AtomRegistry.AtomRegistry) => {
+    let entries = warmEntriesByRegistry.get(registry);
+    if (entries === undefined) {
+      entries = new Map();
+      warmEntriesByRegistry.set(registry, entries);
+    }
+    return entries;
+  };
+  const getWarmEntry = (registry: AtomRegistry.AtomRegistry, key: string): WarmThreadEntry => {
+    const entries = getWarmEntries(registry);
+    let entry = entries.get(key);
+    if (entry === undefined) {
+      entry = { owner: undefined, state: null, listeners: new Set() };
+      entries.set(key, entry);
+    }
+    return entry;
+  };
+  const pruneWarmEntry = (
+    registry: AtomRegistry.AtomRegistry,
+    key: string,
+    entry: WarmThreadEntry,
+  ) => {
+    if (entry.owner === undefined && entry.state === null && entry.listeners.size === 0) {
+      warmEntriesByRegistry.get(registry)?.delete(key);
+    }
+  };
+  const publishWarmState = (
+    registry: AtomRegistry.AtomRegistry,
+    key: string,
+    owner: object,
+    nextState: EnvironmentThreadState,
+  ) => {
+    const entry = warmEntriesByRegistry.get(registry)?.get(key);
+    if (entry === undefined || entry.owner !== owner || entry.state === nextState) return;
+    entry.state = nextState;
+    for (const listener of Array.from(entry.listeners)) listener(nextState);
+  };
+  const clearWarmState = (registry: AtomRegistry.AtomRegistry, key: string, owner: object) => {
+    const entry = warmEntriesByRegistry.get(registry)?.get(key);
+    if (entry === undefined || entry.owner !== owner) return;
+    entry.owner = undefined;
+    if (entry.state !== null) {
+      entry.state = null;
+      for (const listener of Array.from(entry.listeners)) listener(null);
+    }
+    pruneWarmEntry(registry, key, entry);
+  };
+
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
@@ -1260,10 +1319,22 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          const registry = get.registry;
+          const warmOwner = {};
+          const entry = getWarmEntry(registry, key);
+          entry.owner = warmOwner;
+          get.addFinalizer(() => clearWarmState(registry, key, warmOwner));
           const live = threadStateChanges(environmentId, threadId, resume);
-          return resume.snapshot === undefined
-            ? live
-            : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+          const stream =
+            resume.snapshot === undefined
+              ? live
+              : Stream.concat(Stream.succeed(cachedThreadState(resume.snapshot.state)), live);
+          return stream.pipe(
+            Stream.tap((value) =>
+              Effect.sync(() => publishWarmState(registry, key, warmOwner, value)),
+            ),
+            Stream.ensuring(Effect.sync(() => clearWarmState(registry, key, warmOwner))),
+          );
         },
         {
           initialValue: EMPTY_ENVIRONMENT_THREAD_STATE,
@@ -1271,10 +1342,25 @@ export function createEnvironmentThreadStateAtoms<R, E>(
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state:${key}`));
   });
+  const warmFamily = Atom.family((key: string) =>
+    Atom.make((get): EnvironmentThreadState | null => {
+      const registry = get.registry;
+      const entry = getWarmEntry(registry, key);
+      const notify = (value: EnvironmentThreadState | null) => get.setSelf(value);
+      entry.listeners.add(notify);
+      get.addFinalizer(() => {
+        entry.listeners.delete(notify);
+        pruneWarmEntry(registry, key, entry);
+      });
+      return entry.state;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-warm-state:${key}`)),
+  );
 
   return {
     stateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
       family(threadKey({ environmentId, threadId })),
+    warmStateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
+      warmFamily(threadKey({ environmentId, threadId })),
   };
 }
 

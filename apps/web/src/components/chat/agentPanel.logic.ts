@@ -22,11 +22,7 @@ import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { environmentShell } from "../../state/shell";
-import {
-  environmentThreadDetails,
-  environmentThreads,
-  environmentThreadShells,
-} from "../../state/threads";
+import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 
 const EMPTY_LINKED_PROJECTION_ATOM = Atom.make(null).pipe(
   Atom.withLabel("web-agent-tools:linked-collapsed"),
@@ -48,6 +44,14 @@ const webThreadStructureAtom = Atom.family((key: string) => {
     environmentThreadDetails.quietThreadAtom(ref),
     (entry) => entry?.projection ?? null,
   ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-agent-tools:structure:${key}`));
+});
+
+const webWarmThreadStructureAtom = Atom.family((key: string) => {
+  const ref = parseScopedKey(key);
+  return Atom.map(
+    environmentThreadDetails.warmQuietThreadAtom(ref),
+    (entry) => entry?.projection ?? null,
+  ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-agent-tools:warm-structure:${key}`));
 });
 
 const webArchivedThreadRowAtom = Atom.family((key: string) => {
@@ -72,14 +76,12 @@ const webThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, 
   serverConfigAtom: serverEnvironment.configValueAtom,
   sessionStateAtom: environmentSession.sessionStateAtom,
   threadStructureAtom: (ref) => webThreadStructureAtom(scopedKey(ref)),
+  warmThreadStructureAtom: (ref) => webWarmThreadStructureAtom(scopedKey(ref)),
+  warmThreadDeletedAtom: environmentThreadDetails.warmDeletedAtom,
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
-  peekWarmThreadStructure: (ref, registry) => {
-    const stateAtom = environmentThreads.stateAtom(ref.environmentId, ref.threadId);
-    if (!registry.getNodes().has(stateAtom)) return null;
-    return registry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null;
-  },
   archivedThreadRowAtom: (ref) => webArchivedThreadRowAtom(scopedKey(ref)),
   threadSequenceAtom: environmentThreadDetails.threadRowSequenceAtom,
+  warmThreadSequenceAtom: environmentThreadDetails.warmThreadRowSequenceAtom,
   threadShellSequenceAtom: (ref) => webThreadShellSequenceAtom(scopedKey(ref)),
 });
 

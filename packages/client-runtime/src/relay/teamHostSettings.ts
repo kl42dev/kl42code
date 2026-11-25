@@ -215,84 +215,89 @@ export function createTeamHostSettings<R, E>(
         shellStateAtom,
         AsyncResult.map((state) => state.snapshot),
       ).pipe(Atom.withLabel(`team-host-shell:${key}`));
+      interface TeamHostDetailState {
+        readonly projection: OrchestrationV2ThreadProjection;
+        readonly threadRowSequence: number;
+      }
       const detailInputs = new Map<
         ThreadId,
         {
-          summaryInput: ToolkitPolicySummaryStreamInput | null;
-          projection: OrchestrationV2ThreadProjection | null;
-          readonly summaryListeners: Set<(value: ToolkitPolicySummaryStreamInput | null) => void>;
-          readonly projectionListeners: Set<
-            (value: OrchestrationV2ThreadProjection | null) => void
-          >;
+          state: TeamHostDetailState | null;
+          readonly listeners: Set<(value: TeamHostDetailState | null) => void>;
         }
       >();
       const getDetailEntry = (id: ThreadId) => {
         let entry = detailInputs.get(id);
         if (entry === undefined) {
           entry = {
-            summaryInput: null,
-            projection: null,
-            summaryListeners: new Set(),
-            projectionListeners: new Set(),
+            state: null,
+            listeners: new Set(),
           };
           detailInputs.set(id, entry);
         }
         return entry;
       };
-      const setDetailState = (
-        id: ThreadId,
-        next: {
-          readonly projection: OrchestrationV2ThreadProjection;
-          readonly threadRowSequence: number;
-        } | null,
-      ) => {
+      const setDetailState = (id: ThreadId, next: TeamHostDetailState | null) => {
         const entry = getDetailEntry(id);
-        const nextSummaryInput: ToolkitPolicySummaryStreamInput | null =
-          next === null
-            ? null
-            : { source: next.projection.thread, sequence: next.threadRowSequence };
-        const nextProjection = next?.projection ?? null;
+        const prev = entry.state;
         const summaryUnchanged =
-          entry.summaryInput === nextSummaryInput ||
-          (entry.summaryInput !== null &&
-            nextSummaryInput !== null &&
-            entry.summaryInput.source === nextSummaryInput.source &&
-            entry.summaryInput.sequence === nextSummaryInput.sequence);
-        if (!summaryUnchanged) {
-          entry.summaryInput = nextSummaryInput;
-          for (const listener of Array.from(entry.summaryListeners)) listener(nextSummaryInput);
-        }
+          prev === next ||
+          (prev !== null &&
+            next !== null &&
+            prev.projection.thread === next.projection.thread &&
+            prev.threadRowSequence === next.threadRowSequence);
         const structureUnchanged =
-          entry.projection !== null &&
-          nextProjection !== null &&
-          sameThreadStructure(entry.projection, nextProjection);
-        if (!structureUnchanged && entry.projection !== nextProjection) {
-          entry.projection = nextProjection;
-          for (const listener of Array.from(entry.projectionListeners)) listener(nextProjection);
-        }
+          prev === next ||
+          (prev !== null && next !== null && sameThreadStructure(prev.projection, next.projection));
+        if (summaryUnchanged && structureUnchanged) return;
+        entry.state = next;
+        for (const listener of Array.from(entry.listeners)) listener(next);
       };
-      const detailSummaryInputFamily = Atom.family((id: ThreadId) =>
-        Atom.make((get): ToolkitPolicySummaryStreamInput | null => {
+      const detailStateFamily = Atom.family((id: ThreadId) =>
+        Atom.make((get): TeamHostDetailState | null => {
           const entry = getDetailEntry(id);
-          const notify = (value: ToolkitPolicySummaryStreamInput | null) => get.setSelf(value);
-          entry.summaryListeners.add(notify);
+          const notify = (value: TeamHostDetailState | null) => get.setSelf(value);
+          entry.listeners.add(notify);
           get.addFinalizer(() => {
-            entry.summaryListeners.delete(notify);
+            entry.listeners.delete(notify);
           });
-          return entry.summaryInput;
-        }).pipe(Atom.withLabel(`team-host-detail-summary-input:${key}:${id}`)),
+          return entry.state;
+        }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-state:${key}:${id}`)),
       );
-      const detailProjectionFamily = Atom.family((id: ThreadId) =>
-        Atom.make((get): OrchestrationV2ThreadProjection | null => {
-          const entry = getDetailEntry(id);
-          const notify = (value: OrchestrationV2ThreadProjection | null) => get.setSelf(value);
-          entry.projectionListeners.add(notify);
-          get.addFinalizer(() => {
-            entry.projectionListeners.delete(notify);
-          });
-          return entry.projection;
-        }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-projection:${key}:${id}`)),
-      );
+      const detailSummaryInputFamily = Atom.family((id: ThreadId) => {
+        let previous: ToolkitPolicySummaryStreamInput | null = null;
+        return Atom.make((get): ToolkitPolicySummaryStreamInput | null => {
+          const state = get(detailStateFamily(id));
+          if (state === null) {
+            previous = null;
+            return null;
+          }
+          if (
+            previous !== null &&
+            previous.source === state.projection.thread &&
+            previous.sequence === state.threadRowSequence
+          ) {
+            return previous;
+          }
+          previous = { source: state.projection.thread, sequence: state.threadRowSequence };
+          return previous;
+        }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-summary-input:${key}:${id}`));
+      });
+      const detailProjectionFamily = Atom.family((id: ThreadId) => {
+        let previous: OrchestrationV2ThreadProjection | null = null;
+        return Atom.make((get): OrchestrationV2ThreadProjection | null => {
+          const state = get(detailStateFamily(id));
+          if (state === null) {
+            previous = null;
+            return null;
+          }
+          if (previous !== null && sameThreadStructure(previous, state.projection)) {
+            return previous;
+          }
+          previous = state.projection;
+          return previous;
+        }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-detail-projection:${key}:${id}`));
+      });
       const toolsTargetFamily = Atom.family((id: ThreadId) => {
         let previous: ThreadToolsTargetResolution | null = null;
         return Atom.make((get): ThreadToolsTargetResolution => {
