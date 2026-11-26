@@ -121,6 +121,7 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
+import { InspectorColumnVisibleContext } from "../layout/inspector-bar-store";
 import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import type { InspectorContent } from "../layout/inspector-panes";
 import {
@@ -1311,8 +1312,12 @@ export function FullscreenThreadRouteScreen(
   );
 }
 
-/** Reads the pane state itself, so a sidebar toggle doesn't re-render the whole thread screen. */
+/**
+ * Reads the pane state itself, so a sidebar toggle doesn't re-render the whole thread screen.
+ * A hidden tab's host keeps this pane mounted, so the live preview also needs its column on screen.
+ */
 function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspectorPreview>[0]) {
   const { panes } = useWorkspacePaneState();
-  return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
+  const columnVisible = use(InspectorColumnVisibleContext);
+  return panes.auxiliaryPaneVisible && columnVisible ? <ThreadInspectorPreview {...props} /> : null;
 }

@@ -324,6 +324,7 @@ function WorkspaceColumns(
   }
   const inspector = resolveNativeColumnInspector({
     tabActive: tabVisible,
+    tabVisited: !headerOnly,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
     collapsed: nextInspectorCollapseState.collapsed,

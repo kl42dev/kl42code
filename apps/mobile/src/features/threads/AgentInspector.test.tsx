@@ -2749,6 +2749,7 @@ it("releases the live Tasks stream through AgentInspectorWhileVisible without bl
     });
     const column = resolveNativeColumnInspector({
       tabActive: true,
+      tabVisited: true,
       columnSupported: input.columnSupported,
       visible: input.auxiliaryPaneVisible,
       collapsed: input.collapsed,
