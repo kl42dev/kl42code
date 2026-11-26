@@ -300,7 +300,7 @@ function WorkspaceColumns(
   // Pages a hidden tab opens as it's shown belong to the tab, so they appear in place.
   const tabActivity = use(NativeWorkspaceTabActivityContext);
   const headerOnly = tabActivity?.headerOnly === true;
-  const tabActive = tabActivity === null || (tabActivity.active && !headerOnly);
+  const tabVisible = tabActivity === null || (tabActivity.active && !headerOnly);
   const [shownPages, setShownPages] = useState({ headerOnly, keys: new Set<string>() });
   if (shownPages.headerOnly !== headerOnly)
     setShownPages({
@@ -312,23 +312,25 @@ function WorkspaceColumns(
     createNativeInspectorCollapseState(layout.usesSplitView),
   );
   const nextInspectorCollapseState = syncNativeInspectorCollapseState(inspectorCollapseState, {
-    tabActive,
+    tabActive: tabVisible,
     usesSplitView: layout.usesSplitView,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
     sheetOpen: nativeInspector.sheetOpen,
+    content: nativeInspector.content,
   });
   if (nextInspectorCollapseState !== inspectorCollapseState) {
     setInspectorCollapseState(nextInspectorCollapseState);
   }
   const inspector = resolveNativeColumnInspector({
-    tabActive,
+    tabActive: tabVisible,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
     collapsed: nextInspectorCollapseState.collapsed,
     sheetOpen: nativeInspector.sheetOpen,
     awaitingCollapseHide: nextInspectorCollapseState.awaitingCollapseHide,
     content: nativeInspector.content,
+    retainedContent: nextInspectorCollapseState.retainedContent,
   });
   const appliedInspectorWidth = nativeInspectorWidthForSplitHost(inspectorWidth, {
     visible: inspector.visible,
@@ -337,6 +339,10 @@ function WorkspaceColumns(
   const handleNativeInspectorHide = () => {
     setInspectorCollapseState(handleNativeInspectorHidden);
     if (inspector.visible) closeInspector();
+  };
+  const handleInspectorClosePress = () => {
+    setInspectorCollapseState(retryNativeInspectorCollapseHide);
+    closeInspector();
   };
   const hostRef = useRef<SplitHostCommands>(null);
   const activeDetailKey = props.detail.at(-1)?.key;
@@ -409,26 +415,22 @@ function WorkspaceColumns(
   useEffect(() => {
     if (!awaitingCollapseHide) return;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    let clearTimer: ReturnType<typeof setTimeout> | null = null;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
     const frame = requestAnimationFrame(() => {
-      setInspectorCollapseState((current) =>
-        retryNativeInspectorCollapseHide(current, { final: false }),
-      );
+      setInspectorCollapseState(retryNativeInspectorCollapseHide);
       settleTimer = setTimeout(() => {
-        setInspectorCollapseState((current) =>
-          retryNativeInspectorCollapseHide(current, { final: false }),
-        );
-        clearTimer = setTimeout(() => {
-          setInspectorCollapseState((current) =>
-            retryNativeInspectorCollapseHide(current, { final: true }),
-          );
+        setInspectorCollapseState(retryNativeInspectorCollapseHide);
+        // The hide event for a modal UIKit presented during the collapse can arrive only after the
+        // column loses its screen, so the outgoing pane is released once the retries are spent.
+        releaseTimer = setTimeout(() => {
+          setInspectorCollapseState(handleNativeInspectorHidden);
         }, 100);
       }, 450);
     });
     return () => {
       cancelAnimationFrame(frame);
       if (settleTimer !== null) clearTimeout(settleTimer);
-      if (clearTimer !== null) clearTimeout(clearTimer);
+      if (releaseTimer !== null) clearTimeout(releaseTimer);
     };
   }, [awaitingCollapseHide]);
 
@@ -452,7 +454,9 @@ function WorkspaceColumns(
         collapsed.current = true;
         collapsedColumn.current = { visible: compactColumn, leaving: null };
         setNativelyPoppingWorkspaceRoute(null);
-        setInspectorCollapseState(handleNativeSplitCollapse);
+        setInspectorCollapseState((current) =>
+          handleNativeSplitCollapse(current, nativeInspector.content),
+        );
       }}
       onExpand={() => {
         collapsed.current = false;
@@ -558,7 +562,8 @@ function WorkspaceColumns(
       </Split.Column>
       <InspectorColumnScreens
         content={inspector.content}
-        onClose={closeInspector}
+        visible={tabVisible && inspector.visible}
+        onClose={handleInspectorClosePress}
         overlay={
           inspector.visible ? (
             <GestureHandlerRootView

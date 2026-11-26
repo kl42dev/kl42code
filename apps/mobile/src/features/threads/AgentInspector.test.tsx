@@ -159,6 +159,8 @@ const { mocks } = vi.hoisted(() => {
         | (() => Effect.Effect<unknown, MockDispatchError | ConnectionTransientError>)
         | null,
       announcements: [] as Array<string>,
+      appState: "active" as "active" | "background" | "inactive",
+      appStateListeners: new Set<(state: "active" | "background" | "inactive") => void>(),
     },
   };
 });
@@ -337,6 +339,22 @@ function getLinkedViewAtom(key: string) {
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
+  AppState: {
+    get currentState() {
+      return mocks.appState;
+    },
+    addEventListener: (
+      _event: string,
+      listener: (state: "active" | "background" | "inactive") => void,
+    ) => {
+      mocks.appStateListeners.add(listener);
+      return {
+        remove: () => {
+          mocks.appStateListeners.delete(listener);
+        },
+      };
+    },
+  },
   AccessibilityInfo: {
     announceForAccessibility: (message: string) => {
       mocks.announcements.push(message);
@@ -689,6 +707,9 @@ vi.mock("../../state/session", () => ({
 
 import { environmentSessionGenerationAtom } from "@t3tools/client-runtime/state/runtime";
 import { connectionAtomRuntime } from "../../connection/runtime";
+import { deriveLayout, deriveWorkspacePaneLayout } from "../../lib/layout";
+import { WorkspacePaneStateContext } from "../layout/adaptive-workspace-context";
+import { InspectorColumnVisibleContext } from "../layout/inspector-bar-store";
 import {
   nextInspectorSheetRoute,
   resolveInspectorSheetOpen,
@@ -700,7 +721,7 @@ import {
   InspectorSheetOpenContext,
   WorkspaceInspectorSheet,
 } from "../layout/workspace-inspector-sheet";
-import { AgentInspector, LinkedAgentInspector } from "./AgentInspector";
+import { AgentInspector, AgentInspectorWhileVisible, LinkedAgentInspector } from "./AgentInspector";
 
 const sampleTimestamp = DateTime.makeUnsafe("2026-11-24T12:00:00.000Z");
 const sampleProjectId = ProjectId.make("project-tools");
@@ -830,6 +851,8 @@ function setupMocks() {
   mocks.dispatchedCommands = [];
   mocks.dispatchCommandResult = null;
   mocks.announcements = [];
+  mocks.appState = "active";
+  mocks.appStateListeners.clear();
 
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -1093,6 +1116,7 @@ it("keeps folded sheet presentation mounted during dismissal while releasing an 
       sheetOpen,
       columnSupported: false,
       auxiliaryPaneVisible: false,
+      nativeColumnVisible: false,
     });
     screen.render(
       <AgentInspector
@@ -1151,6 +1175,7 @@ it("stops reads at programmatic close and native dismissal start while preservin
       sheetOpen,
       columnSupported: false,
       auxiliaryPaneVisible: false,
+      nativeColumnVisible: false,
     });
     return (
       <AgentInspector
@@ -2593,7 +2618,7 @@ it("saves explicit providerDefaults bypass on mobile when toggling Custom thresh
   expect(document.activeElement).toBe(focusBefore);
 });
 
-it("never presents an empty sheet when folding from the wide Agent column and keeps reads gated to one visible surface across fold, widen, blur, and background", () => {
+it("releases the live Tasks stream through AgentInspectorWhileVisible without blanking or opening an empty sheet across blur, background, native-first collapse, fold, and widen", async () => {
   using screen = setupMocks();
   const environmentId = EnvironmentId.make("fold-env");
   const threadId = ThreadId.make("fold-thread");
@@ -2621,13 +2646,38 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
     availableEditors: [],
     settings: DEFAULT_SERVER_SETTINGS,
   } as unknown as ServerConfig;
+  let activeTaskStreams = 0;
+  let openedTaskStreams = 0;
+  let releasedTaskStreams = 0;
+  const expectActiveTaskStreams = async (expectedActive: number) => {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(activeTaskStreams).toBe(expectedActive);
+  };
+  const subscribeThreadTasks = vi.fn(() =>
+    Stream.unwrap(
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          openedTaskStreams += 1;
+          activeTaskStreams += 1;
+          return Stream.fromIterable(threadTasksFixtures.idle.frames).pipe(
+            Stream.concat(Stream.never),
+          );
+        }),
+        () =>
+          Effect.sync(() => {
+            activeTaskStreams -= 1;
+            releasedTaskStreams += 1;
+          }),
+      ),
+    ),
+  );
   const socket = {
     initialConfig: Effect.succeed(config),
     subscribeServerConfig: vi.fn(() => Stream.never),
     client: {
-      [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: vi.fn(() =>
-        Stream.fromIterable(threadTasksFixtures.idle.frames).pipe(Stream.concat(Stream.never)),
-      ),
+      [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: subscribeThreadTasks,
     },
   } as unknown as RpcSession;
   mocks.makeDirectSupervisor = () =>
@@ -2641,34 +2691,22 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
   const fixturePort = makeFixturePort(threadToolsReadFixtures.ownerWarm);
   const onClose = vi.fn();
 
-  function SurfaceBoundAgent(props: {
-    readonly columnSupported: boolean;
-    readonly auxiliaryPaneVisible: boolean;
-    readonly routeFocused: boolean;
-    readonly appActive: boolean;
-  }) {
-    const inSheet = use(InspectorSheetContext) !== null;
-    const sheetOpen = use(InspectorSheetOpenContext);
-    const active =
-      props.routeFocused &&
-      props.appActive &&
-      isAgentInspectorReadActive({
-        inSheet,
-        sheetOpen,
-        columnSupported: props.columnSupported,
-        auxiliaryPaneVisible: props.auxiliaryPaneVisible,
-      });
-    return (
-      <AgentInspector
-        threadRef={threadRef}
-        projectPath="/repo"
-        compactDisabled={false}
-        onSendCommand={async () => null}
-        active={active}
-        directToolsPort={fixturePort.port}
-      />
-    );
-  }
+  const setAppState = (next: "active" | "background" | "inactive") => {
+    mocks.appState = next;
+    act(() => {
+      for (const listener of Array.from(mocks.appStateListeners)) {
+        listener(next);
+      }
+    });
+  };
+
+  const baseLayout = deriveLayout({ width: 1200, height: 800 });
+  const basePanes = deriveWorkspacePaneLayout({
+    layout: baseLayout,
+    viewportWidth: 1200,
+    primarySidebarPreferredVisible: true,
+    auxiliaryPanePreferredVisible: true,
+  });
 
   let sheetRoute: string | null = null;
   const renderWorkspace = (input: {
@@ -2677,10 +2715,8 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
     readonly collapsed: boolean;
     readonly awaitingCollapseHide: boolean;
     readonly routeFocused?: boolean;
-    readonly appActive?: boolean;
   }) => {
     const routeFocused = input.routeFocused ?? true;
-    const appActive = input.appActive ?? true;
     sheetRoute = nextInspectorSheetRoute({
       currentRoute: sheetRoute,
       columnSupported: input.columnSupported,
@@ -2691,11 +2727,13 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
         {
           key: "agent",
           render: () => (
-            <SurfaceBoundAgent
-              columnSupported={input.columnSupported}
-              auxiliaryPaneVisible={input.auxiliaryPaneVisible}
+            <AgentInspectorWhileVisible
               routeFocused={routeFocused}
-              appActive={appActive}
+              threadRef={threadRef}
+              projectPath="/repo"
+              compactDisabled={false}
+              onSendCommand={async () => null}
+              directToolsPort={fixturePort.port}
             />
           ),
         },
@@ -2717,29 +2755,51 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
       sheetOpen,
       awaitingCollapseHide: input.awaitingCollapseHide,
       content,
+      retainedContent: input.awaitingCollapseHide ? content : undefined,
     });
     const activeColumnPane = column.content?.panes.find(
       (pane) => pane.key === column.content?.active,
     );
     screen.render(
-      <div>
-        <div data-testid="native-column" data-visible={String(column.visible)}>
-          {activeColumnPane?.render() ?? null}
+      <WorkspacePaneStateContext
+        value={{
+          panes: {
+            ...basePanes,
+            auxiliaryPaneVisible: input.auxiliaryPaneVisible,
+          },
+          fileInspector: {
+            supported: input.columnSupported,
+            width: input.columnSupported ? 380 : 0,
+          },
+          primarySidebarSearchQuery: "",
+          sidebarToggleable: false,
+          sidebarByOrientation: null,
+        }}
+      >
+        <div>
+          <InspectorColumnVisibleContext value={column.visible}>
+            <div data-testid="native-column" data-visible={String(column.visible)}>
+              {activeColumnPane?.render() ?? null}
+            </div>
+          </InspectorColumnVisibleContext>
+          <WorkspaceInspectorSheet open={sheetOpen} onClose={onClose} content={content} />
         </div>
-        <WorkspaceInspectorSheet open={sheetOpen} onClose={onClose} content={content} />
-      </div>,
+      </WorkspacePaneStateContext>,
     );
   };
 
-  // 1. Open Agent in the wide side column and expand Tools: column renders Agent + 1 active Tasks reader + expanded Tools read.
+  // 1. Open Agent in the wide side column and expand Tools: opens exactly 1 live Tasks stream + expanded Tools read.
   renderWorkspace({
     columnSupported: true,
     auxiliaryPaneVisible: true,
     collapsed: false,
     awaitingCollapseHide: false,
   });
+  await expectActiveTaskStreams(1);
   expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  expect(openedTaskStreams).toBe(1);
+  expect(activeTaskStreams).toBe(1);
+  expect(releasedTaskStreams).toBe(0);
   expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
   const toolsButton = screen.container.querySelector(
     'button[aria-label="Tools"]',
@@ -2749,18 +2809,19 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
   expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
-  // 2. Route blur or app inactive while column is open stops Tasks & Tools reads immediately without blanking the Agent header/body.
-  renderWorkspace({
-    columnSupported: true,
-    auxiliaryPaneVisible: true,
-    collapsed: false,
-    awaitingCollapseHide: false,
-    appActive: false,
-  });
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  // 2. App background or route blur through real AgentInspectorWhileVisible releases the Tasks stream
+  //    and stops Tools reads immediately without blanking the Agent header/body.
+  setAppState("background");
+  await expectActiveTaskStreams(0);
+  expect(releasedTaskStreams).toBe(1);
   expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
   expect(screen.container.textContent).toContain("Session");
+
+  setAppState("active");
+  await expectActiveTaskStreams(1);
+  expect(openedTaskStreams).toBe(2);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
 
   renderWorkspace({
     columnSupported: true,
@@ -2769,21 +2830,40 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
     awaitingCollapseHide: false,
     routeFocused: false,
   });
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  await expectActiveTaskStreams(0);
+  expect(releasedTaskStreams).toBe(2);
   expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
 
-  // Restore active column before folding.
+  // Restore active column before collapse.
   renderWorkspace({
     columnSupported: true,
     auxiliaryPaneVisible: true,
     collapsed: false,
     awaitingCollapseHide: false,
   });
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  await expectActiveTaskStreams(1);
+  expect(openedTaskStreams).toBe(3);
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(true);
 
-  // 3. Fold from wide column to narrow: no PaneSheet opens, column showInspector flips false,
-  //    Tasks unmounts and Tools stops immediately while keeping Agent chrome (never blank) until hide settles.
+  // 2b. Native-first collapse: onCollapse arrives before layout metrics drop columnSupported.
+  //     Native column visibility flips false, releasing the Tasks stream and stopping Tools immediately while retaining Agent chrome.
+  renderWorkspace({
+    columnSupported: true,
+    auxiliaryPaneVisible: true,
+    collapsed: true,
+    awaitingCollapseHide: true,
+  });
+  await expectActiveTaskStreams(0);
+  expect(releasedTaskStreams).toBe(3);
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(
+    screen.container.querySelector('[data-testid="native-column"]')?.getAttribute("data-visible"),
+  ).toBe("false");
+  expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
+
+  // 3. Fold metrics arrive while hide is still settling: no PaneSheet opens, stream stays released, Agent chrome stays mounted.
   renderWorkspace({
     columnSupported: false,
     auxiliaryPaneVisible: false,
@@ -2794,11 +2874,11 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
   expect(
     screen.container.querySelector('[data-testid="native-column"]')?.getAttribute("data-visible"),
   ).toBe("false");
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(activeTaskStreams).toBe(0);
   expect(fixturePort.calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
 
-  // Collapse hide finishes: column unmounts cleanly, no sheet at all, zero reads.
+  // Native onInspectorHide completes: column unmounts cleanly, no sheet at all, stream remains released.
   renderWorkspace({
     columnSupported: false,
     auxiliaryPaneVisible: false,
@@ -2807,7 +2887,7 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
   });
   expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
   expect(screen.container.querySelector('[data-testid="native-column"]')?.textContent).toBe("");
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(activeTaskStreams).toBe(0);
 
   // 4. Reverse direction & re-fold: open Agent while folded -> widen to column -> fold back.
   sheetRoute = "Thread-1";
@@ -2817,33 +2897,38 @@ it("never presents an empty sheet when folding from the wide Agent column and ke
     collapsed: true,
     awaitingCollapseHide: false,
   });
+  await expectActiveTaskStreams(1);
   expect(
     screen.container.querySelector('[data-testid="pane-sheet"]')?.getAttribute("data-open"),
   ).toBe("true");
   expect(screen.container.querySelector("h1")?.textContent).toBe("Agent");
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  expect(activeTaskStreams).toBe(1);
 
-  // Widen to column: sheet stops reads and dismisses, column takes over with exactly 1 active Tasks reader.
+  // Widen to column: sheet stops reads and dismisses, column takes over without opening a duplicate stream.
   renderWorkspace({
     columnSupported: true,
     auxiliaryPaneVisible: true,
     collapsed: false,
     awaitingCollapseHide: false,
   });
+  await expectActiveTaskStreams(1);
   expect(
     screen.container.querySelector('[data-testid="pane-sheet"]')?.getAttribute("data-open"),
   ).toBe("false");
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(1);
+  expect(activeTaskStreams).toBe(1);
   act(() => mocks.lastPaneSheetProps!.onDismiss!());
   expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+  expect(activeTaskStreams).toBe(1);
 
-  // Fold back again: stale sheetRoute was cleared on widen, so NO sheet opens on fold.
+  // Fold back again: stale sheetRoute was cleared on widen, so NO sheet opens and the stream releases cleanly.
   renderWorkspace({
     columnSupported: false,
     auxiliaryPaneVisible: false,
     collapsed: true,
     awaitingCollapseHide: false,
   });
+  await expectActiveTaskStreams(0);
   expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
-  expect(screen.container.querySelectorAll("[data-task-status]")).toHaveLength(0);
+  expect(activeTaskStreams).toBe(0);
+  expect(releasedTaskStreams).toBe(openedTaskStreams);
 });

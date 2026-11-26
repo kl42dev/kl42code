@@ -57,7 +57,6 @@ import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vc
 import { vcsEnvironment } from "../../state/vcs";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { LoadingScreen } from "../../components/LoadingScreen";
-import { useAppActive } from "../../lib/appState";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { isModelSelectionUnavailable } from "../../lib/modelOptions";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
@@ -122,10 +121,7 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
-import {
-  InspectorSheetContext,
-  InspectorSheetOpenContext,
-} from "../layout/workspace-inspector-sheet";
+import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import type { InspectorContent } from "../layout/inspector-panes";
 import {
   threadDetailErrorIsCurrent,
@@ -134,9 +130,8 @@ import {
   unavailableThreadReplacement,
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
-import { AgentInspector } from "./AgentInspector";
+import { AgentInspectorWhileVisible } from "./AgentInspector";
 import { useFocusedThreadTasksOpener } from "../keyboard/hardwareKeyboardCommands";
-import { isAgentInspectorReadActive } from "./agentTools.logic";
 import { resumeThread } from "./resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -1279,7 +1274,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
     active: mode,
     resetKeys: [routeThreadIdentity, cwd],
     panes: [
-      ...(mode === "preview" ? [{ key: "preview", render: renderPreview }] : []),
+      ...(mode === "preview" ? [{ key: "preview", render: renderPreview, columnOnly: true }] : []),
       ...(mode === "agent" ? [{ key: "agent", render: renderAgent }] : []),
       { key: "files", render: renderFiles, prewarm: true },
       { key: "git", render: renderGit, prewarm: true },
@@ -1320,25 +1315,4 @@ export function FullscreenThreadRouteScreen(
 function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspectorPreview>[0]) {
   const { panes } = useWorkspacePaneState();
   return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
-}
-
-/** Keeps inspector reads scoped to the active sheet or column without blanking the mounted surface. */
-function AgentInspectorWhileVisible({
-  routeFocused,
-  ...props
-}: Parameters<typeof AgentInspector>[0] & { readonly routeFocused: boolean }) {
-  const { panes, fileInspector } = useWorkspacePaneState();
-  const inSheet = use(InspectorSheetContext) !== null;
-  const sheetOpen = use(InspectorSheetOpenContext);
-  const appActive = useAppActive();
-  const active =
-    routeFocused &&
-    appActive &&
-    isAgentInspectorReadActive({
-      inSheet,
-      sheetOpen,
-      columnSupported: fileInspector.supported,
-      auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
-    });
-  return <AgentInspector {...props} active={active} />;
 }
