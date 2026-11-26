@@ -228,6 +228,8 @@ export function retryNativeInspectorCollapseHide(
 
 export function resolveNativeColumnInspector(input: {
   readonly tabActive: boolean;
+  /** False for a tab slot that exists only for its header and has never been on screen. */
+  readonly tabVisited: boolean;
   readonly columnSupported: boolean;
   readonly visible: boolean;
   readonly collapsed: boolean;
@@ -241,9 +243,13 @@ export function resolveNativeColumnInspector(input: {
 } {
   if (!input.tabActive) {
     // A hidden tab's split host never shows its inspector, so a collapse has nothing of it to
-    // present; its panes stay mounted while columns exist so their state survives the tab switch.
+    // present; a visited tab keeps its panes mounted while columns exist so their state survives
+    // the tab switch.
     const mounted =
-      input.columnSupported && !input.collapsed && hasActiveInspectorPane(input.content);
+      input.tabVisited &&
+      input.columnSupported &&
+      !input.collapsed &&
+      hasActiveInspectorPane(input.content);
     return { visible: false, content: mounted ? input.content : undefined };
   }
   if (input.awaitingCollapseHide && !input.sheetOpen) {

@@ -192,6 +192,7 @@ describe("inspector-panes presentation rules", () => {
     expect(
       resolveNativeColumnInspector({
         tabActive: true,
+        tabVisited: true,
         columnSupported: true,
         visible: true,
         collapsed: state.collapsed,
@@ -203,17 +204,13 @@ describe("inspector-panes presentation rules", () => {
     ).toEqual({ visible: true, content: agentContent });
     expect(nativeInspectorWidthForSplitHost(380, { visible: true, hideRevision: 0 })).toBe(380);
 
-    // A hidden tab's split host never shows its inspector; its panes stay mounted while columns exist
-    // and are dropped at once, with no hide to wait for, when the split collapses.
+    // A hidden tab's split host never shows its inspector. A visited tab keeps its panes mounted while
+    // columns exist and drops them at once, with no hide to wait for, when the split collapses.
     const hiddenTabRows = [
-      { label: "hidden tab, column open", visible: true, collapsed: false, content: agentContent },
-      {
-        label: "hidden tab, column closed",
-        visible: false,
-        collapsed: false,
-        content: agentContent,
-      },
-      { label: "hidden tab, collapsed", visible: true, collapsed: true, content: undefined },
+      { label: "hidden tab, column open", visited: true, visible: true, collapsed: false },
+      { label: "hidden tab, column closed", visited: true, visible: false, collapsed: false },
+      { label: "hidden tab, collapsed", visited: true, visible: true, collapsed: true },
+      { label: "header-only tab slot", visited: false, visible: true, collapsed: false },
     ] as const;
     for (const row of hiddenTabRows) {
       const hidden = syncNativeInspectorCollapseState(
@@ -235,6 +232,7 @@ describe("inspector-panes presentation rules", () => {
       expect(
         resolveNativeColumnInspector({
           tabActive: false,
+          tabVisited: row.visited,
           columnSupported: !row.collapsed,
           visible: row.visible,
           collapsed: hidden.collapsed,
@@ -244,7 +242,10 @@ describe("inspector-panes presentation rules", () => {
           retainedContent: hidden.retainedContent,
         }),
         row.label,
-      ).toEqual({ visible: false, content: row.content });
+      ).toEqual({
+        visible: false,
+        content: row.visited && !row.collapsed ? agentContent : undefined,
+      });
     }
 
     // 2. Table of unacknowledged retries, late acknowledgement, thread switch during hide, and iPad split resize.
@@ -302,6 +303,7 @@ describe("inspector-panes presentation rules", () => {
       expect(
         resolveNativeColumnInspector({
           tabActive: true,
+          tabVisited: true,
           columnSupported: scenario.layout.columnSupported,
           visible: scenario.layout.visible,
           collapsed: afterLastRetry.collapsed,
@@ -323,6 +325,7 @@ describe("inspector-panes presentation rules", () => {
       expect(
         resolveNativeColumnInspector({
           tabActive: true,
+          tabVisited: true,
           columnSupported: scenario.layout.columnSupported,
           visible: scenario.layout.visible,
           collapsed: duringThreadSwitch.collapsed,
@@ -349,6 +352,7 @@ describe("inspector-panes presentation rules", () => {
       expect(
         resolveNativeColumnInspector({
           tabActive: true,
+          tabVisited: true,
           columnSupported: scenario.layout.columnSupported,
           visible: scenario.layout.visible,
           collapsed: hiddenLate.collapsed,
@@ -393,6 +397,7 @@ describe("inspector-panes presentation rules", () => {
     expect(
       resolveNativeColumnInspector({
         tabActive: true,
+        tabVisited: true,
         columnSupported: true,
         visible: true,
         collapsed: syncedBeforeMetrics.collapsed,
@@ -417,6 +422,7 @@ describe("inspector-panes presentation rules", () => {
     expect(
       resolveNativeColumnInspector({
         tabActive: true,
+        tabVisited: true,
         columnSupported: false,
         visible: false,
         collapsed: withSheetOpening.collapsed,
