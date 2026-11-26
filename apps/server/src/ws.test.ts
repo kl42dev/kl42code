@@ -1,3 +1,5 @@
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import * as ModelGateway from "./gateway/ModelGateway.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
@@ -6,27 +8,37 @@ import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Read the repository's test certificate fixture.
+import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercise the Node TLS upgrade path.
+import * as NodeHttps from "node:https";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthStandardClientScopes,
+  AuthSettingsWriteScope,
+  ClientServerSettingsPatch,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   ORCHESTRATION_V2_WS_METHODS,
   EnvironmentId,
   EventId,
+  GatewayMutation,
   GitManagerError,
   VcsProcessSpawnError,
   MessageId,
   ProjectId,
+  ServerConfigStreamEvent,
   ThreadId,
   TurnItemId,
   ProviderDriverKind,
@@ -34,6 +46,9 @@ import {
   ProviderThreadId,
   RunId,
   SourceControlRepositoryError,
+  ThreadTaskGeneration,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
@@ -43,10 +58,10 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2ThreadShell,
   type OrchestrationProjectShell,
   type ServerConfig,
-  type ServerConfigStreamEvent,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
@@ -60,9 +75,12 @@ import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -80,6 +98,7 @@ import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./assets/AssetSigner.ts";
+import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testkit.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -90,6 +109,7 @@ import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as PiDurableProviderManagement from "./provider/PiDurableProviderManagement.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
@@ -107,6 +127,8 @@ import {
   makeTeamRelay,
   TEAM_ENROLLMENT_ID,
   TEAM_HOST_ORIGIN,
+  TEAM_LINK_TEAM_ID,
+  TEAM_LINK_TEAM_NAME,
   TEAM_RELAY_ISSUER,
   FIXTURE_UPLOAD_URL,
 } from "./cloud/TeamHostAccess.testkit.ts";
@@ -138,10 +160,13 @@ import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.t
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
+import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
@@ -167,6 +192,7 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
+import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
@@ -194,12 +220,19 @@ import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
+import { CodexProviderCapabilitiesV2 } from "./orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ThreadTaskStopService from "./orchestration-v2/ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./orchestration-v2/ThreadTaskStopStore.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { projectIdentitiesDigest } from "./orchestration-v2/ShellStream.ts";
+import * as AuthSessions from "./persistence/AuthSessions.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "./persistence/TeamHostEnrollments.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
@@ -319,6 +352,192 @@ it.effect("runs editor, remote open target and direct endpoint discovery side by
 
 const ReplayTestLayer = OrchestrationEventStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
+  Layer.provideMerge(ServerSettings.layerTest()),
+);
+
+it.effect("refreshes the policy on an empty direct replay after a project edit", () =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const thread = idleThreadProjection(liveThreadShell(ThreadId.make("thread:idle-policy"), {}));
+    const { projectId } = thread.thread;
+    const saved = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const items = yield* subscribeOrchestrationV2Thread({
+      threadId: thread.thread.id,
+      afterSequence: 0,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap(Stream.runHead),
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: () => Effect.succeed(thread),
+          getThreadSnapshot: () => Effect.die("an idle replay must not load a snapshot"),
+          streamStoredEventsFrom: () => Stream.empty,
+        }),
+      ),
+    );
+    assert.deepEqual(Option.getOrUndefined(items), {
+      kind: "synchronized",
+      contextPolicyUpdate: {
+        projectId,
+        effectiveContextPolicy: {
+          key: {
+            source: "project",
+            projectId,
+            revision: saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+          },
+          policy: { mode: "off" },
+        },
+      },
+    });
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("streams the owning project's context policy in a Team Host view", () =>
+  Effect.gen(function* () {
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const threadId = ThreadId.make("thread:team-policy");
+    const original = idleThreadProjection(liveThreadShell(threadId, {}));
+    const projectId = ProjectId.make("project:team-destination");
+    const saved = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const updates = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+    const projection = {
+      ...original,
+      effectiveContextPolicy: { key: { source: "baseline" } },
+    } as const;
+    const stream = yield* subscribeOrchestrationV2Thread(
+      { threadId, acceptBoundedSnapshot: true, requestCompletionMarker: true },
+      true,
+    ).pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadSnapshotWindow: () =>
+            Effect.succeed({ schemaVersion: 2, snapshotSequence: 1, projection }),
+          streamStoredEventsFrom: () => Stream.fromQueue(updates),
+        }),
+      ),
+    );
+    yield* stream.pipe(
+      Stream.runForEach((item) => Queue.offer(received, item)),
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    assert.include(yield* Queue.take(received), { kind: "snapshot" });
+    assert.deepEqual(yield* Queue.take(received), { kind: "synchronized" });
+    const rename = {
+      sequence: 2,
+      commandId: null,
+      event: {
+        id: EventId.make("event:team-rename"),
+        type: "thread.metadata-updated",
+        threadId,
+        payload: { ...projection.thread, title: "Renamed" },
+        occurredAt: DateTime.makeUnsafe(0),
+      },
+    } satisfies OrchestrationV2StoredEvent;
+    yield* Queue.offer(updates, rename);
+    assert.deepEqual(yield* Queue.take(received), {
+      kind: "event",
+      sequence: rename.sequence,
+      event: rename.event,
+    });
+    yield* Queue.offer(updates, {
+      sequence: 3,
+      commandId: null,
+      event: {
+        id: EventId.make("event:team-policy"),
+        type: "thread.metadata-updated",
+        threadId,
+        payload: { ...projection.thread, projectId },
+        occurredAt: DateTime.makeUnsafe(0),
+      },
+    });
+    assert.deepNestedInclude(yield* Queue.take(received), {
+      kind: "event",
+      sequence: 3,
+      effectiveContextPolicy: {
+        key: {
+          source: "project",
+          projectId,
+          revision: saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+        },
+        policy: { mode: "off" },
+      },
+    });
+    yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: null } },
+    });
+    assert.deepEqual(yield* Queue.take(received), {
+      kind: "synchronized",
+      contextPolicyUpdate: {
+        projectId,
+        effectiveContextPolicy: { key: { source: "baseline" } },
+      },
+    });
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("uses thread metadata committed during the replay's initial row read", () =>
+  Effect.gen(function* () {
+    const events = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const threadId = ThreadId.make("thread:resume-move");
+    const original = idleThreadProjection(liveThreadShell(threadId));
+    const projectId = ProjectId.make("project:resume-destination");
+    const saved = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const move = {
+      id: EventId.make("event:resume-move"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: DateTime.makeUnsafe(0),
+      payload: { ...original.thread, projectId },
+    } satisfies OrchestrationV2DomainEvent;
+    const items = yield* subscribeOrchestrationV2Thread({
+      threadId,
+      afterSequence: 0,
+      requestCompletionMarker: true,
+    }).pipe(
+      Effect.flatMap((stream) =>
+        stream.pipe(
+          Stream.takeUntil((item) => item.kind === "synchronized"),
+          Stream.runCollect,
+        ),
+      ),
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: () =>
+            events.appendAgentEvents({ events: [move] }).pipe(Effect.as(original), Effect.orDie),
+          streamStoredEventsFrom: (input) => events.readAgentEvents(input).pipe(Stream.orDie),
+        }),
+      ),
+    );
+    assert.deepEqual(
+      items.map((item) => item.kind),
+      ["event", "synchronized"],
+    );
+    assert.deepEqual(items[1], {
+      kind: "synchronized",
+      contextPolicyUpdate: {
+        projectId,
+        effectiveContextPolicy: {
+          key: {
+            source: "project",
+            projectId,
+            revision: saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+          },
+          policy: { mode: "off" },
+        },
+      },
+    });
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
 const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
@@ -396,6 +615,7 @@ const resumeSkipsUnknownTypes = (scope: "thread" | "shell") =>
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
         getShellSnapshot: () => Effect.die("shell resume must not load a full snapshot"),
+        getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
         listActiveSubagentThreadIds: () => Effect.succeed([]),
         streamStoredEventsFrom: (
           input: Parameters<
@@ -481,6 +701,7 @@ it.effect("coalesces streaming replay before synchronization and the live tail",
       Effect.flatMap(Stream.runCollect),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         ensureLegacyTranscript: () => Effect.void,
+        getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
         streamStoredEventsFrom: () =>
           Stream.unwrap(
             insert(4, "Next", false).pipe(
@@ -706,6 +927,7 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
         Effect.map((items) => Array.from(items)),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
           streamStoredEventsFrom: () => Stream.fromIterable(live),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );
@@ -840,6 +1062,11 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
 
 // Build the production RPC layer; unrelated capabilities fail if this test calls them.
 const layerUnusedConfigRpcServices = Layer.mergeAll(
+  Layer.mock(GatewayCredentials.GatewayCredentials)({
+    configuredVendors: () => Effect.succeed([]),
+    subscribeChanges: Effect.succeed(Stream.empty),
+  }),
+  ModelGateway.layer,
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SecretCheck.SecretCheck)({}),
@@ -892,14 +1119,18 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ProjectStore.ProjectStoreV2)({}),
   Layer.mock(ProviderAuthService.ProviderAuthService)({}),
   Layer.mock(ProviderInstallation.ProviderInstallation)({}),
+  Layer.mock(PiDurableProviderManagement.PiDurableProviderManagement)({}),
   Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
   Layer.mock(ProviderLatestVersions.ProviderLatestVersions)({}),
   Layer.mock(ProviderMaintenanceRunner.ProviderMaintenanceRunner)({}),
   Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
+  Layer.mock(ThreadToolsService.ThreadToolsService)({}),
   Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({}),
   Layer.mock(PullRequestService.PullRequestService)({}),
   Layer.mock(IssueService.IssueService)({}),
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+  Layer.mock(ThreadContextFiles.ThreadContextFiles)({}),
+  Layer.mock(ThreadInstructions.ThreadInstructions)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
   Layer.mock(RelayClient.RelayClient)({}),
@@ -924,6 +1155,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
   Layer.mock(ThreadManagement.ThreadManagementService)({}),
   Layer.mock(ThreadSearch.ThreadSearch)({}),
+  Layer.mock(ThreadTasksService.ThreadTasksService)({}),
   Layer.mock(UsageService.UsageService)({}),
   Layer.mock(VcsProvisioningService.VcsProvisioningService)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
@@ -977,12 +1209,342 @@ const layerSocketFixture = Layer.mergeAll(
   FetchHttpClient.layer,
 );
 
+it.effect.each([
+  { scopes: [AuthOrchestrationReadScope], withheld: true },
+  { scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope], withheld: false },
+])(
+  "context files gate host entries on filesystem read (withheld=$withheld)",
+  ({ scopes, withheld }) =>
+    Effect.gen(function* () {
+      const contextFile = (scope: string, path: string) => ({
+        scope,
+        path,
+        applicability: "expected",
+        sizeBytes: 12,
+        truncated: false,
+        skipped: false,
+        ruleUnknown: true,
+      });
+      const cwd = "/fixture/workspace";
+      const workspaceFile = contextFile("cwd", `${cwd}/AGENTS.md`);
+      const hostFiles = [
+        contextFile("user", "~/.codex/AGENTS.md"),
+        contextFile("system", "/fixture/system/AGENTS.md"),
+      ];
+      const dependencies = Layer.mergeAll(
+        layerSocketFixture,
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(ThreadContextFiles.ThreadContextFiles)({
+          list: (_, options) =>
+            Effect.succeed({
+              driver: ProviderDriverKind.make("codex"),
+              cwd,
+              ruleUnknown: true,
+              truncated: false,
+              hostEntriesWithheld: options?.includeHostEntries !== true,
+              files: options?.includeHostEntries ? [...hostFiles, workspaceFile] : [workspaceFile],
+            }),
+        }),
+      );
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("context-files-scope-test"),
+              subject: "context-files-scope-test",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(dependencies), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+      const result = yield* client[WS_METHODS.threadContextFilesList]({
+        threadId: ThreadId.make("context-files-scope-test"),
+      });
+      assert.equal(result.hostEntriesWithheld, withheld);
+      assert.deepEqual(result.files, withheld ? [workspaceFile] : [...hostFiles, workspaceFile]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
 const encodeSocketFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
+const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientServerSettingsPatch);
+const encodeConfigEvent = Schema.encodeSync(ServerConfigStreamEvent);
+const decodeConfigEvent = Schema.decodeSync(ServerConfigStreamEvent);
 const decodeSocketFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSocketExit = Schema.decodeUnknownSync(
   Schema.Struct({
     exit: Schema.Struct({ _tag: Schema.String, value: Schema.optionalKey(Schema.Unknown) }),
   }),
+);
+
+it.effect("publishes gateway key presence through settings changes and all key writes", () =>
+  Effect.gen(function* () {
+    const stored = new Map<string, Uint8Array>();
+    let secretReads = 0;
+    const secretStore = Layer.mock(ServerSecretStore.ServerSecretStore)({
+      has: (slot) => Effect.sync(() => stored.has(slot)),
+      get: (slot) =>
+        Effect.sync(() => {
+          secretReads++;
+          return Option.fromNullishOr(stored.get(slot));
+        }),
+      set: (slot, bytes) => Effect.sync(() => void stored.set(slot, bytes)),
+      remove: (slot) => Effect.sync(() => void stored.delete(slot)),
+    });
+    const configRpcServices = Layer.mergeAll(
+      layerSocketFixture,
+      Layer.fresh(layerConfigSources),
+      GatewayCredentials.layer.pipe(Layer.provide(secretStore)),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({
+        resolveAvailableEditors: () => Effect.succeed([]),
+        resolveFileManagerRevealKind: () => Effect.undefined,
+      }),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Effect.succeed([]),
+        streamChanges: Stream.never,
+      }),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({ streamChanges: Stream.make([]) }),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({ resolveTargets: () => Effect.succeed([]) }),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({
+        resolveAvailable: () => Effect.succeed([]),
+        resolve: () => Effect.succeed([]),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: process.cwd(),
+        scratchRoot: Effect.succeedNone,
+      }),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getDescriptor: Effect.succeed({
+          environmentId: EnvironmentId.make("gateway-config-test"),
+          label: "Gateway config test",
+          platform: { os: "linux", arch: "x64" },
+          serverVersion: "0.0.0",
+          capabilities: { repositoryIdentity: false, modelGatewayPresets: true },
+        }),
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        getDescriptor: () =>
+          Effect.succeed({
+            policy: "loopback-browser",
+            bootstrapMethods: [],
+            sessionMethods: ["browser-session-cookie"],
+            sessionCookieName: "config-test-session",
+          }),
+      }),
+    );
+    const scopes = [AuthOrchestrationReadScope, AuthProvidersManageScope, AuthSettingsWriteScope];
+    const rpcContext = yield* Layer.build(
+      layerWsRpc(
+        {
+          sessionId: AuthSessionId.make("gateway-config-test"),
+          subject: "gateway-config-test",
+          method: "browser-session-cookie",
+          scopes,
+        },
+        {},
+        {} as ServerBrowser.ServerBrowser["Service"],
+        () => Effect.void,
+        { secretReferences: true, trustedGatewayKeyTransport: true },
+      ).pipe(Layer.provide(configRpcServices), Layer.merge(RpcAuthorization.layer(scopes))),
+    );
+    const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(Effect.provideContext(rpcContext));
+    const events = yield* client[WS_METHODS.subscribeServerConfig]({}).pipe(
+      Stream.map((event) => decodeConfigEvent(encodeConfigEvent(event))),
+      Stream.toQueue({ capacity: "unbounded" }),
+    );
+    const snapshot = yield* Queue.take(events);
+    assert.equal(snapshot.type, "snapshot");
+    if (snapshot.type !== "snapshot") return yield* Effect.die("Missing initial config");
+    assert.deepInclude(snapshot.config, { modelGatewayConfiguredVendors: [] });
+    assert.equal(secretReads, 0);
+
+    const settings = yield* client[WS_METHODS.serverUpdateSettings]({
+      patch: decodeClientSettingsPatch({
+        defaultAutoPull: true,
+        modelGatewayConfiguredVendors: ["glm"],
+      }),
+    });
+    assert.isTrue(settings.defaultAutoPull);
+    assert.notProperty(settings, "modelGatewayConfiguredVendors");
+    assert.deepInclude(yield* client[WS_METHODS.serverGetConfig]({}), {
+      modelGatewayConfiguredVendors: [],
+    });
+    assert.equal(secretReads, 0);
+    const genericUpdate = yield* Queue.take(events);
+    assert.equal(genericUpdate.type, "settingsUpdated");
+    if (genericUpdate.type === "settingsUpdated") {
+      assert.notProperty(genericUpdate.payload, "modelGatewayConfiguredVendors");
+    }
+
+    const configure = client[WS_METHODS.serverConfigureModelGateway];
+    const key = Redacted.make("fixture-key");
+    const { instanceId } = yield* configure({
+      operation: "createPreset",
+      harness: "codex",
+      preset: "kimi",
+      label: "Codex · Kimi",
+      key,
+    });
+    const nextPresence = Stream.fromQueue(events).pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "settingsUpdated" &&
+          Object.hasOwn(event.payload, "modelGatewayConfiguredVendors"),
+      ),
+      Stream.runHead,
+    );
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["kimi"],
+    });
+    yield* configure({ operation: "replaceVendorKey", vendor: "glm", key });
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["kimi", "glm"],
+    });
+    yield* configure({ operation: "replaceVendorKey", vendor: "kimi", key });
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["kimi", "glm"],
+    });
+    assert.isDefined(instanceId);
+    yield* configure({ operation: "removePreset", instanceId: instanceId! });
+    const retained = yield* client[WS_METHODS.serverGetConfig]({});
+    assert.notProperty(retained.settings.providerInstances, instanceId!);
+    assert.deepInclude(retained, { modelGatewayConfiguredVendors: ["kimi", "glm"] });
+    yield* configure({ operation: "clearVendorKey", vendor: "kimi" });
+    assert.deepNestedInclude(Option.getOrThrow(yield* nextPresence), {
+      "payload.modelGatewayConfiguredVendors": ["glm"],
+    });
+    assert.equal(secretReads, 4);
+  }),
+);
+
+it.live.each([
+  { transport: "non-loopback plaintext", remotePeer: true, allowed: false },
+  { transport: "direct TLS", remotePeer: true, tls: true, allowed: true },
+  { transport: "direct loopback", allowed: true },
+  { transport: "loopback proxy over HTTP", forwardedProto: "http", allowed: false },
+  { transport: "loopback proxy over HTTPS", forwardedProto: "https", allowed: true },
+  {
+    transport: "loopback proxy reporting HTTP over a TLS origin connection",
+    tls: true,
+    forwardedProto: "http",
+    allowed: false,
+  },
+  {
+    transport: "non-loopback plaintext with forwarded HTTPS",
+    remotePeer: true,
+    forwardedProto: "https",
+    allowed: false,
+  },
+])(
+  "applies the gateway key transport policy over $transport",
+  ({ remotePeer, tls, forwardedProto, allowed }) =>
+    Effect.gen(function* () {
+      const createServer = () => {
+        const server = tls
+          ? NodeHttps.createServer({
+              key: NodeFS.readFileSync(
+                new URL("./peer/fixtures/localhost-key.pem", import.meta.url),
+              ),
+              cert: NodeFS.readFileSync(
+                new URL("./peer/fixtures/localhost-cert.pem", import.meta.url),
+              ),
+            })
+          : NodeHttp.createServer();
+        if (remotePeer) {
+          // Keep the listener local while exercising what the transport sees for a remote peer.
+          server.prependListener("upgrade", (request: NodeHttp.IncomingMessage) => {
+            Object.defineProperty(request.socket, "remoteAddress", { value: "192.0.2.10" });
+          });
+        }
+        return server;
+      };
+      const services = Layer.mergeAll(
+        layerSocketFixture,
+        Layer.mock(GatewayCredentials.GatewayCredentials)({ update: () => Effect.void }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateWebSocketUpgrade: () =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("gateway-transport-test"),
+              subject: "one-time-token",
+              method: "bearer-access-token",
+              scopes: AuthStandardClientScopes,
+            }),
+        }),
+        Layer.mock(SessionStore.SessionStore)({
+          cookieName: "gateway-transport-test",
+          legacyCookieName: undefined,
+          markConnected: () => Effect.void,
+          markDisconnected: () => Effect.void,
+          awaitInvalidation: () => Effect.never,
+        }),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      );
+      const context = yield* Layer.build(
+        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+          Layer.provideMerge(NodeHttpServer.layer(createServer, { host: "127.0.0.1", port: 0 })),
+          Layer.provide(services),
+          Layer.provide(layerConfigSources),
+        ),
+      );
+      const { address } = Context.get(context, HttpServer.HttpServer);
+      if (address._tag === "UnixPathAddress") throw new Error("Expected a TCP address.");
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(
+          () =>
+            new WebSocket(
+              `${tls ? "wss" : "ws"}://127.0.0.1:${address.port}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+              {
+                rejectUnauthorized: false,
+                ...(forwardedProto === undefined
+                  ? {}
+                  : { headers: { "x-forwarded-proto": forwardedProto } }),
+              },
+            ),
+        ),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      const frame = yield* Effect.promise(
+        () =>
+          new Promise<unknown>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("message", (data) => resolve(decodeSocketFrame(data.toString())));
+            socket.once("open", () => {
+              socket.send(
+                encodeSocketFrame({
+                  _tag: "Request",
+                  id: "configure",
+                  tag: WS_METHODS.serverConfigureModelGateway,
+                  payload: encodeGatewayMutation({
+                    operation: "replaceVendorKey",
+                    vendor: "glm",
+                    key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+                  }),
+                  headers: [],
+                }),
+              );
+            });
+          }),
+      );
+      assert.equal(decodeSocketExit(frame).exit._tag, allowed ? "Success" : "Failure");
+      if (!allowed) {
+        assert.nestedPropertyVal(frame, "exit.cause[0].error._tag", "GatewayConfigurationError");
+        assert.nestedPropertyVal(frame, "exit.cause[0].error.reason", "insecure-transport");
+      }
+    }).pipe(Effect.scoped),
 );
 
 it.live.each([
@@ -1052,7 +1614,7 @@ it.live.each([
     }).pipe(Effect.scoped),
 );
 
-it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
+it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] as const)(
   "closes an idle team RPC socket on %s and denies other audiences",
   (end) =>
     Effect.gen(function* () {
@@ -1070,7 +1632,12 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
                 label: "Socket test host",
                 platform: { os: "darwin", arch: "arm64" },
                 serverVersion: "0.0.0-test",
-                capabilities: { repositoryIdentity: true },
+                capabilities: {
+                  repositoryIdentity: true,
+                  threadInstructionsRead: true,
+                  threadContextFilesList: true,
+                  threadToolsReadVersion: 1,
+                },
               }),
             }),
           ),
@@ -1125,6 +1692,18 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
         },
         adminScopes,
       );
+      if (end === "link detach") {
+        yield* teamAccess.approveLink(
+          {
+            challenge: Redacted.make(yield* relay.linkChallenge()),
+            enrollmentId: TEAM_ENROLLMENT_ID,
+            teamId: TEAM_LINK_TEAM_ID,
+            teamName: TEAM_LINK_TEAM_NAME,
+            profile: "viewer",
+          },
+          adminScopes,
+        );
+      }
       const key = makeDpopKey();
       const signed = (method: "GET" | "POST", url: string, token?: string) =>
         DateTime.now.pipe(
@@ -1149,16 +1728,19 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
         ),
       );
       const authToken = yield* teamAccess.exchangeAssertion({
-        assertion: yield* relay.assertion(
-          "socket-grant",
-          key.thumbprint,
-          end === "expiry"
-            ? {
-                profile: "trusted-operator",
-                permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
-              }
-            : {},
-        ),
+        assertion:
+          end === "link detach"
+            ? yield* relay.scopedAssertion("socket-link-grant", key.thumbprint)
+            : yield* relay.assertion(
+                "socket-grant",
+                key.thumbprint,
+                end === "expiry"
+                  ? {
+                      profile: "trusted-operator",
+                      permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+                    }
+                  : {},
+              ),
         request: yield* exchangeRequest,
         client: { deviceType: "desktop" },
       });
@@ -1232,6 +1814,10 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
       );
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
+      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostLinkApproval", 1);
+      assert.nestedPropertyVal(config, "value.environment.capabilities.threadToolsReadVersion", 1);
+      assert.notNestedProperty(config, "value.environment.capabilities.threadInstructionsRead");
+      assert.notNestedProperty(config, "value.environment.capabilities.threadContextFilesList");
       assert.notNestedProperty(config, "value.directEndpoints");
       assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
       assert.equal(
@@ -1274,6 +1860,12 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
           yield* TestClock.adjust("5 seconds");
           break;
         }
+        case "link detach":
+          yield* teamAccess.detachLink(
+            { enrollmentId: TEAM_ENROLLMENT_ID, teamId: TEAM_LINK_TEAM_ID },
+            adminScopes,
+          );
+          break;
       }
       yield* Effect.promise(() => closed);
       assert.equal((yield* sessions.verify(personal.token)).sessionId, personal.sessionId);
@@ -1937,6 +2529,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
         slashCommands: provider.slashCommands,
         slashCommandsPending: true,
         skills: provider.skills,
+        skillsPending: true,
       },
     ]);
     yield* server.write(0, { _tag: "Interrupt", requestId: configRequest, interruptors: [] });
@@ -2979,4 +3572,491 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
       ),
     ),
   ),
+);
+
+const threadTaskActionTags = [
+  ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
+] as const;
+const threadTaskActionRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      (typeof threadTaskActionTags)[number]
+    > => !(threadTaskActionTags as ReadonlyArray<string>).includes(tag),
+  ),
+);
+
+it.effect(
+  "gates public Tasks action and receipt RPC handlers on the server-owned activation capability before thread lookup or replay while keeping private store/issuer independent",
+  () =>
+    Effect.gen(function* () {
+      const database = SqlitePersistence.layerMemory;
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.1-codex" };
+      const adapter = {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      };
+      const replayLayer = ProviderReplayHarness.layerWithRegistry(
+        { name: "ws-task-action-gate" },
+        ProviderAdapterRegistry.layerFromAdapters([adapter as never]),
+        { databaseLayer: database, runEffectWorker: false },
+      );
+      const gateEnabledRef = yield* Ref.make(false);
+      const readLocalCalls = yield* Ref.make(0);
+
+      const serverEnvBaseLayer = Layer.fresh(ServerEnvironment.layer).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerConfigModule.layerTest(process.cwd(), { prefix: "t3-ws-task-gate-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+            Layer.mock(ServerSecretStore.ServerSecretStore)({
+              get: () => Effect.succeedNone,
+            }),
+            Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
+              enabled: Ref.get(gateEnabledRef),
+              changes: Stream.empty,
+            }),
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      const serverEnvService = yield* ServerEnvironment.ServerEnvironment.pipe(
+        Effect.provide(serverEnvBaseLayer),
+      );
+      const realEnvId = yield* serverEnvService.getEnvironmentId;
+      const defaultDescriptor = yield* serverEnvService.getDescriptor;
+      assert.isUndefined(defaultDescriptor.capabilities.threadTaskActionsV1);
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const stopStore = yield* ThreadTaskStopStore;
+        const authSessions = yield* AuthSessions.AuthSessionRepository;
+        const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make("thread:ws-gate");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: "cmd:ws-gate-create" as never,
+          threadId,
+          projectId: ProjectId.make("project:ws-gate"),
+          title: "WS gate thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        // Pre-seed a committed receipt in the private store (e.g. from WP2d/composer) to prove
+        // the private store remains reachable while the public WS gate is closed.
+        const privateOpId = "00000000-0000-4000-8000-000000009001" as ThreadTaskRequestId;
+        yield* stopStore.insertOperation({
+          operationId: privateOpId,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: realEnvId,
+          principal: "ws-gate-operator",
+          audience: "ordinary",
+          canonicalRequestDigest: "1".repeat(64),
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "a".repeat(64) as ThreadTaskKey,
+              action: "removeQueued",
+              expectedGeneration: "2".repeat(64) as ThreadTaskGeneration,
+              targetKind: "sync",
+              outcome: { state: "confirmed", disposition: "removed" },
+            },
+          ],
+        });
+
+        const tasksReadLayer = Layer.succeed(
+          ThreadTasksService.ThreadTasksService,
+          ThreadTasksService.ThreadTasksService.of({
+            readLocal: ({ owner }) =>
+              Ref.update(readLocalCalls, (n) => n + 1).pipe(
+                Effect.as({
+                  owner,
+                  ownerAvailability: "complete" as const,
+                  sources: [],
+                  rows: [],
+                  candidates: [],
+                  backgroundOwners: [],
+                }),
+              ),
+            readSnapshot: () => Effect.die("unused"),
+            subscribe: () => Stream.empty,
+          }),
+        );
+        const stopServiceWithRead = Layer.fresh(ThreadTaskStopService.layer).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+              Layer.succeed(ThreadTaskStopStore, stopStore),
+              Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+              Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+              ManagedPolicy.layerTest().pipe(Layer.orDie),
+              tasksReadLayer,
+            ),
+          ),
+        );
+        const serverEnvLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, serverEnvService);
+
+        const dependencies = Layer.mergeAll(
+          layerUnusedConfigRpcServices,
+          Layer.fresh(layerConfigSources),
+          Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+          Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+          Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+          Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({}),
+          Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({}),
+          Layer.mock(ThreadManagement.ThreadManagementService)({}),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(AgentSessionImporter.AgentSessionImporter)({}),
+          Layer.mock(AcpRegistrySessions.AcpRegistrySessions)({}),
+          Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+          Layer.succeed(SqlClient.SqlClient, sql),
+          serverEnvLayer,
+          stopServiceWithRead,
+        );
+
+        const client = yield* RpcTest.makeClient(threadTaskActionRpcs).pipe(
+          Effect.provide(
+            layerWsRpc(
+              {
+                sessionId: AuthSessionId.make("ws-gate-session"),
+                subject: "ws-gate-operator",
+                method: "browser-session-cookie",
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              },
+              {},
+              yield* ServerBrowser.ServerBrowser,
+              () => Effect.void,
+              { secretReferences: true },
+            ).pipe(
+              Layer.provide(dependencies),
+              Layer.merge(
+                RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
+              ),
+            ),
+          ),
+        );
+
+        // Activation OFF: public applyThreadTaskAction returns unsupported BEFORE thread lookup,
+        // replay lookup, or readLocal even when ThreadTasksService is wired!
+        const missingThreadApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction](
+          {
+            threadId: ThreadId.make("thread:does-not-exist"),
+            requestId: privateOpId,
+            selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+          },
+        ).pipe(Effect.flip);
+        assert.strictEqual(missingThreadApply._tag, "ThreadTasksError");
+        if (missingThreadApply._tag !== "ThreadTasksError")
+          return assert.fail("expected ThreadTasksError");
+        assert.strictEqual(missingThreadApply.reason, "unsupported");
+        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
+
+        const liveThreadApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+          threadId,
+          requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
+          selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+        }).pipe(Effect.flip);
+        assert.strictEqual(liveThreadApply._tag, "ThreadTasksError");
+        if (liveThreadApply._tag !== "ThreadTasksError")
+          return assert.fail("expected ThreadTasksError");
+        assert.strictEqual(liveThreadApply.reason, "unsupported");
+        assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
+        assert.isTrue(
+          Option.isNone(
+            yield* stopStore.getOperation(
+              "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
+            ),
+          ),
+        );
+
+        // Activation OFF: public getThreadTaskStop returns unavailable BEFORE reading the store!
+        const gatedRead = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+          threadId,
+          page: { kind: "history" },
+        }).pipe(Effect.flip);
+        assert.strictEqual(gatedRead._tag, "ThreadTasksError");
+        if (gatedRead._tag !== "ThreadTasksError") return assert.fail("expected ThreadTasksError");
+        assert.strictEqual(gatedRead.reason, "unavailable");
+
+        // Private store remains independently reachable while the public WS gate is OFF.
+        assert.isTrue(Option.isSome(yield* stopStore.getOperation(privateOpId)));
+
+        // Activation ON (same descriptor source): both descriptor and handlers open together.
+        yield* Ref.set(gateEnabledRef, true);
+        assert.isTrue((yield* serverEnvService.getDescriptor).capabilities.threadTaskActionsV1);
+        const openedApply = yield* client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+          threadId,
+          requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
+          selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
+        });
+        assert.strictEqual(openedApply.receipt.totals.refused, 1);
+        assert.strictEqual(yield* Ref.get(readLocalCalls), 1);
+
+        const openedRead = yield* client[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+          threadId,
+          page: { kind: "history" },
+        });
+        assert.strictEqual(openedRead.kind, "history");
+        if (openedRead.kind === "history") {
+          assert.isAtLeast(openedRead.receipts.length, 2);
+        }
+      }).pipe(Effect.provide(Layer.mergeAll(database, replayLayer)));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "propagates Team Host profile into config and lifecycle (welcome/ready) descriptors and wires Tasks WS read/relay while keeping write stubs unavailable",
+  () =>
+    Effect.gen(function* () {
+      const envId = EnvironmentId.make("env:team-host-tasks");
+      const threadId = ThreadId.make("thread:ws-tasks");
+      const epoch = "00000000-0000-4000-8000-000000000042";
+      const observedAuthorities: Array<ThreadTasksService.ThreadTasksAuthority> = [];
+      const hostDescriptor = {
+        environmentId: envId,
+        label: "Team Host",
+        serverVersion: "0.0.0-test",
+        platform: { os: "linux" as const, arch: "x64" as const },
+        capabilities: {
+          repositoryIdentity: true as const,
+          threadTasksV1: true as const,
+          peerThreadTasksRelayV1: true as const,
+          linkThreadTasksReadV1: true as const,
+          // Verify Addendum P3-3 gating when WP2a/WP2d later enable action flags on the host descriptor.
+          threadTaskActionsV1: true as const,
+          remoteComposerStopReadV1: true as const,
+        },
+      };
+      const lifecycleEvents = [
+        {
+          version: 1 as const,
+          sequence: 1,
+          type: "welcome" as const,
+          payload: { environment: hostDescriptor, cwd: "/secret/host/path", projectName: "demo" },
+        },
+        {
+          version: 1 as const,
+          sequence: 2,
+          type: "ready" as const,
+          payload: { environment: hostDescriptor, at: "2026-11-24T00:00:00.000Z" },
+        },
+      ];
+      const makeClient = (profile: "viewer" | "trusted-operator" | undefined) => {
+        const scopes =
+          profile === undefined ? AuthStandardClientScopes : [...TEAM_HOST_PERMISSIONS[profile]];
+        const dependencies = Layer.mergeAll(
+          layerSocketFixture,
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+            getDescriptor: () =>
+              Effect.succeed({
+                mode: "token" as const,
+                bootstrapMethods: [],
+                sessionMethods: ["dpop-access-token" as const],
+              } as never),
+          }),
+          Layer.mock(ServerEnvironment.ServerEnvironment)({
+            getEnvironmentId: Effect.succeed(envId),
+            getDescriptor: Effect.succeed(hostDescriptor),
+          }),
+          Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
+            snapshot: Effect.succeed({ sequence: 2, events: lifecycleEvents }),
+            stream: Stream.empty,
+          }),
+          Layer.mock(ThreadTasksService.ThreadTasksService)({
+            subscribe: ({ authority }) => {
+              observedAuthorities.push(authority);
+              return Stream.make(
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision: 1,
+                  kind: "reset" as const,
+                  totalCount: 0,
+                  ownerAvailability: "complete" as const,
+                },
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision: 1,
+                  kind: "ready" as const,
+                  totalCount: 0,
+                  finalChunkIndex: null,
+                },
+              );
+            },
+          }),
+          Layer.mock(PeerThreadRelay.PeerThreadRelay)({
+            subscribeTasks: () =>
+              Stream.make(
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision: 1,
+                  kind: "reset" as const,
+                  totalCount: 0,
+                  ownerAvailability: "complete" as const,
+                },
+                {
+                  version: 1 as const,
+                  epoch,
+                  revision: 1,
+                  kind: "ready" as const,
+                  totalCount: 0,
+                  finalChunkIndex: null,
+                },
+              ),
+          }),
+        );
+        return RpcTest.makeClient(WsRpcGroup).pipe(
+          Effect.provide(
+            layerWsRpc(
+              {
+                sessionId: AuthSessionId.make(`session:${profile ?? "ordinary"}`),
+                subject: profile ?? "ordinary",
+                method: "dpop-access-token",
+                scopes,
+                ...(profile === undefined
+                  ? {}
+                  : {
+                      teamHost: {
+                        enrollmentId: TEAM_ENROLLMENT_ID,
+                        profile,
+                        deadlineNanos: BigInt(Number.MAX_SAFE_INTEGER),
+                      },
+                    }),
+              },
+              {},
+              ServerBrowser.ServerBrowser.of({} as never),
+              () => Effect.void,
+              { secretReferences: true },
+            ).pipe(
+              Layer.provide(dependencies),
+              Layer.merge(
+                RpcAuthorization.layer(
+                  scopes,
+                  undefined,
+                  profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
+                ),
+              ),
+            ),
+          ),
+        );
+      };
+
+      // Viewer: sees threadTasksV1, NEVER threadTaskActionsV1 or remoteComposerStopReadV1 (config + welcome + ready)
+      const viewer = yield* makeClient("viewer");
+      const viewerConfig = yield* viewer[WS_METHODS.serverGetConfig]({});
+      assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
+      assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
+      assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
+      const viewerLife = yield* viewer[WS_METHODS.subscribeServerLifecycle]({}).pipe(
+        Stream.take(2),
+        Stream.runCollect,
+      );
+      for (const ev of viewerLife) {
+        if (ev.type === "welcome" || ev.type === "ready") {
+          assert.isTrue(ev.payload.environment.capabilities.threadTasksV1);
+          assert.isUndefined(ev.payload.environment.capabilities.threadTaskActionsV1);
+          assert.isUndefined(ev.payload.environment.capabilities.remoteComposerStopReadV1);
+        }
+      }
+      const viewerTasks = yield* viewer[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({
+        threadId,
+      }).pipe(Stream.runCollect);
+      assert.deepEqual(
+        viewerTasks.map((f) => f.kind),
+        ["reset", "ready"],
+      );
+
+      // Trusted-operator: sees threadTasksV1 AND allowlisted action flags when present on host descriptor (config + welcome + ready)
+      const operator = yield* makeClient("trusted-operator");
+      const operatorConfig = yield* operator[WS_METHODS.serverGetConfig]({});
+      assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
+      assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
+      assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
+      const operatorLife = yield* operator[WS_METHODS.subscribeServerLifecycle]({}).pipe(
+        Stream.take(2),
+        Stream.runCollect,
+      );
+      for (const ev of operatorLife) {
+        if (ev.type === "welcome" || ev.type === "ready") {
+          assert.isTrue(ev.payload.environment.capabilities.threadTasksV1);
+          assert.isTrue(ev.payload.environment.capabilities.threadTaskActionsV1);
+          assert.isTrue(ev.payload.environment.capabilities.remoteComposerStopReadV1);
+        }
+      }
+      yield* operator[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
+        Stream.runCollect,
+      );
+
+      // Ordinary client: direct Tasks subscribe + peer relay subscribe work, write/stop stubs stay unavailable.
+      const ordinary = yield* makeClient(undefined);
+      yield* ordinary[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
+        Stream.runCollect,
+      );
+      const relayed = yield* ordinary[WS_METHODS.peerLinksSubscribeThreadTasks]({
+        environmentId: envId,
+        threadId,
+      }).pipe(Stream.runCollect);
+      assert.deepEqual(
+        relayed.map((f) => f.kind),
+        ["reset", "ready"],
+      );
+      const stopReadExit = yield* ordinary[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+        threadId,
+        page: { kind: "history" },
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(stopReadExit));
+      const applyExit = yield* ordinary[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+        threadId,
+        requestId: epoch,
+        selection: { kind: "all", actionSetStamp: "0".repeat(64) },
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(applyExit));
+
+      assert.deepEqual(
+        observedAuthorities.map((a) => a.audience),
+        ["viewer", "trusted-operator", "ordinary"],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
 );

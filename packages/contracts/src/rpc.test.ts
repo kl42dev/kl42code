@@ -1,12 +1,42 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
 import { AssetCreateUrlResult, AttachmentCreateUploadUrlResult } from "./assets.ts";
+import { GatewayMutation } from "./modelGateway.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
 
+const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
+
 describe("WebSocket RPC contracts", () => {
+  it("redacts model gateway key input, including full malformed RPC payloads", () => {
+    const decode = Schema.decodeUnknownResult(GatewayMutation);
+    const key = SecureRandom.uuidV4Unsafe();
+    const decoded = Result.getOrThrow(
+      decode({ operation: "replaceVendorKey", vendor: "glm", key }),
+    );
+    expect(decoded.operation).toBe("replaceVendorKey");
+    if (decoded.operation !== "replaceVendorKey") throw new Error("Expected a key mutation.");
+    expect(Redacted.isRedacted(decoded.key)).toBe(true);
+    expect(JSON.stringify(decoded).includes(key)).toBe(false);
+    expect(encodeGatewayMutation(decoded).operation).toBe("replaceVendorKey");
+
+    for (const payload of [
+      { operation: "replaceVendorKey", vendor: "unknown", key },
+      { operation: "replaceVendorKey", vendor: "glm", key: { value: key } },
+      { operation: "replaceVendorKey", vendor: "glm", key: `bad\n${key}` },
+      key,
+    ]) {
+      const result = decode(payload);
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) expect(result.failure.message.includes(key)).toBe(false);
+    }
+  });
+
   it("only accepts asset and upload URLs on their own server routes", () => {
     const decodeAsset = Schema.decodeUnknownExit(AssetCreateUrlResult);
     const decodeUpload = Schema.decodeUnknownExit(AttachmentCreateUploadUrlResult);

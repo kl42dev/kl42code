@@ -64,6 +64,14 @@ saved totals first, then updates them when Cursor's API responds.
 If recent work is missing or a new model shows no cost, refresh to rescan session history and
 update model pricing.
 
+For Kimi and GLM coding-plan presets, open the thread's **Agent** panel to see observed token
+usage. The available breakdowns depend on the provider and model. A partial reading shows the
+tokens T3 could measure when some responses or counters are missing or their coverage is uncertain.
+Coding plans are subscriptions.
+Preset turns contribute tokens to the thread totals and have no per-turn price. Billing and
+remaining quotas are available from the subscription provider. The global **Usage** overview
+covers regular provider history.
+
 ## Set custom model prices
 
 On web or desktop, open the environment dropdown on **Usage**, then choose **Model prices** to add,

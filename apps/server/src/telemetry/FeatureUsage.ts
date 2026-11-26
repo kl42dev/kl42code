@@ -1,4 +1,8 @@
-import { type OrchestrationV2Command, WS_METHODS } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  type OrchestrationV2Command,
+  WS_METHODS,
+} from "@t3tools/contracts";
 
 export interface FeatureUsage {
   readonly feature: string;
@@ -78,6 +82,15 @@ const METHOD_FEATURES: Readonly<Record<string, (payload: Payload) => FeatureUsag
   [WS_METHODS.sourceControlSignInStart]: () => ({ feature: "source_control.sign_in" }),
   [WS_METHODS.serverUpsertKeybinding]: () => ({ feature: "keybinding.customize" }),
   [WS_METHODS.guestShareCreate]: () => ({ feature: "guest_share.create" }),
+  [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (payload) => {
+    const selection = payload.selection;
+    if (typeof selection === "object" && selection !== null) {
+      const record = selection as Payload;
+      if (record.kind === "all") return use("thread_tasks.action", "all");
+      if (record.kind === "row") return use("thread_tasks.action", literal(record, "action"));
+    }
+    return use("thread_tasks.action");
+  },
 };
 
 /** The feature a dispatched command uses, or undefined when it is not a tracked feature. */

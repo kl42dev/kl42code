@@ -201,7 +201,7 @@ describe("createManagedRelayQueryManager", () => {
     }),
   );
 
-  it.effect("uses an opaque token for Registry only and invalidates it on rejection", () =>
+  it.effect("only submits the WS Connect token to its issuing relay", () =>
     Effect.gen(function* () {
       const client = createClient({
         registry: {} as NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
@@ -209,11 +209,20 @@ describe("createManagedRelayQueryManager", () => {
       registry.set(managedRelaySessionAtom, {
         kind: "ws-connect",
         accountId: "account-1",
+        registryOrigin: "https://relay.example.test",
         readAccessToken: () => Effect.succeed("opaque-token"),
         onUnauthorized: () => registry.set(managedRelaySessionAtom, null),
       });
 
       expect(registry.get(hostedManagedRelaySessionAtom)).toBeNull();
+      const wrongRelay = { ...client, relayUrl: "https://other.example.test" };
+      const request = vi.fn(() => Effect.void);
+      const mismatch = yield* withConnectRegistry(registry, "account-1", request).pipe(
+        Effect.provideService(ManagedRelay.ManagedRelayClient, wrongRelay),
+        Effect.result,
+      );
+      expect(mismatch._tag).toBe("Failure");
+      expect(request).not.toHaveBeenCalled();
       const error = yield* withConnectRegistry(registry, "account-1", (_api, headers) => {
         expect(headers.authorization).toBe("Bearer opaque-token");
         return Effect.fail(

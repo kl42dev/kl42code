@@ -305,6 +305,7 @@ it.effect.each([
     "runtime_mode_escalation_denied",
   ],
   ["writes_threads", supervised, { threadId: "thread:missing" }, "ran"],
+  ["writes_threads", linkedClient, { threadId: "thread:missing" }, "thread_not_found"],
 
   ["starts_threads", supervised, {}, "approval-required/default"],
   ["starts_threads", supervised, { runtimeMode: "full-access" }, "runtime_mode_escalation_denied"],
@@ -362,6 +363,57 @@ it.effect("refuses a change when the calling thread cannot be read", () =>
       ),
     ),
   ),
+);
+
+it.effect(
+  "fails closed for a fenced link when an explicit thread appears only on a second lookup",
+  () => {
+    const racedThreadId = ThreadId.make("thread:raced-user");
+    let lookups = 0;
+    let handlerRan = false;
+    const RacedToolkit = Toolkit.make(
+      Tool.make("writes_threads", {
+        ...probe,
+        parameters: Schema.Struct({ threadId: Schema.optional(ThreadId) }),
+      }),
+    );
+    const server = McpHttpServer.toolkitRegistration(
+      RacedToolkit,
+      McpToolAccess.toLayer(RacedToolkit, {
+        writes_threads: McpToolAccess.writesThreads(
+          (input) => [input.threadId],
+          (input) =>
+            Effect.gen(function* () {
+              handlerRan = true;
+              const threads = yield* ThreadManagement.ThreadManagementService;
+              const shell = yield* threads.getThreadShell(input.threadId!).pipe(Effect.orDie);
+              return { ran: shell === null ? "missing" : "mutated" };
+            }),
+        ),
+      }),
+    ).pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provideMerge(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (threadId) => {
+            if (threadId !== racedThreadId) return Effect.succeed(null);
+            lookups += 1;
+            // First lookup (guard) sees no thread; second lookup (handler) sees a newly created user thread.
+            if (lookups === 1) return Effect.succeed(null);
+            return Effect.succeed(liveThreadShell(threadId, { runtimeMode: "approval-required" }));
+          },
+        }),
+      ),
+    );
+    return call("writes_threads", linkedClient, { threadId: racedThreadId }).pipe(
+      Effect.map((outcome) => {
+        expect(outcome).toBe("thread_not_found");
+        expect(lookups).toBe(1);
+        expect(handlerRan).toBe(false);
+      }),
+      Effect.provide(server),
+    );
+  },
 );
 
 const box = EnvironmentId.make("environment-box");

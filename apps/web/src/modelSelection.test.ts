@@ -83,6 +83,32 @@ function settingsWithProviderInstances(): UnifiedSettings {
 }
 
 describe("scoped default model selections", () => {
+  it("offers gateway models for threads and leaves them out of text generation", () => {
+    const gateway: ServerProvider = {
+      ...provider({
+        instanceId: "model-gateway-fixture",
+        models: ["glm-5.3"],
+        supportsTextGeneration: false,
+      }),
+      displayName: "Codex · GLM",
+      gatewayStatus: { preset: "glm", readiness: "ready", keyConfigured: true },
+    };
+    const providers = [gateway, provider({ instanceId: "codex", models: ["gpt-6"] })];
+    expect(
+      getCustomModelOptionsByInstance(DEFAULT_UNIFIED_SETTINGS, providers)
+        .get(gateway.instanceId)
+        ?.map((model) => model.slug),
+    ).toContain("glm-5.3");
+    expect(
+      getTextGenerationModelOptionsByInstance(
+        DEFAULT_UNIFIED_SETTINGS,
+        providers,
+        gateway.instanceId,
+        "glm-5.3",
+      ).has(gateway.instanceId),
+    ).toBe(false);
+  });
+
   // regression: #27997 equal automatic defaults can resolve to different providers
   it("compares automatic defaults using each environment's models", () => {
     const codex = {

@@ -1,8 +1,9 @@
 import { isLinkedThreadWorking, linkedThreadFailure } from "@t3tools/client-runtime/linked-thread";
+import { managedThreadRecovery } from "@t3tools/client-runtime/state/thread-execution";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { EyeIcon, PlugIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { EyeIcon, InfoIcon, PlugIcon } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { type LinkedThreadSurface, linkedThreadTitle } from "../../linkedThreadSurface";
@@ -14,6 +15,7 @@ import {
 } from "../../state/linkedThreadView";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
 import { Button } from "../ui/button";
+import { LinkedAgentPanel } from "./AgentPanel";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
 import { ComposerSurface } from "./ComposerSurface";
 import {
@@ -25,10 +27,11 @@ import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 import type { MessagesTimelineHistoryControls } from "./MessagesTimeline";
 import { ReadOnlyThreadTimeline } from "./ReadOnlyThreadTimeline";
+import { managedHostRecoveryBannerItem } from "./ThreadActivityBanners";
 
 /**
  * Stands where a composer would: the thread takes no messages from here. `action` is the one way
- * forward it offers, and `notice` what came of it.
+ * forward it offers, and `notices` what came of it.
  */
 function LinkedThreadComposer(props: {
   /** The linked environment the thread is on. */
@@ -37,13 +40,15 @@ function LinkedThreadComposer(props: {
   readonly via: string;
   readonly working: boolean;
   readonly action?: ReactNode;
-  readonly notice?: ComposerBannerStackItem | null;
+  readonly notices?: ReadonlyArray<ComposerBannerStackItem>;
 }) {
   const { label, via } = props;
   const gt = useGT();
   return (
     <div className="chat-composer-lane flex shrink-0 flex-col gap-1 pt-1.5 pb-4 sm:pt-2 sm:pb-5">
-      {props.notice ? <ComposerBannerStack items={[props.notice]} detached /> : null}
+      {props.notices && props.notices.length > 0 ? (
+        <ComposerBannerStack items={props.notices} detached />
+      ) : null}
       <ComposerSurface.Shell>
         <ComposerSurface.Host>
           <div className="relative z-10">
@@ -91,6 +96,8 @@ export function LinkedThread(props: {
   const via = useEnvironment(surface.viaEnvironmentId)?.label ?? gt("this environment");
   const { view, error, retry } = useLinkedThreadView(panelRef, surface, props.visible);
   const [turnItemSource] = useState(() => linkedThreadItemSource(surface));
+  const [showAgent, setShowAgent] = useState(false);
+  const agentToggleRef = useRef<HTMLButtonElement>(null);
   const label = surface.label;
   const projection = view?.thread.projection ?? null;
   const connection = useConnectLinkedEnvironment(panelRef, surface);
@@ -165,6 +172,20 @@ export function LinkedThread(props: {
     </p>
   ));
   const working = projection !== null && isLinkedThreadWorking(projection);
+  const recovery =
+    projection === null ? null : (managedThreadRecovery(projection)?.recovery ?? null);
+  const recoveryNotice =
+    recovery === null
+      ? null
+      : managedHostRecoveryBannerItem(
+          surface.environmentId,
+          { recovery, retryTarget: undefined },
+          m,
+        );
+  const composerNotices = [
+    ...(recoveryNotice === null ? [] : [recoveryNotice]),
+    ...(connectNotice === null ? [] : [connectNotice]),
+  ];
   const historyControls: MessagesTimelineHistoryControls | undefined =
     view === null || view.thread.historyCursor === null
       ? undefined
@@ -174,6 +195,65 @@ export function LinkedThread(props: {
           error: view.history.failed ? gt("Could not load earlier turns. Try again.") : null,
           onLoadEarlier: view.loadEarlier,
         };
+  const connectStable = useStableCallback(() => {
+    void connect();
+  });
+  const toggleAgentPanel = () => {
+    setShowAgent((open) => {
+      if (open) {
+        queueMicrotask(() => agentToggleRef.current?.focus({ preventScroll: true }));
+      }
+      return !open;
+    });
+  };
+  const agentPanel = showAgent ? (
+    <LinkedAgentPanel
+      target={surface}
+      panelRef={panelRef}
+      visible={props.visible}
+      onConnect={connectStable}
+      focusOnMount
+    />
+  ) : null;
+  const linkedThreadFooter = (
+    <>
+      {failure === null ? null : (
+        <div className="chat-composer-lane shrink-0 pb-2">
+          <div className="chat-content-lane">
+            <Alert variant="warning">
+              <AlertTitle>{failure.title}</AlertTitle>
+              <AlertDescription>
+                {failure.detail} <T>Showing what was read before.</T>
+              </AlertDescription>
+              {retryAction}
+            </Alert>
+          </div>
+        </div>
+      )}
+      <LinkedThreadComposer
+        label={label}
+        via={via}
+        working={working}
+        notices={composerNotices}
+        action={
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              ref={agentToggleRef}
+              type="button"
+              size="icon-sm"
+              variant="outline"
+              aria-pressed={showAgent}
+              aria-label={showAgent ? gt("Close agent panel") : gt("Open agent panel")}
+              onClick={toggleAgentPanel}
+            >
+              <InfoIcon aria-hidden />
+            </Button>
+            {connectAction}
+          </div>
+        }
+      />
+    </>
+  );
   return (
     // `data-chat-canvas` gives the timeline the side gutters it has in a thread's own chat.
     <div
@@ -206,14 +286,9 @@ export function LinkedThread(props: {
               )}
             </div>
           </div>
-          <LinkedThreadComposer
-            label={label}
-            via={via}
-            working={false}
-            notice={connectNotice}
-            action={connectAction}
-          />
         </>
+      ) : agentPanel ? (
+        <div className="min-h-0 flex-1">{agentPanel}</div>
       ) : (
         <ReadOnlyThreadTimeline
           // No ":" so the timeline finds no environment thread behind the key.
@@ -226,31 +301,19 @@ export function LinkedThread(props: {
           onFileOpen={ignore}
           renderHtmlRender={renderHtmlRender}
         >
-          {() => (
-            <>
-              {failure === null ? null : (
-                <div className="chat-composer-lane shrink-0 pb-2">
-                  <div className="chat-content-lane">
-                    <Alert variant="warning">
-                      <AlertTitle>{failure.title}</AlertTitle>
-                      <AlertDescription>
-                        {failure.detail} <T>Showing what was read before.</T>
-                      </AlertDescription>
-                      {retryAction}
-                    </Alert>
-                  </div>
-                </div>
-              )}
-              <LinkedThreadComposer
-                label={label}
-                via={via}
-                working={working}
-                notice={connectNotice}
-                action={connectAction}
-              />
-            </>
-          )}
+          {() => null}
         </ReadOnlyThreadTimeline>
+      )}
+      {projection === null ? (
+        <LinkedThreadComposer
+          label={label}
+          via={via}
+          working={false}
+          notices={connectNotice === null ? [] : [connectNotice]}
+          action={connectAction}
+        />
+      ) : (
+        linkedThreadFooter
       )}
     </div>
   );

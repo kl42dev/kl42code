@@ -15,6 +15,7 @@ import {
   ContextHandoffId,
   ContextTransferId,
   EventId,
+  ForwardCompatibleOptional,
   GuestMessageId,
   GuestShareId,
   IsoDateTime,
@@ -41,8 +42,27 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import {
+  THREAD_TOOLS_READ_METHOD,
+  ThreadToolsReadInput,
+  ThreadToolsSnapshot,
+  ToolkitPolicySummary,
+} from "./threadTools.ts";
+import { ManagedProviderRunRecovery } from "./managedProviderHost.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
+import {
+  ContextPolicyAutomaticCompaction,
+  ContextPolicyBinding,
+  ContextPolicyBindingEpoch,
+  type ContextPolicyEffectiveKey,
+  ContextPolicyGate,
+  ContextPolicyMeasurement,
+  ContextPolicyNegotiation,
+  ContextPolicySnapshot,
+  ContextRescueOrder,
+  ThreadContextPolicy,
+} from "./contextPolicy.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
@@ -88,6 +108,8 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import { PROJECT_TRACKED_FOLDERS_MAX } from "./project.ts";
 import {
+  ThreadUsageTotals,
+  TurnCost,
   TurnTokenUsage,
   ToolActivitySurface,
   ToolActivityIcon,
@@ -244,6 +266,7 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   reasoningOutputTokens: Schema.optional(NonNegativeInt),
   promptCacheTtlMs: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  policyMeasurement: Schema.optionalKey(ContextPolicyMeasurement),
   promptCacheExpiresAt: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });
@@ -290,6 +313,7 @@ export type OrchestrationV2SessionCapabilities = typeof OrchestrationV2SessionCa
 export const OrchestrationV2ThreadCapabilities = Schema.Struct({
   canCreateEmptyThread: Schema.Boolean,
   canReadThreadSnapshot: Schema.Boolean,
+  // Adapter opt-in for conversation rollback, including rollback by retaining and replaying history.
   canRollbackThread: Schema.Boolean,
   canForkThread: Schema.Boolean,
   canForkFromTurn: Schema.Boolean,
@@ -335,6 +359,7 @@ export const OrchestrationV2ToolCapabilities = Schema.Struct({
   emitsToolStarted: Schema.Boolean,
   emitsToolCompleted: Schema.Boolean,
   emitsToolOutput: Schema.Boolean,
+  // The adapter can deliver T3 MCP servers; a particular agent may require MCP negotiation.
   supportsMcpTools: Schema.Boolean,
   supportsDynamicToolCallbacks: Schema.Boolean,
   /** The agent can mark background work it resumes from, so the thread holds as waiting. */
@@ -387,6 +412,7 @@ export type OrchestrationV2ContextCapabilities = typeof OrchestrationV2ContextCa
 export const OrchestrationV2CheckpointCapabilities = Schema.Struct({
   appCanCheckpointFilesystem: Schema.Boolean,
   supportsNestedCheckpointScopes: Schema.Boolean,
+  // Native history truncation. Replay rollback instead needs the synthetic handoff channel.
   providerCanRollbackConversation: Schema.Boolean,
   providerRollbackReturnsSnapshot: Schema.Boolean,
   providerCanReadConversationSnapshot: Schema.Boolean,
@@ -542,6 +568,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
   activePromptSkills: Schema.optional(StoredActivePromptSkills),
   /** A reset dropped an explicit override, so its conversation may still hold earlier prompts. */
   activePromptsReset: Schema.optional(Schema.Boolean),
+  contextPolicy: Schema.optionalKey(ThreadContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(CommandId),
+  contextPolicyGate: Schema.optionalKey(ContextPolicyGate),
+  contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
+  contextRescueOrderRevision: Schema.optionalKey(CommandId),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -575,6 +606,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
       }),
     ),
   ),
+  toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2AppThread = typeof OrchestrationV2AppThread.Type;
@@ -807,6 +839,23 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+const ProviderContinuationSession = Schema.Struct({
+  id: ProviderSessionId,
+  generation: Schema.optional(TrimmedNonEmptyString),
+});
+
+const ProviderContinuationBinding = Schema.Struct({
+  ...ProviderContinuationSession.fields,
+  nativeThreadId: TrimmedNonEmptyString,
+});
+
+/**
+ * @public Closed set of queue hold reasons; absent means today's automatic hold.
+ * Later packages (context policy, tool switches) can add their own reasons here.
+ */
+export const OrchestrationV2QueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+export type OrchestrationV2QueueHoldReason = typeof OrchestrationV2QueueHoldReason.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -820,7 +869,12 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
+  queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
+  managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   steerWhenReadyRunId: Schema.optional(RunId),
+  providerContinuation: Schema.optional(ProviderContinuationBinding),
+  contextPolicy: Schema.optionalKey(ContextPolicySnapshot),
+  automaticCompaction: Schema.optionalKey(ContextPolicyAutomaticCompaction),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -1019,6 +1073,15 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+/** @public Owner coordinates for WP1b/WP2b task producers and projection reads. */
+export const OrchestrationV2TaskOwner = Schema.Struct({
+  providerSessionId: ProviderSessionId,
+  runAttemptId: Schema.optionalKey(RunAttemptId),
+  providerTurnId: Schema.optionalKey(ProviderTurnId),
+});
+/** @public */
+export type OrchestrationV2TaskOwner = typeof OrchestrationV2TaskOwner.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -1029,6 +1092,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   driver: ProviderDriverKind,
   providerInstanceId: ProviderInstanceId,
   providerThreadId: Schema.NullOr(ProviderThreadId),
+  taskOwner: Schema.optionalKey(OrchestrationV2TaskOwner),
   childThreadId: Schema.NullOr(ThreadId),
   remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
   nativeTaskRef: Schema.NullOr(OrchestrationV2ProviderRef),
@@ -1041,6 +1105,9 @@ export const OrchestrationV2Subagent = Schema.Struct({
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
+  // When set, narrows `cancelledRunId` to a single attempt so a same-run replacement attempt
+  // (such as `restart_active`) is not treated as cancelled by an earlier attempt's stop.
+  cancelledAttemptId: Schema.optional(RunAttemptId),
   status: Schema.Literals([
     "idle",
     "pending",
@@ -1067,6 +1134,15 @@ export function isOrchestrationV2WorkActive(
   status: OrchestrationV2ExecutionNode["status"],
 ): boolean {
   return status === "pending" || status === "running" || status === "waiting";
+}
+
+export function isOrchestrationV2SubagentCancelledForRun(
+  task: Pick<OrchestrationV2Subagent, "cancelledRunId" | "cancelledAttemptId">,
+  run: Pick<OrchestrationV2Run, "id" | "activeAttemptId"> | undefined,
+): boolean {
+  if (task.cancelledRunId === undefined || run === undefined) return false;
+  if (task.cancelledRunId !== run.id) return false;
+  return task.cancelledAttemptId === undefined || task.cancelledAttemptId === run.activeAttemptId;
 }
 
 export const OrchestrationV2CheckpointScope = Schema.Struct({
@@ -1160,6 +1236,7 @@ function kindUnionWithFallback<
 }
 
 const PendingBackgroundTaskFields = {
+  taskOwner: Schema.optionalKey(OrchestrationV2TaskOwner),
   command: Schema.optional(Schema.String),
   itemId: Schema.optional(TurnItemId),
   sourceThreadId: Schema.optional(ThreadId),
@@ -1273,6 +1350,8 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  contextPolicyBinding: Schema.optionalKey(ContextPolicyBinding),
+  contextPolicyNegotiation: Schema.optionalKey(ContextPolicyNegotiation),
   nativeMetadata: Schema.optional(Schema.NullOr(OrchestrationV2ProviderThreadNativeMetadata)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -1283,6 +1362,26 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   updatedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2ProviderThread = typeof OrchestrationV2ProviderThread.Type;
+
+export function clearSessionContextPolicyEvidence(
+  threads: ReadonlyArray<OrchestrationV2ProviderThread>,
+  threadId: ThreadId,
+  sessionId: ProviderSessionId,
+): ReadonlyArray<OrchestrationV2ProviderThread> {
+  return threads.map((thread) => {
+    if (thread.providerSessionId !== sessionId || thread.appThreadId !== threadId) return thread;
+    const { contextPolicyBinding, contextPolicyNegotiation, contextUsage, ...rest } = thread;
+    if (
+      contextPolicyBinding === undefined &&
+      contextPolicyNegotiation === undefined &&
+      contextUsage?.policyMeasurement === undefined
+    )
+      return thread;
+    if (contextUsage == null) return { ...rest, contextUsage };
+    const { policyMeasurement: _measurement, ...usage } = contextUsage;
+    return { ...rest, contextUsage: usage };
+  });
+}
 
 export const OrchestrationV2HistoricalMessage = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
@@ -1362,6 +1461,7 @@ export const OrchestrationV2ProviderTurn = Schema.Struct({
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
   tokenUsage: Schema.optional(OrchestrationV2ProviderTurnTokenUsage),
   turnTokenUsage: Schema.optional(TurnTokenUsage),
+  cost: Schema.optionalKey(TurnCost),
   /** The model the provider reported running this turn's root agent, which can differ from the requested one. */
   model: Schema.optional(TrimmedNonEmptyString),
 });
@@ -1446,6 +1546,7 @@ const PullRequestWakeSection = Schema.Struct({
 const MonitorPullRequestStamp = Schema.Struct({
   ...ThreadPullRequestKey.fields,
   watchStartedAt: IsoDateTime,
+  watchGeneration: Schema.optional(TrimmedNonEmptyString),
   /** Null when the wake is not about one head, so a newer push does not outdate it. */
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   watchEnded: Schema.optional(Schema.Boolean),
@@ -1770,6 +1871,16 @@ export type OrchestrationV2UserMessageInputIntent =
 
 /** Notices without a level predate it and are warnings. */
 const OrchestrationV2SystemNoticeLevel = Schema.Literals(["info", "warning", "error"]);
+const OrchestrationV2SystemNoticeCode = Schema.Literals([
+  "pi-durable-work-continued",
+  "pi-durable-output-recovered",
+  "pi-durable-work-resumed",
+  "pi-durable-shell-teardown-unconfirmed",
+  "pi-durable-answer-saved",
+  "pi-durable-answer-applied",
+  "pi-durable-answer-not-applied-stop",
+  "pi-durable-answer-not-applied-authority",
+]);
 
 /** A notice about an MCP server that a sign-in from the thread would fix. */
 const OrchestrationV2McpSignIn = Schema.Struct({ server: Schema.String });
@@ -1784,6 +1895,7 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
 const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
 
 const OrchestrationV2TurnItemBaseFields = {
+  taskOwner: Schema.optionalKey(OrchestrationV2TaskOwner),
   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
   deferredWork: Schema.optionalKey(
     Schema.Struct({
@@ -2032,6 +2144,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),
@@ -2270,11 +2383,16 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("provider-thread.updated"),
+    /** Keep the app thread's activeProviderThreadId unchanged (e.g. clearing a replaced thread's binding). */
+    preserveActiveProviderThread: Schema.optionalKey(Schema.Literal(true)),
+    /** Server-internal binding epoch watermark carried for projection replay; stripped before wire delivery. */
+    contextPolicyBindingEpoch: Schema.optionalKey(ContextPolicyBindingEpoch),
     payload: OrchestrationV2ProviderThread,
   }),
   Schema.Struct({
     ...OrchestrationV2EventBase.fields,
     type: Schema.Literal("provider-turn.updated"),
+    usageTotals: Schema.optionalKey(ThreadUsageTotals),
     payload: OrchestrationV2ProviderTurn,
   }),
   Schema.Struct({
@@ -2330,8 +2448,18 @@ export const OrchestrationV2DomainEvent = Schema.Union([
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 
+const EffectiveContextPolicy = ContextPolicySnapshot.mapFields(
+  ({ key, policy, threadRevision }) => ({
+    key,
+    policy,
+    threadRevision,
+  }),
+);
+
 export const OrchestrationV2ThreadProjection = Schema.Struct({
   thread: OrchestrationV2AppThread,
+  usageTotals: Schema.optionalKey(ThreadUsageTotals),
+  effectiveContextPolicy: Schema.optionalKey(EffectiveContextPolicy),
   runs: Schema.Array(OrchestrationV2Run),
   attempts: Schema.Array(OrchestrationV2RunAttempt),
   nodes: Schema.Array(OrchestrationV2ExecutionNode),
@@ -2428,6 +2556,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   activityRunStatus: Schema.optional(
     Schema.NullOr(Schema.Literals(["preparing", "starting", "running", "waiting"])),
   ),
+  managedHostRecovery: ForwardCompatibleOptional(ManagedProviderRunRecovery),
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
   status: OrchestrationV2ShellThreadStatus,
   lastError: Schema.optional(Schema.NullOr(Schema.String)),
@@ -2479,6 +2608,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
     ),
   ),
   lastTitleRegeneration: Schema.optional(Schema.NullOr(OrchestrationV2LastTitleRegeneration)),
+  toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
   deletedAt: Schema.NullOr(Schema.DateTimeUtc),
 });
 export type OrchestrationV2ThreadShell = typeof OrchestrationV2ThreadShell.Type;
@@ -2926,6 +3056,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
     message: Schema.String,
+    noticeCode: ForwardCompatibleOptional(OrchestrationV2SystemNoticeCode),
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
   }),
@@ -3227,11 +3358,14 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("provider-thread.updated"),
+    preserveActiveProviderThread: Schema.optionalKey(Schema.Literal(true)),
+    contextPolicyBindingEpoch: Schema.optionalKey(ContextPolicyBindingEpoch),
     payload: OrchestrationV2ProviderThreadJson,
   }),
   Schema.Struct({
     ...OrchestrationV2JsonEventBaseFields,
     type: Schema.Literal("provider-turn.updated"),
+    usageTotals: Schema.optionalKey(ThreadUsageTotals),
     payload: OrchestrationV2ProviderTurnJson,
   }),
   Schema.Struct({
@@ -3286,6 +3420,14 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
   }),
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
+
+export const ThreadContextPolicySetCommand = Schema.Struct({
+  type: Schema.Literal("thread.context-policy.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  contextPolicy: Schema.NullOr(ThreadContextPolicy),
+});
+export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand.Type;
 
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
@@ -3579,6 +3721,7 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
     ),
   }),
+  ThreadContextPolicySetCommand,
   Schema.Struct({
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,
@@ -3833,6 +3976,20 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("provider-continuation.dispatch"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    messageId: MessageId,
+    providerThreadId: ProviderThreadId,
+    nativeThreadId: Schema.NullOr(TrimmedNonEmptyString),
+    providerSession: ProviderContinuationSession,
+    driver: ProviderDriverKind,
+    modelSelection: Schema.optional(ModelSelection),
+    text: Schema.String,
+    notification: OrchestrationV2Notification,
+    creationSource: Schema.Literals(["provider", "server"]),
+  }),
+  Schema.Struct({
     type: Schema.Literal("thread.runtime-mode.complete"),
     commandId: CommandId,
     threadId: ThreadId,
@@ -3887,6 +4044,15 @@ const OrchestrationV2InternalCommand = Schema.Union([
     type: Schema.Literal("thread.pull-request-watch.checks-reopen"),
     commandId: CommandId,
     threadId: ThreadId,
+    watches: Schema.optional(
+      Schema.Array(
+        Schema.Struct({
+          ...ThreadPullRequestKey.fields,
+          startedAt: IsoDateTime,
+          watchGeneration: Schema.optional(TrimmedNonEmptyString),
+        }),
+      ),
+    ),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pull-request-watch.sync"),
@@ -3894,6 +4060,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     ...ThreadPullRequestKey.fields,
     startedAt: IsoDateTime,
+    watchGeneration: Schema.optional(TrimmedNonEmptyString),
     watch: Schema.NullOr(ThreadPullRequestWatch),
     /**
      * The watch's `checksPending` when this read started. A push that clears it during the read
@@ -3908,6 +4075,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
         Schema.Struct({
           ...ThreadPullRequestKey.fields,
           startedAt: IsoDateTime,
+          watchGeneration: Schema.optional(TrimmedNonEmptyString),
           watch: Schema.NullOr(ThreadPullRequestWatch),
           checksPendingBefore: Schema.optional(Schema.Boolean),
           endedWatch: Schema.optional(ThreadPullRequestWatch),
@@ -4081,7 +4249,20 @@ const OrchestrationV2InternalCommand = Schema.Union([
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
 
-export type OrchestrationV2ServerCommand = OrchestrationV2Command | OrchestrationV2InternalCommand;
+export type LegacyIdleCompactionFence = {
+  readonly expectedEffectiveKey: ContextPolicyEffectiveKey;
+  readonly sourceRunId: RunId;
+  readonly cacheDeadline: IsoDateTime;
+};
+
+type ServerMessageDispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }> & {
+  readonly legacyIdleCompactionFence?: LegacyIdleCompactionFence;
+};
+
+export type OrchestrationV2ServerCommand =
+  | Exclude<OrchestrationV2Command, { type: "message.dispatch" }>
+  | ServerMessageDispatch
+  | OrchestrationV2InternalCommand;
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
@@ -4097,6 +4278,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
+  readThreadTools: THREAD_TOOLS_READ_METHOD,
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   steerNativeChild: "orchestration.steerNativeChild",
@@ -4106,6 +4288,9 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
+  subscribeThreadTasks: "orchestration.subscribeThreadTasks",
+  applyThreadTaskAction: "orchestration.applyThreadTaskAction",
+  getThreadTaskStop: "orchestration.getThreadTaskStop",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
 } as const;
@@ -4438,6 +4623,9 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
   Schema.Union([
     Schema.Struct({
       kind: Schema.Literal("synchronized"),
+      contextPolicyUpdate: Schema.optionalKey(
+        Schema.Struct({ projectId: ProjectId, effectiveContextPolicy: EffectiveContextPolicy }),
+      ),
     }),
     Schema.Struct({
       kind: Schema.Literal("snapshot"),
@@ -4453,6 +4641,7 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
       kind: Schema.Literal("event"),
       sequence: NonNegativeInt,
       event: OrchestrationV2DomainEvent,
+      effectiveContextPolicy: Schema.optionalKey(EffectiveContextPolicy),
     }),
     OrchestrationV2UnknownThreadStreamEvent,
   ]),
@@ -4817,6 +5006,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetThreadProjectionInput,
     output: OrchestrationV2ThreadProjection,
   },
+  readThreadTools: { input: ThreadToolsReadInput, output: ThreadToolsSnapshot },
   stopWorkflow: {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,

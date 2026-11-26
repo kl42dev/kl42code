@@ -1,4 +1,11 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type ScopedThreadRef,
+  type SidebarMode,
+} from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -6,6 +13,9 @@ import { useThreadActions } from "./useThreadActions";
 import { threadEnvironment } from "../state/threads";
 import { toastManager } from "../components/ui/toast";
 import { useThreadUndoNotice } from "./showThreadUndoNotice";
+import type { ChatThreadClassificationContext } from "@t3tools/client-runtime/state/chat-mode";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { makeThreadFixture } from "../test-fixtures";
 import { announce } from "../lib/announce";
 
 const commands = vi.hoisted(() => ({
@@ -48,7 +58,7 @@ vi.mock("react", async (original) => ({
 vi.mock("@tanstack/react-router", () => ({ useRouter: () => router }));
 vi.mock("./useSettings", () => ({ useClientSettings: () => false }));
 vi.mock("./useHandleNewThread", () => ({
-  useNewThreadHandler: () => async () => {
+  useStartThread: () => async () => {
     router.state.location.href = "/draft/project";
   },
 }));
@@ -69,12 +79,37 @@ const threadShell = vi.hoisted(() => ({
   environmentId: "undo-env",
   session: null,
 }));
+const chatNavigation = vi.hoisted(() => ({
+  mode: "code" as SidebarMode,
+  context: null as ChatThreadClassificationContext | null,
+  threads: null as ReadonlyArray<EnvironmentThreadShell> | null,
+  hiddenByTag: null as ThreadId | null,
+}));
+vi.mock("./useChatMode", async (original) => ({
+  ...(await original<typeof import("./useChatMode")>()),
+  getSidebarMode: () => chatNavigation.mode,
+  readWebChatThreadContext: () => chatNavigation.context,
+}));
 // Archived rows have no loaded shell, so deleting one takes the unresolved path.
 const shellLoaded = vi.hoisted(() => ({ current: true }));
 vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
   readEnvironmentServerConfigLoaded: () => true,
-  readThreadShell: () => (shellLoaded.current ? threadShell : null),
+  readThreadShell: (ref: ScopedThreadRef) =>
+    chatNavigation.threads === null
+      ? shellLoaded.current
+        ? threadShell
+        : null
+      : (chatNavigation.threads.find(
+          (thread) => thread.environmentId === ref.environmentId && thread.id === ref.threadId,
+        ) ?? null),
+  readThreadShells: () => chatNavigation.threads ?? [],
+  readQuietThreadShells: () =>
+    (chatNavigation.threads ?? []).filter((thread) => thread.id !== chatNavigation.hiddenByTag),
+  readEnvironmentThreadRefs: (environmentId: EnvironmentId) =>
+    (chatNavigation.threads ?? [])
+      .filter((thread) => thread.environmentId === environmentId)
+      .map((thread) => ({ environmentId, threadId: thread.id })),
 }));
 vi.mock("../state/use-atom-command", () => ({
   useAtomCommand: (command: unknown) => {
@@ -128,6 +163,10 @@ beforeEach(() => {
   threadShell.unsettledAt = null;
   threadShell.snoozedUntil = null;
   shellLoaded.current = true;
+  chatNavigation.mode = "code";
+  chatNavigation.context = null;
+  chatNavigation.threads = null;
+  chatNavigation.hiddenByTag = null;
 });
 afterEach(() => {
   vi.runAllTimers();
@@ -240,6 +279,100 @@ describe("archive Undo", () => {
       }),
     );
   });
+});
+
+describe("leaving the open conversation in Chat", () => {
+  it.each([
+    { action: "archive", nextChat: true, hideNextByTag: false },
+    { action: "archive", nextChat: false, hideNextByTag: false },
+    { action: "archive", nextChat: false, hideNextByTag: true },
+    { action: "delete", nextChat: true, hideNextByTag: false },
+    { action: "delete", nextChat: false, hideNextByTag: false },
+    { action: "settle", nextChat: true, hideNextByTag: false },
+    { action: "snooze", nextChat: false, hideNextByTag: false },
+  ] as const)(
+    "$action stays in Chat (another active chat: $nextChat, hidden by tag: $hideNextByTag)",
+    async ({ action, nextChat, hideNextByTag }) => {
+      const scratch = ProjectId.make("scratch");
+      const other = EnvironmentId.make("other");
+      const next = makeThreadFixture({
+        id: ThreadId.make("next-chat"),
+        environmentId: other,
+        projectId: scratch,
+        settledOverride: nextChat || hideNextByTag ? null : "settled",
+      });
+      chatNavigation.mode = "chat";
+      chatNavigation.hiddenByTag = hideNextByTag ? next.id : null;
+      const config = { settings: DEFAULT_SERVER_SETTINGS, scratchWorkspaceRoot: "/scratch" };
+      chatNavigation.context = {
+        connectedEnvironmentIds: new Set([target.environmentId, other]),
+        serverConfigByEnvironmentId: new Map([
+          [target.environmentId, config],
+          [other, config],
+        ]),
+        projectByKey: new Map([
+          [`${target.environmentId}:${scratch}`, { workspaceRoot: "/scratch", isScratch: true }],
+          [`${other}:${scratch}`, { workspaceRoot: "/scratch", isScratch: true }],
+        ]),
+      };
+      const opened = makeThreadFixture({
+        id: target.threadId,
+        environmentId: target.environmentId,
+        projectId: scratch,
+      });
+      chatNavigation.threads = [
+        opened,
+        makeThreadFixture({
+          id: ThreadId.make("code"),
+          environmentId: target.environmentId,
+          projectId: ProjectId.make("repository"),
+        }),
+        next,
+      ];
+      router.state.location.href = "/undo-env/thread";
+      router.state.matches[0]!.params = {
+        environmentId: target.environmentId,
+        threadId: target.threadId,
+      };
+      if (action === "settle" || action === "snooze") {
+        commands[action].mockImplementation(async () => {
+          chatNavigation.threads = [
+            {
+              ...opened,
+              ...(action === "settle"
+                ? { settledOverride: "settled" as const }
+                : {
+                    snoozedAt: "2026-01-01T00:00:00.000Z",
+                    snoozedUntil: "2099-01-01T09:00:00.000Z",
+                  }),
+            },
+            ...chatNavigation.threads!.slice(1),
+          ];
+          return { _tag: "Success", value: undefined };
+        });
+      }
+      const actions = useThreadActions();
+      const result = await (action === "archive"
+        ? actions.archiveThread(target)
+        : action === "delete"
+          ? actions.deleteThread(target)
+          : action === "settle"
+            ? actions.settleThread(target)
+            : actions.snoozeThread(target, "2099-01-01T09:00:00.000Z"));
+      expect(result._tag).toBe("Success");
+      expect(router.state.location.href).not.toBe("/draft/project");
+      expect(router.navigate).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining(
+          nextChat
+            ? {
+                to: "/$environmentId/$threadId",
+                params: { environmentId: other, threadId: next.id },
+              }
+            : { to: "/" },
+        ),
+      );
+    },
+  );
 });
 
 describe("archive navigation", () => {

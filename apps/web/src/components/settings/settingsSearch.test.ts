@@ -29,7 +29,7 @@ vi.mock("~/env", async (importOriginal) => ({
 
 vi.mock("~/cloud/publicConfig", async (importOriginal) => ({
   ...(await importOriginal<typeof import("~/cloud/publicConfig")>()),
-  hasWsConnectPublicConfig: () => true,
+  isWsConnectAvailable: () => true,
 }));
 
 const ITEMS: ReadonlyArray<SettingsSearchItem> = [
@@ -286,6 +286,9 @@ describe("searchSettings", () => {
     ] as const) {
       expect(searchSettings(query, items)[0], query).toMatchObject({ id, to });
     }
+    expect(searchSettings("display name", items)).toContainEqual(
+      expect.objectContaining({ id: "ws-connect-account", to: "/settings/ws-connect" }),
+    );
     expect(
       searchSettings("library", items)
         .map((item) => item.to)

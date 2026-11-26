@@ -1140,6 +1140,7 @@ describe("source control tools", () => {
     Effect.gen(function* () {
       const watch = {
         startedAt: "2026-08-20T00:00:00.000Z",
+        watchGeneration: "watch-gen-42",
         headSha: "abc123",
         failedChecks: ["test"],
         passed: false,
@@ -1168,7 +1169,19 @@ describe("source control tools", () => {
           return yield* Ref.get(harness.commands);
         });
       expect(yield* rerun(false, true)).toMatchObject([
-        { type: "thread.pull-request-watch.checks-reopen", threadId: THREAD_ID },
+        {
+          type: "thread.pull-request-watch.checks-reopen",
+          threadId: THREAD_ID,
+          watches: [
+            {
+              host: "github.com",
+              repository: "t3tools/t3code",
+              number: 42,
+              startedAt: "2026-08-20T00:00:00.000Z",
+              watchGeneration: "watch-gen-42",
+            },
+          ],
+        },
       ]);
       // Nothing re-ran, or the watch has no answer to clear.
       expect(yield* rerun(false, false)).toEqual([]);

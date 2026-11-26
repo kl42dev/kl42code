@@ -4,7 +4,9 @@ import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
   canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
+  findHeldManagedHost,
   getUserQueuedThreadRuns,
+  presentHeldThreadQueue,
   resolveLatestMergeBackRun,
   threadSupportsProviderHandoff,
 } from "./threadWorkflows.ts";
@@ -419,4 +421,422 @@ describe("thread workflows", () => {
       expect(resolveLatestMergeBackRun(projection)).toBeNull();
     },
   );
+
+  it("blocks queue dispatch and steering while an original or queued run has unresolved recovery", () => {
+    const blockedOriginal = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "original",
+          status: "interrupted",
+          ordinal: 1,
+          managedHostRecovery: {
+            state: "blocked",
+            blocker: "credential-unavailable",
+            retryable: true,
+          },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Follow up" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(blockedOriginal.isHeld).toBe(true);
+    expect(blockedOriginal.canSendNow).toBe(false);
+    expect(blockedOriginal.canPromoteToSteer).toBe(false);
+    expect(blockedOriginal.canResumeQueue).toBe(false);
+    expect(blockedOriginal.queueActionBlockedRecovery).toEqual({
+      state: "blocked",
+      blocker: "credential-unavailable",
+      retryable: true,
+    });
+
+    const reconnectingRunning = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: "provider-thread" },
+      runs: [
+        {
+          id: "active",
+          status: "running",
+          providerThreadId: "provider-thread",
+          activeAttemptId: "attempt-active",
+          ordinal: 1,
+          managedHostRecovery: { state: "reconnecting" },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2 },
+      ],
+      messages: [{ id: "message", text: "Steer me" }],
+      providerTurns: [{ id: "turn", runAttemptId: "attempt-active", status: "running" }],
+      providerThreads: [
+        { id: "provider-thread", appThreadId: "thread", providerSessionId: "session" },
+      ],
+      providerSessions: [
+        {
+          id: "session",
+          status: "running",
+          capabilities: capabilities({ queued: true, steer: true }),
+        },
+      ],
+    } as never);
+    expect(reconnectingRunning.canPromoteToSteer).toBe(false);
+    expect(reconnectingRunning.canSendNow).toBe(false);
+    expect(reconnectingRunning.queueActionBlockedRecovery).toEqual({ state: "reconnecting" });
+
+    const reconciledFailureHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "original", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+      messages: [{ id: "message", text: "Retry after failure" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(reconciledFailureHold.canSendNow).toBe(true);
+    expect(reconciledFailureHold.canResumeQueue).toBe(true);
+    expect(reconciledFailureHold.queueActionBlockedRecovery).toBeNull();
+  });
+
+  it("keeps ordinary held queues unchanged when gate-closed and explains managed-host holds with server provenance", () => {
+    const ordinaryCompletedProjection = {
+      thread: { id: "thread", providerInstanceId: "codex", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "codex", status: "completed", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    const ordinaryCompletedHold = deriveThreadQueueWorkflowState(ordinaryCompletedProjection);
+    expect(presentHeldThreadQueue(ordinaryCompletedHold)).toBeNull();
+    // Even if another Pi Durable instance has a Stop hold, an unrelated Codex thread stays untouched.
+    const stoppedPiHost = {
+      phase: "stopped",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+    } as const;
+    const providersWithStoppedPi = [
+      { instanceId: "codex" as never },
+      { instanceId: "piDurable" as never, managedHost: stoppedPiHost },
+    ];
+    expect(findHeldManagedHost(ordinaryCompletedProjection, providersWithStoppedPi)).toBeNull();
+    expect(
+      presentHeldThreadQueue(
+        ordinaryCompletedHold,
+        undefined,
+        findHeldManagedHost(ordinaryCompletedProjection, providersWithStoppedPi),
+      ),
+    ).toBeNull();
+
+    const ordinaryFailedHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", providerInstanceId: "codex", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "codex", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(ordinaryFailedHold)).toBeNull();
+
+    // Gate-closed Codex fresh-context follow-up while starting keeps thread-level steering visibility
+    // and no managed-host queue copy; an archived held queue keeps Resume queue available at rest.
+    const ordinaryStartingFreshHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", providerInstanceId: "codex", activeProviderThreadId: null },
+      runs: [
+        { id: "starting-codex", providerInstanceId: "codex", status: "starting", ordinal: 1 },
+        {
+          id: "fresh-codex",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          freshContext: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Fresh context" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(ordinaryStartingFreshHold.canPromoteToSteer).toBe(true);
+    expect(ordinaryStartingFreshHold.canSendNow).toBe(false);
+    expect(ordinaryStartingFreshHold.queueActionBlockedRecovery).toBeNull();
+    expect(presentHeldThreadQueue(ordinaryStartingFreshHold)).toBeNull();
+
+    const ordinaryArchivedHold = deriveThreadQueueWorkflowState({
+      thread: {
+        id: "thread",
+        providerInstanceId: "codex",
+        activeProviderThreadId: null,
+        archivedAt: "2026-06-20T00:00:00.000Z",
+      },
+      runs: [
+        {
+          id: "archived-codex-held",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Held before archive" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(ordinaryArchivedHold.isHeld).toBe(true);
+    expect(ordinaryArchivedHold.canResumeQueue).toBe(true);
+    expect(ordinaryArchivedHold.canSendNow).toBe(false);
+    expect(ordinaryArchivedHold.queueActionBlockedRecovery).toBeNull();
+    expect(presentHeldThreadQueue(ordinaryArchivedHold)).toBeNull();
+
+    const piStopProjection = {
+      thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "piDurable", status: "interrupted", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "piDurable",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    const piStopHold = deriveThreadQueueWorkflowState(piStopProjection);
+    expect(presentHeldThreadQueue(piStopHold)).toBeNull();
+    const matchedStopHost = findHeldManagedHost(piStopProjection, providersWithStoppedPi);
+    expect(matchedStopHost).toEqual(stoppedPiHost);
+    expect(presentHeldThreadQueue(piStopHold, undefined, matchedStopHost)).toEqual({
+      reason: "Queue held after Stop",
+      release: "Use Resume, Send now, or send a new message to release the queue.",
+    });
+
+    const unresolvedStopHost = {
+      phase: "recovery-required",
+      activeCount: 0,
+      parkedCount: 0,
+      queueHeld: true,
+      countsKnown: false,
+      recovery: { state: "recovering", blocker: "linux-teardown-unverified" },
+    } as const;
+    const unresolvedWithEpoch = {
+      ...unresolvedStopHost,
+      epoch: "11111111-1111-4111-8111-111111111111",
+    } as const;
+    const unresolvedHostWorkflow = deriveThreadQueueWorkflowState(
+      piStopProjection,
+      undefined,
+      unresolvedStopHost,
+    );
+    expect(unresolvedHostWorkflow.canResumeQueue).toBe(false);
+    expect(unresolvedHostWorkflow.canSendNow).toBe(false);
+    expect(unresolvedHostWorkflow.canPromoteToSteer).toBe(false);
+    expect(unresolvedHostWorkflow.queueActionBlockedRecovery).toEqual(unresolvedStopHost.recovery);
+    expect(presentHeldThreadQueue(unresolvedHostWorkflow, undefined, unresolvedStopHost)).toEqual({
+      reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+    expect(
+      presentHeldThreadQueue(
+        deriveThreadQueueWorkflowState(piStopProjection, undefined, unresolvedWithEpoch),
+        undefined,
+        unresolvedWithEpoch,
+      ),
+    ).toEqual({
+      reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+
+    // Applicable unresolved host evidence takes precedence over a stale reconciled-failure row
+    // and blocks release controls in lockstep with the wait copy.
+    const staleRepeatedFailureProjection = {
+      thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
+      runs: [
+        { id: "original", providerInstanceId: "piDurable", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          providerInstanceId: "piDurable",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    const staleHostBlockedWorkflow = deriveThreadQueueWorkflowState(
+      staleRepeatedFailureProjection,
+      undefined,
+      unresolvedStopHost,
+    );
+    expect(staleHostBlockedWorkflow.canResumeQueue).toBe(false);
+    expect(staleHostBlockedWorkflow.canSendNow).toBe(false);
+    expect(staleHostBlockedWorkflow.canPromoteToSteer).toBe(false);
+    expect(presentHeldThreadQueue(staleHostBlockedWorkflow, undefined, unresolvedStopHost)).toEqual(
+      {
+        reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+        release: "Queued messages stay held until recovery finishes.",
+      },
+    );
+    expect(
+      presentHeldThreadQueue(
+        deriveThreadQueueWorkflowState(staleRepeatedFailureProjection),
+        undefined,
+        unresolvedStopHost,
+      ),
+    ).toEqual({
+      reason: "Work is held until the previous Linux host's processes are confirmed stopped.",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+
+    // Conservative host applicability: a held Codex row on a thread whose default/prior provider
+    // is Pi Durable does not inherit Pi Durable's host hold.
+    const switchedToCodexProjection = {
+      thread: { id: "thread", providerInstanceId: "piDurable", activeProviderThreadId: null },
+      runs: [
+        { id: "prior-pi", providerInstanceId: "piDurable", status: "interrupted", ordinal: 1 },
+        {
+          id: "queued-codex",
+          providerInstanceId: "codex",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+        },
+      ],
+      messages: [{ id: "message", text: "Codex follow up" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never;
+    expect(
+      findHeldManagedHost(switchedToCodexProjection, [
+        { instanceId: "codex" as never },
+        { instanceId: "piDurable" as never, managedHost: unresolvedStopHost },
+      ]),
+    ).toBeNull();
+
+    const repeatedFailureHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "original", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(repeatedFailureHold)).toEqual({
+      reason: "Queue held after repeated failure",
+      release: "Use Resume, Send now, or send a new message to release the queue.",
+    });
+
+    const blockedHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "original",
+          status: "interrupted",
+          ordinal: 1,
+          managedHostRecovery: {
+            state: "blocked",
+            blocker: "credential-unavailable",
+            retryable: true,
+          },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(blockedHold)).toEqual({
+      reason: "The saved secret reference did not return a usable API key.",
+      release: "Queued messages stay held until recovery is resolved.",
+    });
+
+    const reconnectingHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "original",
+          status: "running",
+          ordinal: 1,
+          managedHostRecovery: { state: "reconnecting" },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Later" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(presentHeldThreadQueue(reconnectingHold)).toEqual({
+      reason: "Reconnecting to the agent",
+      release: "Queued messages stay held until recovery finishes.",
+    });
+
+    expect(
+      presentHeldThreadQueue(
+        deriveThreadQueueWorkflowState({
+          thread: { id: "thread", activeProviderThreadId: null },
+          runs: [{ id: "queued", status: "queued", userMessageId: "message", ordinal: 1 }],
+          messages: [{ id: "message", text: "Later" }],
+          providerThreads: [],
+          providerTurns: [],
+          providerSessions: [],
+        } as never),
+      ),
+    ).toBeNull();
+  });
 });

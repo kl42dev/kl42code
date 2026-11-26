@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readOmpCapabilityInventory } from "./capabilityInventory.ts";
 import { makeRuntimeChangeGuard } from "./runtimeChangeGuard.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -16,7 +17,12 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { ompUsageReader } from "./usage.ts";
 import { makeOmpConfiguration } from "./configuration.ts";
 import { makeOmpTextGeneration } from "./textGeneration.ts";
-import { OmpAdapterV2Driver, type OmpAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  ompStaticCapabilities,
+  ompThreadContextPolicy,
+  OmpAdapterV2Driver,
+  type OmpAdapterV2DriverEnv,
+} from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
   buildInitialOmpProviderSnapshot,
@@ -30,8 +36,12 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  withProviderAgentDirectory,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeCachedProviderMaintenanceResolution } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
   haveProviderSnapshotSettingsChanged,
@@ -42,6 +52,17 @@ import {
 const decodeOmpSettings = Schema.decodeSync(OmpSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("omp");
+
+// Admit only releases that passed the isolated, two-session native threshold gate.
+const qualifiedThreadPolicyVersions: ReadonlySet<string> = new Set();
+
+const assessOmpThreadPolicy = (snapshot: ServerProvider) =>
+  snapshot.enabled &&
+  snapshot.installed &&
+  snapshot.version !== null &&
+  qualifiedThreadPolicyVersions.has(snapshot.version)
+    ? ompThreadContextPolicy
+    : undefined;
 
 export type OmpDriverEnv =
   | OmpAdapterV2DriverEnv
@@ -69,15 +90,121 @@ const withInstanceIdentity =
     continuation: { groupKey: input.continuationGroupKey },
   });
 
+const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // Profile selection, source switches, imports and content deduplication can change these candidates.
+  status: "partial",
+  defaultUserConfigDir: ".omp/agent",
+  rules: [
+    {
+      applicability: "conditional",
+      scope: "user",
+      base: "config-dir",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 100,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "user",
+      base: "home",
+      pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "user",
+      base: "home",
+      pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "nearest-nonempty-directory",
+      pattern: { kind: "file", relativePath: ".omp/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 100,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".claude/CLAUDE.md" },
+      slot: "one-per-scope",
+      priority: 80,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".gemini/GEMINI.md" },
+      slot: "one-per-scope",
+      priority: 60,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".github/copilot-instructions.md" },
+      slot: "one-per-scope",
+      priority: 30,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      excludeDotDirectories: true,
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 10,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      excludeDotDirectories: true,
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      slot: "one-per-scope",
+      priority: 10,
+      skipEmpty: true,
+    },
+  ],
+  precedence: "unknown",
+  sizeLimit: { kind: "none" },
+};
+
 export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "OMP",
     supportsMultipleInstances: true,
   },
+  contextFiles: OMP_CONTEXT_FILES,
   usage: ompUsageReader,
   configSchema: OmpSettings,
   defaultConfig: (): OmpSettings => decodeOmpSettings({}),
+  getStaticCapabilities: () => ompStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot }) => assessOmpThreadPolicy(snapshot),
   create: Effect.fn("OmpDriver.create")(function* ({
     instanceId,
     displayName,
@@ -93,17 +220,23 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const host = yield* ProviderHost.ProviderHost;
     const { cwd } = host.paths;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const processEnv = yield* withProviderAgentDirectory(
+      yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
+      config.agentDirectory,
+    );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const stamp = withInstanceIdentity({
       instanceId,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (draft: Parameters<typeof stamp>[0]) =>
+      stamp({ ...draft, supportsAgentDirectory: true });
+
     const runtimeGuard = yield* makeRuntimeChangeGuard();
     const effectiveConfig = { ...config, enabled } satisfies OmpSettings;
     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
@@ -119,24 +252,6 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       ),
     );
 
-    const orchestrationAdapter = yield* OmpAdapterV2Driver.create({
-      instanceId,
-      displayName,
-      accentColor,
-      environment,
-      enabled,
-      config,
-    }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: "Failed to build Omp orchestration adapter.",
-            cause,
-          }),
-      ),
-    );
     const textGeneration = yield* makeOmpTextGeneration(effectiveConfig, processEnv);
 
     const checkProvider = checkOmpProviderStatus(effectiveConfig, processEnv, cwd).pipe(
@@ -178,6 +293,26 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       ),
     );
 
+    const orchestrationAdapter = yield* OmpAdapterV2Driver.create({
+      instanceId,
+      displayName,
+      accentColor,
+      environment,
+      enabled,
+      config,
+      threadContextPolicy: snapshot.getSnapshot.pipe(Effect.map(assessOmpThreadPolicy)),
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderDriverError({
+            driver: DRIVER_KIND,
+            instanceId,
+            detail: "Failed to build Omp orchestration adapter.",
+            cause,
+          }),
+      ),
+    );
+
     const configuration = makeOmpConfiguration(effectiveConfig, processEnv);
     const provideSpawner = <A, E>(
       effect: Effect.Effect<A, E, ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem>,
@@ -194,6 +329,7 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
       accentColor,
       enabled,
       snapshot,
+      machineSkillDiscovery: "neutral-directory",
       capabilityInventoryForCwd: (workspaceCwd) =>
         readOmpCapabilityInventory(workspaceCwd, effectiveConfig.launchArgs).pipe(
           Effect.provideService(Path.Path, pathService),
@@ -207,6 +343,13 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
             ),
           ),
         ),
+      ...(processEnv.PI_CODING_AGENT_DIR?.trim()
+        ? {
+            contextFilesConfig: {
+              userConfigDir: pathService.resolve(processEnv.PI_CODING_AGENT_DIR.trim()),
+            },
+          }
+        : {}),
       snapshotForCwd: (workspaceCwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot

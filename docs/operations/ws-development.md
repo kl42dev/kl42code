@@ -54,6 +54,92 @@ Cross-packaging still sets `t3`'s RUNPATH to `$ORIGIN/lib`, which needs `patchel
 
 Signing and Apple notarization are separate checks; a valid signature does not establish notarization or successful remote-environment connections.
 
+### Pi Durable host runtime
+
+Pi Durable is omitted by default. When D3 enables the provider, set
+`T3CODE_BUILD_REQUIRE_PI_DURABLE=1` in the WS build environment.
+
+To include the companion in a macOS arm64 or Linux x64 build, point
+`T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR` at the matching runtime. Prepare it from
+the same frozen checkout using
+[`scripts/build-pi-durable-runtime.ts`](../../scripts/build-pi-durable-runtime.ts).
+Use the regular Node binary and license from the Node release named in
+[`runtime/pin.json`](../../packages/provider-pi-durable/runtime/pin.json).
+Authenticate the Node release checksum file and verify the downloaded tarball
+before extraction. Record the extracted `bin/node` SHA-256 and pass it as
+`--node-sha256`. The helper build uses only local, frozen dependencies and the
+supplied files. Linux x64 also requires `--linux-libatomic-dir` from the recipe
+above and `patchelf` to set the helper's own RUNPATH.
+
+On macOS, sign the companion first with
+`node scripts/ws-sign-macos-app.ts runtime --runtime-dir <runtime> --identity <identity> --keychain <keychain>`.
+This seals the manifest after signing the Node executable and native assets.
+Keep that directory unchanged while building the CLI executable, CLI archive
+and Desktop artifact. The server embeds the resulting manifest digest, the CLI
+archive carries the companion beside `t3`, and Desktop carries it under
+`Resources/pi-durable` outside asar. Sign the enclosing app after packaging.
+The app signer verifies the companion again against the digest embedded in the
+backend.
+
+Use `--target` on the server package build so the companion matches the artifact.
+It takes precedence over `T3CODE_BUILD_PI_DURABLE_TARGET`, which falls back to
+the build host if unset. Use the matching prepared companion in each recipe.
+Set `APP_VERSION="$version"` in the build environment for the CLI executable.
+
+Use these commands for the native CLI and Desktop on macOS arm64.
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-darwin-arm64"
+vp run --filter t3 build --target darwin-arm64
+node apps/server/scripts/cli.ts build-exe
+node scripts/build-cli-archive.ts --platform mac --arch arm64 \
+  --version "$version" --output-dir "$build_dir/cli" --resource-monitor-dir "$resource_monitor_dir"
+node scripts/build-desktop-artifact.ts --platform mac --arch arm64 --target dir \
+  --build-version "$version" --output-dir "$build_dir/desktop"
+```
+
+Use these commands for the native CLI and Desktop on Linux x64.
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-linux-x64"
+vp run --filter t3 build --target linux-x64
+node apps/server/scripts/cli.ts build-exe
+node scripts/build-cli-archive.ts --platform linux --arch x64 \
+  --version "$version" --output-dir "$build_dir/cli" --resource-monitor-dir "$resource_monitor_dir"
+node scripts/build-desktop-artifact.ts --platform linux --arch x64 --target AppImage \
+  --build-version "$version" --output-dir "$build_dir/desktop"
+```
+
+To package the Linux x64 CLI on a Mac, use the companion, libatomic bundle,
+and resource monitor prepared for Linux x64.
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-linux-x64"
+export T3CODE_CLI_LINUX_LIBATOMIC_DIR="$build_dir/inputs/libatomic-linux-x64"
+vp run --filter t3 build --target linux-x64
+node apps/server/scripts/cli.ts build-exe --target linux-x64
+node scripts/build-cli-archive.ts --platform linux --arch x64 \
+  --version "$version" --output-dir "$build_dir/cli" --resource-monitor-dir "$resource_monitor_dir"
+```
+
+On Linux, the Darwin ARM64 CLI inputs can be cross-built with the companion
+sealed on macOS. Finish packaging and signing on the Mac using the same
+companion, the copied `apps/server/dist/client` and
+`apps/server/dist-exe/t3-darwin-arm64`, and the Mac archive command above.
+
+```sh
+export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-darwin-arm64"
+vp run --filter t3 build --target darwin-arm64
+node apps/server/scripts/cli.ts build-exe --target darwin-arm64
+```
+
+Pass the recorded digest to the native CLI gate as
+`--pi-durable-sha256`. The native Desktop payload gate runs the same
+[offline staged-host smoke](../../apps/server/src/provider/testFixtures/piDurableRuntime.smoke.ts).
+Run it again against the delivered CLI and app resources to check executable
+permissions, image worker/WASM lookup after source removal, and the staged
+native signatures or Linux library resolution.
+
 ## Private distribution
 
 Artifact publication and automatic updater activation are separate. Private GitHub release URLs require authentication; a release page is not a generic Electron update feed. Keep credentials out of source, artifacts, manifests, and logs. Never route WS installations to the public upstream feed by default.
@@ -106,6 +192,13 @@ to 18, run `<T3 home>/runtime/ws-omp/omp-bridge rollback --legacy` on the server
 host. It uses the installed OMP 18 receipt, even after a second 19 update makes
 the previous bridge receipt another 19 version. The plain `rollback` command
 uses the previous bridge receipt. Verify OMP 18 before reverting the T3 server.
+Direct host invocation of `<T3 home>/runtime/ws-omp/omp-bridge deactivate` (for
+reversing a first activation with no previous receipt) stays an operator
+primitive under the same local-host trust boundary as `rollback --legacy` until
+Package C4: it enforces the root locks, native idle checks, and `previous is
+None`, while only the T3 server's `ProviderMaintenanceRunner` knows whether an
+ordinary OMP provider instance in `settings.json` still references the launcher
+path.
 
 For Linux native builds hosted on macOS, also apply
 `scripts/ws-omp-linux-overlay.py` before Bazel runs. It verifies the OMP pin and
@@ -184,3 +277,34 @@ Start those contributions from the selected upstream base and target the
 original repository. Keep upstream licenses in the submodule. Retire a WS
 patch once its upstream equivalent is integrated. Binary publication and
 channel activation follow the separate release process. [OMP contribution fork](https://github.com/klukacin/oh-my-pi)
+
+## Model gateway operations
+
+The model gateway lets pinned Codex and Claude Code harnesses use Kimi and GLM
+coding plans through a loopback listener inside the T3 server. It runs under the
+server's own OS user with the same host trust boundary described in
+[Security](../../SECURITY.md): an agent with full access on that machine can
+reach the stored vendor keys.
+
+Each environment stores at most one coding-plan key per vendor in
+`<T3 home>/userdata/secrets/model-gateway-kimi.bin` and
+`<T3 home>/userdata/secrets/model-gateway-glm.bin` (owner-only files managed by
+`ServerSecretStore`, never written to `settings.json` or SQLite). Save, replace,
+or clear keys only through **Settings → Providers** over loopback, direct TLS,
+Tailscale Serve HTTPS, or T3 Connect; plaintext non-loopback connections are
+refused for key writes. Keep a pre-gateway backup of `settings.json` before
+rolling a server binary back to a release that predates gateway presets.
+
+To verify readiness on an environment, open **Settings → Providers → Gateway
+presets** for that environment. Each vendor row reports whether a key is set and
+each preset reports whether it is ready or why it cannot launch (disabled,
+missing key, missing or unpinned harness version, managed endpoint override, or
+policy block).
+
+Real-key qualification and the per-host inventory/cutover procedures live in the
+maintainer's project notes at `notes/roadmap-accounts/g8-runbook/QUALIFICATION.md`
+and `notes/roadmap-accounts/g8-runbook/CUTOVER.md`. Retiring the existing proxy
+is a separate, later maintainer decision per host and at the shared proxy; it
+remains blocked until real-key qualification passes and the remaining
+prerequisites (images through the gateway, Claude inside Codex, and account
+rotation) are built and qualified.

@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -46,6 +47,11 @@ import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRe
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+} from "@t3tools/provider-acp/server/adapter";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import { t3AcpPromptWithInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -56,7 +62,10 @@ import {
   makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { AcpRegistryAdapterV2Driver } from "@t3tools/provider-acp-registry/server";
+import {
+  AcpRegistryAdapterV2Driver,
+  AcpRegistryDriver,
+} from "@t3tools/provider-acp-registry/server";
 import {
   ACP_REGISTRY_PROVIDER,
   makeAcpRegistryAdapterV2,
@@ -65,6 +74,9 @@ import {
 } from "@t3tools/provider-acp-registry/testing";
 
 const decodeAcpRegistryAdapterSettings = Schema.decodeUnknownEffect(
+  AcpRegistryAdapterV2Driver.configSchema,
+);
+const decodeAcpRegistryAdapterSettingsSync = Schema.decodeSync(
   AcpRegistryAdapterV2Driver.configSchema,
 );
 
@@ -1448,13 +1460,18 @@ describe("AcpRegistryAdapterV2", () => {
     Effect.gen(function* () {
       const steering = Effect.fn("steering")(function* (config: Record<string, unknown>) {
         const instanceId = ProviderInstanceId.make("acp-registry-steering");
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
         const adapter = yield* makeAcpRegistryAdapterV2({
           selfInvocation: yield* resolveSelfInvocation(),
           instanceId,
-          settings: yield* decodeAcpRegistryAdapterSettings(config),
+          settings,
           environment: {},
         }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
         const { turns } = yield* adapter.getCapabilities();
+        assert.equal(
+          AcpRegistryDriver.getStaticCapabilities?.(settings)?.delivery?.restart,
+          turns.supportsSteeringByInterruptRestart,
+        );
         return {
           supportsInterrupt: turns.supportsInterrupt,
           supportsActiveSteering: turns.supportsActiveSteering,
@@ -1738,7 +1755,12 @@ describe("AcpRegistryAdapterV2", () => {
               ordinal === 1
                 ? t3AcpPromptWithInstructions({
                     prompt: "test prompt",
-                    state: { interactionMode: "default", hasT3Mcp: false, hasDeviceTools: false },
+                    state: {
+                      interactionMode: "default",
+                      hasT3Mcp: false,
+                      hasBrowserTools: false,
+                      hasDeviceTools: false,
+                    },
                   })
                 : "test prompt",
           },
@@ -1959,6 +1981,19 @@ describe("AcpRegistryAdapterV2", () => {
           { usedTokens: 2_500, maxTokens: 10_000, cost: { amount: 0.42, currency: "USD" } },
         ],
       );
+      for (const config of [
+        { agentId: "claude-acp" },
+        { source: "local", commandPath: "/opt/bin/claude-agent-acp" },
+      ]) {
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
+        const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+        assert.equal(
+          capabilities?.usage?.costSource,
+          childThreads.some((thread) => thread.contextUsage?.cost !== undefined)
+            ? "provider-reported"
+            : undefined,
+        );
+      }
       assert.deepEqual(childThreads.at(-1)?.nativeMetadata, {
         title: "Child review",
         updatedAt: "2026-10-19T00:00:00Z",
@@ -2930,6 +2965,7 @@ describe("AcpRegistryAdapterV2", () => {
 
   it.effect("counts per-turn usage for a local glm command", () =>
     Effect.gen(function* () {
+      const config = { source: "local", commandPath: "/opt/glm/bin/glm" };
       const session = yield* openClaudeReplaySession(
         [
           // GLM reports per-turn usage on the v1 prompt response.
@@ -2944,27 +2980,42 @@ describe("AcpRegistryAdapterV2", () => {
                 }
               : entry,
           ),
-          {
-            type: "expect_outbound",
-            frame: { kind: "request", method: "session/prompt", params: "<any>" },
-          },
-          {
-            type: "emit_inbound",
-            frame: {
-              kind: "response",
-              method: "session/prompt",
-              result: {
-                stopReason: "end_turn",
-                usage: { totalTokens: 3_000, inputTokens: 2_500, outputTokens: 500 },
+          ...[0.125, 0.375].flatMap((amount) => [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            claudeFrames.update(CLAUDE_ROOT_SESSION, {
+              sessionUpdate: "usage_update",
+              used: 2500,
+              size: 100_000,
+              cost: { amount, currency: "EUR" },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: {
+                  stopReason: "end_turn",
+                  usage: {
+                    totalTokens: 3_000,
+                    inputTokens: 2_500,
+                    outputTokens: 500,
+                    cachedReadTokens: 25,
+                    cachedWriteTokens: 50,
+                    thoughtTokens: 100,
+                  },
+                },
               },
             },
-          },
+          ]),
           claudeFrames.closeRequest,
           claudeFrames.closed,
         ],
         undefined,
         false,
-        { source: "local", commandPath: "/opt/glm/bin/glm" },
+        config,
       );
       yield* session.runtime.startTurn(session.turnInput(1)).pipe(Effect.forkScoped);
       const events = yield* session.until((event) => event.type === "turn.terminal");
@@ -2972,19 +3023,44 @@ describe("AcpRegistryAdapterV2", () => {
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
       );
-      assert.deepEqual(
-        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null,
-        {
-          usageScope: "main_agent",
-          usageStatus: "complete",
-          hasSubagents: false,
-          inputTokens: 2_500,
-          outputTokens: 500,
-        },
+      const usage =
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null;
+      assert.deepEqual(usage, {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 2_500,
+        outputTokens: 500,
+        cachedInputTokens: 25,
+        cacheCreationTokens: 50,
+        reasoningTokens: 100,
+      });
+      const settings = yield* decodeAcpRegistryAdapterSettings(config);
+      const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+      assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(usage));
+      assert.equal(
+        capabilities?.tools?.introspection,
+        session.runtime.mcpApps?.listTools ? "mcp" : "none",
       );
       const terminal = events.at(-1)!;
       if (terminal.type !== "turn.terminal") throw new Error("Missing terminal");
       assert.equal(terminal.status, "completed");
+      assert.deepEqual(
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.cost : undefined,
+        {
+          amount: 0.125,
+          currency: "EUR",
+          source: "providerReported",
+        },
+      );
+      yield* session.runtime.startTurn(session.turnInput(2)).pipe(Effect.forkScoped);
+      const next = yield* session.until((event) => event.type === "turn.terminal");
+      const nextTurn = next.findLast((event) => event.type === "provider_turn.updated");
+      assert.deepEqual(nextTurn?.providerTurn.cost, {
+        amount: 0.25,
+        currency: "EUR",
+        source: "providerReported",
+      });
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -3788,6 +3864,7 @@ describe("AcpRegistryAdapterV2", () => {
         },
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "a lost session reported in the message",
@@ -3797,6 +3874,7 @@ describe("AcpRegistryAdapterV2", () => {
           "Request session.send failed with message: session event delivery failed: session not found: copilot-session",
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "a session-lock timeout",
@@ -3809,6 +3887,7 @@ describe("AcpRegistryAdapterV2", () => {
         },
       },
       restarts: true,
+      loadCost: 0.125,
     },
     {
       failure: "a session-lock timeout reported in the message",
@@ -3818,6 +3897,7 @@ describe("AcpRegistryAdapterV2", () => {
           "Request session.send failed with message: session lock unavailable during is_session_generation_current: acquisition timed out",
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "an unrelated internal error",
@@ -3826,8 +3906,9 @@ describe("AcpRegistryAdapterV2", () => {
         message: "Request session.send failed with message: Session directory no longer exists",
       },
       restarts: false,
+      loadCost: undefined,
     },
-  ] as const)("runs Copilot's next message after $failure", ({ error, restarts }) =>
+  ] as const)("runs Copilot's next message after $failure", ({ error, restarts, loadCost }) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3852,13 +3933,22 @@ describe("AcpRegistryAdapterV2", () => {
         request("session/new"),
         respond("session/new", { result: { sessionId } }),
       ];
+      const costUpdate = (amount: number) =>
+        claudeFrames.update("copilot-session", {
+          sessionUpdate: "usage_update",
+          used: 400,
+          size: 1000,
+          cost: { amount, currency: "USD" },
+        });
       const failedPrompt = [
         ...start("copilot-session"),
         request("session/prompt"),
+        costUpdate(0.25),
         respond("session/prompt", { error }),
       ];
       const completedPrompt = [
         request("session/prompt"),
+        costUpdate(0.5),
         respond("session/prompt", { result: { stopReason: "end_turn" } }),
       ];
       const processes = restarts
@@ -3871,6 +3961,7 @@ describe("AcpRegistryAdapterV2", () => {
                 cwd: "<workspace>",
                 mcpServers: "<any>",
               }),
+              ...(loadCost === undefined ? [] : [costUpdate(loadCost)]),
               respond("session/load", { result: {} }),
               ...completedPrompt,
             ],
@@ -3932,16 +4023,491 @@ describe("AcpRegistryAdapterV2", () => {
           .pipe(
             Effect.andThen(
               runtime.events.pipe(
-                Stream.filter((event) => event.type === "turn.terminal"),
-                Stream.take(1),
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
                 Stream.runCollect,
               ),
             ),
-            Effect.map(([terminal]) => terminal?.status),
+            Effect.map((events) => ({
+              status: events.find((event) => event.type === "turn.terminal")?.status,
+              cost: events.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
+                .cost,
+            })),
           );
-      assert.equal(yield* runTurn(1), "failed");
-      assert.equal(yield* runTurn(2), "completed");
+      const reportedCost = (amount: number) => ({
+        amount,
+        currency: "USD",
+        source: "providerReported" as const,
+      });
+      assert.deepEqual(yield* runTurn(1), { status: "failed", cost: reportedCost(0.25) });
+      assert.deepEqual(yield* runTurn(2), {
+        status: "completed",
+        cost: restarts
+          ? loadCost === undefined
+            ? undefined
+            : reportedCost(0.5 - loadCost)
+          : reportedCost(0.25),
+      });
       assert.equal(spawned, restarts ? 2 : 1);
     }).pipe(Effect.provide(layerTest)),
+  );
+});
+
+describe("AcpRegistryAdapterV2 context policy", () => {
+  const makeInMemoryAcpRuntime = (options: {
+    readonly sessionId: string;
+    readonly model?: string;
+    readonly initialCommands?: ReadonlyArray<string>;
+    readonly onPrompt?: (context: {
+      readonly sendUpdate: (update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>;
+    }) => Effect.Effect<EffectAcpSchema.PromptResponse>;
+  }) => {
+    let handler:
+      | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+      | undefined;
+    const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+    const initializeResult: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true },
+    };
+    const sendUpdate = (update: EffectAcpSchema.SessionUpdate) =>
+      handler === undefined ? Effect.void : handler({ sessionId: options.sessionId, update });
+    const runtime = {
+      handleRequestPermission: () => Effect.void,
+      handleElicitation: () => Effect.void,
+      handleMcpConnect: () => Effect.void,
+      handleMcpMessage: () => Effect.void,
+      handleMcpDisconnect: () => Effect.void,
+      handleMcpNotification: () => Effect.void,
+      handleReadTextFile: () => Effect.void,
+      handleWriteTextFile: () => Effect.void,
+      handleCreateTerminal: () => Effect.void,
+      handleTerminalOutput: () => Effect.void,
+      handleTerminalWaitForExit: () => Effect.void,
+      handleTerminalKill: () => Effect.void,
+      handleTerminalRelease: () => Effect.void,
+      handleSessionUpdate: (
+        nextHandler: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>,
+      ) =>
+        Effect.sync(() => {
+          handler = nextHandler;
+        }),
+      handleElicitationComplete: () => Effect.void,
+      handleUnknownExtRequest: () => Effect.void,
+      handleUnknownExtNotification: () => Effect.void,
+      handleExtRequest: () => Effect.void,
+      handleExtNotification: () => Effect.void,
+      initialize: () => Effect.succeed(initializeResult),
+      start: () =>
+        (options.initialCommands === undefined
+          ? Effect.void
+          : sendUpdate({
+              sessionUpdate: "available_commands_update",
+              availableCommands: options.initialCommands.map((name) => ({
+                name,
+                description: name,
+              })),
+            })
+        ).pipe(
+          Effect.as({
+            initializeResult,
+            sessionId: options.sessionId,
+            sessionSetupResult: { sessionId: options.sessionId },
+          }),
+        ),
+      getEvents: () => Stream.empty,
+      drainEvents: Effect.void,
+      getModeState: Effect.undefined,
+      getConfigOptions: Effect.succeed([
+        {
+          type: "select",
+          id: "model",
+          name: "Model",
+          category: "model",
+          currentValue: options.model ?? "default",
+          options: [{ value: options.model ?? "default", name: options.model ?? "Default" }],
+        },
+      ]),
+      configOptionChanges: Stream.empty,
+      loadSession: (sessionId: string) =>
+        Effect.succeed({
+          initializeResult,
+          sessionId,
+          sessionSetupResult: { sessionId },
+        }),
+      resumeSession: (sessionId: string) =>
+        Effect.succeed({
+          initializeResult,
+          sessionId,
+          sessionSetupResult: { sessionId },
+        }),
+      forkSession: () =>
+        Effect.succeed({
+          initializeResult,
+          sessionId: `${options.sessionId}-fork`,
+          sessionSetupResult: { sessionId: `${options.sessionId}-fork` },
+        }),
+      listSessions: () => Effect.succeed({ sessions: [] }),
+      closeSession: () => Effect.succeed({}),
+      deleteSession: () => Effect.succeed({}),
+      listProviders: Effect.succeed({ providers: [] }),
+      setProvider: () => Effect.succeed({}),
+      disableProvider: () => Effect.succeed({}),
+      logout: Effect.succeed({}),
+      prompt: (payload: { readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock> }) =>
+        Effect.gen(function* () {
+          prompts.push(payload.prompt);
+          if (options.onPrompt !== undefined) {
+            return yield* options.onPrompt({ sendUpdate });
+          }
+          return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+        }),
+      cancel: Effect.void,
+      setMode: () => Effect.succeed({}),
+      setSessionModel: () => Effect.succeed({}),
+      setConfigOption: () => Effect.succeed({ configOptions: [] }),
+      setModel: () => Effect.succeed({ configOptions: [] }),
+      request: () => Effect.succeed({}),
+    } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+    return { runtime, sendUpdate, prompts };
+  };
+
+  it("declares negotiated policy for configured ACP agents, none for Dev Replay, and omits unconfigured", () => {
+    assert.isUndefined(
+      AcpRegistryDriver.getStaticCapabilities?.(AcpRegistryDriver.defaultConfig())?.context
+        ?.autoCompaction?.threadPolicy,
+    );
+    assert.isUndefined(
+      AcpRegistryDriver.getStaticCapabilities?.(undefined)?.context?.autoCompaction?.threadPolicy,
+    );
+
+    const configuredRegistry = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({ agentId: "fixture-agent" }),
+    );
+    assert.deepEqual(
+      configuredRegistry?.context?.autoCompaction?.threadPolicy,
+      ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+    );
+    assert.isUndefined(configuredRegistry?.context?.manualCompaction);
+
+    const configuredLocal = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({
+        source: "local",
+        commandPath: "/usr/local/bin/custom-acp",
+      }),
+    );
+    assert.deepEqual(
+      configuredLocal?.context?.autoCompaction?.threadPolicy,
+      ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+    );
+
+    const devReplay = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({
+        source: "local",
+        commandPath: process.execPath,
+        commandArgs: ["/repo/apps/server/scripts/dev-replay-agent.ts"],
+      }),
+    );
+    assert.deepEqual(
+      devReplay?.context?.autoCompaction?.threadPolicy,
+      ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+    );
+
+    const unrelatedWithReplayArg = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({
+        source: "local",
+        commandPath: "node",
+        commandArgs: ["my-acp.js", "--trace-file", "/tmp/dev-replay-agent.js"],
+      }),
+    );
+    assert.deepEqual(
+      unrelatedWithReplayArg?.context?.autoCompaction?.threadPolicy,
+      ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+    );
+
+    const unrelatedBinaryWithReplayArg = AcpRegistryDriver.getStaticCapabilities?.(
+      decodeAcpRegistryAdapterSettingsSync({
+        source: "local",
+        commandPath: "/usr/local/bin/my-acp",
+        commandArgs: ["/tmp/dev-replay-agent.ts"],
+      }),
+    );
+    assert.deepEqual(
+      unrelatedBinaryWithReplayArg?.context?.autoCompaction?.threadPolicy,
+      ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+    );
+
+    const replayScript = "/repo/apps/server/scripts/dev-replay-agent.ts";
+    for (const commandArgs of [
+      ["--eval=void 0", "/tmp/dev-replay-agent.js"],
+      ["-evoid 0", replayScript],
+      ["--print=0", replayScript],
+      ["-p0", replayScript],
+      ["--", replayScript],
+      [replayScript, "--another-argument"],
+      ["/tmp/dev-replay-agent.ts"],
+    ]) {
+      const capabilities = AcpRegistryDriver.getStaticCapabilities?.(
+        decodeAcpRegistryAdapterSettingsSync({ source: "local", commandPath: "node", commandArgs }),
+      );
+      assert.equal(
+        capabilities?.context?.autoCompaction?.threadPolicy?.mode,
+        "t3",
+        commandArgs.join(" "),
+      );
+    }
+  });
+
+  it.effect(
+    "isolates per-session compact negotiation from the instance coordinator slash catalog and keeps Dev Replay unsupported",
+    () =>
+      Effect.gen(function* () {
+        const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+        const instanceId = ProviderInstanceId.make("acp-registry-policy-isolation");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const session1Runtime = makeInMemoryAcpRuntime({
+          sessionId: "registry-sess-1",
+          initialCommands: ["compact"],
+          onPrompt: ({ sendUpdate }) =>
+            sendUpdate({
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "ok" },
+            }).pipe(
+              Effect.andThen(
+                sendUpdate({
+                  sessionUpdate: "usage_update",
+                  used: 24_000,
+                  size: 128_000,
+                }),
+              ),
+              Effect.as({ stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse),
+            ),
+        });
+        const session2Runtime = makeInMemoryAcpRuntime({
+          sessionId: "registry-sess-2",
+          initialCommands: ["plan"],
+        });
+        let created = 0;
+        const adapter = yield* makeAcpRegistryAdapterV2({
+          instanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({ agentId: "fixture-agent" }),
+          environment: {},
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () =>
+            Effect.sync(() =>
+              created++ === 0 ? session1Runtime.runtime : session2Runtime.runtime,
+            ),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+
+        const thread1 = ThreadId.make("thread-registry-policy-1");
+        const session1Id = ProviderSessionId.make("provider-session-registry-1");
+        const session1 = yield* adapter.openSession({
+          threadId: thread1,
+          providerSessionId: session1Id,
+          continuationGeneration: "gen-reg-1",
+          modelSelection,
+          runtimePolicy,
+        });
+        const events1 = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session1.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events1, event)),
+          Effect.forkScoped,
+        );
+        const providerThread1 = yield* session1.ensureThread({
+          threadId: thread1,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(providerThread1.contextPolicyNegotiation?.canCompact, true);
+
+        // Session 1 published `compact` into the instance-level coordinator catalog.
+        const catalogCommands = yield* coordinator.getAvailableCommands(instanceId);
+        assert.isTrue(
+          Option.isSome(catalogCommands) &&
+            catalogCommands.value.slashCommands.some((command) => command.name === "compact"),
+        );
+
+        // Session 1's usage update is display data even when it advertises compact.
+        const now = yield* DateTime.now;
+        yield* session1.startTurn({
+          ...makeTurnInput({
+            threadId: thread1,
+            providerThread: providerThread1,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+          }),
+          contextPolicyAttachment: {
+            providerSessionId: session1Id,
+            providerThreadId: providerThread1.id,
+            nativeThreadId: "registry-sess-1",
+            generation: "gen-reg-1",
+          },
+        });
+        const turn1Events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(events1);
+          turn1Events.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        const afterTurn1 = turn1Events.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(afterTurn1?.contextUsage?.maxTokens, 128_000);
+        assert.isUndefined(afterTurn1?.contextUsage?.policyMeasurement);
+
+        // Session 2 on the SAME instance did not advertise `compact`: the instance coordinator
+        // catalog must NOT authorize compaction for Session 2.
+        const thread2 = ThreadId.make("thread-registry-policy-2");
+        const session2Id = ProviderSessionId.make("provider-session-registry-2");
+        const session2 = yield* adapter.openSession({
+          threadId: thread2,
+          providerSessionId: session2Id,
+          continuationGeneration: "gen-reg-2",
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread2 = yield* session2.ensureThread({
+          threadId: thread2,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(providerThread2.contextPolicyNegotiation?.canCompact, false);
+        const refused = yield* session2.compactThread!({
+          ...makeTurnInput({
+            threadId: thread2,
+            providerThread: providerThread2,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+            messageText: "/compact",
+          }),
+          contextPolicyAttachment: {
+            providerSessionId: session2Id,
+            providerThreadId: providerThread2.id,
+            nativeThreadId: "registry-sess-2",
+            generation: "gen-reg-2",
+          },
+        }).pipe(Effect.flip);
+        assert.instanceOf(refused, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.instanceOf(refused.cause, ProviderAdapter.ProviderCompactionUnsupportedError);
+        assert.deepEqual(session2Runtime.prompts, []);
+
+        // Dev Replay exposes no compactThread, no contextPolicyNegotiation, and no policyMeasurement.
+        const replayInstanceId = ProviderInstanceId.make("devReplay");
+        const replaySelection = { instanceId: replayInstanceId, model: "showcase" } as const;
+        const replayRuntime = makeInMemoryAcpRuntime({
+          sessionId: "dev-replay-sess-1",
+          model: "showcase",
+          initialCommands: ["compact"],
+          onPrompt: ({ sendUpdate }) =>
+            sendUpdate({
+              sessionUpdate: "usage_update",
+              used: 10_000,
+              size: 100_000,
+            }).pipe(Effect.as({ stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse)),
+        });
+        const replayAdapter = yield* makeAcpRegistryAdapterV2({
+          instanceId: replayInstanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({
+            source: "local",
+            commandPath: process.execPath,
+            commandArgs: ["/repo/apps/server/scripts/dev-replay-agent.ts"],
+          }),
+          environment: {},
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () => Effect.succeed(replayRuntime.runtime),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const replayThreadId = ThreadId.make("thread-dev-replay-policy");
+        const replaySessionId = ProviderSessionId.make("provider-session-dev-replay");
+        const replaySession = yield* replayAdapter.openSession({
+          threadId: replayThreadId,
+          providerSessionId: replaySessionId,
+          continuationGeneration: "gen-replay-1",
+          modelSelection: replaySelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(replaySession.compactThread);
+        const replayEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* replaySession.events.pipe(
+          Stream.runForEach((event) => Queue.offer(replayEvents, event)),
+          Effect.forkScoped,
+        );
+        const replayProviderThread = yield* replaySession.ensureThread({
+          threadId: replayThreadId,
+          modelSelection: replaySelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(replayProviderThread.contextPolicyNegotiation);
+        yield* replaySession.startTurn({
+          ...makeTurnInput({
+            threadId: replayThreadId,
+            providerThread: replayProviderThread,
+            instanceId: replayInstanceId,
+            modelSelection: replaySelection,
+            runtimePolicy,
+            now,
+          }),
+          contextPolicyAttachment: {
+            providerSessionId: replaySessionId,
+            providerThreadId: replayProviderThread.id,
+            nativeThreadId: "dev-replay-sess-1",
+            generation: "gen-replay-1",
+          },
+        });
+        const replayTurnEvents: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(replayEvents);
+          replayTurnEvents.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        const replayAfterTurn = replayTurnEvents.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(replayAfterTurn?.contextUsage?.usedTokens, 10_000);
+        assert.isUndefined(replayAfterTurn?.contextUsage?.policyMeasurement);
+
+        // Node gives the path to the inline launcher as an argument.
+        const unrelatedInstanceId = ProviderInstanceId.make("acp-local-inline-launcher");
+        const unrelatedSelection = { instanceId: unrelatedInstanceId, model: "default" } as const;
+        const unrelatedRuntime = makeInMemoryAcpRuntime({
+          sessionId: "unrelated-local-sess-1",
+          initialCommands: ["compact"],
+        });
+        const unrelatedAdapter = yield* makeAcpRegistryAdapterV2({
+          instanceId: unrelatedInstanceId,
+          settings: yield* decodeAcpRegistryAdapterSettings({
+            source: "local",
+            commandPath: "node",
+            commandArgs: ["--eval=void 0", "/repo/apps/server/scripts/dev-replay-agent.ts"],
+          }),
+          environment: {},
+          selfInvocation: yield* resolveSelfInvocation(),
+          makeRuntime: () => Effect.succeed(unrelatedRuntime.runtime),
+        }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
+        const unrelatedSession = yield* unrelatedAdapter.openSession({
+          threadId: ThreadId.make("thread-unrelated-local"),
+          providerSessionId: ProviderSessionId.make("provider-session-unrelated-local"),
+          continuationGeneration: "gen-unrelated-1",
+          modelSelection: unrelatedSelection,
+          runtimePolicy,
+        });
+        assert.isDefined(unrelatedSession.compactThread);
+        const unrelatedThread = yield* unrelatedSession.ensureThread({
+          threadId: ThreadId.make("thread-unrelated-local"),
+          modelSelection: unrelatedSelection,
+          runtimePolicy,
+        });
+        assert.equal(unrelatedThread.contextPolicyNegotiation?.canCompact, true);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.merge(layerTest, AcpRegistryRuntimeCoordinator.layer)),
+      ),
   );
 });

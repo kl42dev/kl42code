@@ -114,6 +114,14 @@ import Migration0109 from "./Migrations/109_ThreadItemCounts.ts";
 import Migration0110 from "./Migrations/110_IssueTrackerAdditionalScopes.ts";
 import Migration0111 from "./Migrations/111_ProjectionProjectsTrackedFolders.ts";
 import Migration0112 from "./Migrations/112_TaskFolders.ts";
+import Migration0113 from "./Migrations/113_ThreadUsageTotals.ts";
+import Migration0114 from "./Migrations/114_AuthTeamHostLinks.ts";
+import Migration0115 from "./Migrations/115_ProviderHostQueueHolds.ts";
+import Migration0116 from "./Migrations/116_PiDurableDeliveryRecovery.ts";
+import Migration0118 from "./Migrations/118_ThreadTasksReadIndexes.ts";
+import Migration0119 from "./Migrations/119_ThreadTaskStops.ts";
+import Migration0123 from "./Migrations/123_PiDurableSteerHandoff.ts";
+import Migration0125 from "./Migrations/125_ProviderThreadContextPolicyBindingEpoch.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -224,6 +232,14 @@ const migrationEntries = [
   [110, "IssueTrackerAdditionalScopes", Migration0110],
   [111, "ProjectionProjectsTrackedFolders", Migration0111],
   [112, "TaskFolders", Migration0112],
+  [113, "ThreadUsageTotals", Migration0113],
+  [114, "AuthTeamHostLinks", Migration0114],
+  [115, "ProviderHostQueueHolds", Migration0115],
+  [116, "PiDurableDeliveryRecovery", Migration0116],
+  [118, "ThreadTasksReadIndexes", Migration0118],
+  [119, "ThreadTaskStops", Migration0119],
+  [123, "PiDurableSteerHandoff", Migration0123],
+  [125, "ProviderThreadContextPolicyBindingEpoch", Migration0125],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -239,10 +255,10 @@ const makeMigrationLoader = (throughId?: number) =>
 
 const FIRST_V2_MIGRATION_ID = 55;
 
-export function skippedV2Migrations(
+export function skippedV2MigrationEntries(
   recorded: ReadonlyArray<{ readonly id: number; readonly name: string }>,
   throughId?: number,
-): string[] {
+) {
   const latestRecordedId = Math.max(0, ...recorded.map((row) => row.id));
   const recordedNames = new Map(recorded.map((row) => [row.id, row.name]));
   return migrationManifest.flatMap(([id, name]) => {
@@ -253,8 +269,17 @@ export function skippedV2Migrations(
     )
       return [];
     const recordedName = recordedNames.get(id);
-    return recordedName === name ? [] : [`${id}_${name} (recorded: ${recordedName ?? "nothing"})`];
+    return recordedName === name ? [] : [{ id, name, recordedName }];
   });
+}
+
+export function skippedV2Migrations(
+  recorded: ReadonlyArray<{ readonly id: number; readonly name: string }>,
+  throughId?: number,
+): string[] {
+  return skippedV2MigrationEntries(recorded, throughId).map(
+    ({ id, name, recordedName }) => `${id}_${name} (recorded: ${recordedName ?? "nothing"})`,
+  );
 }
 
 // Migrators skip ids up to the highest recorded; reject collisions that would skip V2 schema.

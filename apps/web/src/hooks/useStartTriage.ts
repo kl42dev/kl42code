@@ -16,7 +16,7 @@ import { projectEnvironment } from "~/state/projects";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { writeTextToClipboard } from "./useCopyToClipboard";
-import { useNewThreadHandler } from "./useHandleNewThread";
+import { useStartThread } from "./useHandleNewThread";
 import { useScratchProject } from "./useScratchProject";
 
 export const TRIAGE_CLI_COMMAND = "npx t3 triage";
@@ -42,7 +42,7 @@ const copyTriageCliCommand = () =>
 export function useStartTriage() {
   const router = useRouter();
   const { scratchWorkspaceRootFor } = useScratchProject();
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const prepare = useAtomCommand(serverEnvironment.prepareTriage, { reportFailure: false });
   const openScratch = useAtomCommand(projectEnvironment.openScratch, { reportFailure: false });
 
@@ -87,8 +87,14 @@ export function useStartTriage() {
     if (project._tag === "Failure") return failWith(project);
     if (routeChanged()) return;
     // A null result means the user went elsewhere; only a throw is a failure.
-    await handleNewThread(scopeProjectRef(project.value.environmentId, project.value.id), {
-      prompt: prepared.value.prompt,
+    await startThread({
+      mode: "code",
+      code: {
+        projectRef: scopeProjectRef(project.value.environmentId, project.value.id),
+        options: {
+          prompt: prepared.value.prompt,
+        },
+      },
     }).catch(() => fail(m(msg("T3 Code could not open a new thread."))));
   };
 

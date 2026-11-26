@@ -1,16 +1,23 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   ModelSelection,
+  MODEL_GATEWAY_DRIVER,
+  decodeGatewayPresetEntry,
+  isModelGatewayInstanceId,
+  type GatewayConfigurationError,
+  type GatewayMutation,
   ProjectId,
   ProjectScript,
   keepUnknownOverrideKeys,
   ProjectSettingsOverrides,
   type ProviderInstanceConfig,
   type ProviderInstanceMutation,
+  type ManagedProviderHostReason,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
   ProviderDriverKind,
   ProviderInstanceId,
+  parseProviderEndpointUrl,
   resolveProviderInstanceEnabled,
   ResponseStreamingMode,
   ServerSettings,
@@ -26,6 +33,7 @@ import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Effect from "effect/Effect";
@@ -37,6 +45,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Semaphore from "effect/Semaphore";
@@ -44,9 +53,16 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
+import type { WsConnectClientConfig } from "@t3tools/contracts/wsConnectAuth";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hasHostRecord, supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
+import { PI_DURABLE_CONTROL_DIRECTORY } from "@t3tools/contracts/piDurableHost";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
+import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
   applyServerSettingsPatch,
@@ -56,6 +72,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
 import { watchDirectoryReplacements } from "./watchDirectoryReplacements.ts";
 import {
@@ -83,6 +100,78 @@ const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function normalizeProjectSettingsOverrides(
+  settings: ServerSettings,
+  view: "stored" | "effective",
+): ServerSettings {
+  const entries = new Map(Object.entries(settings.projectSettingsOverrides));
+  let changed = false;
+  for (const [projectId, entry] of entries) {
+    const next = view === "effective" ? withoutIncompleteProjectContextDefaults(entry) : entry;
+    if (Object.values(next).every((value) => value === undefined)) {
+      entries.delete(projectId);
+      changed = true;
+    } else if (next !== entry) {
+      entries.set(projectId, next);
+      changed = true;
+    }
+  }
+  return changed
+    ? { ...settings, projectSettingsOverrides: Object.fromEntries(entries) }
+    : settings;
+}
+
+const applySettingsPatch = Effect.fn("serverSettings.applySettingsPatch")(function* (
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  clearingDeletedProjects = false,
+) {
+  const settings = applyServerSettingsPatch(current, patch);
+  if (patch.projectContextDefaults === undefined) return settings;
+
+  const entries = new Map(Object.entries(settings.projectSettingsOverrides));
+  for (const [projectId, { contextPolicy, contextRescueOrder }] of Object.entries(
+    patch.projectContextDefaults,
+  )) {
+    const entry = { ...entries.get(projectId) };
+    // Automatic cleanup clears committed pairs so hand-edited values stay on disk.
+    if (contextPolicy === null) {
+      if (
+        !clearingDeletedProjects ||
+        (entry.contextPolicy !== undefined && entry.contextPolicyRevision !== undefined)
+      ) {
+        delete entry.contextPolicy;
+        delete entry.contextPolicyRevision;
+      }
+    } else if (
+      contextPolicy !== undefined &&
+      (entry.contextPolicyRevision === undefined ||
+        !Equal.equals(entry.contextPolicy, contextPolicy))
+    ) {
+      entry.contextPolicy = contextPolicy;
+      entry.contextPolicyRevision = yield* randomUuidV4;
+    }
+    if (contextRescueOrder === null) {
+      if (
+        !clearingDeletedProjects ||
+        (entry.contextRescueOrder !== undefined && entry.contextRescueOrderRevision !== undefined)
+      ) {
+        delete entry.contextRescueOrder;
+        delete entry.contextRescueOrderRevision;
+      }
+    } else if (
+      contextRescueOrder !== undefined &&
+      (entry.contextRescueOrderRevision === undefined ||
+        !Equal.equals(entry.contextRescueOrder, contextRescueOrder))
+    ) {
+      entry.contextRescueOrder = contextRescueOrder;
+      entry.contextRescueOrderRevision = yield* randomUuidV4;
+    }
+    entries.set(projectId, entry);
+  }
+  return { ...settings, projectSettingsOverrides: Object.fromEntries(entries) };
+});
 
 // Conflicting flags resolve to false to preserve user disables.
 const foldProviderInstanceEnabledFlags = (settings: ServerSettings): ServerSettings => {
@@ -128,6 +217,7 @@ const normalizeServerSettings = (
 ): Effect.Effect<ServerSettings, ServerSettingsError> =>
   encodeServerSettings(settings).pipe(
     Effect.flatMap(decodeServerSettings),
+    Effect.map((settings) => normalizeProjectSettingsOverrides(settings, "stored")),
     Effect.map(foldProviderInstanceEnabledFlags),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
     Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
@@ -198,6 +288,120 @@ export function applyProviderInstanceMutation(
   return { ...settings, providerInstances };
 }
 
+const updateProviderEndpoint = Effect.fn("serverSettings.updateProviderEndpoint")(function* (
+  mutation: ProviderInstanceMutation,
+  current: ServerSettings,
+  settingsPath: string,
+): Effect.fn.Return<ProviderInstanceMutation, ServerSettingsError> {
+  if (mutation.operation === "remove" || mutation.endpointUpdate === undefined) return mutation;
+  const { instance, instanceId, endpointUpdate } = mutation;
+  const baseUrl =
+    endpointUpdate === null ? undefined : parseProviderEndpointUrl(endpointUpdate.baseUrl);
+  const credential = endpointUpdate?.credential;
+  const value = credential == null ? undefined : Redacted.value(credential.value).trim();
+  if (
+    (instance.driver !== "codex" && instance.driver !== "claudeAgent") ||
+    (endpointUpdate !== null && baseUrl === undefined) ||
+    (value !== undefined && (!value || value === SECRET_REDACTED || /[\r\n\0]/u.test(value)))
+  ) {
+    return yield* new ServerSettingsError({
+      settingsPath,
+      providerInstanceId: instanceId,
+      operation: "write-provider-endpoint",
+    });
+  }
+  const {
+    endpointUrl: _url,
+    endpointCredential: _credential,
+    endpointCredentialKind: _kind,
+    ...config
+  } = providerConfigRecord(instance.config);
+  const previous = current.providerInstances[instanceId];
+  const stored = providerConfigRecord(previous?.config);
+  const storedUrl =
+    typeof stored.endpointUrl === "string"
+      ? parseProviderEndpointUrl(stored.endpointUrl)
+      : undefined;
+  const keepCredential =
+    baseUrl !== undefined &&
+    previous?.driver === instance.driver &&
+    baseUrl.origin === storedUrl?.origin &&
+    credential === undefined &&
+    typeof stored.endpointCredential === "string" &&
+    stored.endpointCredential.length > 0;
+  return {
+    ...mutation,
+    instance: {
+      ...instance,
+      config: {
+        ...config,
+        ...(baseUrl === undefined ? {} : { endpointUrl: endpointUpdate?.baseUrl.trim() }),
+        ...(credential != null
+          ? { endpointCredentialKind: credential.kind, endpointCredential: value }
+          : keepCredential
+            ? {
+                endpointCredentialKind: stored.endpointCredentialKind,
+                endpointCredential: stored.endpointCredential,
+              }
+            : {}),
+      },
+    },
+  };
+});
+
+function providerConfigRecord(config: unknown): Readonly<Record<string, unknown>> {
+  return config !== null && typeof config === "object" && !Array.isArray(config)
+    ? (config as Readonly<Record<string, unknown>>)
+    : {};
+}
+
+function protectKeptEndpointCredentials(
+  current: ServerSettings,
+  next: ServerSettings,
+): ServerSettings {
+  let providerInstances: Record<string, ProviderInstanceConfig> | undefined;
+  for (const [id, instance] of Object.entries(next.providerInstances)) {
+    if (instance.driver !== "codex" && instance.driver !== "claudeAgent") continue;
+    const previousInstance = current.providerInstances[ProviderInstanceId.make(id)];
+    const previous = providerConfigRecord(previousInstance?.config);
+    const { endpointUrl, endpointCredential, endpointCredentialKind, ...rest } =
+      providerConfigRecord(instance.config);
+    if (
+      !endpointCredential ||
+      (endpointCredential !== SECRET_REDACTED && endpointCredential !== previous.endpointCredential)
+    )
+      continue;
+    const before =
+      typeof previous.endpointUrl === "string"
+        ? parseProviderEndpointUrl(previous.endpointUrl)
+        : undefined;
+    const after =
+      typeof endpointUrl === "string" ? parseProviderEndpointUrl(endpointUrl) : undefined;
+    const keepCredential =
+      previousInstance?.driver === instance.driver &&
+      after !== undefined &&
+      before?.origin === after.origin;
+    if (keepCredential && previous.endpointCredentialKind === endpointCredentialKind) continue;
+    providerInstances ??= { ...next.providerInstances };
+    providerInstances[id] = {
+      ...instance,
+      config: {
+        ...rest,
+        ...(endpointUrl === undefined ? {} : { endpointUrl }),
+        ...(keepCredential
+          ? {
+              endpointCredential,
+              ...(previous.endpointCredentialKind === undefined
+                ? {}
+                : { endpointCredentialKind: previous.endpointCredentialKind }),
+            }
+          : {}),
+      },
+    };
+  }
+  return providerInstances === undefined ? next : { ...next, providerInstances };
+}
+
 const secretProviderConfigGuards = new Map(
   secretProviderDefinitions.definitions.map((definition) => [
     definition.kind as string,
@@ -252,6 +456,159 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+type PresetMutation = Extract<
+  GatewayMutation,
+  { operation: "createPreset" | "setPresetEnabled" | "removePreset" }
+>;
+
+type SettingsCommit = Effect.Effect<ServerSettings, ServerSettingsError>;
+type GatewayPresetWrite<E> = {
+  readonly afterCommit: Effect.Effect<void>;
+  readonly commitWithKey?: (
+    commit: SettingsCommit,
+  ) => Effect.Effect<ServerSettings, ServerSettingsError | E>;
+};
+
+const applyGatewayPresetMutation = Effect.fn("serverSettings.applyGatewayPresetMutation")(
+  function* (
+    settings: ServerSettings,
+    instanceId: ProviderInstanceId,
+    mutation: PresetMutation,
+    settingsPath: string,
+  ) {
+    const existing = settings.providerInstances[instanceId];
+    if (mutation.operation === "createPreset") {
+      const { preset, harness, label } = mutation;
+      return yield* ensureProviderInstanceMutationAllowed(
+        settings,
+        { operation: "create", instanceId, instance: { driver: MODEL_GATEWAY_DRIVER } },
+        settingsPath,
+      ).pipe(
+        Effect.as(
+          applyProviderInstanceMutation(settings, {
+            operation: "create",
+            instanceId,
+            instance: {
+              driver: MODEL_GATEWAY_DRIVER,
+              displayName: label,
+              enabled: true,
+              config: { version: 1, preset, harness },
+            },
+          }),
+        ),
+      );
+    }
+    if (
+      existing === undefined ||
+      !isModelGatewayInstanceId(instanceId) ||
+      (mutation.operation === "setPresetEnabled" &&
+        Option.isNone(decodeGatewayPresetEntry(existing))) ||
+      existing.driver !== MODEL_GATEWAY_DRIVER
+    )
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "gateway-preset-not-found",
+        providerInstanceId: instanceId,
+      });
+    return applyProviderInstanceMutation(
+      settings,
+      mutation.operation === "removePreset"
+        ? { operation: "remove", instanceId }
+        : { operation: "upsert", instanceId, instance: { ...existing, enabled: mutation.enabled } },
+    );
+  },
+);
+
+const ensureGatewayRowsUnchanged = Effect.fn("serverSettings.ensureGatewayRowsUnchanged")(
+  function* (current: ServerSettings, next: ServerSettings, settingsPath: string) {
+    if (current.providerInstances === next.providerInstances) return next;
+    const ids = new Set([
+      ...Object.keys(current.providerInstances),
+      ...Object.keys(next.providerInstances),
+    ]);
+    for (const rawId of ids) {
+      const id = ProviderInstanceId.make(rawId);
+      const before = current.providerInstances[id];
+      const after = next.providerInstances[id];
+      if (
+        (isModelGatewayInstanceId(id) ||
+          before?.driver === MODEL_GATEWAY_DRIVER ||
+          after?.driver === MODEL_GATEWAY_DRIVER) &&
+        !Equal.equals(before, after)
+      ) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          operation: "write-gateway-provider",
+          providerInstanceId: id,
+        });
+      }
+    }
+    return next;
+  },
+);
+
+function restrictPiDurable(settings: ServerSettings, allowed: boolean): ServerSettings {
+  if (allowed) return settings;
+  const instances = Object.entries(settings.providerInstances);
+  if (
+    !instances.some(([, instance]) => instance.driver === "piDurable" && instance.enabled !== false)
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    providerInstances: Object.fromEntries(
+      instances.map(([id, instance]) => [
+        id,
+        instance.driver === "piDurable" ? { ...instance, enabled: false } : instance,
+      ]),
+    ) as ServerSettings["providerInstances"],
+  };
+}
+
+function refusedPiDurableWrite(
+  current: ServerSettings,
+  next: ServerSettings,
+  reason: ManagedProviderHostReason,
+  settingsPath: string,
+  patch: ServerSettingsPatch,
+  mutation: ProviderInstanceMutation | undefined,
+) {
+  const failure = (id: string) =>
+    new ServerSettingsError({
+      settingsPath,
+      operation: "write-file",
+      providerInstanceId: id,
+      managedHostReason: reason,
+    });
+  for (const [id, instance] of Object.entries(next.providerInstances)) {
+    if (instance.driver !== "piDurable") continue;
+    const previous = current.providerInstances[id as ProviderInstanceId];
+    const touched = mutation?.instanceId === id || Object.hasOwn(patch.providerInstances ?? {}, id);
+    if (
+      previous?.driver !== instance.driver ||
+      (resolveProviderInstanceEnabled(instance) &&
+        (touched || !resolveProviderInstanceEnabled(previous)))
+    )
+      return failure(id);
+  }
+  for (const [projectId, overrides] of Object.entries(next.projectSettingsOverrides)) {
+    const patchedOverrides = patch.projectSettingsOverrides?.[projectId as ProjectId];
+    for (const [id, override] of Object.entries(overrides?.providerInstances ?? {})) {
+      if (
+        override.enabled === true &&
+        next.providerInstances[id as ProviderInstanceId]?.driver === "piDurable" &&
+        (Object.hasOwn(patchedOverrides?.providerInstances ?? {}, id) ||
+          current.projectSettingsOverrides[projectId as ProjectId]?.providerInstances?.[
+            id as ProviderInstanceId
+          ]?.enabled !== true)
+      )
+        return failure(id);
+    }
+  }
+  return undefined;
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -264,16 +621,29 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    readonly peekAgentToolSettings: (
+      projectId: ProjectId | null,
+    ) => Effect.Effect<ReturnType<typeof resolveAgentToolSettings> | undefined>;
+
+    readonly getWsConnectClientConfig: Effect.Effect<WsConnectClientConfig>;
+
     /** The precondition sees the same materialized, effective settings as getSettings. */
     readonly updateSettings: (
       patch: ServerSettingsPatch,
       precondition?: (current: ServerSettings) => boolean,
+      options?: { readonly clearDeletedProjectContextDefaults?: true },
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    readonly updateGatewayPreset: (
+      instanceId: ProviderInstanceId,
+      mutation: PresetMutation,
+      gateway: GatewayPresetWrite<GatewayConfigurationError>,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError | GatewayConfigurationError>;
 
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
@@ -283,6 +653,14 @@ export class ServerSettingsService extends Context.Service<
 
     /** Subscribe before reading a snapshot to retain changes before lazy stream startup. */
     readonly subscribeChanges: Effect.Effect<Stream.Stream<ServerSettings>, never, Scope.Scope>;
+    readonly subscribeProjectContextPolicies: Effect.Effect<
+      {
+        readonly current: Effect.Effect<ProjectContextPolicySettings, ServerSettingsError>;
+        readonly changes: Stream.Stream<ProjectContextPolicySettings>;
+      },
+      never,
+      Scope.Scope
+    >;
   }
 >()("t3/serverSettings/ServerSettingsService") {
   static readonly layerTest = (
@@ -290,6 +668,66 @@ export class ServerSettingsService extends Context.Service<
     managedPolicy?: ManagedPolicySummary,
   ) => layerTest(overrides, managedPolicy);
 }
+
+export type ProjectContextPolicySettings = Pick<ServerSettings, "projectSettingsOverrides">;
+
+const observeProjectContextPolicies = Effect.fn("serverSettings.observeProjectContextPolicies")(
+  function* (
+    current: Effect.Effect<ServerSettings, ServerSettingsError>,
+    changes: PubSub.PubSub<ServerSettings>,
+  ) {
+    const subscription = yield* PubSub.subscribe(changes);
+    const projectSettings = ({ projectSettingsOverrides }: ServerSettings) => ({
+      projectSettingsOverrides,
+    });
+    return {
+      current: current.pipe(Effect.map(projectSettings)),
+      changes: Stream.fromSubscription(subscription).pipe(Stream.map(projectSettings)),
+    };
+  },
+);
+
+function selectAgentToolSettings(settings: ServerSettings) {
+  return {
+    linkedEnvironments: settings.linkedEnvironmentsEnabled,
+    browser: settings.enableAgentBrowserAccess,
+    devices: settings.enableAgentDeviceAccess,
+    deviceSupport: settings.enableDeviceSupport,
+    overrides: settings.projectSettingsOverrides,
+  };
+}
+
+function resolveAgentToolSettings(
+  settings: ReturnType<typeof selectAgentToolSettings>,
+  projectId: ProjectId | null,
+) {
+  const overrides = projectId === null ? undefined : settings.overrides[projectId];
+  return {
+    linkedEnvironments: settings.linkedEnvironments,
+    browser:
+      projectId === null ? undefined : (overrides?.enableAgentBrowserAccess ?? settings.browser),
+    devices:
+      projectId === null
+        ? undefined
+        : settings.deviceSupport && (overrides?.enableAgentDeviceAccess ?? settings.devices),
+  };
+}
+
+const makeWsConnectClientConfig = Effect.fn("serverSettings.wsConnectClientConfig")(function* (
+  read: Effect.Effect<ServerSettings, ServerSettingsError>,
+) {
+  const env = yield* Config.option(Config.String("T3CODE_WS_CONNECT_URL")).pipe(
+    Effect.orElseSucceed(Option.none),
+  );
+  const runtimeDefault = normalizeWsConnectUrl(Option.getOrElse(env, () => ""));
+  return read.pipe(
+    Effect.map((settings) => normalizeWsConnectUrl(settings.wsConnectUrl ?? "")),
+    Effect.orElseSucceed(() => null),
+    Effect.map((configured): WsConnectClientConfig => ({
+      wsConnectUrl: configured ?? runtimeDefault,
+    })),
+  );
+});
 
 const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   overrides: DeepPartial<ServerSettings> = {},
@@ -309,17 +747,31 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   });
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const writeSemaphore = yield* Semaphore.make(1);
-  const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
+  const changes = yield* PubSub.unbounded<ServerSettings>();
+  const visibleProjectSettings = (settings: ServerSettings) =>
+    normalizeProjectSettingsOverrides(settings, "effective");
+  const toEffective = (settings: ServerSettings) =>
+    visibleProjectSettings(resolveTextGenerationProvider(settings));
+  const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(toEffective));
 
-  const updateTestSettings = (
+  const updateTestSettings = <E = never>(
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
-    writeSemaphore.withPermits(1)(
+    gateway?: GatewayPresetWrite<E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
+    writeSemaphore.withPermit(
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
         Effect.flatMap(normalizeServerSettings),
-        Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
-        Effect.map(resolveTextGenerationProvider),
+        Effect.flatMap((next) => {
+          const commit = Ref.set(currentSettingsRef, next).pipe(
+            Effect.andThen(PubSub.publish(changes, next)),
+            Effect.as(next),
+          );
+          return (gateway?.commitWithKey?.(commit) ?? commit).pipe(
+            Effect.tap(() => gateway?.afterCommit ?? Effect.void),
+            Effect.map(toEffective),
+          );
+        }),
       ),
     );
 
@@ -328,26 +780,61 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
-    updateSettings: (patch, precondition) =>
+    peekAgentToolSettings: (projectId) =>
+      Ref.get(currentSettingsRef).pipe(
+        Effect.map((settings) =>
+          resolveAgentToolSettings(selectAgentToolSettings(settings), projectId),
+        ),
+      ),
+    getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
+    updateSettings: (patch, precondition, options) =>
       updateTestSettings((currentSettings) =>
-        precondition && !precondition(currentSettings)
+        precondition && !precondition(visibleProjectSettings(currentSettings))
           ? Effect.fail(
               new ServerSettingsError({ settingsPath: "test settings", operation: "write-file" }),
             )
-          : Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+          : applySettingsPatch(
+              currentSettings,
+              patch,
+              options?.clearDeletedProjectContextDefaults,
+            ).pipe(
+              Effect.flatMap((candidate) =>
+                ensureGatewayRowsUnchanged(currentSettings, candidate, "test settings"),
+              ),
+            ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          const patched = yield* applySettingsPatch(currentSettings, patch);
+          return yield* ensureGatewayRowsUnchanged(
+            currentSettings,
+            applyProviderInstanceMutation(
+              patched,
+              yield* updateProviderEndpoint(mutation, currentSettings, "<memory>"),
+            ),
+            "test settings",
+          );
         }),
+      ),
+    updateGatewayPreset: (id, mutation, gateway) =>
+      updateTestSettings(
+        (current) => applyGatewayPresetMutation(current, id, mutation, "test settings"),
+        gateway,
       ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
-    streamChanges: Stream.empty,
-    subscribeChanges: Effect.succeed(Stream.empty),
+    streamChanges: Stream.fromPubSub(changes).pipe(Stream.map(visibleProjectSettings)),
+    subscribeChanges: PubSub.subscribe(changes).pipe(
+      Effect.map((subscription) =>
+        Stream.fromSubscription(subscription).pipe(Stream.map(visibleProjectSettings)),
+      ),
+    ),
+    subscribeProjectContextPolicies: observeProjectContextPolicies(
+      Ref.get(currentSettingsRef),
+      changes,
+    ),
   } satisfies ServerSettingsService["Service"];
 });
 
@@ -509,7 +996,8 @@ function selectionSupportsTextGeneration(
   settings: ServerSettings,
   selection: ModelSelection,
 ): boolean {
-  return settings.providerInstances[selection.instanceId]?.driver !== ACP_REGISTRY_DRIVER;
+  const driver = settings.providerInstances[selection.instanceId]?.driver;
+  return driver !== ACP_REGISTRY_DRIVER && driver !== "piDurable";
 }
 
 type DriverAllowed = (driver: ProviderDriverKind) => boolean;
@@ -520,6 +1008,7 @@ function resolveTextGenerationProvider(
   isDriverAllowed: DriverAllowed = anyDriver,
 ): ServerSettings {
   const selection = settings.textGenerationModelSelection;
+  if (isModelGatewayInstanceId(selection.instanceId)) return settings;
   return isModelSelectionProviderEnabled(settings, selection) &&
     selectionSupportsTextGeneration(settings, selection) &&
     isDriverAllowed(
@@ -538,6 +1027,7 @@ function fallbackTextGenerationProvider(
     settings.providerInstances,
     (instanceId, driver) =>
       // A default instance id can be configured with another driver.
+      settings.providerInstances[instanceId]?.driver !== "piDurable" &&
       isDriverAllowed(settings.providerInstances[instanceId]?.driver ?? driver) &&
       resolveProviderInstanceEnabled(
         settings.providerInstances[instanceId] ?? { driver, config: {} },
@@ -676,7 +1166,19 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const piDurableRecovery = Option.getOrUndefined(
+    yield* Effect.serviceOption(PiDurableRecovery.PiDurableRecovery),
+  );
+  const config = yield* ServerConfig.ServerConfig;
+  const { settingsPath, devEnablePiDurable } = config;
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  const supportsHost = supportsPiDurableHost(platform, architecture);
+  const piDurableGate = supportsHost
+    ? devEnablePiDurable === true
+      ? undefined
+      : "development-disabled"
+    : "unsupported-platform";
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -688,9 +1190,18 @@ const make = Effect.gen(function* () {
   } = yield* ManagedPolicy.ManagedPolicy;
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
-    resolveTextGenerationProvider(
-      managedProviders.applyLimits(managed.applyLocks(settings)),
-      managedProviders.isDriverAllowed,
+    normalizeProjectSettingsOverrides(
+      resolveTextGenerationProvider(
+        protectKeptEndpointCredentials(
+          settings,
+          restrictPiDurable(
+            managedProviders.applyLimits(managed.applyLocks(settings)),
+            piDurableGate === undefined,
+          ),
+        ),
+        managedProviders.isDriverAllowed,
+      ),
+      "effective",
     );
   const writeSemaphore = yield* Semaphore.make(1);
   const cacheKey = "settings" as const;
@@ -925,6 +1436,29 @@ const make = Effect.gen(function* () {
     const migrated = settingsFileTrusted
       ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
       : folded;
+    if (settingsFileTrusted) {
+      const projects = Object.entries(migrated.projectSettingsOverrides).flatMap(
+        ([projectId, entry]) => {
+          const keys = [];
+          if (entry.contextPolicy !== undefined && entry.contextPolicyRevision === undefined) {
+            keys.push("contextPolicy");
+          }
+          if (
+            entry.contextRescueOrder !== undefined &&
+            entry.contextRescueOrderRevision === undefined
+          ) {
+            keys.push("contextRescueOrder");
+          }
+          return keys.length === 0 ? [] : [{ projectId, keys }];
+        },
+      );
+      if (projects.length > 0) {
+        yield* Effect.logWarning(
+          "Ignoring project context defaults without revisions. Save them through Settings to apply them.",
+          { settingsPath, projects },
+        );
+      }
+    }
     if (
       migrated !== loaded ||
       (settingsFileTrusted && legacyProviders !== undefined) ||
@@ -938,10 +1472,18 @@ const make = Effect.gen(function* () {
     return { settings: migrated, parseFailure };
   });
 
-  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
-    capacity: 1,
-    timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+  const cacheEntry = ({ settings, parseFailure }: Effect.Success<typeof loadSettingsFromDisk>) => ({
+    settings,
+    parseFailure,
+    agentTools: selectAgentToolSettings(managed.applyLocks(settings)),
   });
+  const settingsCache = yield* Cache.makeWith(
+    (_key: typeof cacheKey) => loadSettingsFromDisk.pipe(Effect.map(cacheEntry)),
+    {
+      capacity: 1,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+    },
+  );
 
   const getSettingsFromCache = Cache.get(settingsCache, cacheKey).pipe(
     Effect.map((loaded) => loaded.settings),
@@ -1195,10 +1737,46 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const updateAndPersistSettings = (
+  const requireActiveContextProjects = Effect.fn("serverSettings.requireActiveContextProjects")(
+    function* (patch: ServerSettingsPatch, clearingDeletedProjects: boolean) {
+      const projectIds = Object.entries(patch.projectContextDefaults ?? {})
+        .filter(
+          ([, { contextPolicy, contextRescueOrder }]) =>
+            !(clearingDeletedProjects && contextPolicy === null && contextRescueOrder === null),
+        )
+        .map(([projectId]) => projectId);
+      if (projectIds.length === 0) return;
+
+      const active = yield* sql<{ readonly projectId: string }>`
+        SELECT project_id AS "projectId"
+        FROM projection_projects
+        WHERE deleted_at IS NULL AND ${sql.in("project_id", projectIds)}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          (cause) =>
+            new ServerSettingsError({ settingsPath, operation: "read-project-settings", cause }),
+        ),
+      );
+      const activeIds = new Set(active.map(({ projectId }) => projectId));
+      const missing = projectIds.find((projectId) => !activeIds.has(projectId));
+      if (missing !== undefined) {
+        return yield* new ServerSettingsError({
+          settingsPath,
+          operation: "write-project-context-defaults",
+          projectId: ProjectId.make(missing),
+        });
+      }
+    },
+  );
+
+  const updateAndPersistSettings = <E = never>(
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+    gateway?: GatewayPresetWrite<E>,
+    mutation?: ProviderInstanceMutation,
+    clearingDeletedProjects = false,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1209,11 +1787,15 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
+        yield* requireActiveContextProjects(patch, clearingDeletedProjects);
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
+        const candidate = yield* update(current);
+        if (gateway === undefined)
+          yield* ensureGatewayRowsUnchanged(current, candidate, settingsPath);
         const updated = withoutRedirectedSimlockTokens(
           current,
-          withEchoedSecretReferences(current, yield* update(current)),
+          withEchoedSecretReferences(current, candidate),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
@@ -1243,34 +1825,111 @@ const make = Effect.gen(function* () {
             managedBy: managedPolicy?.organization,
           });
         }
+        if (piDurableGate !== undefined) {
+          const refused = refusedPiDurableWrite(
+            current,
+            vettedProviders.settings,
+            piDurableGate,
+            settingsPath,
+            patch,
+            mutation,
+          );
+          if (refused !== undefined) return yield* refused;
+        }
+        const retired = Object.entries(current.providerInstances)
+          .filter(
+            ([id, instance]) =>
+              instance.driver === "piDurable" &&
+              vettedProviders.settings.providerInstances[id as ProviderInstanceId]?.driver !==
+                "piDurable",
+          )
+          .map(([id]) => ProviderInstanceId.make(id))
+          .sort();
+        if (supportsHost) {
+          if (
+            retired.length > 0 &&
+            (yield* fs
+              .exists(pathService.join(config.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+              .pipe(Effect.orElseSucceed(() => true)))
+          ) {
+            for (const id of retired) {
+              const hostMayExist = yield* Effect.try({
+                try: () => hasHostRecord(config, id),
+                catch: () =>
+                  new ServerSettingsError({
+                    settingsPath,
+                    operation: "read-file",
+                    providerInstanceId: id,
+                  }),
+              }).pipe(Effect.orElseSucceed(() => true));
+              if (hostMayExist)
+                return yield* new ServerSettingsError({
+                  settingsPath,
+                  operation: "write-file",
+                  providerInstanceId: id,
+                  managedHostReason: "instance-host-must-stop",
+                });
+            }
+          }
+        }
         // After vetting, which can keep stored variables a policy hides from clients.
         const persisted = yield* persistSettingsSecrets(
           current,
-          withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
+          withoutRemovedSecretProviderReferences(
+            current,
+            protectKeptEndpointCredentials(current, vettedProviders.settings),
+          ),
         );
         const next = yield* normalizeServerSettings(persisted.settings);
-        const materializedNext = yield* Effect.uninterruptibleMask(() =>
-          Effect.gen(function* () {
-            yield* invalidateMaterialized;
-            const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
-            const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
-            if (Exit.isFailure(materializedExit)) {
-              yield* rollbackSecretChanges;
-              return yield* Effect.failCause(materializedExit.cause);
-            }
-            const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
-            if (Exit.isFailure(writeExit)) {
-              yield* rollbackSecretChanges;
-              return yield* Effect.failCause(writeExit.cause);
-            }
-            return materializedExit.value;
-          }).pipe(Effect.ensuring(invalidateMaterialized)),
+        const commit = Effect.gen(function* () {
+          yield* invalidateMaterialized;
+          const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
+          const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
+          if (Exit.isFailure(materializedExit)) {
+            yield* rollbackSecretChanges;
+            return yield* Effect.failCause(materializedExit.cause);
+          }
+          const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
+          if (Exit.isFailure(writeExit)) {
+            yield* rollbackSecretChanges;
+            return yield* Effect.failCause(writeExit.cause);
+          }
+          if (gateway !== undefined) yield* gateway.afterCommit;
+          return materializedExit.value;
+        });
+        const publish = Effect.gen(function* () {
+          const materializedNext = yield* (gateway?.commitWithKey?.(commit) ?? commit).pipe(
+            Effect.ensuring(invalidateMaterialized),
+            Effect.uninterruptible,
+          );
+          yield* Cache.set(
+            settingsCache,
+            cacheKey,
+            cacheEntry({ settings: next, parseFailure: Option.none() }),
+          );
+          const resolved = toEffective(materializedNext);
+          materialized = { source: next, value: resolved };
+          yield* emitChange(next);
+          return resolved;
+        });
+        if (piDurableRecovery === undefined) return yield* publish;
+        const guardedPublish = retired.reduceRight(
+          (write, instanceId) =>
+            piDurableRecovery.withInstanceRetirementGuard(instanceId, write).pipe(
+              Effect.mapError((error) =>
+                PiDurableRecovery.isPiDurableInstanceRetirementBlocked(error)
+                  ? new ServerSettingsError({
+                      settingsPath,
+                      operation: "write-file",
+                      providerInstanceId: instanceId,
+                      managedHostReason: "instance-recovery-required",
+                    })
+                  : error,
+              ),
+            ),
+          publish,
         );
-        yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
-        const resolved = toEffective(materializedNext);
-        materialized = { source: next, value: resolved };
-        yield* emitChange(next);
-        return resolved;
+        return yield* guardedPublish;
       }),
     );
 
@@ -1420,31 +2079,64 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
-    updateSettings: (patch, precondition) =>
-      updateAndPersistSettings(patch, (current) =>
-        (precondition
-          ? materializeSettingsSecrets(current).pipe(
-              Effect.map(toEffective),
-              Effect.flatMap((effective) =>
-                precondition(effective)
-                  ? Effect.void
-                  : Effect.fail(new ServerSettingsError({ settingsPath, operation: "write-file" })),
-              ),
-            )
-          : Effect.void
-        ).pipe(
-          Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
-          Effect.as(applyServerSettingsPatch(current, patch)),
+    peekAgentToolSettings: (projectId) =>
+      Cache.getSuccess(settingsCache, cacheKey).pipe(
+        Effect.map((cached) =>
+          Option.isSome(cached)
+            ? resolveAgentToolSettings(cached.value.agentTools, projectId)
+            : undefined,
         ),
       ),
+    getWsConnectClientConfig: yield* makeWsConnectClientConfig(
+      getSettingsFromCache.pipe(Effect.map(managed.applyLocks)),
+    ),
+    updateSettings: (patch, precondition, options) =>
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          (precondition
+            ? materializeSettingsSecrets(current).pipe(
+                Effect.map(toEffective),
+                Effect.flatMap((effective) =>
+                  precondition(effective)
+                    ? Effect.void
+                    : Effect.fail(
+                        new ServerSettingsError({ settingsPath, operation: "write-file" }),
+                      ),
+                ),
+              )
+            : Effect.void
+          ).pipe(
+            Effect.andThen(ensureSecretProviderWritesAllowed(patch, settingsPath)),
+            Effect.andThen(
+              applySettingsPatch(current, patch, options?.clearDeletedProjectContextDefaults),
+            ),
+          ),
+        undefined,
+        undefined,
+        options?.clearDeletedProjectContextDefaults,
+      ),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateAndPersistSettings(patch, (current) =>
-        Effect.gen(function* () {
-          yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          Effect.gen(function* () {
+            yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+            const patched = yield* applySettingsPatch(current, patch);
+            return applyProviderInstanceMutation(
+              patched,
+              yield* updateProviderEndpoint(mutation, current, settingsPath),
+            );
+          }),
+        undefined,
+        mutation,
+      ),
+    updateGatewayPreset: (instanceId, mutation, gateway) =>
+      updateAndPersistSettings(
+        {},
+        (current) => applyGatewayPresetMutation(current, instanceId, mutation, settingsPath),
+        gateway,
       ),
     withSettingsSnapshot,
     get streamChanges() {
@@ -1455,6 +2147,10 @@ const make = Effect.gen(function* () {
         Effect.map((subscription) => materializeChanges(Stream.fromSubscription(subscription))),
       );
     },
+    subscribeProjectContextPolicies: observeProjectContextPolicies(
+      getSettingsFromCache,
+      changesPubSub,
+    ),
   } satisfies ServerSettingsService["Service"];
 });
 

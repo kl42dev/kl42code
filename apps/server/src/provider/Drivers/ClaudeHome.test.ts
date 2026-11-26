@@ -73,6 +73,10 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/host-claude.sock",
           CLAUDE_EFFORT: "high",
           ELECTRON_RUN_AS_NODE: "1",
+          ANTHROPIC_BASE_URL: "https://machine.example.test",
+          ANTHROPIC_AUTH_TOKEN: "machine-fixture",
+          CLAUDE_CODE_OAUTH_TOKEN: "machine-fixture",
+          CLAUDE_CODE_USE_VERTEX: "1",
           KEEP: "1",
         };
         const instance = [
@@ -82,13 +86,38 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
 
         expect(yield* mergeClaudeProcessEnvironment({ homePath }, undefined, host)).toEqual({
           CLAUDE_CODE_ENTRYPOINT: "t3-code",
+          ANTHROPIC_BASE_URL: host.ANTHROPIC_BASE_URL,
+          ANTHROPIC_AUTH_TOKEN: host.ANTHROPIC_AUTH_TOKEN,
+          CLAUDE_CODE_OAUTH_TOKEN: host.CLAUDE_CODE_OAUTH_TOKEN,
+          CLAUDE_CODE_USE_VERTEX: host.CLAUDE_CODE_USE_VERTEX,
           KEEP: "1",
         });
         expect(yield* mergeClaudeProcessEnvironment({ homePath }, instance, host)).toEqual({
           CLAUDE_CODE_ENTRYPOINT: "instance",
           CLAUDE_EFFORT: "low",
+          ANTHROPIC_BASE_URL: host.ANTHROPIC_BASE_URL,
+          ANTHROPIC_AUTH_TOKEN: host.ANTHROPIC_AUTH_TOKEN,
+          CLAUDE_CODE_OAUTH_TOKEN: host.CLAUDE_CODE_OAUTH_TOKEN,
+          CLAUDE_CODE_USE_VERTEX: host.CLAUDE_CODE_USE_VERTEX,
           KEEP: "1",
         });
+        const isolated = yield* mergeClaudeProcessEnvironment(
+          { homePath, ignoreMachineProviderVariables: true },
+          [
+            ...instance,
+            {
+              name: "ANTHROPIC_BASE_URL",
+              value: "https://instance.example.test",
+              sensitive: false,
+            },
+          ],
+          host,
+        );
+        expect(isolated.ANTHROPIC_BASE_URL).toBe("https://instance.example.test");
+        expect(isolated.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+        expect(isolated.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+        expect(isolated.CLAUDE_CODE_USE_VERTEX).toBeUndefined();
+        expect(isolated.KEEP).toBe("1");
 
         yield* fileSystem.writeFileString(
           path.join(homePath, "settings.json"),

@@ -4,7 +4,11 @@ import {
   configuredCapabilityEntries,
   readCapabilityMetadata,
 } from "@t3tools/provider-core/server/capabilityInventory";
-import type { ClaudeSettings, ServerProviderSkill } from "@t3tools/contracts";
+import type {
+  ActivePromptManagedSkillKind,
+  ClaudeSettings,
+  ServerProviderSkill,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -17,6 +21,7 @@ import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { parse as parseYamlDocument } from "yaml";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import type { ProviderManagedSkillRoot } from "@t3tools/provider-core/server/driver";
 
 import { claudeAccountConfigPath, readClaudeOauthAccount } from "../claudeResetCredits.ts";
 
@@ -26,6 +31,7 @@ type ClaudeSkillRoot = {
   readonly directory: string;
   readonly scope: ClaudeSkillScope;
   readonly prefix?: string;
+  readonly managed?: ActivePromptManagedSkillKind;
 };
 
 const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
@@ -133,6 +139,15 @@ function claudeManagedDirectory(
     return programFiles ? path.join(programFiles, "ClaudeCode") : undefined;
   }
   return "/etc/claude-code";
+}
+
+function claudeManagedSkillsDirectory(
+  path: Path.Path,
+  platform: NodeJS.Platform,
+  environment: NodeJS.ProcessEnv,
+) {
+  const directory = claudeManagedDirectory(path, platform, environment);
+  return directory === undefined ? undefined : path.join(directory, ".claude", "skills");
 }
 
 function claudeManagedSettingsPaths(
@@ -400,21 +415,23 @@ const pluginSkillRoots = Effect.fn("pluginSkillRoots")(function* (
   scope: ClaudeSkillScope,
   prefix: string,
   manifest: typeof PluginManifest.Type | undefined,
+  managed?: "plugin",
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const roots: Array<ClaudeSkillRoot> = [];
+  const metadata = { scope, prefix, ...(managed === undefined ? {} : { managed }) };
   const defaultDirectory = path.join(installPath, "skills");
   const hasDefaultDirectory = yield* fileSystem
     .exists(defaultDirectory)
     .pipe(Effect.orElseSucceed(() => false));
-  if (hasDefaultDirectory) roots.push({ directory: defaultDirectory, scope, prefix });
+  if (hasDefaultDirectory) roots.push({ directory: defaultDirectory, ...metadata });
   const declared = manifest?.skills;
   if (declared === undefined && !hasDefaultDirectory) {
     const hasRootSkill = yield* fileSystem
       .exists(path.join(installPath, "SKILL.md"))
       .pipe(Effect.orElseSucceed(() => false));
-    if (hasRootSkill) roots.push({ directory: installPath, scope, prefix });
+    if (hasRootSkill) roots.push({ directory: installPath, ...metadata });
   }
 
   const canonicalInstallPath = yield* fileSystem
@@ -433,7 +450,7 @@ const pluginSkillRoots = Effect.fn("pluginSkillRoots")(function* (
       canonicalDirectory !== undefined &&
       isInsideDirectory(path, canonicalInstallPath, canonicalDirectory)
     ) {
-      roots.push({ directory, scope, prefix });
+      roots.push({ directory, ...metadata });
     }
   }
   return roots;
@@ -540,6 +557,39 @@ const discoverInlinePluginSkillRoots = Effect.fn("discoverInlinePluginSkillRoots
   return { roots, names };
 });
 
+const resolveClaudePluginDirectory = Effect.fn("resolveClaudePluginDirectory")(function* (
+  configDirPath: string,
+  cwd: string | undefined,
+  environment: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const pluginDirectory = environment.CLAUDE_CODE_PLUGIN_CACHE_DIR;
+  return pluginDirectory
+    ? path.resolve(cwd ?? ".", expandHomePath(pluginDirectory, yield* HostProcess.HomeDirectory))
+    : path.join(configDirPath, "plugins");
+});
+
+export const claudeManagedSkillRoots = Effect.fn("claudeManagedSkillRoots")(function* (
+  config: Pick<ClaudeSettings, "homePath">,
+  cwd: string | null,
+  environment: NodeJS.ProcessEnv,
+) {
+  const path = yield* Path.Path;
+  const configDir = yield* resolveClaudeConfigDirPath(config, environment, cwd ?? undefined);
+  const roots: Array<ProviderManagedSkillRoot> = [
+    { directory: path.join(configDir, "plugins", "cache"), kind: "plugin" },
+    { directory: path.join(configDir, "plugins", "marketplaces"), kind: "plugin" },
+    { directory: path.join(configDir, "plugins", "synced"), kind: "plugin" },
+  ];
+  if (environment.CLAUDE_CODE_PLUGIN_CACHE_DIR) {
+    const directory = yield* resolveClaudePluginDirectory(configDir, cwd ?? undefined, environment);
+    roots.push({ directory, kind: "plugin" });
+  }
+  const directory = claudeManagedSkillsDirectory(path, yield* HostProcess.Platform, environment);
+  if (directory !== undefined) roots.push({ directory, kind: "builtIn" });
+  return roots;
+});
+
 const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function* (
   configDirPath: string,
   cwd: string | undefined,
@@ -550,11 +600,7 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const home = yield* HostProcess.HomeDirectory;
-  const pluginDirectory = environment.CLAUDE_CODE_PLUGIN_CACHE_DIR;
-  const pluginsPath = pluginDirectory
-    ? path.resolve(cwd ?? ".", expandHomePath(pluginDirectory, home))
-    : path.join(configDirPath, "plugins");
+  const pluginsPath = yield* resolveClaudePluginDirectory(configDirPath, cwd, environment);
   const installed = yield* fileSystem
     .readFileString(path.join(pluginsPath, "installed_plugins.json"))
     .pipe(
@@ -606,7 +652,7 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
     if (!prefix || inlinePluginNames.has(pluginNameKey(prefix))) continue;
     // A registry record whose install is gone loads nothing and claims no namespace.
     if (Option.isSome(existing)) claimedPluginNames.add(pluginNameKey(prefix));
-    roots.push(...(yield* pluginSkillRoots(installPath, scope, prefix, manifest)));
+    roots.push(...(yield* pluginSkillRoots(installPath, scope, prefix, manifest, "plugin")));
   }
   if (syncedBucket === undefined) return roots;
 
@@ -642,7 +688,7 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
     const key = pluginNameKey(prefix);
     if (claimedPluginNames.has(key) || disabledSyncedPlugins.has(key)) continue;
     claimedPluginNames.add(key);
-    roots.push(...(yield* pluginSkillRoots(pluginPath, "user", prefix, manifest)));
+    roots.push(...(yield* pluginSkillRoots(pluginPath, "user", prefix, manifest, "plugin")));
   }
   return roots;
 });
@@ -672,6 +718,9 @@ const SettingsEnv = Schema.Struct({
   CLAUDE_CODE_ENTRYPOINT: Schema.optional(Schema.String),
   CLAUDE_CODE_PLUGIN_DIRS: Schema.optional(Schema.String),
   // Unquoted JSON values must not fail the decode and drop ANTHROPIC_BASE_URL with them.
+  CLAUDE_CODE_USE_BEDROCK: Schema.optional(Schema.Unknown),
+  CLAUDE_CODE_USE_VERTEX: Schema.optional(Schema.Unknown),
+  CLAUDE_CODE_USE_FOUNDRY: Schema.optional(Schema.Unknown),
   CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: Schema.optional(Schema.Unknown),
   CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS: Schema.optional(Schema.Unknown),
 });
@@ -684,19 +733,41 @@ export const readClaudeSettingsEnv = Effect.fn("readClaudeSettingsEnv")(function
   config: Pick<ClaudeSettings, "homePath">,
   cwd: string | undefined,
   environment: NodeJS.ProcessEnv,
+  scope: "combined" | "home" | "managed" = "combined",
 ): Effect.fn.Return<typeof SettingsEnv.Type, never, FileSystem.FileSystem | Path.Path> {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
+  const managedPaths = [...claudeManagedSettingsPaths(path, platform, environment)];
+  const managedDirectory = claudeManagedDirectory(path, platform, environment);
+  if (scope !== "home" && managedDirectory) {
+    const directory = path.join(managedDirectory, "managed-settings.d");
+    const names = yield* fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed(() => []));
+    managedPaths.push(
+      ...names
+        .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+        .toSorted()
+        .map((name) => path.join(directory, name)),
+    );
+  }
   const configDirPath = yield* resolveClaudeConfigDirPath(config, environment, cwd);
+  const homePaths = [
+    path.join(configDirPath, "settings.json"),
+    ...(scope === "home" && cwd
+      ? [
+          path.join(cwd, ".claude", "settings.json"),
+          path.join(cwd, ".claude", "settings.local.json"),
+        ]
+      : []),
+  ];
   const settingsEnv: typeof SettingsEnv.Type = {};
-  for (const settingsPath of claudeSettingsPaths(
-    path,
-    configDirPath,
-    undefined,
-    platform,
-    environment,
-  )) {
+  const settingsPaths =
+    scope === "managed"
+      ? managedPaths
+      : scope === "home"
+        ? homePaths
+        : [...homePaths, ...managedPaths];
+  for (const settingsPath of settingsPaths) {
     const contents = yield* fileSystem
       .readFileString(settingsPath)
       .pipe(Effect.orElseSucceed(() => undefined));
@@ -774,7 +845,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
   const configDirPath = yield* resolveClaudeConfigDirPath(config, env, cwd);
   const { skillOverrides, enabledPlugins, managedPluginNames, syncedPluginsHidden } =
     yield* readSkillSettings(configDirPath, cwd, env);
-  const managedDirectory = claudeManagedDirectory(path, yield* HostProcess.Platform, env);
+  const managedDirectory = claudeManagedSkillsDirectory(path, yield* HostProcess.Platform, env);
   // Most installs have no synced folder; skip reading `.claude.json` for them.
   const hasSyncedPlugins =
     !syncedPluginsHidden &&
@@ -798,7 +869,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
 
   const roots: ReadonlyArray<ClaudeSkillRoot> = [
     ...(managedDirectory
-      ? [{ directory: path.join(managedDirectory, ".claude", "skills"), scope: "user" as const }]
+      ? [{ directory: managedDirectory, scope: "user" as const, managed: "builtIn" as const }]
       : []),
     { directory: path.join(configDirPath, "skills"), scope: "user" },
     ...(cwd ? [{ directory: path.join(cwd, ".claude", "skills"), scope: "project" as const }] : []),
@@ -876,6 +947,7 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
         path: skillPath,
         enabled: override?.enabled ?? true,
         scope: root.scope,
+        ...(root.managed === undefined ? {} : { managed: root.managed }),
         ...(frontmatter.kind === "parsed" && frontmatter.description
           ? { description: frontmatter.description }
           : {}),

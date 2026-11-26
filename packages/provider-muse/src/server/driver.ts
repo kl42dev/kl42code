@@ -16,7 +16,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeMuseTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
-import { makeMuseAdapterV2 } from "./adapter.ts";
+import { museStaticCapabilities, makeMuseAdapterV2 } from "./adapter.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkMuseProviderStatus, makePendingMuseProvider } from "./status.ts";
@@ -33,6 +33,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   makeCachedProviderMaintenanceResolution,
@@ -66,9 +67,13 @@ export const MuseDriver: ProviderDriver<
 > = {
   driverKind: DRIVER_KIND,
   metadata: { displayName: "Muse Code", supportsMultipleInstances: true },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   usage: museUsageReader,
   configSchema: MuseSettings,
   defaultConfig: () => decodeMuseSettings({}),
+  getStaticCapabilities: () => museStaticCapabilities,
+  // Muse session context usage is display-only; automatic policy requires exact retained-window provenance.
+  assessNativeThreadContextPolicy: () => undefined,
   create: Effect.fn("MuseDriver.create")(function* ({
     instanceId,
     displayName,

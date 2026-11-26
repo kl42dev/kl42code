@@ -17,6 +17,13 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isTarget, RESOURCE_DIRECTORY } from "../packages/provider-pi-durable/runtime/format.ts";
+import {
+  assertCompiledPiDurablePin,
+  copyPiDurableBuildInput,
+  readPiDurableBuildInput,
+} from "./pi-durable/build-input.ts";
+import { verifyMacPiDurableRuntimeSignatures } from "./pi-durable/macos-sign.ts";
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
@@ -695,10 +702,11 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
   const libraries = (yield* fs.readDirectory(input.contentDir, { recursive: true }))
     .filter(
       (entry) =>
-        entry.endsWith(".node") ||
-        entry.endsWith(".dylib") ||
-        entry.endsWith("spawn-helper") ||
-        entry.endsWith("t3-resource-monitor"),
+        !entry.startsWith(`${RESOURCE_DIRECTORY}/`) &&
+        (entry.endsWith(".node") ||
+          entry.endsWith(".dylib") ||
+          entry.endsWith("spawn-helper") ||
+          entry.endsWith("t3-resource-monitor")),
     )
     .map((entry) => path.join(input.contentDir, entry));
 
@@ -732,9 +740,12 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     return;
   }
   // notarytool requires an archive; bare executables rely on online tickets because they cannot be stapled.
-  const notarizeZip = path.join(path.dirname(input.executablePath), ".notarize-t3.zip");
+  const companion = path.join(input.contentDir, RESOURCE_DIRECTORY);
+  const notarizeRoot = (yield* fs.exists(companion)) ? input.contentDir : input.executablePath;
+  const notarizeDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-notarize-" });
+  const notarizeZip = path.join(notarizeDir, "t3.zip");
   yield* runCommand(
-    ChildProcess.make("ditto", ["-c", "-k", "--keepParent", input.executablePath, notarizeZip]),
+    ChildProcess.make("ditto", ["-c", "-k", "--keepParent", notarizeRoot, notarizeZip]),
     "ditto (notarization zip)",
   );
   const submission = yield* notarytool(
@@ -889,7 +900,7 @@ export const dereferenceHardLinks = Effect.fn("dereferenceHardLinks")(function* 
   }
 });
 
-const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
+export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   readonly platform: BuildPlatform;
   readonly arch: BuildArch;
   readonly version: string;
@@ -904,6 +915,7 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   const executableName = input.platform === "win" ? "t3.exe" : "t3";
   // tsdown suffixes cross-built executables; prefer the exact target over the plain host build.
   const targetKey = `${input.platform === "mac" ? "darwin" : input.platform}-${input.arch}`;
+  const piDurable = yield* readPiDurableBuildInput(isTarget(targetKey) ? targetKey : undefined);
   const targetExecutable = path.join(
     serverDir,
     "dist-exe",
@@ -926,6 +938,12 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
     builtExecutable,
     `Run \`node apps/server/scripts/cli.ts build-exe${targetKey === hostKey ? "" : ` --target ${targetKey}`}\` first.`,
   );
+  if (piDurable !== undefined) {
+    yield* assertCompiledPiDurablePin([builtExecutable], piDurable.digest);
+    if (piDurable.target === "darwin-arm64" && hostPlatform === "darwin") {
+      yield* verifyMacPiDurableRuntimeSignatures(piDurable.directory, piDurable.manifest);
+    }
+  }
   yield* requireInput(path.join(webClient, "index.html"), "Run `vp run --filter t3 build` first.");
   yield* requireInput(
     resourceMonitorDir,
@@ -962,6 +980,9 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
       try: () => assertLinuxArm64PageCompatibility(bytes),
       catch: (cause) => new CliArchiveLinuxArm64PageError({ executablePath, cause }),
     });
+  }
+  if (piDurable !== undefined) {
+    yield* copyPiDurableBuildInput(piDurable, path.join(contentDir, RESOURCE_DIRECTORY));
   }
   if (input.platform === "mac") {
     yield* signMacArchiveContents({

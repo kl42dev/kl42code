@@ -35,6 +35,7 @@ import * as Ndjson from "effect/encoding/Ndjson";
 
 import { eventVersion as messageVersion } from "./NativeTelemetryClient.ts";
 import * as ServerConfig from "../config.ts";
+import { ShutdownIntent } from "../cloud/updateHandoff.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
 
@@ -400,6 +401,7 @@ export function requireDesktopTelemetryWriteProgress(
 /** @public */
 export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const shutdownIntent = yield* ShutdownIntent;
   const environment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
   const applyShellSnapshot = makeApplyDesktopShellEnvironmentSnapshot(environment, platform);
@@ -581,6 +583,12 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
 
     yield* messages.pipe(
       Stream.runForEach((message) => {
+        if (message.type === "desktopQuit") {
+          return shutdownIntent.recordDesktopQuit.pipe(
+            Effect.andThen(sendControlMessage({ version: 1, type: "desktopQuitRecorded" })),
+            Effect.ignore,
+          );
+        }
         const recordContact = DateTime.now.pipe(
           Effect.flatMap((now) =>
             Ref.set(lastContactAtMs, Option.some(DateTime.toEpochMillis(now))),
@@ -719,9 +727,11 @@ export const make = Effect.fn("resourceTelemetry.desktopTelemetryReceiver.make")
     health: Ref.get(health),
     subscribeHealth: subscribeBeforeSnapshotWithoutMutex(healthChanges, Ref.get(health)),
     setDiagnosticsDemand,
-    announceServerReady: sendControlMessage({ version: 1, type: "serverReady" }).pipe(
-      Effect.withSpan("DesktopTelemetryReceiver.announceServerReady"),
-    ),
+    announceServerReady: sendControlMessage({
+      version: 1,
+      type: "serverReady",
+      ...(config.desktopTelemetryFd !== undefined ? { supportsDesktopQuit: true } : {}),
+    }).pipe(Effect.withSpan("DesktopTelemetryReceiver.announceServerReady")),
     requestDesktopUpdate: Effect.fn("DesktopTelemetryReceiver.requestDesktopUpdate")(
       function (requestId, trackSwitch) {
         return sendControlMessage({

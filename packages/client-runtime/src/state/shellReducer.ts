@@ -3,17 +3,34 @@ import {
   OrchestrationV2ThreadShell,
   RepositoryIdentity,
   ThreadPullRequestLink,
+  ToolkitPolicySummary,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
+const sameToolkitPolicySummary = Schema.toEquivalence(Schema.UndefinedOr(ToolkitPolicySummary));
 const sameProjectShell = Schema.toEquivalence(OrchestrationProjectShell);
 const sameLinks = Schema.toEquivalence(Schema.UndefinedOr(Schema.Array(ThreadPullRequestLink)));
 const sameRepositoryIdentity = Schema.toEquivalence(
   Schema.UndefinedOr(Schema.NullOr(RepositoryIdentity)),
 );
+
+function sameThreadShellWithPolicy(
+  left: OrchestrationV2ThreadShell,
+  right: OrchestrationV2ThreadShell,
+): boolean {
+  const leftSummary = (left as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  const rightSummary = (right as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  return (
+    sameThreadShell(left, right) &&
+    (leftSummary === rightSummary || sameToolkitPolicySummary(leftSummary, rightSummary))
+  );
+}
 
 export function sameThreadPullRequests(
   left: OrchestrationV2ThreadShell["pullRequests"],
@@ -40,7 +57,7 @@ export function reuseUnchangedThreadShells(
       thread.pullRequests === undefined && prior.pullRequests !== undefined
         ? { ...thread, pullRequests: prior.pullRequests }
         : thread;
-    const retained = sameThreadShell(prior, candidate) ? prior : candidate;
+    const retained = sameThreadShellWithPolicy(prior, candidate) ? prior : candidate;
     if (retained !== thread) changed = true;
     return retained;
   });
@@ -160,7 +177,7 @@ export function applyShellStreamEvent(
         event.location === "active"
           ? snapshot.threads.find((thread) => thread.id === event.thread.id)
           : undefined;
-      if (existing !== undefined && sameThreadShell(existing, event.thread)) {
+      if (existing !== undefined && sameThreadShellWithPolicy(existing, event.thread)) {
         return { ...snapshot, snapshotSequence: event.sequence };
       }
       const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
@@ -243,7 +260,7 @@ export function applyShellStreamEvents(
         const id = event.thread.id;
         if (event.location === "active") {
           const previous = threads.get(id);
-          if (previous !== undefined && sameThreadShell(previous, event.thread)) break;
+          if (previous !== undefined && sameThreadShellWithPolicy(previous, event.thread)) break;
           threads.set(event.thread);
         } else {
           threads.remove(id);
@@ -269,4 +286,63 @@ export function applyShellStreamEvents(
     threads: threads.finish(),
     archivedThreads: archivedThreads.finish(),
   };
+}
+
+const EMPTY_SHELL_THREAD_SEQUENCES: ReadonlyMap<ThreadId, number> = new Map();
+
+/** Records the authoritative snapshot sequence for each thread row in a shell snapshot. */
+export function shellThreadSequencesFromSnapshot(
+  snapshot: OrchestrationV2ShellSnapshot,
+): ReadonlyMap<ThreadId, number> {
+  if (
+    snapshot.snapshotSequence <= 0 ||
+    (snapshot.threads.length === 0 && snapshot.archivedThreads.length === 0)
+  ) {
+    return EMPTY_SHELL_THREAD_SEQUENCES;
+  }
+  const sequences = new Map<ThreadId, number>();
+  for (const thread of snapshot.threads) sequences.set(thread.id, snapshot.snapshotSequence);
+  for (const thread of snapshot.archivedThreads)
+    sequences.set(thread.id, snapshot.snapshotSequence);
+  return sequences;
+}
+
+/**
+ * Advances per-thread shell observation positions strictly for rows named in relevant deltas.
+ * Unrelated thread or project deltas never advance another thread's position.
+ */
+export function advanceShellThreadSequences(
+  previous: ReadonlyMap<ThreadId, number>,
+  snapshotSequence: number,
+  events: ReadonlyArray<ShellStreamEvent>,
+): ReadonlyMap<ThreadId, number> {
+  let sequence = snapshotSequence;
+  let next: Map<ThreadId, number> | undefined;
+  for (const event of events) {
+    if (event.sequence <= sequence) continue;
+    switch (event.kind) {
+      case "thread.updated":
+        if (event.location === "active") {
+          next ??= new Map(previous);
+          next.set(event.thread.id, event.sequence);
+        } else if ((next ?? previous).has(event.thread.id)) {
+          next ??= new Map(previous);
+          next.delete(event.thread.id);
+        }
+        break;
+      case "thread.removed":
+        if ((next ?? previous).has(event.threadId)) {
+          next ??= new Map(previous);
+          next.delete(event.threadId);
+        }
+        break;
+      case "project.updated":
+      case "project.removed":
+        break;
+      default:
+        continue;
+    }
+    sequence = event.sequence;
+  }
+  return next ?? previous;
 }

@@ -1,15 +1,17 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { appAtomRegistry } from "../../state/atom-registry";
 import { createDraft } from "./scheduledTaskDraft";
 import {
   discardScheduledTaskEditor,
+  hydrateScheduledTaskEditor,
   markScheduledTaskEditorSaved,
   readScheduledTaskEditor,
   scheduledTaskEditorSessionAtom,
   setScheduledTaskEditorSaving,
   startScheduledTaskEditor,
+  startScheduledTaskEditorById,
   takeScheduledTaskNewLink,
   updateScheduledTaskEditor,
 } from "./scheduled-task-editor-state";
@@ -123,5 +125,38 @@ describe("new scheduled task link", () => {
     startScheduledTaskEditor(editing);
     takeScheduledTaskNewLink({ routes: [{ name: "SettingsSheet" }] });
     expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current).toBe(editing);
+  });
+});
+
+describe("scheduled task editor deep-link by id", () => {
+  const target = {
+    environmentId: EnvironmentId.make("target-env"),
+    environmentLabel: "Target host",
+    scheduleId: ScheduledTaskId.make("sched-1"),
+  };
+  const hydrated = {
+    environmentId: target.environmentId,
+    environmentLabel: target.environmentLabel,
+    draft: createDraft(null, null),
+  };
+
+  it("opens with a pending target and no fallback draft, then hydrates only the matching session", () => {
+    startScheduledTaskEditorById(target);
+    const first = appAtomRegistry.get(scheduledTaskEditorSessionAtom)!;
+    expect(first.current).toBeNull();
+    expect(first.pendingTarget).toEqual(target);
+
+    // A stale session id cannot hydrate a newer session.
+    startScheduledTaskEditorById({ ...target, scheduleId: ScheduledTaskId.make("sched-2") });
+    const second = appAtomRegistry.get(scheduledTaskEditorSessionAtom)!;
+    expect(hydrateScheduledTaskEditor(first.id, hydrated)).toBe(false);
+    expect(appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current).toBeNull();
+
+    expect(hydrateScheduledTaskEditor(second.id, hydrated)).toBe(true);
+    const after = appAtomRegistry.get(scheduledTaskEditorSessionAtom)!;
+    expect(after.current).toBe(hydrated);
+    expect(after.initial).toBe(hydrated);
+    expect(after.pendingTarget).toBeNull();
+    expect(hydrateScheduledTaskEditor(second.id, hydrated)).toBe(false);
   });
 });

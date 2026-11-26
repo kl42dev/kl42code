@@ -1,4 +1,5 @@
 import type { ServerProviderSkill } from "@t3tools/contracts";
+import type { ProviderManagedSkillRoot } from "@t3tools/provider-core/server/driver";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -6,6 +7,14 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { parse as parseYamlDocument } from "yaml";
+
+export const antigravityPluginSkillRoot = (
+  path: Path.Path,
+  profileDirectory: string,
+): ProviderManagedSkillRoot => ({
+  directory: path.join(profileDirectory, "config", "plugins"),
+  kind: "plugin",
+});
 
 /** Match Python os.path.expanduser: USERPROFILE, then HOMEDRIVE+HOMEPATH on Windows; HOME elsewhere. */
 export function resolveAntigravityUserHome(
@@ -224,7 +233,7 @@ function resolveSkillsConfigPath(path: Path.Path, rawPath: string, baseDir: stri
 
 /** Keep read errors typed so workspace snapshots cannot cache partial results. */
 export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(function* (input: {
-  readonly cwd: string;
+  readonly cwd?: string | undefined;
   readonly userHome: string;
   /** The instance's GEMINI_HOME, where agy loads plugins from. */
   readonly profileDirectory: string;
@@ -239,12 +248,19 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     path,
     path.join(input.userHome, ".gemini"),
   );
+  const { cwd } = input;
   const roots = [
     { directory: configSkills, scope: "user" },
-    { directory: path.resolve(input.cwd, ".gemini", "skills"), scope: "project" },
+    ...(cwd === undefined
+      ? []
+      : [{ directory: path.resolve(cwd, ".gemini", "skills"), scope: "project" }]),
     { directory: cliSkills, scope: "user" },
-    { directory: path.resolve(input.cwd, ".agents", "skills"), scope: "project" },
-    { directory: path.resolve(input.cwd, ".agent", "skills"), scope: "project" },
+    ...(cwd === undefined
+      ? []
+      : [
+          { directory: path.resolve(cwd, ".agents", "skills"), scope: "project" },
+          { directory: path.resolve(cwd, ".agent", "skills"), scope: "project" },
+        ]),
   ];
   const budget: ScanBudget = {
     remainingBytes: MAX_SCAN_BYTES,
@@ -377,16 +393,13 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
   }
 
   for (const config of [
-    {
-      configPath: path.resolve(input.cwd, ".agents", "skills.json"),
-      baseDir: input.cwd,
-      scope: "project",
-    },
-    {
-      configPath: path.resolve(input.cwd, ".agent", "skills.json"),
-      baseDir: input.cwd,
-      scope: "project",
-    },
+    ...(cwd === undefined
+      ? []
+      : [".agents", ".agent"].map((folder) => ({
+          configPath: path.resolve(cwd, folder, "skills.json"),
+          baseDir: cwd,
+          scope: "project",
+        }))),
     {
       configPath: path.join(input.userHome, ".gemini", "config", "skills.json"),
       baseDir: path.join(input.userHome, ".gemini", "config"),
@@ -403,7 +416,7 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     );
   }
 
-  const pluginsDirectory = path.join(input.profileDirectory, "config", "plugins");
+  const pluginsDirectory = antigravityPluginSkillRoot(path, input.profileDirectory).directory;
   const plugins = yield* readIfPresent(
     fileSystem.readDirectory(pluginsDirectory),
     pluginsDirectory,

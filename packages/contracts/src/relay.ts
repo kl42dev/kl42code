@@ -1327,6 +1327,7 @@ const registryErrors = <const Errors extends ReadonlyArray<Schema.Top>>(...error
   [
     RelayAuthInvalidError,
     RelayInternalError,
+    Schema.Struct({ code: Schema.Literal("rate_limited") }).annotate({ httpApiStatus: 429 }),
     Registry.ConnectRegistryDisabledError,
     Registry.ConnectRegistryInvalidSpaceError,
     Registry.ConnectRegistrySpaceForbiddenError,
@@ -1336,7 +1337,9 @@ const registryErrors = <const Errors extends ReadonlyArray<Schema.Top>>(...error
 const RelayRegistryRequestHeaders = Schema.Struct({
   ...RelayBearerRequestHeaders.fields,
   [Registry.CONNECT_REGISTRY_SPACE_HEADER]: Schema.optionalKey(
-    Schema.String.annotate({ description: "Select private or team. Defaults to private." }),
+    Schema.String.annotate({
+      description: "Select private, team (the first team), or team:<uuid>. Defaults to private.",
+    }),
   ),
 });
 

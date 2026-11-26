@@ -17,7 +17,7 @@ vi.mock(import("~/state/use-atom-command"), () => ({
   useAtomCommand: (() => state.runAction) as never,
 }));
 vi.mock(import("~/hooks/useHandleNewThread"), () => ({
-  useNewThreadHandler: (() => state.newThread) as never,
+  useStartThread: (() => state.newThread) as never,
 }));
 vi.mock(import("~/state/sourceControlActions"), () => ({
   usePreparePullRequestThreadAction: (() => ({ run: state.prepareThread })) as never,

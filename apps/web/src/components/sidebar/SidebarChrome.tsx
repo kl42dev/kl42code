@@ -5,6 +5,7 @@ import { memo } from "react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
+import { useSidebarMode } from "../../hooks/useChatMode";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { shortcutLabelForCommand } from "../../keybindings";
 import {
@@ -84,6 +85,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
               <HistoryNavigationButton direction="forward" onBackdrop={backdropVariant !== null} />
             </div>
           ) : null}
+          <SidebarModeSwitch onBackdrop={backdropVariant !== null} />
         </div>
         {pillLabel ? (
           <div className="ml-1 flex h-7 items-center">
@@ -116,9 +118,10 @@ export function SidebarBrandWidthProbe({
       className="pointer-events-none invisible fixed top-0 left-0 flex w-max border-r border-transparent pr-3"
       ref={observeWidth}
     >
-      <div className="ml-[var(--workspace-titlebar-content-left)] flex gap-1">
+      <div className="ml-[var(--workspace-titlebar-content-left)] flex items-center gap-1">
         <SidebarBrandMark onBackdrop={false} />
         {isElectron ? <div className="w-[calc(2*var(--workspace-titlebar-control-size))]" /> : null}
+        <SidebarModeSwitchProbe />
       </div>
     </div>
   );
@@ -164,6 +167,75 @@ function HistoryNavigationButton({
         {shortcutLabel ? ` (${shortcutLabel})` : ""}
       </TooltipPopup>
     </Tooltip>
+  );
+}
+
+function SidebarModeSwitch({ onBackdrop }: { onBackdrop: boolean }) {
+  const [sidebarMode, setSidebarMode] = useSidebarMode();
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const gt = useGT();
+  const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.switchMode");
+  const codeLabel = gt("Code", { $context: "sidebar mode switch" });
+  const chatLabel = gt("Chat", { $context: "sidebar mode switch" });
+  const buttonClass = (active: boolean) =>
+    cn(
+      "[-webkit-app-region:no-drag] inline-flex h-5 cursor-pointer items-center rounded-sm px-1.5 text-2xs font-medium transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset",
+      onBackdrop
+        ? active
+          ? "bg-white/20 text-white"
+          : "text-white/70 hover:text-white"
+        : active
+          ? "bg-background text-foreground shadow-2xs"
+          : "text-sidebar-muted-foreground hover:text-sidebar-foreground",
+    );
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <div
+            role="group"
+            aria-label={gt("Sidebar mode")}
+            className={cn(
+              "[-webkit-app-region:no-drag] ml-0.5 inline-flex h-6 shrink-0 items-center rounded-md p-0.5",
+              onBackdrop ? "bg-black/25" : "bg-sidebar-row-hover/80",
+            )}
+          />
+        }
+      >
+        <button
+          type="button"
+          aria-pressed={sidebarMode === "code"}
+          className={buttonClass(sidebarMode === "code")}
+          onClick={() => setSidebarMode("code")}
+        >
+          {codeLabel}
+        </button>
+        <button
+          type="button"
+          aria-pressed={sidebarMode === "chat"}
+          className={buttonClass(sidebarMode === "chat")}
+          onClick={() => setSidebarMode("chat")}
+        >
+          {chatLabel}
+        </button>
+      </TooltipTrigger>
+      <TooltipPopup side="bottom">
+        {shortcutLabel
+          ? gt("Switch between Code and Chat ({shortcut})", { shortcut: shortcutLabel })
+          : gt("Switch between Code and Chat")}
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
+
+function SidebarModeSwitchProbe() {
+  const gt = useGT();
+  return (
+    <div className="ml-0.5 inline-flex h-6 shrink-0 items-center rounded-md p-0.5 text-2xs font-medium">
+      <span className="px-1.5">{gt("Code", { $context: "sidebar mode switch" })}</span>
+      <span className="px-1.5">{gt("Chat", { $context: "sidebar mode switch" })}</span>
+    </div>
   );
 }
 

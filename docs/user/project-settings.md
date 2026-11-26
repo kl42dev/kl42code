@@ -319,7 +319,10 @@ than `node_modules`; the other two rules remove only empty folders. Folders that
 are listed here too.
 
 Browser captures and rotated logs have separate retention periods. Expired capture links stop
-working. Current logs, message attachments, and browser profiles are kept.
+working. Current logs, message attachments, and browser profiles are kept. New provider diagnostic
+logs omit recognized image data and keep available details such as media type and approximate size.
+Binary file or command output can still contain image fragments without a recognizable header.
+Earlier log files remain on disk until rotation, retention expiry, or manual removal.
 
 ## Agent capabilities
 
@@ -402,28 +405,33 @@ Remove the `library` key to use the saved project selection again. Generating a 
 
 ## Connect registry
 
-Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry lists the
-packages published to your Private Library or Team Library. Select **Check registry** to see whether your T3 Connect account can reach the registry. The
-local Library works independently of that connection.
+Open **Settings → Connections → Library** on web, desktop or mobile. Connect registry loads
+automatically when you are signed in to T3 Connect and lists the packages published to your Private
+Library or team Libraries; choose **Refresh** to reload it. The local Library works independently of
+that connection.
 
-**Private Library** belongs to your account and is selected when you sign in. If your Connect
-relay offers **Team Library**, choose it in Connect registry to browse shared revisions and
-projects. Members can read and publish in Team Library. Team administrators can also manage
-projects and placements and remove published revisions.
+**Private Library** belongs to your account and is selected when you sign in. If you belong to
+one or more teams on your Connect relay, choose a team in the Library space picker to browse its
+shared revisions and projects; each revision shows who published it (or **unknown** when the relay
+has no publisher record). Members can read and publish in a team Library. Team administrators can
+also manage projects and placements and remove published revisions. If you lose access to a team
+while viewing or writing to it, T3 Code clears that view and returns to Private Library without
+repeating the action.
 
-To publish, inspect an imported revision under **Local Library**, choose **Review publish**, and
-confirm the destination and file list. A revision must stay within 8 MiB and 2,048 files. To
-pull from the selected space, choose **Show revisions** and **Review pull**, check the files,
-then pick the environment Library to import into. The import adds the revision for future
-selection in that environment.
+To publish, inspect an imported revision under **Local Library**, choose the destination Library
+space, choose **Review publish**, and confirm the destination and file list. A revision must stay
+within 8 MiB and 2,048 files. To pull from the selected space, choose **Show revisions** and
+**Review pull**, check the files, then pick the environment Library to import into. The import
+adds the revision for future selection in that environment.
 
-Under **Local Library**, **Connect registry project** registers a checkout as a new logical
-project or links it to an existing one in the named Library space. Team project selections and
-placement reports can reference revisions published in Team Library. Reload the registry project
-before retrying an edit if it changed elsewhere. **Report saved selection** records the checkout's
-saved environment selection and the time it was reported. Manage the selection used to start
-sessions through Local Library or the checkout's repository pin. Removing or unlinking a record
-requires confirmation. Switching Library spaces or Connect accounts clears open reviews and drafts.
+Under **Local Library**, **Connect registry project** lets you pick the Library space and
+register a checkout as a new logical project or link it to an existing one there. Team project
+selections and placement reports can reference revisions published in that team's Library. Reload
+the registry project before retrying an edit if it changed elsewhere. **Report saved selection**
+records the checkout's saved environment selection and the time it was reported. Manage the
+selection used to start sessions through Local Library or the checkout's repository pin. Removing
+or unlinking a record requires confirmation. Switching Library spaces or Connect accounts clears
+open reviews and drafts.
 
 ## Project icons
 

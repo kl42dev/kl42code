@@ -4,7 +4,7 @@ import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as ByteSize from "effect/ByteSize";
+import { readRepositoryInstructions as readProjectInstructions } from "../project/readRepositoryInstructions.ts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -930,22 +930,11 @@ export const make = Effect.gen(function* () {
     return result;
   });
 
-  const readRepositoryInstructions = Effect.fn("GitManager.readRepositoryInstructions")(
-    function* (cwd: string, fileName: string) {
-      const root = yield* fileSystem.realPath(cwd);
-      const instructionPath = yield* fileSystem.realPath(path.join(root, fileName));
-      const relative = path.relative(root, instructionPath);
-      if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) {
-        return "";
-      }
-      const info = yield* fileSystem.stat(instructionPath);
-      if (info.type !== "File" || info.size > ByteSize.bytes(20_000)) {
-        return "";
-      }
-      return (yield* fileSystem.readFileString(instructionPath)).trim();
-    },
-    Effect.orElseSucceed(() => ""),
-  );
+  const readRepositoryInstructions = (cwd: string, fileName: "AGENTS.md" | "CLAUDE.md") =>
+    readProjectInstructions(cwd, fileName).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
 
   const readRecentCommitSubjects = (cwd: string) =>
     gitCore

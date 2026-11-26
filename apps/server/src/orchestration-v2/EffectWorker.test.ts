@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  MessageId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -34,6 +35,7 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { ThreadTaskStopWorker } from "./ThreadTaskStopService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -91,6 +93,7 @@ function layerExecutorFor(input: {
   readonly threads?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
+  readonly steer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["steer"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
 }) {
@@ -99,8 +102,10 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderTurnControlService.ProviderTurnControlServiceV2,
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
+        resolvePiDurableTarget: () => Effect.undefined,
+        steerProtected: () => Effect.void,
         interrupt: input.interrupt ?? (() => Effect.void),
-        steer: () => Effect.void,
+        steer: input.steer ?? (() => Effect.void),
         applyModelSelection: () => Effect.void,
         applyThreadTitle: () => Effect.void,
         interruptAndAwaitTerminal: (request) =>
@@ -114,9 +119,13 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
+        peekThreadToolsAttachment: () => Effect.undefined,
+        readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
         shutdown: Effect.void,
         open: () => Effect.die("unused open"),
         get: () => Effect.succeedNone,
+        peek: () => Effect.succeedNone,
+        sessionChanges: Stream.empty,
         isLive: () => Effect.succeed(false),
         close: () => Effect.void,
         closeInstance: () => Effect.void,
@@ -184,6 +193,72 @@ function layerExecutorFor(input: {
     ),
   );
 }
+
+it.effect("keeps a declined steer in T3 with a distinct follow-up command", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const messageId = MessageId.make("message:steer-fallback");
+    const instanceId = ProviderInstanceId.make("piDurable");
+    const selection = { instanceId, model: "fixture" };
+    const base = restartEffect(now, { type: "detach" });
+    const effect = {
+      ...base,
+      id: "effect:steer-fallback",
+      request: {
+        type: "provider-turn.steer",
+        providerSessionId: oldSessionId,
+        providerThreadId,
+        providerTurnId,
+        messageId,
+      },
+    } satisfies EffectOutbox.OrchestrationEffectV2;
+    const layer = layerExecutorFor({
+      events,
+      steer: (input) => {
+        assert.equal(input.deliveryRequestId, effect.id);
+        return Effect.fail(
+          new ProviderTurnControlService.ProviderTurnControlError({
+            threadId,
+            operation: "steer",
+            providerTurnId,
+            steerDeclined: true,
+          }),
+        );
+      },
+      threads: {
+        getThreadRecords: () =>
+          Effect.succeed({
+            messages: [
+              {
+                id: messageId,
+                runId,
+                text: "Fixture follow-up.",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+              },
+            ],
+            runs: [{ id: runId, modelSelection: selection }],
+          } as unknown as OrchestrationV2ThreadProjection),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            if (command.type !== "message.dispatch")
+              throw new Error("Expected the queued fallback.");
+            assert.equal(command.commandId, "command:steer-follow-up:effect:steer-fallback");
+            assert.equal(command.messageId, messageId);
+            assert.deepEqual(command.dispatchMode, { type: "queue_after_active" });
+            return { sequence: 1, storedEvents: [] } as never;
+          }).pipe(Effect.tap(() => Ref.update(events, (previous) => [...previous, "queued"]))),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute(effect);
+      assert.deepEqual(yield* Ref.get(events), ["queued"]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
 
 it.effect.each([
   {
@@ -302,40 +377,55 @@ it.effect.each([
   }),
 );
 
-it.effect("does not report an answer whose last delivery attempt is interrupted", () =>
-  Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const reported = yield* Ref.make(0);
-    const layer = layerExecutorFor({
-      events: yield* Ref.make<ReadonlyArray<string>>([]),
-      respond: () => Effect.interrupt,
-      threads: {
-        dispatch: (command) =>
-          Ref.update(reported, (count) =>
-            command.type === "runtime-request.delivery.fail" ? count + 1 : count,
-          ).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
-      },
-    });
-    const exit = yield* Effect.gen(function* () {
-      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
-      return yield* Effect.exit(
-        executor.execute(
-          {
-            ...restartEffect(now, { type: "detach" }),
-            request: {
-              type: "runtime-request.respond",
-              providerSessionId: oldSessionId,
-              requestId: RuntimeRequestId.make("runtime-request:effect-worker-interrupted"),
-              answers: { next: "Ship it" },
+it.effect.each(["interrupted", "protected"] as const)(
+  "keeps an unproved %s answer without reporting terminal delivery failure",
+  (delivery) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const reported = yield* Ref.make(0);
+      const layer = layerExecutorFor({
+        events: yield* Ref.make<ReadonlyArray<string>>([]),
+        respond: (input) =>
+          delivery === "interrupted"
+            ? Effect.interrupt
+            : Effect.gen(function* () {
+                assert.equal(input.piDurableClaim?.effectId, "effect:restart:detach");
+                return yield* new RuntimeRequestService.RuntimeRequestResponseExecutionError({
+                  reason: "provider-session-not-active",
+                  threadId,
+                  providerSessionId: oldSessionId,
+                  requestId: input.requestId,
+                });
+              }),
+        threads: {
+          dispatch: (command) =>
+            Ref.update(reported, (count) =>
+              command.type === "runtime-request.delivery.fail" ? count + 1 : count,
+            ).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+        },
+      });
+      const exit = yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        return yield* Effect.exit(
+          executor.execute(
+            {
+              ...restartEffect(now, { type: "detach" }),
+              ...(delivery === "protected" ? { protectedPiDurable: true } : {}),
+              request: {
+                type: "runtime-request.respond",
+                providerSessionId: oldSessionId,
+                requestId: RuntimeRequestId.make("runtime-request:effect-worker-interrupted"),
+                answers: { next: "Ship it" },
+              },
             },
-          },
-          { willRetry: false },
-        ),
-      );
-    }).pipe(Effect.provide(layer));
-    assert.isTrue(Exit.hasInterrupts(exit));
-    assert.equal(yield* Ref.get(reported), 0);
-  }),
+            { willRetry: false },
+          ),
+        );
+      }).pipe(Effect.provide(layer));
+      assert.isTrue(Exit.isFailure(exit));
+      assert.equal(Exit.hasInterrupts(exit), delivery === "interrupted");
+      assert.equal(yield* Ref.get(reported), 0);
+    }),
 );
 
 it.effect("requeues a claim when a pre-execution worker check fails", () =>
@@ -838,5 +928,146 @@ it.effect.each([3, 4])(
         yield* Ref.get(events),
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
+    }),
+);
+
+it.effect(
+  "serves Tasks stops without starving behind continuously claimable ordinary effects or a blocked peer target",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.formatIso(yield* DateTime.now);
+      let ordinarySeq = 0;
+      const makeOrdinaryEffect = (): EffectOutbox.OrchestrationEffectV2 => {
+        ordinarySeq += 1;
+        return {
+          id: `effect:ordinary:${ordinarySeq}`,
+          commandId: CommandId.make(`command:ordinary:${ordinarySeq}`),
+          threadId: ThreadId.make(`thread:unrelated:${ordinarySeq}`),
+          request: { type: "terminal.cleanup" },
+          status: "running",
+          attemptCount: 1,
+          availableAt: now,
+          leaseOwner: "test-worker",
+          createdAt: now,
+          updatedAt: now,
+          completedAt: null,
+          lastError: null,
+        };
+      };
+
+      // Part A: Repeated direct runOnce() fairly alternates so Tasks stops cannot starve
+      // behind continuously claimable ordinary outbox work.
+      const directStopRuns = yield* Ref.make(0);
+      const directOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        claimNext: () => Effect.sync(() => Option.some(makeOrdinaryEffect())),
+        get: () => Effect.succeedNone,
+        awaitCancellation: () => Effect.never,
+        clearCancellation: () => Effect.void,
+        succeed: () => Effect.succeed(true),
+      });
+      const directExecutor = Layer.succeed(
+        EffectWorker.OrchestrationEffectExecutorV2,
+        EffectWorker.OrchestrationEffectExecutorV2.of({ execute: () => Effect.void }),
+      );
+      const directStopWorker = Layer.succeed(
+        ThreadTaskStopWorker,
+        ThreadTaskStopWorker.of({
+          awaitWork: Effect.never,
+          runOnce: Ref.update(directStopRuns, (n) => n + 1).pipe(Effect.as(true)),
+          nextClaimableAt: Effect.succeedNone,
+          hasWorkForDrain: Effect.succeed(false),
+        }),
+      );
+      const directLayer = EffectWorker.layerWithOptions({ workerId: "fair-direct" }).pipe(
+        Layer.provide(Layer.mergeAll(directOutbox, directExecutor, directStopWorker)),
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        assert.isTrue(yield* worker.runOnce());
+        assert.isTrue(yield* worker.runOnce());
+      }).pipe(Effect.provide(directLayer));
+      assert.isAtLeast(yield* Ref.get(directStopRuns), 1);
+
+      // Part B: Daemon serves Tasks stops on dedicated bounded slots while all ordinary slots
+      // are continuously occupied by unrelated work AND while a peer stop target is blocked.
+      const ordinaryBusyCount = yield* Ref.make(0);
+      const bothOrdinaryOccupied = yield* Deferred.make<void>();
+      const releaseOrdinary = yield* Deferred.make<void>();
+      const peerStopStarted = yield* Deferred.make<void>();
+      const releasePeerStop = yield* Deferred.make<void>();
+      const localStopCompleted = yield* Deferred.make<void>();
+      let stopClaimIndex = 0;
+
+      const daemonOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
+        claimNext: () => Effect.sync(() => Option.some(makeOrdinaryEffect())),
+        get: () => Effect.succeedNone,
+        awaitCancellation: () => Effect.never,
+        clearCancellation: () => Effect.void,
+        succeed: () => Effect.succeed(true),
+        awaitAvailable: Effect.never,
+        nextClaimableAt: () => Effect.succeedNone,
+      });
+      const daemonExecutor = Layer.succeed(
+        EffectWorker.OrchestrationEffectExecutorV2,
+        EffectWorker.OrchestrationEffectExecutorV2.of({
+          execute: () =>
+            Effect.gen(function* () {
+              const occupied = yield* Ref.updateAndGet(ordinaryBusyCount, (n) => n + 1);
+              if (occupied >= 2) {
+                yield* Deferred.succeed(bothOrdinaryOccupied, undefined);
+              }
+              yield* Deferred.await(releaseOrdinary);
+            }),
+        }),
+      );
+      const daemonStopWorker = Layer.succeed(
+        ThreadTaskStopWorker,
+        ThreadTaskStopWorker.of({
+          awaitWork: Effect.never,
+          nextClaimableAt: Effect.succeedNone,
+          hasWorkForDrain: Effect.succeed(false),
+          runOnce: Effect.suspend(() => {
+            stopClaimIndex += 1;
+            if (stopClaimIndex === 1) {
+              // First target: a peer stop blocked waiting on remote transport.
+              return Deferred.succeed(peerStopStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releasePeerStop)),
+                Effect.as(true),
+              );
+            }
+            if (stopClaimIndex === 2) {
+              // Second target: a local delegate stop that MUST still make progress!
+              return Deferred.succeed(localStopCompleted, undefined).pipe(Effect.as(true));
+            }
+            return Effect.succeed(false);
+          }),
+        }),
+      );
+      const daemonLayer = EffectWorker.layerWithOptions({ workerId: "fair-daemon" }).pipe(
+        Layer.provide(Layer.mergeAll(daemonOutbox, daemonExecutor, daemonStopWorker)),
+      );
+
+      const daemon = yield* EffectWorker.runDaemonWithOptions({ concurrency: 2 }).pipe(
+        Effect.provide(daemonLayer),
+        Effect.forkChild,
+      );
+
+      yield* Deferred.await(bothOrdinaryOccupied);
+
+      // Advance TestClock by 5s (well below the 30s slot wait) and prove BOTH the peer stop
+      // started AND the second local stop completed while all ordinary slots stayed occupied.
+      const waitProgress = Effect.all([
+        Deferred.await(peerStopStarted),
+        Deferred.await(localStopCompleted),
+      ]).pipe(Effect.timeoutOption(Duration.seconds(5)), Effect.forkChild);
+      const waitFiber = yield* waitProgress;
+      yield* TestClock.adjust(Duration.seconds(5));
+      const completed = yield* Fiber.join(waitFiber);
+
+      yield* Deferred.succeed(releasePeerStop, undefined);
+      yield* Deferred.succeed(releaseOrdinary, undefined);
+      yield* Fiber.interrupt(daemon);
+
+      assert.isTrue(Option.isSome(completed));
     }),
 );

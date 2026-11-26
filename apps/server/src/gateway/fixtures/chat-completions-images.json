@@ -1,0 +1,96 @@
+{
+  "source": "Synthetic Flash encoding of Responses parallelDynamicTools with trailing user content and a positional system message",
+  "trailingAttachment": {
+    "type": "input_image",
+    "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAFaADAAQAAAABAAAADQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgADQAVAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAv/aAAwDAQACEQMRAD8A8C8MGbRNEj174fmXRtBuC8Caj4QePwDokpJJkhj8aeJ/M1XUG3KTLpboFZlMkTbbVcnhgzaJokevfD8y6NoNwXgTUfCDx+AdElJJMkMfjTxP5mq6g25SZdLdArMpkibbarmX9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMrybz9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMryb+DEY7Dw9p7VxXLG8rqTtH3rOVvijpK0Y+8rPvEtUtrW8vdS18tdHrrLeWt0uZ2j8K+FrnVNGivPh34Zn1PRGZxFP4N+EEXi/RmYHDiLVfFMqapK4bIkWUbY2ykfyAV0f/CC/EH/AKErxh/4j14Y/wDkivjLxV8fPCPiXWZdW1f4cweMbmRUVtS8Za9rmr6zIFGAst3Y3umQMiD5YwtqpVQASx+Y87/wt74ff9ER8H/+Bfif/wCXld5FktvwVvwX4vq9XZux/9k=",
+    "detail": "high"
+  },
+  "messages": [
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "fixture-id-5",
+          "type": "function",
+          "function": {
+            "name": "preview_snapshot",
+            "arguments": "{}"
+          }
+        },
+        {
+          "id": "fixture-id-6",
+          "type": "function",
+          "function": {
+            "name": "device_screenshot",
+            "arguments": "{}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "fixture-id-5",
+      "content": "<fixture>\n<fixture>\n[T3 tool image 1]\nFirst result suffix."
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "fixture-id-6",
+      "content": "<fixture>\n[T3 tool image 2]"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "[T3 tool image 1]"
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+            "detail": "high"
+          }
+        },
+        {
+          "type": "text",
+          "text": "[T3 tool image 2]"
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAARCAIAAACuMzAjAAAAMUlEQVR4nGMQgID/UCCABsgVZ6CyeTA+A5XNQzd3NByoa95oOKCKj4bDaDggi9MqHADfNy19kj6GIAAAAABJRU5ErkJggg==",
+            "detail": "high"
+          }
+        },
+        {
+          "type": "text",
+          "text": "User before attachment."
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAFaADAAQAAAABAAAADQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgADQAVAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAv/aAAwDAQACEQMRAD8A8C8MGbRNEj174fmXRtBuC8Caj4QePwDokpJJkhj8aeJ/M1XUG3KTLpboFZlMkTbbVcnhgzaJokevfD8y6NoNwXgTUfCDx+AdElJJMkMfjTxP5mq6g25SZdLdArMpkibbarmX9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMrybz9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMryb+DEY7Dw9p7VxXLG8rqTtH3rOVvijpK0Y+8rPvEtUtrW8vdS18tdHrrLeWt0uZ2j8K+FrnVNGivPh34Zn1PRGZxFP4N+EEXi/RmYHDiLVfFMqapK4bIkWUbY2ykfyAV0f/CC/EH/AKErxh/4j14Y/wDkivjLxV8fPCPiXWZdW1f4cweMbmRUVtS8Za9rmr6zIFGAst3Y3umQMiD5YwtqpVQASx+Y87/wt74ff9ER8H/+Bfif/wCXld5FktvwVvwX4vq9XZux/9k=",
+            "detail": "high"
+          }
+        },
+        {
+          "type": "text",
+          "text": "User after attachment."
+        },
+        {
+          "type": "text",
+          "text": "Adjacent user text."
+        }
+      ]
+    },
+    {
+      "role": "system",
+      "content": "Positional system context."
+    },
+    {
+      "role": "user",
+      "content": "Next user segment."
+    }
+  ]
+}

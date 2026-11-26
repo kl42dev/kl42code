@@ -1,12 +1,14 @@
 import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   applyOrchestrationV2ThreadVisit,
+  clearSessionContextPolicyEvidence,
   isQueuedProviderThreadPlaceholder,
 } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import {
@@ -18,6 +20,7 @@ import {
   createOrchestrationV2TurnItemVisibility,
   isOrchestrationV2TurnItemVisible,
 } from "@t3tools/shared/orchestrationV2Timeline";
+import * as Equal from "effect/Equal";
 
 export type ApplyOrchestrationV2ProjectionEventOptions = {
   readonly partialTimeline?: boolean;
@@ -283,10 +286,65 @@ function restoreQueuedUserItems(
   return visibleTurnItems;
 }
 
+export function applyEffectiveContextPolicyUpdate(
+  projection: OrchestrationV2ThreadProjection,
+  update: Extract<OrchestrationV2ThreadStreamItem, { kind: "synchronized" }>["contextPolicyUpdate"],
+): OrchestrationV2ThreadProjection {
+  // A replay's policy read can already see thread metadata still in the live tail.
+  if (
+    update === undefined ||
+    update.projectId !== projection.thread.projectId ||
+    update.effectiveContextPolicy.threadRevision !== projection.thread.contextPolicyRevision ||
+    Equal.equals(update.effectiveContextPolicy, projection.effectiveContextPolicy)
+  ) {
+    return projection;
+  }
+  return { ...projection, effectiveContextPolicy: update.effectiveContextPolicy };
+}
+
+/**
+ * Whether `event` carries a complete server-authored `OrchestrationV2AppThread` row
+ * (including any projected `toolkitPolicySummary`) rather than patching a single field
+ * or updating another entity.
+ */
+export function isAppThreadRowEvent(event: OrchestrationV2DomainEvent): boolean {
+  switch (event.type) {
+    case "thread.created":
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.deleted":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.snoozed":
+    case "thread.unsnoozed":
+    case "thread.auto-settle-set":
+    case "thread.pinned":
+    case "thread.unpinned":
+    case "thread.pin-reordered":
+    case "thread.active-reordered":
+    case "thread.metadata-updated":
+    case "thread.pull-request-synced":
+    case "thread.issue-synced":
+    case "thread.runtime-mode-updated":
+    case "thread.interaction-mode-updated":
+    case "thread.model-selection-updated":
+    case "thread.provider-switched":
+    case "thread.guest-share-updated":
+    case "thread.visited":
+    case "thread.tags-updated":
+    case "thread.active-prompts-updated":
+    case "thread.marked-unread":
+      return true;
+    default:
+      return false;
+  }
+}
+
 export function applyOrchestrationV2ProjectionEvent(
   projection: OrchestrationV2ThreadProjection | null,
   event: OrchestrationV2DomainEvent,
   options?: ApplyOrchestrationV2ProjectionEventOptions,
+  effectiveContextPolicy?: OrchestrationV2ThreadProjection["effectiveContextPolicy"],
 ): OrchestrationV2ThreadProjection | null {
   if (projection === null || event.threadId !== projection.thread.id) return projection;
 
@@ -312,7 +370,6 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.unpinned":
     case "thread.pin-reordered":
     case "thread.active-reordered":
-    case "thread.metadata-updated":
     case "thread.pull-request-synced":
     case "thread.issue-synced":
     case "thread.runtime-mode-updated":
@@ -321,6 +378,33 @@ export function applyOrchestrationV2ProjectionEvent(
     case "thread.provider-switched":
     case "thread.guest-share-updated":
       return { ...base, thread: event.payload };
+    case "thread.metadata-updated": {
+      const thread = event.payload;
+      if (effectiveContextPolicy !== undefined) {
+        return { ...base, thread, effectiveContextPolicy };
+      }
+      if (
+        thread.projectId === projection.thread.projectId &&
+        thread.contextPolicyRevision === projection.thread.contextPolicyRevision &&
+        Equal.equals(thread.contextPolicy, projection.thread.contextPolicy)
+      ) {
+        return { ...base, thread };
+      }
+      // Older streams carry the stored choice but cannot resolve an owning project's default.
+      if (thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined) {
+        return {
+          ...base,
+          thread,
+          effectiveContextPolicy: {
+            key: { source: "thread", revision: thread.contextPolicyRevision },
+            policy: thread.contextPolicy,
+            threadRevision: thread.contextPolicyRevision,
+          },
+        };
+      }
+      const { effectiveContextPolicy: _stale, ...withoutPolicy } = base;
+      return { ...withoutPolicy, thread };
+    }
     // Visited tracking and tags are not activity: skip the updatedAt bump.
     case "thread.visited":
     case "thread.tags-updated":
@@ -390,6 +474,17 @@ export function applyOrchestrationV2ProjectionEvent(
       return {
         ...base,
         providerSessions: upsertEntity(base.providerSessions, event.payload),
+        ...(event.type === "provider-session.attached" ||
+        event.payload.status === "stopped" ||
+        event.payload.status === "error"
+          ? {
+              providerThreads: clearSessionContextPolicyEvidence(
+                base.providerThreads,
+                event.threadId,
+                event.payload.id,
+              ),
+            }
+          : {}),
       };
     case "provider-session.detached":
       return {
@@ -397,12 +492,21 @@ export function applyOrchestrationV2ProjectionEvent(
         providerSessions: base.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
         ),
+        providerThreads: clearSessionContextPolicyEvidence(
+          base.providerThreads,
+          event.threadId,
+          event.payload.providerSessionId,
+        ),
       };
     case "provider-thread.updated":
       return {
         ...base,
         thread:
+          event.preserveActiveProviderThread !== true &&
           event.payload.appThreadId === base.thread.id &&
+          (event.payload.providerInstanceId === base.thread.providerInstanceId ||
+            (base.thread.activeProviderThreadId === null &&
+              event.payload.nativeThreadRef === null)) &&
           !isQueuedProviderThreadPlaceholder(event.payload)
             ? { ...base.thread, activeProviderThreadId: event.payload.id }
             : base.thread,
@@ -411,6 +515,7 @@ export function applyOrchestrationV2ProjectionEvent(
     case "provider-turn.updated":
       return {
         ...base,
+        ...(event.usageTotals === undefined ? {} : { usageTotals: event.usageTotals }),
         providerTurns: upsertEntity(base.providerTurns, {
           ...event.payload,
           ...((event.payload.tokenUsage ??

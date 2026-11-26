@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { GrokSettings } from "../settings.ts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -12,7 +13,11 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeGrokTextGeneration } from "./textGeneration.ts";
-import { GrokAdapterV2Driver, type GrokAdapterV2DriverEnv } from "./adapter.ts";
+import {
+  grokStaticCapabilities,
+  GrokAdapterV2Driver,
+  type GrokAdapterV2DriverEnv,
+} from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import {
   buildInitialGrokProviderSnapshot,
@@ -27,6 +32,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { discoverGrokSkills } from "./skills.ts";
@@ -145,8 +151,10 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     displayName: "Grok",
     supportsMultipleInstances: true,
   },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   configSchema: GrokSettings,
   defaultConfig: (): GrokSettings => decodeGrokSettings({}),
+  getStaticCapabilities: () => grokStaticCapabilities,
   usage: grokUsageReader,
   create: Effect.fn("GrokDriver.create")(function* ({
     instanceId,
@@ -165,6 +173,9 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     const host = yield* ProviderHost.ProviderHost;
     const { cwd } = host.paths;
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const home = processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
+    const grokHome = processEnv.GROK_HOME?.trim() || path.join(home, ".grok");
+    const dataHome = processEnv.XDG_DATA_HOME?.trim() || path.join(home, ".local", "share");
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -296,6 +307,12 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       enabled,
       snapshot,
       snapshotForCwd,
+      machineSkillDiscovery: "neutral-directory",
+      managedSkillRoots: () =>
+        Effect.succeed([
+          { directory: path.resolve(grokHome, "installed-plugins"), kind: "plugin" },
+          { directory: path.resolve(dataHome, "grok", "bundled", "skills"), kind: "builtIn" },
+        ]),
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

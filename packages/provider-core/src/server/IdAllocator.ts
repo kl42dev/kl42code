@@ -29,6 +29,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { providerMediaKey } from "./providerMediaText.ts";
 import { randomUuidV4 } from "./randomUuid.ts";
 
 export const IdAllocatorV2Kind = Schema.Literals([
@@ -201,23 +202,32 @@ const encodePart = (part: string | number): string => encodeURIComponent(String(
 const joinId = (prefix: string, ...parts: ReadonlyArray<string | number>): string =>
   [prefix, ...parts.map(encodePart)].join(":");
 
-export function deriveThreadFromProviderThread(input: {
-  readonly driver: ProviderDriverKind;
-  readonly providerInstanceId?: ProviderInstanceId;
-  readonly nativeThreadId: string;
-}): ThreadId {
-  return ThreadId.make(
-    joinId(
-      "thread",
-      "provider",
-      input.driver,
-      ...(input.providerInstanceId === undefined
-        ? []
-        : ["provider-instance", input.providerInstanceId]),
-      "native-thread",
-      input.nativeThreadId,
-    ),
+function encodedNativeId(nativeId: string): string {
+  const key = providerMediaKey(nativeId);
+  return key === nativeId ? encodePart(nativeId) : key;
+}
+
+function providerThreadKey(
+  prefix: "thread" | "provider-thread",
+  input: Parameters<IdAllocatorV2Derive["threadFromProviderThread"]>[0],
+  encodeNative = encodedNativeId,
+): string {
+  const namespace = joinId(
+    prefix,
+    "provider",
+    input.driver,
+    ...(input.providerInstanceId === undefined
+      ? []
+      : ["provider-instance", input.providerInstanceId]),
+    "native-thread",
   );
+  return `${namespace}:${encodeNative(input.nativeThreadId)}`;
+}
+
+export function deriveThreadFromProviderThread(
+  input: Parameters<IdAllocatorV2Derive["threadFromProviderThread"]>[0],
+): ThreadId {
+  return ThreadId.make(providerThreadKey("thread", input));
 }
 
 // Agents quote subagent thread ids back to thread tools, and the native id often
@@ -226,29 +236,20 @@ export function deriveThreadFromProviderThread(input: {
 const makeDeriveSubagentThread =
   (legacyThreadIds: ReadonlySet<string>): IdAllocatorV2Derive["subagentThread"] =>
   (input) => {
-    const legacy = deriveThreadFromProviderThread(input);
-    if (legacyThreadIds.has(legacy)) return legacy;
+    const legacy = providerThreadKey("thread", input, encodePart);
+    if (
+      legacyThreadIds.has(legacy) &&
+      providerMediaKey(input.nativeThreadId) === input.nativeThreadId
+    )
+      return ThreadId.make(legacy);
     const digest = NodeCrypto.createHash("sha256").update(legacy).digest("hex").slice(0, 16);
     return ThreadId.make(`thread:subagent:${digest}`);
   };
 
-export function deriveProviderThread(input: {
-  readonly driver: ProviderDriverKind;
-  readonly providerInstanceId?: ProviderInstanceId;
-  readonly nativeThreadId: string;
-}): ProviderThreadId {
-  return ProviderThreadId.make(
-    joinId(
-      "provider-thread",
-      "provider",
-      input.driver,
-      ...(input.providerInstanceId === undefined
-        ? []
-        : ["provider-instance", input.providerInstanceId]),
-      "native-thread",
-      input.nativeThreadId,
-    ),
-  );
+export function deriveProviderThread(
+  input: Parameters<IdAllocatorV2Derive["providerThread"]>[0],
+): ProviderThreadId {
+  return ProviderThreadId.make(providerThreadKey("provider-thread", input));
 }
 
 const randomId =
@@ -304,15 +305,19 @@ export const derive: IdAllocatorV2Derive = {
   providerThread: deriveProviderThread,
   providerTurn: (input) =>
     ProviderTurnId.make(
-      joinId("provider-turn", "provider", input.driver, "native-turn", input.nativeTurnId),
+      `${joinId("provider-turn", "provider", input.driver, "native-turn")}:${encodedNativeId(input.nativeTurnId)}`,
     ),
   nodeFromProviderItem: (input) =>
-    NodeId.make(joinId("node", "provider", input.driver, "native-item", input.nativeItemId)),
+    NodeId.make(
+      `${joinId("node", "provider", input.driver, "native-item")}:${encodedNativeId(input.nativeItemId)}`,
+    ),
   messageFromProviderItem: (input) =>
-    MessageId.make(joinId("message", "provider", input.driver, "native-item", input.nativeItemId)),
+    MessageId.make(
+      `${joinId("message", "provider", input.driver, "native-item")}:${encodedNativeId(input.nativeItemId)}`,
+    ),
   turnItemFromProviderItem: (input) =>
     TurnItemId.make(
-      joinId("turn-item", "provider", input.driver, "native-item", input.nativeItemId),
+      `${joinId("turn-item", "provider", input.driver, "native-item")}:${encodedNativeId(input.nativeItemId)}`,
     ),
   approvalNode: (input) => NodeId.make(joinId("node", "runtime-request", input.requestId)),
   approvalTurnItem: (input) =>
@@ -386,19 +391,31 @@ export const layer: Layer.Layer<IdAllocatorV2> = Layer.succeed(
           make: ProviderSessionId.make,
         })(input),
       runtimeRequest: (input) =>
-        randomId<RuntimeRequestId, typeof input>({
-          kind: "runtime_request",
-          prefix: "runtime-request",
-          parts: [
-            "provider",
-            input.driver,
-            ...(input.providerTurnId === undefined ? [] : ["provider-turn", input.providerTurnId]),
-            ...(input.nativeRequestId === undefined
-              ? []
-              : ["native-request", input.nativeRequestId]),
-          ],
-          make: RuntimeRequestId.make,
-        })(input),
+        randomUuidV4.pipe(
+          Effect.map((uuid) => {
+            const base = joinId(
+              "runtime-request",
+              "provider",
+              input.driver,
+              ...(input.providerTurnId === undefined
+                ? []
+                : ["provider-turn", input.providerTurnId]),
+            );
+            const suffix =
+              input.nativeRequestId === undefined
+                ? encodePart(uuid)
+                : `native-request:${encodedNativeId(input.nativeRequestId)}:${encodePart(uuid)}`;
+            return RuntimeRequestId.make(`${base}:${suffix}`);
+          }),
+          Effect.mapError(
+            (cause) =>
+              new IdAllocatorV2AllocationError({
+                kind: "runtime_request",
+                input,
+                cause,
+              }),
+          ),
+        ),
       checkpointScope: (input) =>
         Effect.succeed(
           CheckpointScopeId.make(

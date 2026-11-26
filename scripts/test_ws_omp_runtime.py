@@ -376,6 +376,115 @@ class BridgeRuntimeTests(unittest.TestCase):
                     else:
                         self.assertIs(scope['untracked_runtime_running'](f.root, 18), running)
 
+    def test_deactivate_reverses_first_activation_and_refuses_when_previous_or_busy(self):
+        # Enforces: [R-STATUS-1] [R-STATUS-2]
+        f = self.fixture
+        v1 = f.publish(19, version='19.1.0-ws.900010.1', release_revision=30)
+        # Idempotent when nothing is installed yet.
+        self.assertIn('already inactive', self.succeeds(f.command('deactivate', channel=19)))
+
+        # First install with no prior channel-18 receipt has previous=None and can be deactivated.
+        self.succeeds(f.command('install', channel=19))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v1)
+        self.assertIsNone(json.loads((f.root / 'active-bridge.json').read_text())['previous'])
+
+        # Deactivate refuses while a runtime process holds run-19.lock.
+        with f.hold('omp-bridge') as running:
+            try:
+                self.assertEqual(running.stdout.readline().strip(), 'started-19')
+                self.fails(f.command('deactivate', channel=19), 'still in use')
+                self.assertTrue((f.root / 'active-bridge.json').is_file())
+                self.assertTrue((f.root / 'omp-bridge').is_file())
+            finally:
+                if running.stdin and not running.stdin.closed:
+                    running.stdin.close()
+                if running.stdout and not running.stdout.closed:
+                    running.stdout.close()
+                running.wait()
+                if running.poll() is None:
+                    os.kill(running.pid, 9)
+                    running.wait()
+
+        # Deactivate refuses while a native daemon lock is held.
+        daemon = f.base / 'deactivate-daemon'
+        daemon.mkdir()
+        f.env['OMP_DAEMON_DIR'] = str(daemon)
+        with (daemon / 'daemon.lock').open('wb') as handle:
+            hold_native_lock(handle)
+            self.fails(f.command('deactivate', channel=19), 'still in use')
+        del f.env['OMP_DAEMON_DIR']
+
+        # Deactivate succeeds once idle, removes receipt and launcher, preserves versions/ cache, and is idempotent.
+        self.assertIn('deactivated', self.succeeds(f.command('deactivate', launcher='omp-bridge')))
+        self.assertFalse((f.root / 'active-bridge.json').exists())
+        self.assertFalse((f.root / 'omp-bridge').exists())
+        self.assertTrue((f.root / 'versions' / v1 / 'receipt.json').is_file())
+        self.assertIn('already inactive', self.succeeds(f.command('deactivate', channel=19)))
+
+        # Re-installing after deactivate reuses the staged version without failing, then a second version records previous.
+        self.succeeds(f.command('install', channel=19))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v1)
+        v2 = f.publish(19, version='19.1.0-ws.900010.2', release_revision=31)
+        self.succeeds(f.command('update', channel=19))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v2)
+
+        # Once a previous receipt exists, deactivate refuses and points callers to rollback.
+        self.fails(f.command('deactivate', channel=19), 'use rollback instead of deactivate')
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v2)
+        self.succeeds(f.command('rollback', channel=19))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v1)
+
+    def test_expected_receipt_precondition_and_interrupted_deactivate_retry(self):
+        # Enforces: [R-STATUS-1]
+        f = self.fixture
+        v1 = f.publish(19, version='19.1.0-ws.900010.1', release_revision=40)
+        id_empty = scope['receipt_identity'](f.root, 19)
+        self.assertRegex(id_empty, r'^[0-9a-f]{64}$')
+
+        # Install checks --ws-expected-receipt under activation_lock.
+        self.succeeds(f.command('--ws-expected-receipt', id_empty, 'install', channel=19))
+        id_v1 = scope['receipt_identity'](f.root, 19)
+        self.assertNotEqual(id_v1, id_empty)
+
+        # Out-of-band / stale expected receipt MUST be rejected without mutating receipts.
+        v2 = f.publish(19, version='19.1.0-ws.900010.2', release_revision=41)
+        self.fails(
+            f.command('--ws-expected-receipt', id_empty, 'update', channel=19),
+            'receipt changed',
+        )
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v1)
+
+        # Matching expected receipt allows update, then stale rollback is rejected while matching rollback succeeds.
+        self.succeeds(f.command('--ws-expected-receipt', id_v1, 'update', channel=19))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v2)
+        id_v2 = scope['receipt_identity'](f.root, 19)
+        self.assertNotEqual(id_v2, id_v1)
+
+        self.fails(
+            f.command('--ws-expected-receipt', id_v1, 'rollback', channel=19),
+            'receipt changed',
+        )
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v2)
+        self.succeeds(f.command('--ws-expected-receipt', id_v2, 'rollback', channel=19))
+        self.assertEqual(self.succeeds(f.command('--version', launcher='omp-bridge')), v1)
+
+        # Simulate interrupted deactivation: remove active-bridge.json while leaving omp-bridge launcher behind.
+        (f.root / 'active-bridge.json').unlink()
+        self.assertTrue((f.root / 'omp-bridge').is_file())
+        id_dangling = scope['receipt_identity'](f.root, 19)
+        self.assertNotEqual(id_dangling, id_empty)
+        self.fails(
+            f.command('--ws-expected-receipt', id_empty, 'deactivate', channel=19),
+            'receipt changed',
+        )
+        self.assertTrue((f.root / 'omp-bridge').is_file())
+        self.assertIn(
+            'deactivated',
+            self.succeeds(f.command('--ws-expected-receipt', id_dangling, 'deactivate', channel=19)),
+        )
+        self.assertFalse((f.root / 'omp-bridge').exists())
+        self.assertEqual(scope['receipt_identity'](f.root, 19), id_empty)
+
     @unittest.skipUnless(sys.platform == 'linux', 'legacy abstract Unix sockets are Linux-only')
     def test_legacy_abstract_socket_blocks_activation(self):
         f = self.fixture

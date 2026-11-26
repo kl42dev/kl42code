@@ -19,6 +19,7 @@ import * as CodexError from "./errors.ts";
 import * as CodexProtocol from "./protocol.ts";
 import { makeInMemoryStdio } from "./_internal/stdio.ts";
 const encodeUnknownJsonString = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeUnknownJsonString = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 const encoder = new TextEncoder();
 
@@ -759,40 +760,67 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
     }),
   );
 
-  it.effect("correlates response errors with the originating request", () =>
-    Effect.gen(function* () {
-      const { stdio, input, output } = yield* makeInMemoryStdio();
-      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({ stdio });
+  it.effect.each([false, true])(
+    "correlates response errors with the originating request (redacted: %s)",
+    (redact) =>
+      Effect.gen(function* () {
+        const { stdio, input, output } = yield* makeInMemoryStdio();
+        const credential = "endpoint-reflection-fixture";
+        const events: Array<CodexProtocol.CodexAppServerProtocolLogEvent> = [];
+        const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+          stdio,
+          ...(redact
+            ? {
+                redactDiagnostics: <A>(value: A): A =>
+                  decodeUnknownJsonString(
+                    encodeUnknownJsonString(value).replaceAll(credential, "[REDACTED]"),
+                  ) as A,
+                logIncoming: true,
+                logger: (event) =>
+                  Effect.sync(() => {
+                    events.push(event);
+                  }),
+              }
+            : {}),
+        });
 
-      const response = yield* transport.request("thread/start", {}).pipe(Effect.forkScoped);
-      yield* Queue.take(output);
-      yield* Queue.offer(
-        input,
-        encodeJsonl({
-          id: 1,
-          error: {
-            code: -32602,
-            message: "Invalid params",
-            data: { field: "cwd" },
-          },
-        }),
-      );
+        const response = yield* transport.request("thread/start", {}).pipe(Effect.forkScoped);
+        yield* Queue.take(output);
+        yield* Queue.offer(
+          input,
+          encodeJsonl({
+            id: 1,
+            error: {
+              code: -32602,
+              message: redact ? `Invalid params: ${credential}` : "Invalid params",
+              data: { field: "cwd", ...(redact ? { reflected: credential } : {}) },
+            },
+          }),
+        );
 
-      const error = yield* Fiber.join(response).pipe(
-        Effect.match({
-          onFailure: (error) => error,
-          onSuccess: () => assert.fail("Expected Codex App Server request to fail"),
-        }),
-      );
-      assert.instanceOf(error, CodexError.CodexAppServerRequestError);
-      assert.deepInclude(error, {
-        code: -32602,
-        errorMessage: "Invalid params",
-        method: "thread/start",
-        requestId: "1",
-        operation: "receive-response",
-      });
-    }),
+        const error = yield* Fiber.join(response).pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: () => assert.fail("Expected Codex App Server request to fail"),
+          }),
+        );
+        assert.instanceOf(error, CodexError.CodexAppServerRequestError);
+        assert.deepInclude(error, {
+          code: -32602,
+          errorMessage: redact ? "Invalid params: [REDACTED]" : "Invalid params",
+          method: "thread/start",
+          requestId: "1",
+          operation: "receive-response",
+        });
+        if (redact) {
+          assert.isFalse(encodeUnknownJsonString(error).includes(credential));
+          assert.deepEqual(
+            events.map((event) => event.stage),
+            ["raw", "decoded"],
+          );
+          assert.isFalse(encodeUnknownJsonString(events).includes(credential));
+        }
+      }),
   );
 
   it.effect("logs decode failures without copying the cause or wire payload", () =>
@@ -827,6 +855,105 @@ it.layer(NodeServices.layer)("effect-codex-app-server protocol", (it) => {
       assert.notInclude(encodeUnknownJsonString(event), secret);
     }),
   );
+
+  it.effect("keeps debug fallback protocol logs metadata-only when no logger is provided", () => {
+    const outgoingCanary = "iVBORw0KGgoDEBUGOUTGOINGCANARY==";
+    const incomingCanary = "iVBORw0KGgoDEBUGINCOMINGCANARY==";
+    const decodeCanary = "codex-debug-decode-canary";
+    const debugEntries: Array<{
+      readonly message: string;
+      readonly annotations: Record<string, unknown>;
+    }> = [];
+
+    return Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const notificationReceived = yield* Deferred.make<void>();
+      const termination = yield* Deferred.make<CodexError.CodexAppServerError>();
+
+      const transport = yield* CodexProtocol.makeCodexAppServerPatchedProtocol({
+        stdio,
+        logIncoming: true,
+        logOutgoing: true,
+        onNotification: () => Deferred.succeed(notificationReceived, undefined).pipe(Effect.asVoid),
+        onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+      });
+
+      yield* transport.notify("turn/start", {
+        input: [{ type: "image", url: `data:image/png;base64,${outgoingCanary}` }],
+      });
+      yield* Queue.take(output);
+
+      yield* Queue.offer(
+        input,
+        encodeJsonl({
+          method: "item/completed",
+          params: { image: `data:image/png;base64,${incomingCanary}` },
+        }),
+      );
+      yield* Deferred.await(notificationReceived);
+
+      yield* Queue.offer(input, encoder.encode(`{"broken":"${decodeCanary}"\n`));
+      yield* Deferred.await(termination);
+
+      assert.isAtLeast(debugEntries.length, 5);
+      const serialized = encodeUnknownJsonString(debugEntries);
+      assert.notInclude(serialized, outgoingCanary);
+      assert.notInclude(serialized, incomingCanary);
+      assert.notInclude(serialized, decodeCanary);
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "outgoing" &&
+            annotations.stage === "decoded" &&
+            annotations.method === "turn/start",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "outgoing" &&
+            annotations.stage === "raw" &&
+            annotations.payloadKind === "string" &&
+            typeof annotations.payloadBytes === "number",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "raw" &&
+            annotations.payloadKind === "string" &&
+            typeof annotations.payloadBytes === "number",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "decode_failed" &&
+            annotations.operation === "decode-wire-message",
+        ),
+        true,
+      );
+    }).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ logLevel, message, fiber }) => {
+            if (logLevel === "Debug") {
+              debugEntries.push({
+                message: String([message].flat()),
+                annotations: fiber.getRef(References.CurrentLogAnnotations),
+              });
+            }
+          }),
+        ]),
+      ),
+      Effect.provideService(References.MinimumLogLevel, "Debug"),
+    );
+  });
 
   it.effect("describes unroutable messages with safe structural diagnostics", () =>
     Effect.gen(function* () {

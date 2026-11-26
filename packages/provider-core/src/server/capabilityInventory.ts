@@ -1,10 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Bounded metadata reads use a retained file handle.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import type {
-  ProviderCapabilityEntry,
-  ProviderCapabilityInventory,
-  ProviderCapabilityObservation,
+import {
+  ThreadToolsProviderName,
+  type ThreadToolsSnapshot,
+  type ProviderCapabilityEntry,
+  type ProviderCapabilityInventory,
+  type ProviderCapabilityObservation,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -87,6 +89,143 @@ export function codexConfigInventory(
       authority: "codex-config",
       checkedAt,
       entries: configuredCapabilityEntries(record.plugins, "unknown"),
+    },
+  };
+}
+
+type OwnerTools = Extract<ThreadToolsSnapshot["provider"], { readonly visibility: "owner" }>;
+const isThreadToolsName = Schema.is(ThreadToolsProviderName);
+const MAX_TOOL_INVENTORY_ROWS = 32;
+
+export function threadToolsName(value: string): { readonly name?: string } {
+  return isThreadToolsName(value) ? { name: value } : {};
+}
+
+const observedTime = (value: string | null) => {
+  const timestamp = value === null ? Number.NaN : Date.parse(value);
+  return Number.isSafeInteger(timestamp) && timestamp >= 0 ? { observedAt: timestamp } : {};
+};
+
+export function configuredThreadToolFacts(
+  inventory: ProviderCapabilityInventory,
+): Pick<OwnerTools, "mcp" | "extensions"> {
+  const { mcp, plugins } = inventory;
+  return {
+    mcp: {
+      coverage: mcp.checkedAt === null ? "unknown" : "configured",
+      ...observedTime(mcp.checkedAt),
+      ...(mcp.entries.length > MAX_TOOL_INVENTORY_ROWS ? { truncated: true } : {}),
+      servers: mcp.entries.slice(0, MAX_TOOL_INVENTORY_ROWS).map((entry, index) => ({
+        ordinal: index + 1,
+        state: "configured",
+        source:
+          entry.scope === "project"
+            ? "project"
+            : entry.scope === "environment" && mcp.authority === "claude-settings"
+              ? "user"
+              : entry.scope === "session"
+                ? "managed"
+                : "unknown",
+        ...threadToolsName(entry.name),
+      })),
+    },
+    extensions: {
+      coverage: plugins.checkedAt === null ? "unknown" : "configured",
+      ...observedTime(plugins.checkedAt),
+      ...(plugins.entries.length > MAX_TOOL_INVENTORY_ROWS ? { truncated: true } : {}),
+      plugins: plugins.entries.slice(0, MAX_TOOL_INVENTORY_ROWS).map((entry, index) => ({
+        ordinal: index + 1,
+        state:
+          entry.enabled === false
+            ? "disabled"
+            : entry.enabled === true || entry.state === "loaded"
+              ? "enabled"
+              : "unknown",
+        ...threadToolsName(entry.name),
+      })),
+    },
+  };
+}
+
+function trustedRows<A>(
+  value: unknown,
+  toRow: (name: string, metadata: unknown, ordinal: number) => A,
+): { readonly rows: ReadonlyArray<A>; readonly truncated?: boolean } {
+  const record = metadataRecord(value);
+  const rows: A[] = [];
+  for (const name in record) {
+    if (!Object.hasOwn(record, name)) continue;
+    if (rows.length === MAX_TOOL_INVENTORY_ROWS) return { rows, truncated: true };
+    rows.push(toRow(name, record[name], rows.length + 1));
+  }
+  return { rows };
+}
+
+export function trustedThreadToolsMcp(
+  value: unknown,
+  source: NonNullable<OwnerTools["mcp"]["servers"][number]["source"]>,
+  observedAt?: number,
+): OwnerTools["mcp"] {
+  if (value === undefined || value !== metadataRecord(value)) {
+    return { coverage: "unknown", servers: [] };
+  }
+  const mcp = trustedRows(value, (name, _entry, ordinal) => ({
+    ordinal,
+    state: "configured" as const,
+    source,
+    ...threadToolsName(name),
+  }));
+  return {
+    coverage: "configured",
+    ...(observedAt !== undefined && Number.isSafeInteger(observedAt) && observedAt >= 0
+      ? { observedAt }
+      : {}),
+    ...(mcp.truncated === undefined ? {} : { truncated: mcp.truncated }),
+    servers: mcp.rows,
+  };
+}
+
+export function codexThreadToolFacts(
+  config: unknown,
+  checkedAt: string,
+): Pick<OwnerTools, "mcp" | "extensions"> {
+  const record = metadataRecord(config);
+  const observation = observedTime(checkedAt);
+  const validMcp =
+    record.mcp_servers === undefined || record.mcp_servers === metadataRecord(record.mcp_servers);
+  const validPlugins =
+    record.plugins !== undefined && record.plugins === metadataRecord(record.plugins);
+  const mcp = trustedRows(record.mcp_servers, (name, _value, ordinal) => ({
+    ordinal,
+    state: "configured" as const,
+    source: "unknown" as const,
+    ...threadToolsName(name),
+  }));
+  const plugins = trustedRows(record.plugins, (name, value, ordinal) => {
+    const enabled = typeof value === "boolean" ? value : metadataRecord(value).enabled;
+    return {
+      ordinal,
+      state:
+        enabled === true
+          ? ("enabled" as const)
+          : enabled === false
+            ? ("disabled" as const)
+            : ("unknown" as const),
+      ...threadToolsName(name),
+    };
+  });
+  return {
+    mcp: {
+      coverage: validMcp ? "configured" : "unknown",
+      ...observation,
+      ...(mcp.truncated === undefined ? {} : { truncated: mcp.truncated }),
+      servers: mcp.rows,
+    },
+    extensions: {
+      coverage: validPlugins ? "configured" : "unknown",
+      ...(validPlugins ? observation : {}),
+      ...(plugins.truncated === undefined ? {} : { truncated: plugins.truncated }),
+      plugins: plugins.rows,
     },
   };
 }

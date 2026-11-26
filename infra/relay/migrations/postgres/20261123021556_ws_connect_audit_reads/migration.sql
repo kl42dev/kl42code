@@ -1,0 +1,2 @@
+CREATE INDEX "ws_connect_audit_action_occurred_at" ON "ws_connect_audit_events" ("action","occurred_at","id");--> statement-breakpoint
+CREATE INDEX "ws_connect_audit_target_occurred_at" ON "ws_connect_audit_events" ("target_id","occurred_at","id");

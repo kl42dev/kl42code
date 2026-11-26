@@ -20,8 +20,7 @@ type Directory = NonNullable<Atom.Type<typeof teamHosts.view>>;
 function TeamHostDirectory({ directory }: { readonly directory: Directory }) {
   const registry = useContext(RegistryContext);
   const [selected, setSelected] = useState<TeamHostConnection | null>(null);
-  const rowFor = (enrollmentId: string) =>
-    directory.rows.find((row) => row.enrollmentId === enrollmentId);
+  const rowFor = (key: string) => directory.rows.find((row) => row.key === key);
   const selectedRow = selected ? directory.rows.find((row) => row.handle === selected) : null;
   const workspace = selectedRow && teamHosts.workspace(registry, selectedRow);
   return workspace ? (
@@ -31,15 +30,15 @@ function TeamHostDirectory({ directory }: { readonly directory: Directory }) {
       view={{
         ...directory,
         refresh: () => teamHosts.refresh(registry),
-        connect: (enrollmentId) => {
-          const row = rowFor(enrollmentId);
+        connect: (key) => {
+          const row = rowFor(key);
           if (row) void teamHosts.connect(registry, row.target);
         },
-        disconnect: (enrollmentId) => {
-          const row = rowFor(enrollmentId);
+        disconnect: (key) => {
+          const row = rowFor(key);
           if (row?.handle) void teamHosts.disconnect(registry, row.handle);
         },
-        open: (enrollmentId) => setSelected(rowFor(enrollmentId)?.handle ?? null),
+        open: (key) => setSelected(rowFor(key)?.handle ?? null),
       }}
     />
   );

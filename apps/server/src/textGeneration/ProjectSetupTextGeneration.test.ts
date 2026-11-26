@@ -2,6 +2,7 @@ import { it } from "@effect/vitest";
 import { expect } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  MODEL_GATEWAY_DRIVER,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -20,7 +21,7 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 
-it.effect.each(["ready", "failure", "unavailable", "unsupported", "project-disabled"] as const)(
+it.effect.each(["ready", "failure", "unavailable", "unsupported", "project-disabled", "gateway"])(
   "setup provider selection is isolated and explicit: %s",
   (state) =>
     Effect.gen(function* () {
@@ -28,7 +29,9 @@ it.effect.each(["ready", "failure", "unavailable", "unsupported", "project-disab
       const project = yield* fs.makeTempDirectoryScoped();
       yield* fs.writeFileString(`${project}/CLAUDE.md`, "private instructions");
       yield* fs.writeFileString(`${project}/.env`, "SECRET=private");
-      const id = ProviderInstanceId.make("selected");
+      const id = ProviderInstanceId.make(
+        state === "gateway" ? "model-gateway-selected" : "selected",
+      );
       const fallback = ProviderInstanceId.make("other");
       const calls: string[] = [];
       let analysisDirectory: string | undefined;
@@ -48,6 +51,7 @@ it.effect.each(["ready", "failure", "unavailable", "unsupported", "project-disab
           models: [],
           slashCommands: [],
           skills: [],
+          ...(state === "gateway" && instanceId === id ? { supportsTextGeneration: false } : {}),
         };
         return {
           instanceId,
@@ -105,19 +109,43 @@ it.effect.each(["ready", "failure", "unavailable", "unsupported", "project-disab
                     }
                   : {},
               providerInstances: {
-                [id]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
+                [id]:
+                  state === "gateway"
+                    ? {
+                        driver: MODEL_GATEWAY_DRIVER,
+                        config: { version: 1, preset: "glm", harness: "claudeAgent" },
+                      }
+                    : { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
                 [fallback]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
               },
             }),
           ),
         ),
       );
-      const result = yield* service.generateProjectSetup!({
-        projectId: ProjectId.make("fixture"),
+      const projectId = ProjectId.make("fixture");
+      const input = {
         cwd: project,
         prompt: "supplied metadata",
         modelSelection: { instanceId: id, model: "chosen-model" },
-      }).pipe(Effect.result);
+      };
+      const result = yield* service.generateProjectSetup!({ ...input, projectId }).pipe(
+        Effect.result,
+      );
+      if (state === "gateway") {
+        const list = yield* service.listProjectSetupProviders!(projectId);
+        const withoutProject = yield* service.generateProjectSetup!(input).pipe(Effect.result);
+        expect({
+          listed: list.map((provider) => provider.id),
+          withProject: result._tag,
+          withoutProject: withoutProject._tag,
+          calls,
+        }).toEqual({
+          listed: [fallback],
+          withProject: "Failure",
+          withoutProject: "Failure",
+          calls: [],
+        });
+      }
       expect(result._tag).toBe(state === "ready" ? "Success" : "Failure");
       expect(calls).toEqual(state === "ready" || state === "failure" ? [id] : []);
       if (analysisDirectory) expect(yield* fs.exists(analysisDirectory)).toBe(false);

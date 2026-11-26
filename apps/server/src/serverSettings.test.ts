@@ -1,20 +1,30 @@
+import * as ModelGatewayConfiguration from "./gateway/ModelGatewayConfiguration.ts";
+import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import { ModelGateway } from "./gateway/ModelGateway.ts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
+  type ContextPolicy,
+  type ContextRescueOrder,
   globalIdleCompaction,
   type ManagedPolicyDocument,
   ModelSelection,
   ProjectId,
   ProjectScript,
+  type OrchestrationV2ThreadStreamItem,
   ProviderDriverKind,
   type ProviderInstanceEnvironment,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
   SecretProviderId,
   ServerSettings,
+  ServerSettingsError,
   ServerSettingsPatch,
+  ThreadId,
   UsageLimitSourceId,
   type SimlockDeviceHostConfig,
 } from "@t3tools/contracts";
@@ -26,38 +36,85 @@ import * as Equal from "effect/Equal";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testkit.ts";
+import { streamThreadWithContextPolicy } from "./orchestration-v2/ThreadContextPolicyStream.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSettingsModule from "./serverSettings.ts";
+import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
+import { hostSupported } from "@t3tools/provider-pi-durable/server";
+import { serveHost } from "../../../packages/provider-pi-durable/src/host/main.ts";
+import { nativeHome } from "../../../packages/provider-pi-durable/src/testkit/nativeFixture.ts";
 
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
+const encodeServerSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ServerSettings));
+const encodeServerSettingsError = Schema.encodeEffect(Schema.fromJsonString(ServerSettingsError));
 
-const layerServerSettings = (policy?: ManagedPolicyDocument) =>
+const recordContextProject = Effect.fn("ServerSettingsTest.recordContextProject")(function* (
+  projectId: ProjectId,
+  deletedAt: string | null = null,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO projection_projects (
+      project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at
+    )
+    VALUES (
+      ${projectId}, 'Project', ${`/projects/${projectId}`}, '[]',
+      '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ${deletedAt}
+    )
+  `;
+});
+
+const projectContextPolicy = {
+  mode: "threshold",
+  at: { unit: "windowShare", basisPoints: 8_000 },
+} satisfies ContextPolicy;
+const projectContextRescueOrder: ContextRescueOrder = [
+  "promotion",
+  "soft",
+  "snapcompact",
+  "handoff",
+  "shake",
+];
+
+const layerServerSettings = (policy?: ManagedPolicyDocument, devEnablePiDurable = false) =>
   ServerSettingsModule.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest(policy)),
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
     Layer.provideMerge(
       Layer.fresh(
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3code-server-settings-test-",
-        }),
+        Layer.effect(
+          ServerConfig.ServerConfig,
+          Effect.map(ServerConfig.ServerConfig, (config) => ({ ...config, devEnablePiDurable })),
+        ).pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3code-server-settings-test-" }),
+          ),
+        ),
       ),
     ),
   );
@@ -75,6 +132,92 @@ const layerServerSettingsWithSecrets = () =>
       ),
     ),
   );
+
+const createGatewaySettingsFixture = {
+  operation: "createPreset",
+  preset: "glm",
+  harness: "codex",
+  label: "Work GLM",
+} as const;
+const gatewaySettingsFixtureSlot = "model-gateway-glm";
+
+const withGatewaySettingsFixture = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  options: {
+    readonly failSet?: () => boolean;
+    readonly failRemove?: () => boolean;
+    readonly beforeFailedCommit?: Effect.Effect<void>;
+    readonly onRevoke?: Effect.Effect<void>;
+  },
+) =>
+  Effect.gen(function* () {
+    const storage = new Map<string, Uint8Array>();
+    const secretStore = Layer.mock(ServerSecretStore.ServerSecretStore, {
+      has: (slot) => Effect.sync(() => (storage.get(slot)?.byteLength ?? 0) > 0),
+      get: (slot) => Effect.sync(() => Option.fromNullishOr(storage.get(slot))),
+      set: (slot, bytes) =>
+        Effect.suspend(() => {
+          if (slot === gatewaySettingsFixtureSlot && options.failSet?.()) {
+            return Effect.fail(
+              new ServerSecretStore.SecretStorePersistError({ resource: slot, cause: "EIO" }),
+            );
+          }
+          storage.set(slot, bytes);
+          return Effect.void;
+        }),
+      remove: (slot) =>
+        Effect.suspend(() => {
+          if (slot === gatewaySettingsFixtureSlot && options.failRemove?.()) {
+            return Effect.fail(
+              new ServerSecretStore.SecretStoreRemoveError({ resource: slot, cause: "EIO" }),
+            );
+          }
+          storage.delete(slot);
+          return Effect.void;
+        }),
+    });
+    const fs = yield* FileSystem.FileSystem;
+    const beforeFailedCommit = options.beforeFailedCommit;
+    const fileSystem = Layer.succeed(FileSystem.FileSystem, {
+      ...fs,
+      rename: (from, to) =>
+        beforeFailedCommit !== undefined &&
+        to.endsWith("settings.json") &&
+        storage.has(gatewaySettingsFixtureSlot)
+          ? beforeFailedCommit.pipe(
+              Effect.andThen(
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    description: "Forced settings write failure.",
+                  }),
+                ),
+              ),
+            )
+          : fs.rename(from, to),
+    });
+    return yield* effect.pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(ModelGateway, {
+            revokeRoutes: () => options.onRevoke ?? Effect.void,
+            boundPort: () => undefined,
+            reservedCallbackPorts: () => new Set(),
+          }),
+          GatewayCredentials.layer,
+          ServerSettingsModule.layer,
+        ).pipe(
+          Layer.provideMerge(secretStore),
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-settings-" })),
+          Layer.provide(fileSystem),
+        ),
+      ),
+    );
+  });
 
 const layerFailingSecretStore = (cause: ServerSecretStore.SecretStoreError) =>
   Layer.succeed(
@@ -140,6 +283,190 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+  it.effect("fails closed when the initial gateway key cannot be rolled back", () =>
+    Effect.gen(function* () {
+      const revoked = yield* Deferred.make<void>();
+      yield* withGatewaySettingsFixture(
+        Effect.gen(function* () {
+          const credentials = yield* GatewayCredentials.GatewayCredentials;
+          const settings = yield* ServerSettingsModule.ServerSettingsService;
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          const failure = yield* ModelGatewayConfiguration.configure({
+            ...createGatewaySettingsFixture,
+            key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+          }).pipe(Effect.flip);
+
+          assert.deepEqual(Object.keys((yield* settings.getSettings).providerInstances), []);
+          assert.isTrue(Option.isSome(yield* store.get(gatewaySettingsFixtureSlot)));
+          assert.isFalse(yield* credentials.isConfigured("glm"));
+          assert.isTrue((yield* credentials.readForRequest("glm")) === undefined);
+          assert.isTrue(yield* Deferred.isDone(revoked));
+          assert.equal(failure.reason, "credential-store-unavailable");
+        }),
+        {
+          failRemove: () => true,
+          beforeFailedCommit: Effect.void,
+          onRevoke: Deferred.succeed(revoked, undefined).pipe(Effect.asVoid),
+        },
+      );
+    }),
+  );
+
+  it.effect("recovers gateway key availability on a successful initial write", () => {
+    let failWrites = true;
+    return withGatewaySettingsFixture(
+      Effect.gen(function* () {
+        const credentials = yield* GatewayCredentials.GatewayCredentials;
+        const failedReplace = yield* ModelGatewayConfiguration.configure({
+          operation: "replaceVendorKey",
+          vendor: "glm",
+          key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+        }).pipe(Effect.flip);
+        assert.equal(failedReplace.reason, "credential-store-unavailable");
+        assert.isFalse(yield* credentials.isConfigured("glm"));
+
+        failWrites = false;
+        const key = Redacted.make(SecureRandom.uuidV4Unsafe());
+        const result = yield* ModelGatewayConfiguration.configure({
+          ...createGatewaySettingsFixture,
+          key,
+        });
+        assert.isDefined(result.instanceId);
+        assert.isTrue(yield* credentials.isConfigured("glm"));
+        const admitted = yield* credentials.readForRequest("glm");
+        assert.isTrue(admitted !== undefined && Redacted.value(admitted) === Redacted.value(key));
+      }),
+      { failSet: () => failWrites, failRemove: () => failWrites },
+    );
+  });
+
+  it.effect("makes gateway readers wait for initial key rollback", () =>
+    Effect.gen(function* () {
+      const commitStarted = yield* Deferred.make<void>();
+      const failCommit = yield* Deferred.make<void>();
+      yield* withGatewaySettingsFixture(
+        Effect.gen(function* () {
+          const credentials = yield* GatewayCredentials.GatewayCredentials;
+          const create = yield* ModelGatewayConfiguration.configure({
+            ...createGatewaySettingsFixture,
+            key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+          }).pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(commitStarted);
+
+          const readCompleted = yield* Deferred.make<void>();
+          const read = yield* credentials.readForRequest("glm").pipe(
+            Effect.tap(() => Deferred.succeed(readCompleted, undefined)),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const readBeforeRollback = yield* Deferred.isDone(readCompleted);
+          yield* Deferred.succeed(failCommit, undefined);
+          const failure = yield* Fiber.join(create);
+          const admitted = yield* Fiber.join(read);
+
+          assert.isFalse(readBeforeRollback);
+          assert.isTrue(admitted === undefined);
+          assert.equal(failure.reason, "settings-unavailable");
+        }),
+        {
+          beforeFailedCommit: Deferred.succeed(commitStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(failCommit)),
+          ),
+        },
+      );
+    }),
+  );
+
+  it.effect(
+    "creates, disables, re-enables and removes an opaque gateway preset with a shared key",
+    () =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettingsModule.ServerSettingsService;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const gateway = yield* ModelGateway;
+        const key = SecureRandom.uuidV4Unsafe();
+        const create = {
+          operation: "createPreset",
+          preset: "glm",
+          harness: "codex",
+          label: "Work GLM",
+        } as const;
+        const created = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          key: Redacted.make(key),
+        });
+        const instanceId = created.instanceId;
+        assert.isDefined(instanceId);
+        if (!instanceId) throw new Error("Missing gateway instance ID.");
+        const another = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          label: "Claude GLM",
+          harness: "claudeAgent",
+        });
+        assert.notEqual(instanceId, another.instanceId);
+        assert.isTrue(Option.isSome(yield* store.get("model-gateway-glm")));
+        const initial = (yield* settings.getSettings).providerInstances[instanceId];
+        assert.deepEqual(initial, {
+          driver: ProviderDriverKind.make("modelGateway"),
+          displayName: "Work GLM",
+          enabled: true,
+          config: { version: 1, preset: "glm", harness: "codex" },
+        });
+        assert.isFalse(
+          (yield* encodeServerSettingsJson(yield* settings.getSettings)).includes(key),
+        );
+        assert.isUndefined(gateway.boundPort());
+
+        const duplicateKey = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+        }).pipe(Effect.flip);
+        assert.equal(duplicateKey.reason, "key-already-configured");
+        const overwrite = yield* settings
+          .updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver: ProviderDriverKind.make("codex") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(overwrite.operation, "write-gateway-provider");
+        const bulkRemoval = yield* settings
+          .updateSettings({ providerInstances: {} })
+          .pipe(Effect.flip);
+        assert.equal(bulkRemoval.operation, "write-gateway-provider");
+        const reservedId = yield* settings
+          .updateProviderInstance({
+            operation: "create",
+            instanceId: ProviderInstanceId.make("model-gateway-foreign"),
+            instance: { driver: ProviderDriverKind.make("codex") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(reservedId.operation, "write-gateway-provider");
+        yield* ModelGatewayConfiguration.configure({
+          operation: "setPresetEnabled",
+          instanceId,
+          enabled: false,
+        });
+        assert.isFalse((yield* settings.getSettings).providerInstances[instanceId]?.enabled);
+        yield* ModelGatewayConfiguration.configure({
+          operation: "setPresetEnabled",
+          instanceId,
+          enabled: true,
+        });
+        assert.isTrue((yield* settings.getSettings).providerInstances[instanceId]?.enabled);
+        yield* ModelGatewayConfiguration.configure({ operation: "removePreset", instanceId });
+        assert.isUndefined((yield* settings.getSettings).providerInstances[instanceId]);
+        assert.isTrue(Option.isSome(yield* store.get("model-gateway-glm")));
+        assert.isUndefined(gateway.boundPort());
+      }).pipe(
+        Effect.provide(
+          ModelGatewayExchange.layer.pipe(
+            Layer.provideMerge(GatewayCredentials.layer),
+            Layer.provideMerge(layerServerSettingsWithSecrets()),
+          ),
+        ),
+      ),
+  );
+
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -281,6 +608,347 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         [projectId]: { defaultAutoPull: false, addedByNewerServer: 3 },
       });
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "reads stored secrets once when a project policy save reaches multiple thread streams",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const projectId = ProjectId.make("streamed-project");
+        const instanceId = ProviderInstanceId.make("codex_streamed");
+        yield* recordContextProject(projectId);
+        yield* service.updateSettings({
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("codex"),
+              config: {},
+              environment: [{ name: "API_TOKEN", value: "fixture", sensitive: true }],
+            },
+          },
+        });
+        using reads = vi.spyOn(store, "get");
+        const watch = Effect.fn("ServerSettingsTest.watchProjectPolicy")(function* (id: string) {
+          const shell = { ...liveThreadShell(ThreadId.make(id)), projectId };
+          const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+          yield* streamThreadWithContextPolicy(
+            {
+              snapshot: {
+                kind: "snapshot",
+                snapshotSequence: 1,
+                projection: idleThreadProjection(shell),
+              },
+            },
+            Stream.never,
+            true,
+            service,
+          ).pipe(
+            Stream.runForEach((item) => Queue.offer(received, item)),
+            Effect.forkScoped,
+          );
+          assert.include(yield* Queue.take(received), { kind: "snapshot" });
+          assert.deepEqual(yield* Queue.take(received), { kind: "synchronized" });
+          return received;
+        });
+        const first = yield* watch("first");
+        const second = yield* watch("second");
+        reads.mockClear();
+        const saved = yield* service.updateSettings({
+          projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+        });
+        const revision = saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!;
+        const expected: OrchestrationV2ThreadStreamItem = {
+          kind: "synchronized",
+          contextPolicyUpdate: {
+            projectId,
+            effectiveContextPolicy: {
+              key: { source: "project", projectId, revision },
+              policy: { mode: "off" },
+            },
+          },
+        };
+        assert.deepEqual(yield* Queue.take(first), expected);
+        assert.deepEqual(yield* Queue.take(second), expected);
+        const filesRead = new Set(reads.mock.calls.map(([name]) => name));
+        assert.isAbove(filesRead.size, 0);
+        assert.lengthOf(reads.mock.calls, filesRead.size);
+      }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+  );
+
+  it.effect("keeps unstamped project defaults on disk and explains why they are ignored", () => {
+    const warnings: Array<Logger.Options<unknown>> = [];
+    return Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("hand-edited-context");
+      const unstamped = {
+        contextPolicy: projectContextPolicy,
+        contextRescueOrder: projectContextRescueOrder,
+      };
+      const raw = JSON.stringify({
+        projectSettingsFolded: true,
+        projectSettingsOverrides: { [projectId]: { defaultAutoPull: true, ...unstamped } },
+      });
+      yield* fs.writeFileString(settingsPath, raw);
+
+      const loaded = yield* service.getSettings;
+      const lines = warnings
+        .filter((entry) => entry.logLevel === "Warn")
+        .map(Logger.formatLogFmt.log);
+      assert.deepEqual(
+        {
+          project: loaded.projectSettingsOverrides[projectId],
+          contents: yield* fs.readFileString(settingsPath),
+          explained: lines.some(
+            (line) =>
+              line.includes(settingsPath) &&
+              line.includes(projectId) &&
+              line.includes("contextPolicy") &&
+              line.includes("contextRescueOrder") &&
+              line.includes("Settings"),
+          ),
+        },
+        { project: { defaultAutoPull: true }, contents: raw, explained: true },
+      );
+
+      const changes = yield* service.subscribeChanges;
+      const saved = yield* service.updateSettings({
+        projectSettingsOverrides: { [projectId]: null },
+      });
+      const received = Option.getOrThrow(yield* Stream.runHead(changes));
+      assert.isUndefined(saved.projectSettingsOverrides[projectId]);
+      assert.isUndefined(received.projectSettingsOverrides[projectId]);
+      const readStored = fs
+        .readFileString(settingsPath)
+        .pipe(Effect.flatMap(decodeServerSettingsJson));
+      assert.deepEqual((yield* readStored).projectSettingsOverrides[projectId], unstamped);
+
+      yield* service.updateSettings(
+        {
+          projectContextDefaults: {
+            [projectId]: { contextPolicy: null, contextRescueOrder: null },
+          },
+        },
+        undefined,
+        { clearDeletedProjectContextDefaults: true },
+      );
+      assert.deepEqual((yield* readStored).projectSettingsOverrides[projectId], unstamped);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerServerSettings(),
+          Logger.layer([Logger.make((entry) => warnings.push(entry))], {
+            mergeWithExisting: false,
+          }),
+        ),
+      ),
+    );
+  });
+
+  it.effect("serializes sibling project context saves and stamps revisions only on changes", () =>
+    Effect.gen(function* () {
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("project-context");
+      const orphanId = ProjectId.make("orphan-revision");
+      const unstampedId = ProjectId.make("unstamped-context");
+      const siblings = { defaultAutoPull: true, addedByNewerServer: { setting: true } };
+      const unstamped = {
+        contextPolicy: projectContextPolicy,
+        contextRescueOrder: projectContextRescueOrder,
+      };
+      const orphaned = {
+        contextPolicyRevision: "orphan-policy",
+        contextRescueOrderRevision: "orphan-order",
+      };
+      yield* recordContextProject(projectId);
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          projectSettingsOverrides: {
+            [projectId]: { ...siblings, ...unstamped },
+            [orphanId]: orphaned,
+            [unstampedId]: unstamped,
+          },
+        }),
+      );
+      assert.deepEqual((yield* service.getSettings).projectSettingsOverrides, {
+        [projectId]: siblings,
+      });
+
+      const setPolicy = {
+        projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
+      };
+      const setOrder = {
+        projectContextDefaults: { [projectId]: { contextRescueOrder: projectContextRescueOrder } },
+      };
+      const [policySave, orderSave] = yield* Effect.all(
+        [
+          service.updateSettings(setPolicy),
+          service.updateProviderInstance(
+            { operation: "remove", instanceId: ProviderInstanceId.make("unused_fixture") },
+            setOrder,
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      const saved = (yield* service.getSettings).projectSettingsOverrides[projectId]!;
+      assert.isString(saved.contextPolicyRevision);
+      assert.isString(saved.contextRescueOrderRevision);
+      assert.notEqual(saved.contextPolicyRevision, saved.contextRescueOrderRevision);
+      const policyRevision = saved.contextPolicyRevision!;
+      const orderRevision = saved.contextRescueOrderRevision!;
+      assert.equal(
+        policySave.projectSettingsOverrides[projectId]?.contextPolicyRevision,
+        saved.contextPolicyRevision,
+      );
+      assert.equal(
+        orderSave.projectSettingsOverrides[projectId]?.contextRescueOrderRevision,
+        saved.contextRescueOrderRevision,
+      );
+      assert.deepEqual(saved, {
+        ...siblings,
+        contextPolicy: projectContextPolicy,
+        contextPolicyRevision: policyRevision,
+        contextRescueOrder: projectContextRescueOrder,
+        contextRescueOrderRevision: orderRevision,
+      });
+      assert.notProperty(policySave, "projectContextDefaults");
+      const equalSave = yield* service.updateSettings({
+        projectContextDefaults: {
+          [projectId]: {
+            contextPolicy: { ...projectContextPolicy, at: { ...projectContextPolicy.at } },
+            contextRescueOrder: [...projectContextRescueOrder],
+          },
+        },
+      });
+      assert.deepEqual(equalSave.projectSettingsOverrides[projectId], saved);
+
+      const cleared = yield* service.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: null } },
+      });
+      assert.deepEqual(cleared.projectSettingsOverrides[projectId], {
+        ...siblings,
+        contextRescueOrder: projectContextRescueOrder,
+        contextRescueOrderRevision: orderRevision,
+      });
+      const restored = yield* service.updateSettings(setPolicy);
+      assert.notEqual(
+        restored.projectSettingsOverrides[projectId]?.contextPolicyRevision,
+        saved.contextPolicyRevision,
+      );
+      assert.equal(
+        restored.projectSettingsOverrides[projectId]?.contextRescueOrderRevision,
+        saved.contextRescueOrderRevision,
+      );
+      const orderCleared = yield* service.updateSettings({
+        projectContextDefaults: { [projectId]: { contextRescueOrder: null } },
+      });
+      const {
+        contextRescueOrder: _order,
+        contextRescueOrderRevision: _orderRevision,
+        ...policyOnly
+      } = restored.projectSettingsOverrides[projectId]!;
+      assert.deepEqual(orderCleared.projectSettingsOverrides[projectId], policyOnly);
+      const bothRestored = yield* service.updateSettings(setOrder);
+      assert.notEqual(
+        bothRestored.projectSettingsOverrides[projectId]?.contextRescueOrderRevision,
+        orderRevision,
+      );
+      const persisted = yield* decodeServerSettingsJson(yield* fs.readFileString(settingsPath));
+      assert.deepEqual(persisted.projectSettingsOverrides, {
+        ...bothRestored.projectSettingsOverrides,
+        [orphanId]: orphaned,
+        [unstampedId]: unstamped,
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each(["settings", "providerInstance"] as const)(
+    "ignores whole-entry policy echoes and revision spoofs through the %s write path",
+    (branch) =>
+      Effect.gen(function* () {
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const projectId = ProjectId.make("project-legacy-echo");
+        yield* recordContextProject(projectId);
+        const saved = {
+          contextPolicy: projectContextPolicy,
+          contextPolicyRevision: "committed-policy",
+          contextRescueOrder: projectContextRescueOrder,
+          contextRescueOrderRevision: "committed-order",
+        };
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({
+            projectSettingsOverrides: { [projectId]: { ...saved, defaultAutoPull: true } },
+          }),
+        );
+        const write = (patch: ServerSettingsPatch) =>
+          branch === "settings"
+            ? service.updateSettings(patch)
+            : service.updateProviderInstance(
+                { operation: "remove", instanceId: ProviderInstanceId.make("unused_fixture") },
+                patch,
+              );
+        const echo = yield* decodeServerSettingsPatch({
+          projectSettingsOverrides: {
+            [projectId]: {
+              ...saved,
+              defaultAutoPull: false,
+              contextPolicy: { mode: "off" },
+              contextPolicyRevision: "spoofed-policy",
+              contextRescueOrderRevision: "spoofed-order",
+            },
+          },
+        });
+        assert.deepEqual((yield* write(echo)).projectSettingsOverrides[projectId], {
+          ...saved,
+          defaultAutoPull: false,
+        });
+        assert.deepEqual(
+          (yield* write({ projectSettingsOverrides: { [projectId]: null } }))
+            .projectSettingsOverrides[projectId],
+          saved,
+        );
+        assert.isUndefined(
+          (yield* write({
+            projectContextDefaults: {
+              [projectId]: { contextPolicy: null, contextRescueOrder: null },
+            },
+          })).projectSettingsOverrides[projectId],
+        );
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each([
+    { lifecycle: "missing", deletedAt: null },
+    { lifecycle: "deleted", deletedAt: "2026-01-02T00:00:00.000Z" },
+  ])(
+    "rejects a scoped context patch for a $lifecycle project before saving its siblings",
+    ({ deletedAt }) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const live = ProjectId.make("project-context-live");
+        const unavailable = ProjectId.make("project-context-unavailable");
+        yield* recordContextProject(live);
+        if (deletedAt !== null) yield* recordContextProject(unavailable, deletedAt);
+        const failure = yield* service
+          .updateSettings({
+            projectContextDefaults: {
+              [live]: { contextPolicy: projectContextPolicy },
+              [unavailable]: { contextRescueOrder: null },
+            },
+          })
+          .pipe(Effect.flip);
+        assert.equal(failure.operation, "write-project-context-defaults");
+        assert.match(failure.message, /project-context-unavailable/);
+        assert.deepEqual((yield* service.getSettings).projectSettingsOverrides, {});
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("moves an idle compaction mode saved in the legacy switch to its own field", () =>
@@ -513,6 +1181,123 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.instanceOf(error.cause, Error);
       assert.equal(yield* fs.readFileString(config.settingsPath), raw);
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each([
+    ["darwin", "arm64", "development-disabled"],
+    ["linux", "x64", "development-disabled"],
+    ["darwin", "x64", "unsupported-platform"],
+    ["linux", "arm64", "unsupported-platform"],
+    ["win32", "x64", "unsupported-platform"],
+  ] as const)(
+    "keeps Pi Durable closed through every settings write path on %s %s",
+    ([platform, arch, reason]) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("durable-work");
+        const driver = ProviderDriverKind.make("piDurable");
+        const instance = { driver, enabled: false };
+        const projectId = ProjectId.make("durable-project");
+
+        for (const write of [
+          service.updateProviderInstance({ operation: "create", instanceId, instance }),
+          service.updateProviderInstance({ operation: "upsert", instanceId, instance }),
+          service.updateSettings({ providerInstances: { [instanceId]: instance } }),
+        ]) {
+          const error = yield* Effect.flip(write);
+          assert.equal(error.managedHostReason, reason);
+        }
+        assert.isUndefined((yield* service.getSettings).providerInstances[instanceId]);
+        assert.notInclude(
+          Object.values(deriveProviderInstanceConfigMap(yield* service.getSettings, false)).map(
+            (entry) => entry.driver,
+          ),
+          driver,
+        );
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: { [instanceId]: { ...instance, config: { future: "keep" } } },
+          }),
+        );
+        for (const write of [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true },
+          }),
+          service.updateSettings({
+            providerInstances: { [instanceId]: { driver, config: { enabled: true } } },
+          }),
+          service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+            },
+          }),
+        ]) {
+          const error = yield* Effect.flip(write);
+          assert.equal(error.managedHostReason, reason);
+        }
+        const saved = yield* service.updateSettings({ responseStreamingMode: "turn" });
+        assert.deepEqual(saved.providerInstances[instanceId], {
+          ...instance,
+          config: { future: "keep" },
+        });
+        assert.isFalse(resolveProviderInstanceEnabled(saved.providerInstances[instanceId]!));
+        assert.isUndefined(deriveProviderInstanceConfigMap(saved, false)[instanceId]);
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: { [instanceId]: { driver, enabled: true } },
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+            },
+          }),
+        );
+        const unrelated = yield* service.updateSettings({ responseStreamingMode: "turn" });
+        assert.isFalse(unrelated.providerInstances[instanceId]?.enabled);
+        for (const write of [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true, displayName: "Edited while development is off" },
+          }),
+          service.updateSettings({
+            providerInstances: {
+              [instanceId]: { driver, enabled: true, displayName: "Also edited" },
+            },
+          }),
+          service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: {
+                defaultAutoPull: true,
+                providerInstances: { [instanceId]: { enabled: true } },
+              },
+            },
+          }),
+        ]) {
+          const result = yield* Effect.result(write);
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure") assert.equal(result.failure.managedHostReason, reason);
+        }
+        const stored = yield* fs
+          .readFileString(config.settingsPath)
+          .pipe(Effect.flatMap(decodeServerSettingsJson));
+        assert.isTrue(stored.providerInstances[instanceId]?.enabled);
+        assert.isUndefined(stored.providerInstances[instanceId]?.displayName);
+        assert.isFalse(
+          (yield* service.updateProviderInstance({ operation: "upsert", instanceId, instance }))
+            .providerInstances[instanceId]?.enabled,
+        );
+      }).pipe(
+        Effect.provide(layerServerSettings()),
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.provideService(HostProcess.Architecture, arch),
+      ),
   );
 
   it.effect("creates provider instances atomically without overwriting a concurrent add", () =>
@@ -850,6 +1635,31 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("skips enabled Pi Durable instances when selecting text generation", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const driver = ProviderDriverKind.make("piDurable");
+      const instance = { driver, enabled: true };
+      const instanceId = ProviderInstanceId.make("durable-writer");
+      const codexId = ProviderInstanceId.make("codex");
+      const settings = yield* service.updateSettings({
+        providerInstances: { [instanceId]: instance },
+        textGenerationModelSelection: { instanceId, model: "example-model" },
+      });
+      assert.isTrue(settings.providerInstances[instanceId]?.enabled);
+      assert.equal(settings.textGenerationModelSelection.instanceId, codexId);
+
+      const fallback = yield* service.updateSettings({
+        providerInstances: { [codexId]: instance },
+      });
+      assert.equal(fallback.textGenerationModelSelection.instanceId, "claudeAgent");
+    }).pipe(
+      Effect.provide(layerServerSettings(undefined, true)),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+    ),
+  );
+
   // A backend behind a custom model may refuse the built-in default.
   it.effect("falls back to the thread default when it is a custom model on that instance", () =>
     Effect.gen(function* () {
@@ -1173,8 +1983,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       })),
     ).pipe(Layer.provide(ServerSecretStore.layer));
     const layerSettings = ServerSettingsModule.layer.pipe(
-      Layer.provide(layerSecret),
-      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(layerSecret),
+      Layer.provideMerge(ManagedPolicy.layerTest()),
       Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
       Layer.provideMerge(
         Layer.fresh(
@@ -1184,9 +1994,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     );
     return Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("codex_cached");
+      const projectId = ProjectId.make("tools-settings");
       const service = yield* ServerSettingsModule.ServerSettingsService;
       const save = (value: string) =>
         service.updateSettings({
+          linkedEnvironmentsEnabled: true,
+          enableDeviceSupport: true,
+          enableAgentBrowserAccess: false,
+          enableAgentDeviceAccess: false,
+          projectSettingsOverrides: {
+            [projectId]: { enableAgentBrowserAccess: true, enableAgentDeviceAccess: true },
+          },
           providerInstances: {
             [instanceId]: {
               driver: ProviderDriverKind.make("codex"),
@@ -1205,6 +2023,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.equal(reads, 0);
       yield* save("sk-second");
       assert.equal(yield* token, "sk-second");
+
+      yield* Effect.gen(function* () {
+        const fresh = yield* ServerSettingsModule.ServerSettingsService;
+        assert.isUndefined(yield* fresh.peekAgentToolSettings(projectId));
+        yield* fresh.getWsConnectClientConfig;
+        reads = 0;
+        assert.deepEqual(yield* fresh.peekAgentToolSettings(projectId), {
+          linkedEnvironments: true,
+          browser: true,
+          devices: true,
+        });
+        assert.equal(reads, 0);
+        yield* fresh.getSettings;
+        assert.isAbove(reads, 0);
+      }).pipe(Effect.provide(Layer.fresh(ServerSettingsModule.layer)));
     }).pipe(Effect.provide(layerSettings));
   });
 
@@ -1467,6 +2300,106 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           next.providerInstances[instanceId]?.environment?.find((v) => v.sensitive)?.value,
           sensitiveLast ? "secret-last" : "",
         );
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "persists an instance endpoint credential outside settings and only returns its presence",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("codex_endpoint");
+        const instance = { driver: ProviderDriverKind.make("codex"), config: {} };
+        const baseUrl = "https://relay.example.test/v1";
+        const credential = "fixture-endpoint-credential";
+        const saved = yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance,
+          endpointUpdate: {
+            baseUrl,
+            credential: { kind: "apiKey", value: Redacted.make(credential) },
+          },
+        });
+        const config = saved.providerInstances[instanceId]?.config as Record<string, unknown>;
+        assert.equal(config.endpointUrl, baseUrl);
+        assert.equal(config.endpointCredentialKind, "apiKey");
+        assert.isTrue(config.endpointCredential === credential);
+        const client = ServerSettingsModule.redactServerSettingsForClient(saved, {
+          secretReferences: true,
+        });
+        const wire = yield* encodeServerSettingsJson(client);
+        assert.notInclude(wire, credential);
+        assert.propertyVal(
+          client.providerInstances[instanceId]?.config,
+          "endpointCredential",
+          SECRET_REDACTED,
+        );
+        assert.notInclude(yield* fs.readFileString(settingsPath), credential);
+
+        const update = (endpointUpdate: { baseUrl: string } | null) =>
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: client.providerInstances[instanceId]!,
+            endpointUpdate,
+          });
+        const kept = yield* update({ baseUrl: "https://relay.example.test/v2" });
+        assert.isTrue(
+          (kept.providerInstances[instanceId]?.config as Record<string, unknown> | undefined)
+            ?.endpointCredential === credential,
+        );
+        const kindChange = yield* service.updateSettings({
+          providerInstances: {
+            [instanceId]: {
+              ...instance,
+              config: {
+                endpointUrl: "https://relay.example.test/v2",
+                endpointCredential: SECRET_REDACTED,
+                endpointCredentialKind: "token",
+              },
+            },
+          },
+        });
+        assert.propertyVal(
+          kindChange.providerInstances[instanceId]?.config,
+          "endpointCredentialKind",
+          "apiKey",
+        );
+        const replaced = yield* service.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance,
+          endpointUpdate: {
+            baseUrl,
+            credential: { kind: "token", value: Redacted.make(credential) },
+          },
+        });
+        assert.propertyVal(
+          replaced.providerInstances[instanceId]?.config,
+          "endpointCredentialKind",
+          "token",
+        );
+        const rejected = yield* service
+          .updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance,
+            endpointUpdate: {
+              baseUrl: "https://relay.example.test/?private=value",
+              credential: { kind: "token", value: Redacted.make(credential) },
+            },
+          })
+          .pipe(Effect.flip);
+        const error = yield* encodeServerSettingsError(rejected);
+        assert.equal(rejected.operation, "write-provider-endpoint");
+        assert.isFalse(error.includes(credential) || error.includes("private=value"));
+        const redirected = yield* update({ baseUrl: "https://other.example.test/v1" });
+        assert.notProperty(redirected.providerInstances[instanceId]?.config, "endpointCredential");
+        const cleared = yield* update(null);
+        assert.notProperty(cleared.providerInstances[instanceId]?.config, "endpointUrl");
       }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -2136,6 +3069,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         path,
         rawProviderInstanceId: instanceId,
         env: undefined,
+        hostEnvironment: {},
       });
       const persisted = yield* fileSystem.readFileString(serverConfig.settingsPath);
 
@@ -2588,6 +3522,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const config = yield* ServerConfig.ServerConfig;
         const fs = yield* FileSystem.FileSystem;
         const projectId = ProjectId.make("project-locked");
+        yield* recordContextProject(projectId);
         yield* fs.writeFileString(
           config.settingsPath,
           JSON.stringify({
@@ -2618,9 +3553,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const projectRejected = yield* service
           .updateSettings({
             projectSettingsOverrides: { [projectId]: { enableAgentDeviceAccess: true } },
+            projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
           })
           .pipe(Effect.flip);
         assert.equal(projectRejected.managedSetting, "enableAgentDeviceAccess");
+        assert.isUndefined(
+          (yield* service.getSettings).projectSettingsOverrides[projectId]?.contextPolicy,
+        );
+
+        const scoped = yield* service.updateSettings({
+          projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
+        });
+        assert.deepEqual(
+          scoped.projectSettingsOverrides[projectId]?.contextPolicy,
+          projectContextPolicy,
+        );
+        assert.isFalse(scoped.projectSettingsOverrides[projectId]?.enableAgentDeviceAccess);
 
         // Unrelated writes, and writes that keep the locked value, go through.
         yield* service.updateSettings({ enableAgentDeviceAccess: false, defaultAutoPull: true });
@@ -2629,6 +3577,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         // The user's own value stays on disk, ready for when the policy is removed.
         const stored = JSON.parse(yield* fs.readFileString(config.settingsPath));
         assert.isTrue(stored.enableAgentDeviceAccess);
+        assert.isTrue(stored.projectSettingsOverrides[projectId].enableAgentDeviceAccess);
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
     it.effect("accepts a project override that brings the locked value inside a new setting", () =>
@@ -3159,6 +4108,105 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
+it.live.skipIf(!hostSupported)(
+  "lets a busy Pi Durable instance drain and requires Stop before removal",
+  () =>
+    Effect.gen(function* () {
+      const { input } = yield* Effect.acquireDisposable(Effect.sync(nativeHome));
+      const { instanceId } = input;
+      const driver = ProviderDriverKind.make("piDurable");
+      const configuration = Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.map(ServerConfig.ServerConfig, (config) => ({
+          ...config,
+          devEnablePiDurable: true,
+        })),
+      ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), input.paths.baseDir)));
+      const settingsLayer = ServerSettingsModule.layer.pipe(
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provide(ManagedPolicy.layerTest()),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(configuration),
+      );
+      const host = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          serveHost(input, {
+            work: {
+              counts: () => ({ active: 1, background: 0, parked: 0 }),
+              subscribe: () => () => {},
+              interruptAndClose: () => Promise.resolve(),
+            },
+          }),
+        ),
+        (host) =>
+          Effect.promise(async () => {
+            host.stop();
+            await host.finished;
+          }),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance: { driver, enabled: true },
+        });
+        const disabled = yield* service.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: { driver, enabled: false },
+        });
+        assert.isFalse(resolveProviderInstanceEnabled(disabled.providerInstances[instanceId]!));
+        const remove = service.updateProviderInstance({ operation: "remove", instanceId });
+        assert.equal((yield* Effect.flip(remove)).managedHostReason, "instance-host-must-stop");
+        host.stop();
+        yield* Effect.promise(() => host.finished);
+        assert.isUndefined((yield* remove).providerInstances[instanceId]);
+      }).pipe(Effect.provide(settingsLayer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "checks unresolved Pi Durable work before removing or replacing an epoch-less instance",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("durable-with-unresolved-work");
+      const blocked = yield* Ref.make(true);
+      const recovery = Layer.mock(PiDurableRecovery.PiDurableRecovery)({
+        withInstanceRetirementGuard: (id, write) =>
+          Effect.gen(function* () {
+            if (id === instanceId && (yield* Ref.get(blocked))) {
+              return yield* new PiDurableRecovery.PiDurableInstanceRetirementBlocked({
+                instanceId,
+              });
+            }
+            return yield* write;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance: { driver: ProviderDriverKind.make("piDurable"), enabled: false },
+        });
+        const remove = service.updateProviderInstance({ operation: "remove", instanceId });
+        const replace = service.updateSettings({
+          providerInstances: { [instanceId]: { driver: ProviderDriverKind.make("codex") } },
+        });
+        for (const write of [remove, replace]) {
+          assert.equal((yield* Effect.flip(write)).managedHostReason, "instance-recovery-required");
+        }
+        yield* Ref.set(blocked, false);
+        assert.isUndefined((yield* remove).providerInstances[instanceId]);
+      }).pipe(Effect.provide(layerServerSettings(undefined, true).pipe(Layer.provide(recovery))));
+    }).pipe(
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+    ),
+);
+
 it.live("reloads a symlinked settings file after its target directory is replaced", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -3332,4 +4380,28 @@ it.effect("publishes edits made before the restored settings watch is registered
       assert.isTrue(Option.isSome(published));
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("offerChat defaults to true and persists per-environment updates", () =>
+  Effect.gen(function* () {
+    const decodedLegacy = yield* decodeServerSettingsJson("{}");
+    assert.isTrue(decodedLegacy.offerChat);
+
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    yield* service.start;
+    assert.isTrue((yield* service.getSettings).offerChat);
+
+    const disabled = yield* service.updateSettings({ offerChat: false });
+    assert.isFalse(disabled.offerChat);
+    assert.isFalse((yield* service.getSettings).offerChat);
+
+    const enabled = yield* service.updateSettings({ offerChat: true });
+    assert.isTrue(enabled.offerChat);
+  }).pipe(
+    Effect.provide(
+      layerServerSettings().pipe(
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );

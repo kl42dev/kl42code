@@ -6,14 +6,16 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, Var } from "gt-react-native";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useEnvironmentScope } from "../../state/session";
 import { ScrollView, View } from "react-native";
 import Animated, { useAnimatedStyle, type DerivedValue } from "react-native-reanimated";
 import { AppText } from "../../components/ui/AppText";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import { childThreadApprovalsAtom, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { PendingApprovalCard } from "./PendingApprovalCard";
+import { pendingThreadRequestFocus, subscribeThreadRequestFocus } from "./threadRequestFocus";
 
 function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   const gt = useGT();
@@ -73,12 +75,23 @@ export function ChildThreadApprovals({
   maxHeight: DerivedValue<number>;
 }) {
   const approvals = useAtomValue(childThreadApprovalsAtom(threadRef));
+  const threadKey =
+    threadRef === null ? null : scopedThreadKey(threadRef.environmentId, threadRef.threadId);
+  const focusedRequestId = useSyncExternalStore(subscribeThreadRequestFocus, () =>
+    threadKey === null ? null : pendingThreadRequestFocus(threadKey),
+  );
+  const orderedApprovals = (() => {
+    if (focusedRequestId === null) return approvals;
+    const index = approvals.findIndex((entry) => entry.approval.requestId === focusedRequestId);
+    if (index <= 0) return approvals;
+    return [approvals[index]!, ...approvals.slice(0, index), ...approvals.slice(index + 1)];
+  })();
   const heightStyle = useAnimatedStyle(() => ({ maxHeight: Math.min(320, maxHeight.value / 2) }));
-  if (approvals.length === 0) return null;
+  if (orderedApprovals.length === 0) return null;
   return (
     <Animated.View style={heightStyle} className="overflow-hidden">
       <ScrollView keyboardShouldPersistTaps="handled" nestedScrollEnabled style={{ flexShrink: 1 }}>
-        {approvals.map((entry) => (
+        {orderedApprovals.map((entry) => (
           <ChildApproval
             key={JSON.stringify([
               entry.thread.environmentId,

@@ -188,15 +188,16 @@ describe("acpRegistrySnapshotReadiness", () => {
       },
     });
 
+    const provisional = { ...provider, skillsPending: true as const, skillsUnread: true as const };
     const replaced = applyAcpRegistryAvailableCommands(
-      provider,
+      provisional,
       Option.some({ slashCommands: [], skills: [] }),
     );
     expect(replaced.slashCommands).toEqual([]);
     expect(replaced.skills).toEqual([]);
-    expect(applyAcpRegistryAvailableCommands(provider, Option.none()).slashCommands).toEqual([
-      { name: "stale" },
-    ]);
+    expect(replaced).not.toHaveProperty("skillsPending");
+    expect(replaced).not.toHaveProperty("skillsUnread");
+    expect(applyAcpRegistryAvailableCommands(provisional, Option.none())).toBe(provisional);
     expect(provider.iconUrl).toBe(
       "https://cdn.agentclientprotocol.com/registry/v1/latest/test-agent.svg",
     );
@@ -981,6 +982,62 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         installed: false,
         message: "Checking ACP Registry agent readiness...",
       });
+    }),
+  );
+
+  it.effect("reports a deferred skill probe as unread and accepts the later live inventory", () =>
+    Effect.gen(function* () {
+      const coordinator = yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
+      const instance = yield* AcpRegistryDriver.create({
+        instanceId: identity.instanceId,
+        displayName: identity.displayName,
+        enabled: true,
+        environment: [],
+        config: decodeSettings({ agentId: "test-agent" }),
+      }).pipe(
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+          ...catalogWithInspection({
+            status: "ready",
+            agentId: "test-agent",
+            version: "1.0.0",
+            distribution: "npx",
+          }),
+          resolve: () => Effect.die("foreground startup must suppress the background probe"),
+        }),
+      );
+      yield* coordinator.withForegroundStartup(
+        "test-agent",
+        Effect.gen(function* () {
+          const unread = yield* Effect.forkChild(
+            instance.snapshot.streamChanges.pipe(
+              Stream.filter((value) => value.skillsUnread === true),
+              Stream.runHead,
+            ),
+            { startImmediately: true },
+          );
+          yield* instance.snapshot.refresh;
+          expect(Option.getOrUndefined(yield* Fiber.join(unread))).toMatchObject({
+            installed: true,
+            skillsUnread: true,
+          });
+          const skill = { name: "live", path: "acp:skill:live", enabled: true };
+          const announced = yield* Effect.forkChild(
+            instance.snapshot.streamChanges.pipe(
+              Stream.filter((value) => value.skills[0]?.name === skill.name),
+              Stream.runHead,
+            ),
+            { startImmediately: true },
+          );
+          yield* coordinator.publishAvailableCommands(identity.instanceId, {
+            slashCommands: [],
+            skills: [skill],
+          });
+          const ready = Option.getOrUndefined(yield* Fiber.join(announced));
+          expect(ready?.skills).toEqual([skill]);
+          expect(ready).not.toHaveProperty("skillsPending");
+          expect(ready).not.toHaveProperty("skillsUnread");
+        }),
+      );
     }),
   );
 

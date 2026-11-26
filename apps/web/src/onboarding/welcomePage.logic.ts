@@ -51,13 +51,14 @@ export function groupWelcomeAgents(
   settings: ComputerSettings | null | undefined,
   nameOf: (provider: ServerProvider) => string,
   isAllowed: (provider: ServerProvider) => boolean,
+  showPiDurable = false,
 ) {
   const found: Array<{ readonly provider: ServerProvider; readonly state: FoundState }> = [];
   const available: ServerProvider[] = [];
   let checking = providers == null;
   let readyCount = 0;
   for (const provider of providers ?? []) {
-    if (!isAllowed(provider)) continue;
+    if (!isAllowed(provider) || (provider.driver === "piDurable" && !showPiDurable)) continue;
     const state = welcomeAgentState(provider, settings);
     if (state === "ready") readyCount += 1;
     if (state === "checking") checking = true;

@@ -18,3 +18,17 @@ export type TextInputDialogRequest = {
   readonly onConfirm: (value: string) => void;
   readonly onCancel?: () => void;
 };
+
+export type ChoiceDialogOption = {
+  readonly id?: string;
+  readonly label: string;
+  readonly onSelect: () => void;
+};
+
+export type ChoiceDialogRequest = {
+  readonly title: string;
+  readonly message?: string;
+  readonly options: ReadonlyArray<ChoiceDialogOption>;
+  readonly cancelText?: string;
+  readonly onCancel?: () => void;
+};

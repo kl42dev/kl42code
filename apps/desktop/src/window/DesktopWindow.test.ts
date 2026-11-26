@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Electron from "electron";
@@ -285,6 +286,8 @@ function layerTest(input: {
     setUpdateChannel: () => Effect.die("unexpected update channel change"),
     setAppIcon: () => Effect.die("unexpected app icon change"),
     setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
+    setWsConnectUrl: () => Effect.die("unexpected WS Connect address change"),
+    wsConnectUrlChanges: Stream.empty,
     setWslDistro: () => Effect.die("unexpected WSL distro change"),
     setWslOnly: () => Effect.die("unexpected WSL-only toggle"),
     setLocalEnvironmentEnabled: () => Effect.die("unexpected local environment toggle"),

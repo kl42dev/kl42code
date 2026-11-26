@@ -1,7 +1,23 @@
 import * as Schema from "effect/Schema";
 
 import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
-import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  NodeId,
+  NonNegativeInt,
+  RunId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
+import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
+import {
+  THREAD_TASKS_MAX_FRAME_BYTES,
+  ThreadTaskGeneration,
+  ThreadTaskOutcomeV1,
+  ThreadTaskRequestId,
+  threadTasksJsonBytes,
+} from "./threadTasks.ts";
 
 /**
  * A link from this environment to another one (the peer). This environment
@@ -118,6 +134,12 @@ export const PeerLinkThreadInput = Schema.Struct({
 });
 export type PeerLinkThreadInput = typeof PeerLinkThreadInput.Type;
 
+export const PeerLinkThreadSubscribeInput = Schema.Struct({
+  ...PeerLinkThreadInput.fields,
+  requestCompletionMarker: Schema.optionalKey(Schema.Literal(true)),
+});
+export type PeerLinkThreadSubscribeInput = typeof PeerLinkThreadSubscribeInput.Type;
+
 export const PeerLinkThreadHistoryInput = Schema.Struct({
   ...PeerLinkThreadInput.fields,
   /** The `historyCursor` of the snapshot or of the page before. */
@@ -156,6 +178,155 @@ export class PeerLinkThreadReadError extends Schema.TaggedError<PeerLinkThreadRe
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {}
+
+/** @public The private POST body is capped before parsing. */
+export const PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES = 12 * 1024;
+/** @public Peer Tasks transport contract. */
+export const PEER_THREAD_CHILD_STATUS_MAX_IDS = 128;
+/** @public Peer Tasks transport contract. */
+export const PEER_LINK_THREAD_TASKS_READ_V1_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/tasks/v1`;
+/** @public Peer Tasks transport contract. */
+export const PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/child-status/v1`;
+/** @public Peer Tasks transport contract. */
+export const PEER_LINK_DELEGATED_STOP_V1_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/delegated-stop/v1`;
+/** @public Peer Tasks transport contract. */
+export const PEER_LINK_DELEGATED_STOP_RECEIPT_V1_ROUTE = `${PEER_LINK_DELEGATED_STOP_V1_ROUTE}/receipt`;
+
+export const PeerThreadTaskStopSelectionV1 = Schema.Struct({
+  kind: Schema.Literals(["queued", "initialStart", "nativeTurn"]),
+  runId: RunId,
+  expectedGeneration: ThreadTaskGeneration,
+});
+export type PeerThreadTaskStopSelectionV1 = typeof PeerThreadTaskStopSelectionV1.Type;
+
+export const PeerDelegatedComposerStopSelectionV1 = Schema.Struct({
+  kind: Schema.Literal("capturedRun"),
+  runId: RunId,
+});
+export type PeerDelegatedComposerStopSelectionV1 = typeof PeerDelegatedComposerStopSelectionV1.Type;
+
+const peerStopBinding = {
+  version: Schema.Literal(1),
+  requestId: ThreadTaskRequestId,
+  destinationEnvironmentId: EnvironmentId,
+  parentEnvironmentId: EnvironmentId,
+  parentThreadId: ThreadId,
+  taskId: NodeId,
+  childThreadId: ThreadId,
+};
+const peerStopModeLimit = Schema.Struct({
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+});
+const peerFrameBudget = Schema.makeFilter(
+  (value: unknown) => threadTasksJsonBytes(value) <= THREAD_TASKS_MAX_FRAME_BYTES,
+);
+
+export const PeerDelegatedStopReceiptInputV1 = Schema.Union([
+  Schema.Struct({
+    ...peerStopBinding,
+    kind: Schema.Literal("exact"),
+    selection: PeerThreadTaskStopSelectionV1,
+  }),
+  Schema.Struct({
+    ...peerStopBinding,
+    kind: Schema.Literal("composer"),
+    selection: PeerDelegatedComposerStopSelectionV1,
+  }),
+]).check(peerFrameBudget);
+export type PeerDelegatedStopReceiptInputV1 = typeof PeerDelegatedStopReceiptInputV1.Type;
+
+export const PeerDelegatedStopRequestV1 = Schema.Union([
+  Schema.Struct({
+    ...peerStopBinding,
+    kind: Schema.Literal("exact"),
+    selection: PeerThreadTaskStopSelectionV1,
+    modeLimit: peerStopModeLimit,
+  }),
+  Schema.Struct({
+    ...peerStopBinding,
+    kind: Schema.Literal("composer"),
+    selection: PeerDelegatedComposerStopSelectionV1,
+    modeLimit: peerStopModeLimit,
+  }),
+]).check(peerFrameBudget);
+export type PeerDelegatedStopRequestV1 = typeof PeerDelegatedStopRequestV1.Type;
+
+export const PeerDelegatedStopReceiptV1 = Schema.Struct({
+  version: Schema.Literal(1),
+  kind: Schema.Literals(["exact", "composer"]),
+  requestId: ThreadTaskRequestId,
+  revision: NonNegativeInt,
+  outcome: ThreadTaskOutcomeV1,
+});
+export type PeerDelegatedStopReceiptV1 = typeof PeerDelegatedStopReceiptV1.Type;
+
+export const PeerThreadChildStatusInputV1 = Schema.Struct({
+  version: Schema.Literal(1),
+  parentEnvironmentId: EnvironmentId,
+  parentThreadId: ThreadId,
+  childThreadIds: Schema.Array(ThreadId).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(PEER_THREAD_CHILD_STATUS_MAX_IDS),
+    Schema.makeFilter((ids) => new Set(ids).size === ids.length),
+  ),
+}).check(
+  Schema.makeFilter(
+    (input) => threadTasksJsonBytes(input) <= PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES,
+  ),
+);
+export type PeerThreadChildStatusInputV1 = typeof PeerThreadChildStatusInputV1.Type;
+
+export const PeerThreadChildStatusV1 = Schema.Union([
+  Schema.Struct({
+    threadId: ThreadId,
+    status: Schema.Literal("active"),
+    activity: Schema.Array(
+      Schema.Literals([
+        "queue",
+        "foreground",
+        "draining",
+        "background",
+        "pendingRequest",
+        "completionWake",
+        "watch",
+        "delegation",
+      ]),
+    ).check(Schema.isMinLength(1), Schema.isMaxLength(8)),
+    actionTokens: Schema.optionalKey(Schema.Array(PeerThreadTaskStopSelectionV1)),
+  }),
+  Schema.Struct({
+    threadId: ThreadId,
+    status: Schema.Literals(["idle", "provenance_mismatch", "not_found"]),
+  }),
+]);
+export type PeerThreadChildStatusV1 = typeof PeerThreadChildStatusV1.Type;
+
+// The requested child IDs are fixed for an epoch, so revisions replace the batch at ready.
+const childStatusFrame = {
+  version: Schema.Literal(1),
+  epoch: ThreadTaskRequestId,
+  revision: NonNegativeInt,
+};
+export const PeerThreadChildStatusFrameV1 = Schema.Union([
+  Schema.Struct({ ...childStatusFrame, kind: Schema.Literal("reset"), totalCount: NonNegativeInt }),
+  Schema.Struct({
+    ...childStatusFrame,
+    kind: Schema.Literal("rows"),
+    index: NonNegativeInt,
+    children: Schema.Array(PeerThreadChildStatusV1).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(PEER_THREAD_CHILD_STATUS_MAX_IDS),
+    ),
+  }),
+  Schema.Struct({
+    ...childStatusFrame,
+    kind: Schema.Literal("ready"),
+    totalCount: NonNegativeInt,
+    finalChunkIndex: Schema.NullOr(NonNegativeInt),
+  }),
+]).check(peerFrameBudget);
+export type PeerThreadChildStatusFrameV1 = typeof PeerThreadChildStatusFrameV1.Type;
 
 /** A client of this environment asks to pair with one it links to, without typing a code. */
 export const PeerLinkClientPairingInput = Schema.Struct({ environmentId: EnvironmentId });

@@ -356,6 +356,30 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
+  it.effect("requires both the Pi Durable startup option and a development URL", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-durable-dev-" });
+      for (const [enabled, development] of [
+        [false, true],
+        [true, false],
+        [true, true],
+      ]) {
+        const flags = {
+          ...minimalDesktopFlags(baseDir),
+          devUrl: development ? Option.some(new URL("http://127.0.0.1:5173")) : Option.none(),
+        };
+        const env = enabled ? { T3CODE_DEV_ENABLE_PI_DURABLE: "true" } : {};
+        const resolved = yield* resolveServerConfig(flags, Option.none()).pipe(
+          Effect.provide(
+            Layer.mergeAll(ConfigProvider.layer(ConfigProvider.fromEnv({ env })), NetService.layer),
+          ),
+        );
+        expect(resolved.devEnablePiDurable).toBe(enabled && development ? true : undefined);
+      }
+    }),
+  );
+
   it.effect("preserves explicit false CLI boolean flags over env and bootstrap values", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
@@ -508,7 +532,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
-  it.effect("reports the desktop bootstrap as the source of endpoints it supplied", () =>
+  it.effect("uses the private desktop bootstrap for endpoints and provider resources", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const baseDir = yield* fs.makeTempDirectoryScoped({
@@ -516,6 +540,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       });
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
+          providerResourcesDir: "/product/resources",
           otlpTracesUrl: "http://localhost:4318/v1/traces",
           otlpMetricsUrl: "http://localhost:4318/v1/metrics",
           otlpLogsUrl: "http://localhost:4318/v1/logs",
@@ -528,13 +553,18 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       ).pipe(
         Effect.provide(
           Layer.mergeAll(
-            ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: { T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR: "/untrusted" },
+              }),
+            ),
             NetService.layer,
           ),
         ),
       );
 
       expect(resolved).toMatchObject({
+        providerResourcesDir: "/product/resources",
         otlpTracesUrl: "http://localhost:4318/v1/traces",
         otlpTracesSource: "bootstrap",
         otlpMetricsSource: "bootstrap",

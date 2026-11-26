@@ -25,6 +25,7 @@ import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
+import { UsageMeter } from "./UsageMeter";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { nextPoolReset, poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
 
@@ -132,7 +133,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
           label={gt("Context", { $context: "context window row label" })}
           fill={used}
           tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
-          tick={tick}
+          ticks={tick === null ? [] : [tick]}
           muted
           value={
             maxTokens !== null
@@ -191,7 +192,7 @@ function LimitRow({
       label={window.label}
       fill={left}
       tone={limitTone(left)}
-      tick={timeLeft}
+      ticks={timeLeft === null ? [] : [timeLeft]}
       value={`${left}%`}
       ariaValue={gt("{left}% left", { left })}
       opensUsage
@@ -284,7 +285,7 @@ function UsageRow({
   label,
   fill,
   tone,
-  tick = null,
+  ticks = [],
   value,
   ariaValue = value,
   tooltip,
@@ -295,8 +296,8 @@ function UsageRow({
   /** Bar fill from 0 to 100. Null hides the bar. */
   readonly fill: number | null;
   readonly tone: UsageTone;
-  /** A marker on the bar, from 0 to 100. */
-  readonly tick?: number | null;
+  /** Marker positions on the bar, from 0 to 100. */
+  readonly ticks?: readonly number[];
   readonly value: string;
   readonly ariaValue?: string;
   readonly tooltip: ReactNode;
@@ -323,32 +324,7 @@ function UsageRow({
         <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
           {label}
         </span>
-        {fill !== null ? (
-          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
-            {fill > 0 ? (
-              <span
-                className={cn(
-                  "absolute inset-y-0 left-0 rounded-full",
-                  tone === "error"
-                    ? "bg-error"
-                    : tone === "warning"
-                      ? "bg-warning"
-                      : muted
-                        ? "bg-muted-foreground"
-                        : "bg-foreground/80",
-                )}
-                style={{ width: `max(${fill}%, 6px)` }}
-              />
-            ) : null}
-            {tick !== null ? (
-              <span
-                aria-hidden
-                className="absolute -top-[3px] h-[9px] w-px -translate-x-1/2 bg-foreground/75"
-                style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
-              />
-            ) : null}
-          </span>
-        ) : null}
+        {fill !== null ? <UsageMeter fill={fill} ticks={ticks} tone={tone} muted={muted} /> : null}
         <span
           className={cn(
             // Text-only rows span the bar column so they never widen the shared value column.

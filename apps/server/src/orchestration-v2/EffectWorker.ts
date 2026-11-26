@@ -30,6 +30,7 @@ import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { ThreadTaskStopWorker } from "./ThreadTaskStopService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
@@ -122,38 +123,55 @@ export const layerExecutor: Layer.Layer<
       runId: RunId,
       willRetry: boolean,
     ) =>
-      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry }).pipe(
-        Effect.catchCauseIf(
-          (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
-          (cause) =>
-            Effect.logWarning(
-              "Last run start attempt failed",
-              { effectId: effect.id, effectType: effect.request.type, runId },
-              cause,
-            ).pipe(
-              Effect.andThen(
-                Effect.suspend(() => {
-                  const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
-                  // A failed read cannot identify the attempt. Keep retry ownership
-                  // rather than settling whichever attempt happens to be current.
-                  if (
-                    !ProviderTurnStartService.isProviderTurnStartError(failure) ||
-                    failure.attemptId === undefined ||
-                    failure.rootNodeId === undefined
-                  ) {
-                    return Effect.failCause(cause);
-                  }
-                  return providerTurnStart.failStartingRun({
-                    threadId: effect.threadId,
-                    runId,
-                    attemptId: failure.attemptId,
-                    rootNodeId: failure.rootNodeId,
-                  });
-                }),
+      providerTurnStart
+        .start({
+          threadId: effect.threadId,
+          runId,
+          willRetry,
+          deliveryRequestId: effect.id,
+          ...(effect.protectedPiDurable !== true || effect.leaseOwner === null
+            ? {}
+            : {
+                piDurableClaim: {
+                  effectId: effect.id,
+                  workerId: effect.leaseOwner,
+                  attemptCount: effect.attemptCount,
+                },
+              }),
+        })
+        .pipe(
+          Effect.catchCauseIf(
+            (cause) =>
+              effect.protectedPiDurable !== true && !willRetry && !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning(
+                "Last run start attempt failed",
+                { effectId: effect.id, effectType: effect.request.type, runId },
+                cause,
+              ).pipe(
+                Effect.andThen(
+                  Effect.suspend(() => {
+                    const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+                    // A failed read cannot identify the attempt. Keep retry ownership
+                    // rather than settling whichever attempt happens to be current.
+                    if (
+                      !ProviderTurnStartService.isProviderTurnStartError(failure) ||
+                      failure.attemptId === undefined ||
+                      failure.rootNodeId === undefined
+                    ) {
+                      return Effect.failCause(cause);
+                    }
+                    return providerTurnStart.failStartingRun({
+                      threadId: effect.threadId,
+                      runId,
+                      attemptId: failure.attemptId,
+                      rootNodeId: failure.rootNodeId,
+                    });
+                  }),
+                ),
               ),
-            ),
-        ),
-      );
+          ),
+        );
     return OrchestrationEffectExecutorV2.of({
       execute: Effect.fn("OrchestrationEffectExecutorV2.execute")(function (effect, options) {
         const willRetry = options?.willRetry ?? false;
@@ -363,6 +381,52 @@ export const layerExecutor: Layer.Layer<
               );
           }
           case "provider-turn.steer":
+            if (effect.protectedPiDurable === true && effect.leaseOwner !== null) {
+              const { threadId, request } = effect;
+              const claim = {
+                effectId: effect.id,
+                attemptCount: effect.attemptCount,
+                workerId: effect.leaseOwner,
+              };
+              return threads.sealUnsentProtectedSteer(threadId, claim).pipe(
+                Effect.flatMap((sealed) =>
+                  sealed
+                    ? Effect.void
+                    : providerTurnControl.steerProtected({
+                        threadId,
+                        claim,
+                        providerThreadId: request.providerThreadId,
+                        commit: (owner, proof) =>
+                          threads.commitProtectedSteer(threadId, owner, proof).pipe(
+                            Effect.tapError((error) =>
+                              Effect.logWarning(
+                                "Could not commit a protected steer receipt",
+                                error,
+                              ),
+                            ),
+                            Effect.orElseSucceed(() => false),
+                          ),
+                      }),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: request.type,
+                      cause,
+                    }),
+                ),
+              );
+            }
+            if (effect.request.providerSessionId === undefined) {
+              return Effect.fail(
+                new OrchestrationEffectExecutionError({
+                  effectId: effect.id,
+                  effectType: effect.request.type,
+                  cause: "A locally sealed steer is never sent.",
+                }),
+              );
+            }
             return providerTurnControl
               .steer({
                 threadId: effect.threadId,
@@ -370,6 +434,7 @@ export const layerExecutor: Layer.Layer<
                 providerThreadId: effect.request.providerThreadId,
                 providerTurnId: effect.request.providerTurnId,
                 messageId: effect.request.messageId,
+                deliveryRequestId: effect.id,
                 ...(effect.request.modelSelection === undefined
                   ? {}
                   : { modelSelection: effect.request.modelSelection }),
@@ -396,8 +461,9 @@ export const layerExecutor: Layer.Layer<
                 ),
                 Effect.catch((error) =>
                   Effect.gen(function* () {
+                    if (!isProviderTurnControlError(error)) return yield* error;
+                    if (ProviderTurnControlService.isPermanentImageSteerRefusal(error)) return;
                     if (
-                      !isProviderTurnControlError(error) ||
                       (!error.turnCompleted && !error.steerDeclined) ||
                       effect.request.type !== "provider-turn.steer"
                     ) {
@@ -538,6 +604,15 @@ export const layerExecutor: Layer.Layer<
                 threadId: effect.threadId,
                 providerSessionId: effect.request.providerSessionId,
                 requestId: effect.request.requestId,
+                ...(effect.protectedPiDurable !== true || effect.leaseOwner === null
+                  ? {}
+                  : {
+                      piDurableClaim: {
+                        effectId: effect.id,
+                        workerId: effect.leaseOwner,
+                        attemptCount: effect.attemptCount,
+                      },
+                    }),
                 ...(effect.request.decision === undefined
                   ? {}
                   : { decision: effect.request.decision }),
@@ -550,7 +625,7 @@ export const layerExecutor: Layer.Layer<
               })
               .pipe(
                 Effect.tapCause((cause) =>
-                  willRetry || Cause.hasInterruptsOnly(cause)
+                  effect.protectedPiDurable === true || willRetry || Cause.hasInterruptsOnly(cause)
                     ? Effect.void
                     : threads
                         .dispatch({
@@ -694,13 +769,17 @@ export const layerExecutor: Layer.Layer<
             const request = effect.request;
             return Effect.gen(function* () {
               // Another message or answer may share the file, or a stale queued edit may restore it.
-              const referenced = new Set(
-                request.skipReferenced
+              const referenced = new Set([
+                ...(yield* projectionStore.getProtectedAttachmentIds(
+                  effect.threadId,
+                  request.attachmentIds,
+                )),
+                ...(request.skipReferenced
                   ? yield* projectionStore.getThreadAttachmentIds(effect.threadId, {
                       includeShownByLiveFork: true,
                     })
-                  : [],
-              );
+                  : []),
+              ]);
               yield* resourceCleanup.cleanupAttachments(
                 request.attachmentIds.filter((id) => !referenced.has(id)),
               );
@@ -801,6 +880,15 @@ const retryWhileLocked = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOut
 
 type ClaimFilter = Omit<Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0], "workerId">;
 
+interface OrchestrationEffectWorkerLane {
+  readonly awaitWork: Effect.Effect<void>;
+  readonly runOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
+  readonly nextClaimableAt: Effect.Effect<
+    Option.Option<DateTime.Utc>,
+    OrchestrationEffectWorkerError
+  >;
+}
+
 export interface OrchestrationEffectWorkerV2Shape {
   readonly awaitWork: Effect.Effect<void>;
   readonly runOnce: (input?: {
@@ -811,6 +899,14 @@ export interface OrchestrationEffectWorkerV2Shape {
     readonly maxRunningTitleGenerations?: number;
   }) => Effect.Effect<Option.Option<DateTime.Utc>, OrchestrationEffectWorkerError>;
   readonly drain: (maxEffects?: number) => Effect.Effect<number, OrchestrationEffectWorkerError>;
+  readonly runOutboxOnce?: (input?: {
+    readonly maxRunningTitleGenerations?: number;
+  }) => Effect.Effect<boolean, OrchestrationEffectWorkerError>;
+  readonly awaitOutboxWork?: Effect.Effect<void>;
+  readonly nextOutboxClaimableAt?: (input?: {
+    readonly maxRunningTitleGenerations?: number;
+  }) => Effect.Effect<Option.Option<DateTime.Utc>, OrchestrationEffectWorkerError>;
+  readonly stopLane?: OrchestrationEffectWorkerLane;
 }
 
 export class OrchestrationEffectWorkerV2 extends Context.Service<
@@ -835,6 +931,7 @@ export const layerWithOptions = (
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
+      const stopWorkerOpt = yield* Effect.serviceOption(ThreadTaskStopWorker);
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
       const wasCancelled = (effectId: string) =>
@@ -846,40 +943,46 @@ export const layerWithOptions = (
             }),
           ),
         );
+      const fencePiDurable = (effect: EffectOutbox.OrchestrationEffectV2) =>
+        outbox
+          .fencePiDurableClaim({ effectId: effect.id, workerId, attemptCount: effect.attemptCount })
+          .pipe(retryWhileLocked);
       const requeueClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
       ) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.void
-          : outbox
-              .retry({
-                effectId: effect.id,
-                workerId,
-                error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
-                delayMs: 0,
-              })
-              .pipe(
-                retryWhileLocked,
-                Effect.flatMap((requeued) =>
-                  requeued
-                    ? Effect.logWarning("Requeued effect after unexpected worker failure", {
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                      })
-                    : Effect.logWarning("Could not requeue effect after worker lost its lease", {
-                        effectId: effect.id,
-                        effectType: effect.request.type,
-                      }),
-                ),
-                Effect.catchCause((requeueCause) =>
-                  Effect.logError("Failed to requeue effect after unexpected worker failure", {
-                    effectId: effect.id,
-                    effectType: effect.request.type,
-                    error: Cause.pretty(requeueCause),
-                  }),
-                ),
-              );
+          : effect.protectedPiDurable === true
+            ? fencePiDurable(effect).pipe(Effect.ignore({ log: true }))
+            : outbox
+                .retry({
+                  effectId: effect.id,
+                  workerId,
+                  error: `Worker failed before settling the claimed effect: ${Cause.pretty(cause)}`,
+                  delayMs: 0,
+                })
+                .pipe(
+                  retryWhileLocked,
+                  Effect.flatMap((requeued) =>
+                    requeued
+                      ? Effect.logWarning("Requeued effect after unexpected worker failure", {
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                        })
+                      : Effect.logWarning("Could not requeue effect after worker lost its lease", {
+                          effectId: effect.id,
+                          effectType: effect.request.type,
+                        }),
+                  ),
+                  Effect.catchCause((requeueCause) =>
+                    Effect.logError("Failed to requeue effect after unexpected worker failure", {
+                      effectId: effect.id,
+                      effectType: effect.request.type,
+                      error: Cause.pretty(requeueCause),
+                    }),
+                  ),
+                );
       const terminalizeClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
@@ -930,7 +1033,7 @@ export const layerWithOptions = (
           : terminalizeClaim(effect, cause);
 
       // The worker probes for work repeatedly, including when the outbox is empty.
-      const runOnce = Effect.fnUntraced(
+      const runOutboxOnce = Effect.fnUntraced(
         function* (filter: ClaimFilter = {}) {
           const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
           yield* increment(orchestrationEffectClaimsTotal, {
@@ -979,6 +1082,11 @@ export const layerWithOptions = (
             Effect.ensuring(outbox.clearCancellation(effect.id)),
           );
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
+            return true;
+          }
+          if (effect.protectedPiDurable === true) {
+            // Only the checked writer can retire this original effect, even when the executor returned.
+            yield* fencePiDurable(effect);
             return true;
           }
           if (Exit.isSuccess(exit)) {
@@ -1042,15 +1150,48 @@ export const layerWithOptions = (
           ),
       );
 
-      return OrchestrationEffectWorkerV2.of({
-        awaitWork: outbox.awaitAvailable,
-        runOnce,
-        runRecoveryOnce: runOnce({ excludeRestartContinuations: true }),
-        // Idle workers poll this; a span per poll would bury useful traces.
-        nextClaimableAt: Effect.fnUntraced(
-          function* (input) {
-            return yield* outbox.nextClaimableAt(input);
-          },
+      const stopLane: OrchestrationEffectWorkerLane | undefined = Option.match(stopWorkerOpt, {
+        onNone: () => undefined,
+        onSome: (stopWorker) => ({
+          awaitWork: stopWorker.awaitWork,
+          runOnce: stopWorker.runOnce.pipe(
+            Effect.mapError(
+              (cause) => new OrchestrationEffectWorkerError({ operation: "run", cause }),
+            ),
+          ),
+          nextClaimableAt: stopWorker.nextClaimableAt.pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestrationEffectWorkerError({
+                  operation: "next-claimable",
+                  cause,
+                }),
+            ),
+          ),
+        }),
+      });
+
+      // Alternate fairly between ordinary outbox work and Tasks stops in direct runOnce/drain calls
+      // so Tasks stops cannot starve behind continuously claimable ordinary work.
+      let preferStopNext = false;
+      const runOnce = Effect.fnUntraced(function* (filter: ClaimFilter = {}) {
+        if (stopLane === undefined || filter.excludeRestartContinuations === true) {
+          return yield* runOutboxOnce(filter);
+        }
+        if (preferStopNext) {
+          preferStopNext = false;
+          if (yield* stopLane.runOnce) return true;
+          return yield* runOutboxOnce(filter);
+        }
+        if (yield* runOutboxOnce(filter)) {
+          preferStopNext = true;
+          return true;
+        }
+        return yield* stopLane.runOnce;
+      });
+
+      const nextOutboxClaimableAt = (input?: { readonly maxRunningTitleGenerations?: number }) =>
+        outbox.nextClaimableAt(input).pipe(
           Effect.mapError(
             (cause) =>
               new OrchestrationEffectWorkerError({
@@ -1058,7 +1199,28 @@ export const layerWithOptions = (
                 cause,
               }),
           ),
-        ),
+        );
+
+      return OrchestrationEffectWorkerV2.of({
+        awaitWork:
+          stopLane === undefined
+            ? outbox.awaitAvailable
+            : Effect.raceFirst(outbox.awaitAvailable, stopLane.awaitWork),
+        runOnce,
+        runRecoveryOnce: runOutboxOnce({ excludeRestartContinuations: true }),
+        // Idle workers poll this; a span per poll would bury useful traces.
+        nextClaimableAt: Effect.fnUntraced(function* (input) {
+          const outboxNext = yield* nextOutboxClaimableAt(input);
+          if (stopLane === undefined) {
+            return outboxNext;
+          }
+          const stopNext = yield* stopLane.nextClaimableAt;
+          if (Option.isNone(outboxNext)) return stopNext;
+          if (Option.isNone(stopNext)) return outboxNext;
+          return DateTime.toEpochMillis(outboxNext.value) <= DateTime.toEpochMillis(stopNext.value)
+            ? outboxNext
+            : stopNext;
+        }),
         drain: Effect.fn("EffectWorker.drain")(function* (maxEffects = Number.MAX_SAFE_INTEGER) {
           let completed = 0;
           while (completed < maxEffects && (yield* runOnce())) {
@@ -1066,6 +1228,10 @@ export const layerWithOptions = (
           }
           return completed;
         }),
+        runOutboxOnce,
+        awaitOutboxWork: outbox.awaitAvailable,
+        nextOutboxClaimableAt,
+        ...(stopLane !== undefined ? { stopLane } : {}),
       });
     }),
   );
@@ -1074,10 +1240,12 @@ export const layer = layerWithOptions();
 
 export interface OrchestrationEffectDaemonOptions {
   readonly concurrency?: number;
+  readonly stopConcurrency?: number;
   readonly livenessPollIntervalMs?: number;
 }
 
 const DEFAULT_EFFECT_WORKER_CONCURRENCY = 4;
+const DEFAULT_TASK_STOP_CONCURRENCY = 2;
 const DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS = 30_000;
 // A provider request can go unanswered indefinitely. After this wait the slot claims other work
 // while the execution keeps its running row (which blocks its own thread) and settles it later.
@@ -1092,6 +1260,10 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       const concurrency = Number.isFinite(requestedConcurrency)
         ? Math.max(1, Math.floor(requestedConcurrency))
         : DEFAULT_EFFECT_WORKER_CONCURRENCY;
+      const requestedStopConcurrency = options.stopConcurrency ?? DEFAULT_TASK_STOP_CONCURRENCY;
+      const stopConcurrency = Number.isFinite(requestedStopConcurrency)
+        ? Math.max(1, Math.floor(requestedStopConcurrency))
+        : DEFAULT_TASK_STOP_CONCURRENCY;
       const requestedLivenessPollIntervalMs =
         options.livenessPollIntervalMs ?? DEFAULT_EFFECT_WORKER_LIVENESS_POLL_INTERVAL_MS;
       const livenessPollIntervalMs = Number.isFinite(requestedLivenessPollIntervalMs)
@@ -1100,14 +1272,21 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
       // Title generation can run for minutes; leave at least one worker free for turn work.
       const claimLimits = concurrency > 1 ? { maxRunningTitleGenerations: concurrency - 1 } : {};
       // Notifications wake promptly; availableAt persists retry timing, and liveness polling recovers missed wakeups.
-      const runWorker = Effect.gen(function* () {
+      const makeSlotLoop = Effect.fnUntraced(function* (slot: {
+        readonly runOnce: Effect.Effect<boolean, OrchestrationEffectWorkerError>;
+        readonly awaitWork: Effect.Effect<void>;
+        readonly nextClaimableAt: Effect.Effect<
+          Option.Option<DateTime.Utc>,
+          OrchestrationEffectWorkerError
+        >;
+        readonly failMessage: string;
+        readonly deadlineFailMessage: string;
+      }) {
         while (true) {
-          const attempt = yield* worker.runOnce(claimLimits).pipe(
+          const attempt = yield* slot.runOnce.pipe(
             Effect.map((worked) => (worked ? ("worked" as const) : ("idle" as const))),
             Effect.catchCause((cause) =>
-              Effect.logWarning("Orchestration effect worker failed", cause).pipe(
-                Effect.as("failed" as const),
-              ),
+              Effect.logWarning(slot.failMessage, cause).pipe(Effect.as("failed" as const)),
             ),
             Effect.forkIn(scope),
           );
@@ -1125,16 +1304,13 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             continue;
           }
 
-          const nextClaimableAt = yield* worker
-            .nextClaimableAt(claimLimits)
-            .pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  "Failed to read the next orchestration effect deadline",
-                  cause,
-                ).pipe(Effect.as(Option.none<DateTime.Utc>())),
+          const nextClaimableAt = yield* slot.nextClaimableAt.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning(slot.deadlineFailMessage, cause).pipe(
+                Effect.as(Option.none<DateTime.Utc>()),
               ),
-            );
+            ),
+          );
           const now = DateTime.toEpochMillis(yield* DateTime.now);
           const sleepMs = Option.match(nextClaimableAt, {
             onNone: () => livenessPollIntervalMs,
@@ -1144,14 +1320,45 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
             },
           });
           yield* Effect.raceFirst(
-            worker.awaitWork.pipe(Effect.as("notified" as const)),
+            slot.awaitWork.pipe(Effect.as("notified" as const)),
             Effect.sleep(Duration.millis(sleepMs)).pipe(Effect.as("scheduled" as const)),
           );
         }
       });
 
+      const hasDedicatedStopLane = worker.stopLane !== undefined;
+      const runOrdinaryWorker = makeSlotLoop({
+        runOnce:
+          hasDedicatedStopLane && worker.runOutboxOnce !== undefined
+            ? worker.runOutboxOnce(claimLimits)
+            : worker.runOnce(claimLimits),
+        awaitWork:
+          hasDedicatedStopLane && worker.awaitOutboxWork !== undefined
+            ? worker.awaitOutboxWork
+            : worker.awaitWork,
+        nextClaimableAt:
+          hasDedicatedStopLane && worker.nextOutboxClaimableAt !== undefined
+            ? worker.nextOutboxClaimableAt(claimLimits)
+            : worker.nextClaimableAt(claimLimits),
+        failMessage: "Orchestration effect worker failed",
+        deadlineFailMessage: "Failed to read the next orchestration effect deadline",
+      });
+
+      const stopSlots =
+        worker.stopLane === undefined
+          ? []
+          : Array.from({ length: stopConcurrency }, () =>
+              makeSlotLoop({
+                runOnce: worker.stopLane!.runOnce,
+                awaitWork: worker.stopLane!.awaitWork,
+                nextClaimableAt: worker.stopLane!.nextClaimableAt,
+                failMessage: "Thread task stop worker failed",
+                deadlineFailMessage: "Failed to read the next thread task stop deadline",
+              }),
+            );
+
       return yield* Effect.all(
-        Array.from({ length: concurrency }, () => runWorker),
+        [...Array.from({ length: concurrency }, () => runOrdinaryWorker), ...stopSlots],
         {
           concurrency: "unbounded",
           discard: true,

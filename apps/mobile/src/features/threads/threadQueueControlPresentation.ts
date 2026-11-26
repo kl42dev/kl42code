@@ -12,6 +12,7 @@ export interface ThreadQueueRowControls {
   readonly canDismiss: boolean;
   readonly canEdit: boolean;
   readonly canSend: boolean;
+  readonly showSendAction: boolean;
   readonly dismissAccessibilityLabel: string;
   readonly displayText: string;
   readonly isEditing: boolean;
@@ -21,6 +22,9 @@ export function resolveThreadQueueRowControls(input: {
   readonly busy: boolean;
   readonly canPromoteToSteer: boolean;
   readonly canSendNow: boolean;
+  readonly freshContext?: boolean;
+  readonly promoteSkipsCompaction?: boolean;
+  readonly queueBlockedReason?: string | null;
   /** Something else holds the composer, such as an open question. */
   readonly editBlocked?: boolean;
   readonly isEditing?: boolean;
@@ -30,6 +34,11 @@ export function resolveThreadQueueRowControls(input: {
 }): ThreadQueueRowControls {
   const mutationEnabled = !input.busy;
   const isEditing = input.isEditing === true;
+  // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
+  const canPromoteRow =
+    input.canPromoteToSteer &&
+    (input.freshContext !== true || input.promoteSkipsCompaction === true);
+  const sendAllowed = input.queueBlockedReason == null && (canPromoteRow || input.canSendNow);
 
   return {
     canDismiss: !input.busy,
@@ -37,7 +46,8 @@ export function resolveThreadQueueRowControls(input: {
     // away whatever has been typed since.
     canEdit:
       mutationEnabled && !isEditing && input.isGuestMessage !== true && input.editBlocked !== true,
-    canSend: mutationEnabled && (input.canPromoteToSteer || input.canSendNow) && !isEditing,
+    canSend: mutationEnabled && sendAllowed && !isEditing,
+    showSendAction: input.canPromoteToSteer || input.canSendNow || input.queueBlockedReason != null,
     dismissAccessibilityLabel: REMOVE_QUEUED_MESSAGE_ACCESSIBILITY_LABEL,
     // Editing and sending keep the original text so quoted citations stay linked.
     displayText: isAttachmentOnlyBootstrapPrompt(input.text)

@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -37,7 +38,12 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
-import { OpenCodeDriver, isLocalOpenCodeServerUrl, openCodeUpdateFor } from "./driver.ts";
+import {
+  OpenCodeDriver,
+  isLocalOpenCodeServerUrl,
+  makeOpenCodeDriver,
+  openCodeUpdateFor,
+} from "./driver.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import {
   OPENCODE_2_RESPONSES,
@@ -56,6 +62,167 @@ it("only probes a locally configured OpenCode server's installed CLI", () => {
   assert.isFalse(isLocalOpenCodeServerUrl("https://remote.example.com:4096"));
   assert.isFalse(isLocalOpenCodeServerUrl(""));
   assert.isFalse(isLocalOpenCodeServerUrl("file:///tmp/opencode"));
+});
+
+it("declares one shared thread context policy and qualifies only stable probed 1.x versions", () => {
+  const localCapabilities = OpenCodeDriver.getStaticCapabilities!(OpenCodeDriver.defaultConfig());
+  const externalCapabilities = OpenCodeDriver.getStaticCapabilities!({
+    ...OpenCodeDriver.defaultConfig(),
+    serverUrl: "http://127.0.0.1:4096",
+  });
+  const expected = {
+    mode: "t3",
+    thresholds: 1,
+    canDisableRoutine: false,
+    scope: "thread",
+    applies: "turnBoundary",
+    nativeMayCompactEarlier: true,
+  } as const;
+  assert.isTrue(localCapabilities.context?.manualCompaction);
+  assert.isTrue(externalCapabilities.context?.manualCompaction);
+  assert.deepStrictEqual(localCapabilities.context?.autoCompaction, {
+    mode: "native",
+    threadPolicy: expected,
+  });
+  assert.deepStrictEqual(externalCapabilities.context?.autoCompaction, {
+    mode: "native",
+    threadPolicy: expected,
+  });
+
+  const assess = OpenCodeDriver.assessNativeThreadContextPolicy;
+  assert.isDefined(assess);
+  const makeSnapshot = (
+    status: "ready" | "warning" | "error",
+    version: string | null,
+    options?: {
+      readonly generation?: "v1" | "v2";
+      readonly enabled?: boolean;
+      readonly installed?: boolean;
+      readonly authStatus?: "authenticated" | "unknown";
+      readonly broken?: boolean;
+    },
+  ) =>
+    ({
+      instanceId: ProviderInstanceId.make("opencode-policy"),
+      driver: ProviderDriverKind.make("opencode"),
+      provider: "opencode",
+      displayName: "OpenCode",
+      continuationGroupKey: "opencode:opencode-policy",
+      enabled: options?.enabled ?? true,
+      installed: options?.installed ?? true,
+      version,
+      status,
+      auth: {
+        status: options?.authStatus ?? (status === "ready" ? "authenticated" : "unknown"),
+        ...(options?.generation === "v1" ? { type: "opencode" } : {}),
+      },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+      supportsConversationRollback: true,
+      ...(options?.generation === "v2"
+        ? {
+            supportedRuntimeModes: [
+              "approval-required",
+              "auto-accept-edits",
+              "auto",
+              "full-access",
+            ] as const,
+          }
+        : {}),
+      ...(options?.broken
+        ? {
+            compatibilityAdvisory: {
+              status: "broken" as const,
+              message: "Broken OpenCode release",
+              recommendedVersion: null,
+              recommendedRange: null,
+            },
+          }
+        : {}),
+    }) as const;
+
+  // Production table ships empty: every OpenCode 1.x version stays display-only until qualified.
+  assert.isUndefined(
+    assess!({
+      snapshot: makeSnapshot("ready", "1.3.15", { generation: "v1" }),
+      declaration: expected,
+    }),
+  );
+  assert.isUndefined(
+    assess!({
+      snapshot: makeSnapshot("ready", "1.18.32", { generation: "v1" }),
+      declaration: expected,
+    }),
+  );
+
+  // An injected qualification table unlocks only listed versions that also meet every stable
+  // 1.x >= 1.3.15 precondition.
+  const qualifiedAssess = makeOpenCodeDriver({
+    qualifiedThreadPolicyVersions: new Set([
+      "1.3.15",
+      "1.18.32",
+      "1.3.14",
+      "1.3.15-rc.1",
+      "1.18.32-beta.1",
+      "2.0.18",
+      "0.9.0",
+      "unparseable",
+    ]),
+  }).assessNativeThreadContextPolicy;
+  assert.isDefined(qualifiedAssess);
+  assert.deepStrictEqual(
+    qualifiedAssess!({
+      snapshot: makeSnapshot("ready", "1.3.15", { generation: "v1" }),
+      declaration: expected,
+    }),
+    expected,
+  );
+  assert.deepStrictEqual(
+    qualifiedAssess!({
+      snapshot: makeSnapshot("ready", "1.18.32", { generation: "v1" }),
+      declaration: expected,
+    }),
+    expected,
+  );
+  // Unlisted stable 1.x and build-metadata variants stay closed even with a populated table.
+  assert.isUndefined(
+    qualifiedAssess!({
+      snapshot: makeSnapshot("ready", "1.18.33", { generation: "v1" }),
+      declaration: expected,
+    }),
+  );
+  assert.isUndefined(
+    qualifiedAssess!({
+      snapshot: makeSnapshot("ready", "1.18.32+fork", { generation: "v1" }),
+      declaration: expected,
+    }),
+  );
+  // Preconditions still gate every row even if an ineligible version is injected into the table.
+  for (const snapshot of [
+    makeSnapshot("ready", "1.3.15-rc.1", { generation: "v1" }),
+    makeSnapshot("ready", "1.18.32-beta.1", { generation: "v1" }),
+    makeSnapshot("ready", "2.0.18", { generation: "v2" }),
+    makeSnapshot("ready", "2.2.6", { generation: "v2" }),
+    makeSnapshot("ready", "3.0.0", { generation: "v2" }),
+    makeSnapshot("ready", "1.3.14", { generation: "v1" }),
+    makeSnapshot("ready", "2.0.17", { generation: "v2" }),
+    makeSnapshot("ready", "2.2.6", { generation: "v1" }),
+    makeSnapshot("ready", "1.18.32", { generation: "v2" }),
+    makeSnapshot("warning", "1.18.32", { generation: "v1" }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", authStatus: "unknown" }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", broken: true }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", enabled: false }),
+    makeSnapshot("ready", "1.18.32", { generation: "v1", installed: false }),
+    makeSnapshot("error", "1.18.32", { generation: "v1" }),
+    makeSnapshot("ready", "0.9.0", { generation: "v1" }),
+    makeSnapshot("ready", "unparseable", { generation: "v1" }),
+    makeSnapshot("ready", null, { generation: "v1" }),
+  ]) {
+    assert.isUndefined(assess!({ snapshot, declaration: expected }));
+    assert.isUndefined(qualifiedAssess!({ snapshot, declaration: expected }));
+  }
 });
 
 const serverStarts: Array<string> = [];
@@ -230,10 +397,40 @@ it.live("discovers models through a home-relative OpenCode wrapper", () =>
         binaryPath: windows ? "~/opencode.cmd" : "~/opencode",
       },
     }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    assert.isUndefined(yield* instance.orchestrationAdapter.threadContextPolicy!);
     const snapshot = yield* instance.snapshot.refresh;
     assert.strictEqual(snapshot.status, "ready");
     assert.strictEqual(snapshot.version, "1.18.32");
     assert.isTrue(snapshot.models.some((model) => model.slug === "opencode/big-pickle"));
+    assert.isUndefined(yield* instance.orchestrationAdapter.threadContextPolicy!);
+
+    const qualifiedDriver = makeOpenCodeDriver({
+      qualifiedThreadPolicyVersions: new Set(["1.18.32"]),
+    });
+    const qualifiedInstance = yield* qualifiedDriver
+      .create({
+        instanceId: ProviderInstanceId.make("opencode-home-qualified"),
+        displayName: undefined,
+        environment: [],
+        enabled: true,
+        config: {
+          ...qualifiedDriver.defaultConfig(),
+          binaryPath: windows ? "~/opencode.cmd" : "~/opencode",
+        },
+      })
+      .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    assert.isUndefined(yield* qualifiedInstance.orchestrationAdapter.threadContextPolicy!);
+    const qualifiedSnapshot = yield* qualifiedInstance.snapshot.refresh;
+    assert.strictEqual(qualifiedSnapshot.status, "ready");
+    assert.strictEqual(qualifiedSnapshot.version, "1.18.32");
+    assert.deepStrictEqual(yield* qualifiedInstance.orchestrationAdapter.threadContextPolicy!, {
+      mode: "t3",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "thread",
+      applies: "turnBoundary",
+      nativeMayCompactEarlier: true,
+    });
   }).pipe(
     Effect.scoped,
     Effect.provide(
@@ -271,6 +468,80 @@ const lazyMiseShim = {
 } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
 
 it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
+  it.effect("withholds live OpenCode 2 threadContextPolicy and unprobed live adapters", () =>
+    Effect.gen(function* () {
+      const makeServer = (version: string) =>
+        HttpClient.make((request) => {
+          const path = new URL(request.url).pathname;
+          if (path === "/api/info") {
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  ...JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body),
+                  version,
+                }),
+              ),
+            );
+          }
+          if (path === "/api/provider") {
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ location: { directory: "/work" }, data: [] }),
+              ),
+            );
+          }
+          if (path === "/api/model") {
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  location: { directory: "/work" },
+                  data: [openCode2Model("opencode", "big-pickle", "Big Pickle")],
+                }),
+              ),
+            );
+          }
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(request, new Response("", { status: 404 })),
+          );
+        });
+
+      const unprobed = yield* create({}, noHttp).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, lazyMiseShim),
+        Effect.provide(TestProviderHost.layer({ runBackgroundWork: false })),
+      );
+      assert.isUndefined(yield* unprobed.orchestrationAdapter.threadContextPolicy!);
+
+      const openCode2 = yield* create({ serverUrl: "http://127.0.0.1:4096" }, makeServer("2.0.18"));
+      const openCode2Ready = yield* openCode2.snapshot.streamChanges.pipe(
+        Stream.filter((snapshot) => snapshot.status === "ready"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(openCode2Ready);
+      // OpenCode 2.x step readings are display-only, so live threadContextPolicy stays undefined.
+      assert.isUndefined(yield* openCode2.orchestrationAdapter.threadContextPolicy!);
+
+      const futureMajor = yield* create(
+        { serverUrl: "http://127.0.0.1:4096" },
+        makeServer("3.0.0"),
+      );
+      const futureReady = yield* futureMajor.snapshot.streamChanges.pipe(
+        Stream.filter((snapshot) => snapshot.status === "ready"),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(futureReady);
+      assert.isUndefined(yield* futureMajor.orchestrationAdapter.threadContextPolicy!);
+    }),
+  );
+
   it.effect("never starts a 1.x server for an OpenCode 2 instance", () =>
     Effect.gen(function* () {
       serverStarts.length = 0;
@@ -404,6 +675,13 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       );
       yield* instance.snapshot.resolveMaintenance({ fresh: true });
       const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
+      const advertised = OpenCodeDriver.getStaticCapabilities?.(OpenCodeDriver.defaultConfig());
+      assert.deepEqual(advertised?.delivery, {
+        steer: capabilities.turns.supportsActiveSteering,
+        restart: capabilities.turns.supportsSteeringByInterruptRestart,
+        queue: capabilities.turns.supportsQueuedMessages,
+      });
+      assert.isTrue(capabilities.tools.supportsMcpTools);
       assert.equal(
         capabilities.turns.supportsNativeGoals === true,
         version.endsWith("2.2.5") || version.endsWith("2.2.6"),
@@ -864,6 +1142,10 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
         assert.strictEqual(projectSnapshot.workspaceModels, undefined);
         assert.strictEqual(projectSnapshot.workspaceModelsPending, true);
+        assert.strictEqual(
+          projectSnapshot.workspaceSkillsUnread,
+          projectCatalog === "providers-unavailable" ? true : undefined,
+        );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 

@@ -10,6 +10,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import { providerConversationRollbackSupport } from "@t3tools/provider-core/server/ProviderAdapter";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Context from "effect/Context";
@@ -375,17 +376,13 @@ const ensureNativeFork: CommandPolicyV2Shape["ensureNativeFork"] = (input) => {
 };
 
 const ensureRollback: CommandPolicyV2Shape["ensureRollback"] = (input) => {
-  // Without native truncation, the next turn replays the kept conversation as a handoff.
-  if (
-    !input.capabilities.threads.canRollbackThread ||
-    (!input.capabilities.checkpointing.providerCanRollbackConversation &&
-      !input.capabilities.context.canConsumeHandoffSummaries)
-  ) {
+  const support = providerConversationRollbackSupport(input.capabilities);
+  if (support === "unsupported") {
     return Effect.fail(
       unsupported(input, "rollback", "providerInstanceId conversation rollback is unavailable"),
     );
   }
-  if (!input.capabilities.checkpointing.providerRollbackReturnsSnapshot) {
+  if (support === "missing_snapshot") {
     return Effect.fail(
       unsupported(
         input,

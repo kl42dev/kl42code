@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { isGatewayProvider } from "@t3tools/client-runtime/model-gateway-settings";
 import { T, useGT, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -8,12 +9,14 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthProvidersManageScope,
+  type EnvironmentId,
   isManagedDriverAllowed,
   type ProviderAuthResponse,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { useRef, useState } from "react";
+import { useIsFocused } from "@react-navigation/native";
+import { useRef, useState, type ComponentRef } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -40,17 +43,35 @@ import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 import { OmpProviderSettings } from "./OmpProviderSettings";
+import { ProviderEndpointSettings } from "./ProviderEndpointSettings";
+import { AgentConfigFolderSettings } from "./AgentConfigFolderSettings";
+import { ModelGatewayPresetSettings } from "./ModelGatewayPresetSettings";
+import { PiDurableProviderSettings } from "./PiDurableProviderSettings";
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
   const { selectedTargets } = useSettingsEnvironmentFilter();
+  const focused = useIsFocused();
+  const [gatewayEditorEnvironment, setGatewayEditorEnvironment] = useState<EnvironmentId | null>(
+    null,
+  );
+  const scrollView = useRef<ComponentRef<typeof ScrollView>>(null);
+  const scope = JSON.stringify(selectedTargets.map((target) => target.environmentId).sort());
   const permittedEnvironments = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
+  function revealGatewayPreset(card: ComponentRef<typeof View>) {
+    const scroll = scrollView.current;
+    const content = scroll?.getInnerViewRef();
+    if (scroll && content) {
+      card.measureLayout(content, (_x, y) => scroll.scrollTo({ y, animated: true }));
+    }
+  }
   return (
     <SettingsScreen title={gt("Providers")} menus={[environmentMenu]}>
       <ScreenScrollView
+        ref={scrollView}
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
         contentContainerClassName="gap-6 px-5 pt-4"
@@ -81,6 +102,18 @@ export function SettingsProviderAccountsRouteScreen() {
                   providers={managedProviders(environment, providersByEnvironment)}
                 />
               )}
+              <ModelGatewayPresetSettings
+                key={scope}
+                environment={environment}
+                providers={providersByEnvironment.get(environment.environmentId) ?? []}
+                editorActive={focused && gatewayEditorEnvironment === environment.environmentId}
+                onOpenEditor={() => setGatewayEditorEnvironment(environment.environmentId)}
+                onRevealPreset={revealGatewayPreset}
+              />
+              <PiDurableProviderSettings
+                environment={environment}
+                providers={providersByEnvironment.get(environment.environmentId) ?? []}
+              />
             </SettingsSection>
           ))
         )}
@@ -105,24 +138,41 @@ function EnvironmentProviders({
     environment.serverConfig.managedPolicy,
     CLAUDE_DRIVER,
   );
+  const endpointRow = (provider: ServerProvider) =>
+    provider.endpointStatus ? (
+      <ProviderEndpointSettings
+        key={provider.instanceId}
+        environment={environment}
+        provider={provider}
+        status={provider.endpointStatus}
+      />
+    ) : null;
   return (
     <>
       {providers
         .filter((provider) => provider.driver === "omp")
         .map((provider) => (
-          <OmpProviderSettings
+          <View key={provider.instanceId}>
+            <OmpProviderSettings environment={environment} provider={provider} />
+            {provider.supportsAgentDirectory ? (
+              <AgentConfigFolderSettings environment={environment} provider={provider} />
+            ) : null}
+          </View>
+        ))}
+      {providers
+        .filter((provider) => provider.driver === "pi" && provider.supportsAgentDirectory)
+        .map((provider) => (
+          <AgentConfigFolderSettings
             key={provider.instanceId}
             environment={environment}
             provider={provider}
           />
         ))}
       {accounts.map((provider, index) => (
-        <ProviderAccount
-          key={provider.instanceId}
-          environment={environment}
-          provider={provider}
-          divider={index > 0}
-        />
+        <View key={provider.instanceId}>
+          <ProviderAccount environment={environment} provider={provider} divider={index > 0} />
+          {endpointRow(provider)}
+        </View>
       ))}
       {accounts.length === 0 ? (
         <Text className="p-4 text-foreground-muted">
@@ -130,8 +180,14 @@ function EnvironmentProviders({
         </Text>
       ) : null}
       {claudeAccounts.map((provider) => (
-        <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
+        <View key={provider.instanceId}>
+          <ClaudeAccount environment={environment} provider={provider} />
+          {endpointRow(provider)}
+        </View>
       ))}
+      {providers
+        .filter((provider) => provider.driver === "codex" && !canManageProvider(provider))
+        .map(endpointRow)}
       {canAddClaude ? <AddClaudeAccount environment={environment} /> : null}
     </>
   );
@@ -142,8 +198,10 @@ function managedProviders(
   environment: SettingsTarget,
   providersByEnvironment: ReadonlyMap<string, ReadonlyArray<ServerProvider>>,
 ) {
-  return (providersByEnvironment.get(environment.environmentId) ?? []).filter((provider) =>
-    isManagedDriverAllowed(environment.serverConfig.managedPolicy, provider.driver),
+  return (providersByEnvironment.get(environment.environmentId) ?? []).filter(
+    (provider) =>
+      !isGatewayProvider(provider) &&
+      isManagedDriverAllowed(environment.serverConfig.managedPolicy, provider.driver),
   );
 }
 

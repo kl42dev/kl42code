@@ -52,6 +52,12 @@ function loadRouters() {
   };
 }
 
+vi.mock("../home/useChatMode", () => ({
+  requestMobileChatDraft: () => {
+    throw new Error("Expected a Code draft");
+  },
+}));
+
 vi.mock("../layout/workspace/useSelectWorkspaceDetail", async () => {
   const { selectWorkspaceDetail } = await import("../layout/workspace/workspace-detail-selection");
   return {

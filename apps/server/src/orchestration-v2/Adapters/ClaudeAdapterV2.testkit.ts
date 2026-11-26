@@ -950,6 +950,7 @@ function replayQueryRunnerService(
     forkSession: (input) => replay(() => queryRunner.forkSession(input)),
     subagentLaunchToolUseId: (input) => replay(() => queryRunner.subagentLaunchToolUseId(input)),
     subagentModel: () => Effect.succeed(null),
+    resolveSettings: () => Promise.resolve({ effective: {}, provenance: {}, sources: [] }),
     assertComplete: replay(() => queryRunner.assertComplete()),
   });
 }
@@ -1039,24 +1040,29 @@ function layerClaudeProviderAdapterRegistryReplay(
     makeReplayServerConfig(transcript.scenario).pipe(Effect.orDie),
   ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
   return Layer.unwrap(
-    writeReplayTaskOutputFiles(transcript).pipe(
-      Effect.orDie,
-      Effect.map((tmpRoot) =>
-        ProviderAdapterRegistry.layerFromAdaptersEffect(
-          ClaudeAdapterV2.createClaudeAdapterV2(
-            {
-              instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-              displayName: undefined,
-              environment: [{ name: "CLAUDE_CODE_TMPDIR", value: tmpRoot, sensitive: false }],
-              enabled: true,
-              config: DEFAULT_CLAUDE_SETTINGS,
-            },
-            {},
-          ).pipe(Effect.map((adapter) => [adapter])),
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const tmpRoot = yield* writeReplayTaskOutputFiles(transcript);
+      const replayHome = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "claude-replay-home-",
+      });
+      return ProviderAdapterRegistry.layerFromAdaptersEffect(
+        ClaudeAdapterV2.createClaudeAdapterV2(
+          {
+            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            displayName: undefined,
+            environment: [{ name: "CLAUDE_CODE_TMPDIR", value: tmpRoot, sensitive: false }],
+            enabled: true,
+            config: DEFAULT_CLAUDE_SETTINGS,
+          },
+          {},
+        ).pipe(
+          Effect.map((adapter) => [adapter]),
+          Effect.provideService(HostProcess.HomeDirectory, replayHome),
+          Effect.provideService(HostProcess.Environment, {}),
         ),
-      ),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    ),
+      );
+    }).pipe(Effect.orDie, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   ).pipe(
     Layer.provide(
       Layer.mergeAll(

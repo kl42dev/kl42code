@@ -1,0 +1,37 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "c7a93170-4b3f-40bd-8183-eb63b587baa3",
+  "prevIds": ["9a9c8010-c6ef-408f-9e7e-1d8064d849ba"],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_users", "display_name"],
+      "writes": [
+        "s|col|public.ws_connect_users.display_name",
+        "n|col|public.ws_connect_users.display_name",
+        "e|col|public.ws_connect_users.display_name"
+      ],
+      "reads": ["n|tbl|public.ws_connect_users", "n|sch|public"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "display_name",
+        "type": "varchar(128)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

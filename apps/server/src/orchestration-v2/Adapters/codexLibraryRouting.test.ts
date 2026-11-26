@@ -122,6 +122,7 @@ const makeHarness = (
         resumeThread: (input) => loaded("resume", input.providerThread),
         forkThread: (input) =>
           loaded("fork", providerThread(String(input.targetThreadId).replace(/^thread-/, ""))),
+        prepareStartTurn: (input) => record("prepare").pipe(Effect.as(input)),
         startTurn: () => record("start"),
         resumeTurn: () => record("resumeTurn"),
         compactThread: () => record("compact"),
@@ -204,7 +205,8 @@ describe("makeLibraryRoutedCodexRuntime", () => {
       assert.deepStrictEqual(harness.log.slice(4).toSorted(), ["open:k2", "resume:k2", "start:k2"]);
       harness.log.length = 0;
 
-      yield* runtime.startTurn(turnInput(a, "k1"));
+      const prepared = yield* runtime.prepareStartTurn(turnInput(a, "k1"));
+      yield* runtime.startTurn(prepared);
       yield* runtime.startTurn(turnInput(b));
       yield* runtime.applyThreadTitle({ providerThread: a, title: "Renamed" });
       yield* runtime.interruptTurn({ providerThread: a, providerTurnId: ProviderTurnId.make("t") });
@@ -220,6 +222,7 @@ describe("makeLibraryRoutedCodexRuntime", () => {
         callbackUrl: "http://localhost/callback",
       });
       assert.deepStrictEqual(harness.log, [
+        "prepare:k1",
         "start:k1",
         "start:plain",
         "rename:k1",

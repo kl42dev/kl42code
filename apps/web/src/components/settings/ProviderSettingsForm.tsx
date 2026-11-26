@@ -21,6 +21,7 @@ import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
 import { SecretInput } from "./SecretInput";
+import { PiDurableConfiguration } from "./PiDurableConfiguration";
 import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -229,6 +230,11 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string> = new Map([
   ],
   ["Stored separately on the host.", msg("Stored separately on the host.")],
   ["Path to the Pi coding agent binary.", msg("Path to the Pi coding agent binary.")],
+  ["Config folder", msg("Config folder")],
+  [
+    "Folder on the server for this instance's models, sign-in, and sessions.",
+    msg("Folder on the server for this instance's models, sign-in, and sessions."),
+  ],
   [
     "Additional CLI arguments passed to pi --mode rpc on session start.",
     msg("Additional CLI arguments passed to pi --mode rpc on session start."),
@@ -916,6 +922,15 @@ export function ProviderSettingsForm({
   environmentId,
 }: ProviderSettingsFormProps) {
   const resolve = useMessages();
+  if (definition.driverKind === "piDurable" && environmentId !== undefined)
+    return (
+      <PiDurableConfiguration
+        value={value}
+        onChange={onChange}
+        environmentId={environmentId}
+        managed={managed}
+      />
+    );
   const fields = deriveProviderSettingsFields(definition, value, resolve);
   const isLocalAcp =
     definition.driverKind === "acpRegistry" &&

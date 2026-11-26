@@ -8,6 +8,8 @@ export type EnvironmentThreadStatus = "empty" | "cached" | "synchronizing" | "li
 export interface EnvironmentThreadState {
   readonly data: Option.Option<OrchestrationV2ThreadProjection>;
   readonly status: EnvironmentThreadStatus;
+  /** Whether `data` has synchronized with the current socket subscription without error. */
+  readonly synchronized?: boolean;
   readonly error: Option.Option<string>;
   /**
    * Errors here are thread/history-local and must not be promoted into the environment
@@ -16,15 +18,24 @@ export interface EnvironmentThreadState {
   readonly history: ThreadHistoryMeta;
   /** The last server sequence `data` reflects, so readers can tell a write has landed without searching paged-out history. */
   readonly sequence: number;
+  /** The last server sequence that observed `data.thread` (snapshot or full app-thread row event). */
+  readonly threadRowSequence?: number | undefined;
 }
 
 export const EMPTY_ENVIRONMENT_THREAD_STATE: EnvironmentThreadState = {
   data: Option.none(),
   status: "empty",
+  synchronized: false,
   error: Option.none(),
   history: EMPTY_THREAD_HISTORY_META,
   sequence: 0,
+  threadRowSequence: 0,
 };
+
+export function isEnvironmentThreadSynchronized(state: EnvironmentThreadState): boolean {
+  if (state.synchronized !== undefined) return state.synchronized;
+  return state.status === "live" && Option.isNone(state.error);
+}
 
 /**
  * A thread holds a write once it has applied the write's commit sequence. A bounded

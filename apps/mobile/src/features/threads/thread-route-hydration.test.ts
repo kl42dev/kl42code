@@ -5,6 +5,7 @@ import {
   threadDetailErrorIsCurrent,
   threadRouteIsHydrating,
   threadRouteOpensDraft,
+  unavailableThreadReplacement,
 } from "./thread-route-hydration";
 
 const settled = {
@@ -151,5 +152,27 @@ describe("threadDetailErrorIsCurrent", () => {
         errorBeforeConnected: oldError,
       }),
     ).toBe(true);
+  });
+});
+
+describe("unavailableThreadReplacement", () => {
+  const scratch = { environmentId: "env-b", id: "scratch", scratch: true };
+  const code = { environmentId: "env-b", id: "code", scratch: false };
+  const elsewhere = { environmentId: "env-a", id: "other", scratch: false };
+  const replace = (mode: "chat" | "code", projects: ReadonlyArray<typeof scratch>) =>
+    unavailableThreadReplacement({
+      mode,
+      environmentId: "env-b",
+      projects,
+      isScratch: (project) => project.scratch,
+    });
+
+  it("returns to the Chat list instead of opening a draft", () => {
+    expect(replace("chat", [code, scratch])).toEqual({ kind: "home" });
+  });
+
+  it("opens a Code task in a real project of that environment, never in scratch", () => {
+    expect(replace("code", [elsewhere, scratch, code])).toEqual({ kind: "draft", project: code });
+    expect(replace("code", [elsewhere, scratch])).toEqual({ kind: "draft", project: undefined });
   });
 });

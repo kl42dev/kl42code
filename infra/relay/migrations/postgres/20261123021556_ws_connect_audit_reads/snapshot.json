@@ -1,0 +1,131 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "9a9c8010-c6ef-408f-9e7e-1d8064d849ba",
+  "prevIds": ["92d84299-ad12-4878-885a-0c1a4077b860"],
+  "footprints": [
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_connect_audit_events",
+        "ws_connect_audit_action_occurred_at"
+      ],
+      "writes": [
+        "s|idx|public.ws_connect_audit_action_occurred_at",
+        "n|idx|public.ws_connect_audit_action_occurred_at",
+        "e|idx|public.ws_connect_audit_action_occurred_at",
+        "n|rel|public.ws_connect_audit_action_occurred_at"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_audit_events",
+        "n|sch|public",
+        "n|col|public.ws_connect_audit_events.action",
+        "n|col|public.ws_connect_audit_events.occurred_at",
+        "n|col|public.ws_connect_audit_events.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "ws_connect_audit_events",
+        "ws_connect_audit_target_occurred_at"
+      ],
+      "writes": [
+        "s|idx|public.ws_connect_audit_target_occurred_at",
+        "n|idx|public.ws_connect_audit_target_occurred_at",
+        "e|idx|public.ws_connect_audit_target_occurred_at",
+        "n|rel|public.ws_connect_audit_target_occurred_at"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_audit_events",
+        "n|sch|public",
+        "n|col|public.ws_connect_audit_events.target_id",
+        "n|col|public.ws_connect_audit_events.occurred_at",
+        "n|col|public.ws_connect_audit_events.id"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_audit_events",
+        "name": "ws_connect_audit_action_occurred_at",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "action",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "occurred_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_audit_events",
+        "name": "ws_connect_audit_target_occurred_at",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "target_id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "occurred_at",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "concurrently": false,
+        "entityType": "indexes"
+      }
+    }
+  ]
+}

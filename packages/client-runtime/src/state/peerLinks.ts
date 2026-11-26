@@ -68,7 +68,10 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
     idleTtlMs: 0,
     subscribe: (input: PeerLinkThreadInput) =>
       followLinkedThread({
-        items: subscribe(WS_METHODS.peerLinksSubscribeThread, input),
+        items: subscribe(WS_METHODS.peerLinksSubscribeThread, {
+          ...input,
+          requestCompletionMarker: true,
+        }),
         historyPage: (cursor) =>
           request(WS_METHODS.peerLinksThreadHistoryPage, { ...input, cursor }),
       }),

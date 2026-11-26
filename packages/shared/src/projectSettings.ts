@@ -36,12 +36,39 @@ const ENVIRONMENT_SOURCES: ProjectSettingSources = Object.fromEntries(
   PROJECT_SCOPED_SERVER_SETTING_KEYS.map((key) => [key, "environment"]),
 ) as Record<ProjectScopedServerSettingKey, ProjectSettingSource>;
 
+export function withoutIncompleteProjectContextDefaults(
+  entry: ProjectSettingsOverrides,
+): ProjectSettingsOverrides {
+  const incompletePolicy =
+    (entry.contextPolicy === undefined) !== (entry.contextPolicyRevision === undefined);
+  const incompleteOrder =
+    (entry.contextRescueOrder === undefined) !== (entry.contextRescueOrderRevision === undefined);
+  if (!incompletePolicy && !incompleteOrder) return entry;
+
+  const complete = { ...entry };
+  if (incompletePolicy) {
+    delete complete.contextPolicy;
+    delete complete.contextPolicyRevision;
+  }
+  if (incompleteOrder) {
+    delete complete.contextRescueOrder;
+    delete complete.contextRescueOrderRevision;
+  }
+  return complete;
+}
+
 export function hasProjectSettingsOverrides(
   settings: Pick<ServerSettings, "projectSettingsOverrides">,
 ): boolean {
   for (const entry of Object.values(settings.projectSettingsOverrides)) {
     // Forward-compatible decoding can leave a present undefined, which is not an override.
-    if (Object.values(entry).some((value) => value !== undefined)) return true;
+    if (
+      Object.values(withoutIncompleteProjectContextDefaults(entry)).some(
+        (value) => value !== undefined,
+      )
+    ) {
+      return true;
+    }
   }
   return false;
 }

@@ -154,24 +154,28 @@ const handleFatalStartupError = Effect.fn("desktop.startup.handleFatalStartupErr
       `Stage: ${stage}\n${message}${detail}`,
     );
   }
-  yield* shutdown.request;
+  yield* shutdown.request();
   yield* electronApp.quit;
 });
 
 const fatalStartupCause = <E>(stage: string, cause: Cause.Cause<E>) =>
   handleFatalStartupError(stage, Cause.pretty(cause)).pipe(Effect.andThen(Effect.failCause(cause)));
 
-const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
-  function* (): Effect.fn.Return<void, never, DesktopBackendPool.DesktopBackendPool> {
-    const pool = yield* DesktopBackendPool.DesktopBackendPool;
-    const instances = yield* pool.list;
-    yield* Effect.forEach(
-      instances,
-      (instance) => instance.stop({ timeout: DesktopBackendManager.BACKEND_QUIT_STOP_TIMEOUT }),
-      { concurrency: "unbounded" },
-    );
-  },
-);
+const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(function* (
+  intent: DesktopShutdown.DesktopShutdownIntent,
+): Effect.fn.Return<void, never, DesktopBackendPool.DesktopBackendPool> {
+  const pool = yield* DesktopBackendPool.DesktopBackendPool;
+  const instances = yield* pool.list;
+  yield* Effect.forEach(
+    instances,
+    (instance) =>
+      instance.stop({
+        timeout: DesktopBackendManager.BACKEND_QUIT_STOP_TIMEOUT,
+        quit: intent === "quit",
+      }),
+    { concurrency: "unbounded" },
+  );
+});
 
 // Spawns the local backend as soon as the protocol, IPC, and legacy storage that every window needs exist.
 const startLocalBackend = Effect.gen(function* () {
@@ -431,7 +435,8 @@ const scopedProgram = Effect.scoped(
 
     yield* Effect.addFinalizer(() =>
       // Quit can outrun layer finalizers; stop pooled backends here so they receive SIGTERM before OS teardown.
-      stopAllPoolInstances().pipe(
+      shutdown.intent.pipe(
+        Effect.flatMap(stopAllPoolInstances),
         Effect.ensuring(rendererHistory.shutdown),
         Effect.ensuring(shutdown.markComplete),
         Effect.withSpan("desktop.app.shutdown"),

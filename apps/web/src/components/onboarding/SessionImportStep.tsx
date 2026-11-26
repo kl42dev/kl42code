@@ -1,7 +1,8 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import {
-  AgentSessionSource,
+  type AgentSessionSource,
+  EXTERNAL_TRANSCRIPT_SOURCES,
   AuthOrchestrationOperateScope,
   CommandId,
   ProviderDriverKind,
@@ -11,6 +12,7 @@ import {
   type ScopedProjectRef,
 } from "@t3tools/contracts";
 import { ChevronRightIcon } from "lucide-react";
+import { T, Var, useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 import { cn, newProjectId } from "../../lib/utils";
 import {
@@ -55,7 +57,7 @@ export function ImportStep({
   isImporting,
   setIsImporting,
   onDone,
-  cancelLabel = "Do not import projects",
+  cancelLabel,
 }: {
   readonly cancelLabel?: string;
   readonly scans: ReturnType<typeof useProjectScans>;
@@ -69,6 +71,7 @@ export function ImportStep({
     importedThreadCount?: number,
   ) => Promise<boolean>;
 }) {
+  const gt = useGT();
   const { environments } = useEnvironments();
   const writableEnvironments = useEnvironmentsWithScope(scans, AuthOrchestrationOperateScope);
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
@@ -292,16 +295,18 @@ export function ImportStep({
   if (scans.every((scan) => scan.data === null) && scans.some((scan) => scan.isPending)) {
     return (
       <div className="flex h-full min-h-40 flex-col">
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">Your projects</h1>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          <T>Your projects</T>
+        </h1>
         <div className="flex flex-1 flex-col items-center justify-center gap-3 py-6">
           <Spinner size="lg" tone="muted" />
           <p className="text-center text-sm text-muted-foreground">
-            Looking for projects from Claude Code, Codex, Pi and OMP…
+            <T>Looking for projects from Claude Code, Codex, Pi and OMP…</T>
           </p>
         </div>
         <div className="flex justify-end">
           <Button variant="ghost-muted" onClick={() => void onDone()}>
-            {cancelLabel}
+            {cancelLabel ?? gt("Do not import projects")}
           </Button>
         </div>
       </div>
@@ -311,16 +316,21 @@ export function ImportStep({
   return (
     <>
       <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-        Import your projects
+        <T>Import your projects</T>
       </h1>
       <p className="mt-2.5 text-sm leading-relaxed text-muted-foreground">
-        Import projects and conversations from Claude Code, Codex, Pi and OMP on your selected
-        computers.
+        <T>
+          Import projects and conversations from Claude Code, Codex, Pi and OMP on your selected
+          computers.
+        </T>
       </p>
       {candidates.length > 0 ? (
         <div className="mt-5 flex items-center justify-between gap-3 text-xs text-muted-foreground">
           <span role="status">
-            {selected.length} of {candidates.length} selected
+            {gt("{selected} of {count} selected", {
+              selected: selected.length,
+              count: candidates.length,
+            })}
           </span>
           <div className="flex items-center gap-1">
             <Button
@@ -329,7 +339,7 @@ export function ImportStep({
               disabled={isImporting || selected.length === candidates.length}
               onClick={() => setSelectedKeys(new Set(candidates.map((item) => item.key)))}
             >
-              Select all
+              <T>Select all</T>
             </Button>
             <Button
               variant="ghost"
@@ -337,7 +347,7 @@ export function ImportStep({
               disabled={isImporting || selected.length === 0}
               onClick={() => setSelectedKeys(new Set())}
             >
-              Select none
+              <T>Select none</T>
             </Button>
           </div>
         </div>
@@ -363,21 +373,25 @@ export function ImportStep({
                 {scan.isPending && scan.data === null ? (
                   <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground">
                     <Spinner size="md" />
-                    Looking for projects…
+                    <T>Looking for projects…</T>
                   </div>
                 ) : scan.error !== null ? (
                   <div
                     role="alert"
                     className="flex items-center justify-between gap-3 text-sm text-muted-foreground"
                   >
-                    <span>Could not check projects. {scan.error}</span>
+                    <span>
+                      <T>
+                        Could not check projects. <Var>{scan.error}</Var>
+                      </T>
+                    </span>
                     <Button variant="ghost" size="sm" onClick={scan.refresh}>
-                      Retry
+                      <T>Retry</T>
                     </Button>
                   </div>
                 ) : scanCandidates.length === 0 ? (
                   <p className="py-2 text-sm text-muted-foreground">
-                    No existing Claude Code, Codex, Pi or OMP projects found.
+                    <T>No existing Claude Code, Codex, Pi or OMP projects found.</T>
                   </p>
                 ) : null}
                 {scan.data?.truncated ? (
@@ -400,7 +414,7 @@ export function ImportStep({
       ) : null}
       <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
         <Button variant="ghost-muted" disabled={isImporting} onClick={finishAfterImport}>
-          {cancelLabel}
+          {cancelLabel ?? gt("Do not import projects")}
         </Button>
         <Button
           autoFocus
@@ -408,8 +422,10 @@ export function ImportStep({
           onClick={() => void runImport(selected)}
         >
           {isImporting
-            ? "Importing…"
-            : `Import ${selected.length} ${selected.length === 1 ? "project" : "projects"}`}
+            ? gt("Importing…")
+            : gt("Import {count, plural, one {# project} other {# projects}}", {
+                count: selected.length,
+              })}
         </Button>
       </div>
     </>
@@ -430,6 +446,7 @@ function ImportCandidateList({
   readonly selectedKeys: ReadonlySet<string>;
   readonly onSelectionChange: (next: ReadonlySet<string>) => void;
 }) {
+  const gt = useGT();
   const { repositories, other } = groupOnboardingProjects(candidates);
   const setKeys = (keys: ReadonlyArray<string>, checked: boolean) => {
     const next = new Set(selectedKeys);
@@ -466,9 +483,11 @@ function ImportCandidateList({
             />
             <CollapsibleTrigger className="group flex min-w-0 flex-1 items-center gap-1.5 text-left">
               <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground transition-transform group-data-panel-open:rotate-90" />
-              <span className="truncate text-sm text-muted-foreground">Other folders</span>
+              <span className="truncate text-sm text-muted-foreground">
+                <T>Other folders</T>
+              </span>
               <span className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums">
-                {other.length} {other.length === 1 ? "folder" : "folders"}
+                {gt("{count, plural, one {# folder} other {# folders}}", { count: other.length })}
               </span>
             </CollapsibleTrigger>
           </div>
@@ -616,6 +635,7 @@ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
   claudeAgent: "Claude Code",
   codex: "Codex",
   pi: "Pi",
+  piDurable: "Pi Durable",
   omp: "OMP",
 };
 
@@ -632,7 +652,7 @@ function ImportRowMeta({
   const age = relative === null ? "" : relative.suffix === null ? "now" : relative.value;
   return (
     <span className="ml-auto grid shrink-0 grid-cols-[repeat(4,1rem)_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
-      {AgentSessionSource.literals.map((source) => (
+      {EXTERNAL_TRANSCRIPT_SOURCES.map((source) => (
         <span key={source} className="flex size-4 items-center justify-center">
           {sources?.includes(source) ? (
             <span role="img" aria-label={IMPORT_SOURCE_NAMES[source]}>

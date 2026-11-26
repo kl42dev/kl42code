@@ -22,6 +22,7 @@ import {
   LAST_USED_PROJECT_STORAGE_KEY,
   lastUsedProjectKeySchema,
   useHandleNewThread,
+  useStartThread,
 } from "../../hooks/useHandleNewThread";
 import { scopedProjectKey } from "@t3tools/client-runtime/environment";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
@@ -235,10 +236,10 @@ export function SnapShotCoordinator() {
     activeThread,
     defaultProjectRef,
     defaultProjectFallbackReady,
-    handleNewThread,
     routeDraftId,
     routeThreadRef,
   } = useHandleNewThread();
+  const startThread = useStartThread();
   const [lastUsedProjectKey, setLastUsedProjectKey] = useLocalStorage(
     LAST_USED_PROJECT_STORAGE_KEY,
     null,
@@ -311,10 +312,9 @@ export function SnapShotCoordinator() {
       activeDraftThread,
       activeThread: activeThread ?? undefined,
       defaultProjectRef,
-      handleNewThread,
     });
     if (!projectRef) return null;
-    const created = await handleNewThread(projectRef);
+    const created = await startThread({ mode: "code", code: { projectRef } });
     if (!created) return null;
     settleTarget(routeTarget, created.draftId);
     return created.draftId;

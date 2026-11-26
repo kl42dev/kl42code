@@ -1,0 +1,859 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Native SQLite holds a writer open across the backup.
+import * as NodeSqlite from "node:sqlite";
+
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Redacted from "effect/Redacted";
+import * as SqlClient from "effect/sql/SqlClient";
+
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { getOrCreateEnvironmentKeyPairFromSecretStore } from "../cloud/environmentKeys.ts";
+import * as ServerConfig from "../config.ts";
+import * as PackageLibrary from "../library/PackageLibrary.ts";
+import { BUILD_MIGRATION_HEAD } from "../persistence/databaseMigrationHead.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as ServerOwnership from "../serverOwnership.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
+import * as EnvironmentBackup from "./EnvironmentBackup.ts";
+import { writeBackupArchive } from "./backupCrypto.ts";
+import { BACKUP_DATABASE, BACKUP_IDENTITY, isBackupMemberName } from "./backupLayout.ts";
+import { packBackupTar } from "./backupTar.ts";
+
+const fixtureIdentity = "fixture-environment";
+const packageId = "fixture.docs";
+const secretBytes = new Uint8Array([41, 42, 43]);
+
+const setup = Effect.fn("EnvironmentBackupTest.setup")(function* (toMigrationInclusive?: number) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-env-backup-" }));
+  const baseDir = path.join(root, "source");
+  const target = path.join(root, "target");
+  const dbPath = path.join(baseDir, BACKUP_DATABASE);
+  const archivePath = path.join(root, "environment.t3backup");
+  yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+  yield* fs.writeFileString(path.join(baseDir, BACKUP_IDENTITY), fixtureIdentity + "\n");
+  yield* runMigrations({ toMigrationInclusive }).pipe(
+    Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
+  );
+  const random = yield* SecureRandom.SecureRandom;
+  const passphrase = Redacted.make(yield* random.uuidV4());
+  return { root, baseDir, target, dbPath, archivePath, passphrase };
+});
+
+const writeFixture = Effect.fn("EnvironmentBackupTest.writeFixture")(function* (
+  baseDir: string,
+  relativePath: string,
+  contents: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const target = path.join(baseDir, relativePath);
+  yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+  yield* fs.writeFileString(target, contents);
+});
+
+const openDb = Effect.fn("EnvironmentBackupTest.openDb")(function* (
+  dbPath: string,
+  readOnly = false,
+) {
+  return yield* Effect.acquireRelease(
+    Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath, { readOnly })),
+    (database) => Effect.sync(() => database.close()),
+  );
+});
+
+const snapshotHome = Effect.fn("EnvironmentBackupTest.snapshotHome")(function* (root: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const digest = yield* Digest.Digest;
+  if (!(yield* fs.exists(root))) return undefined;
+  const members = (yield* fs.readDirectory(root, { recursive: true })).toSorted();
+  return yield* Effect.forEach([".", ...members], (name) =>
+    Effect.gen(function* () {
+      const fullPath = path.join(root, name);
+      const { type, mode } = yield* fs.lstat(fullPath);
+      const hash =
+        type === "File"
+          ? Buffer.from(yield* digest.digest(Digest.sha256, yield* fs.readFile(fullPath))).toString(
+              "hex",
+            )
+          : undefined;
+      return { name, type, mode, hash };
+    }),
+  );
+});
+
+const fixtureLayer = EnvironmentBackup.layer.pipe(
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
+  it.effect(
+    "restores committed WAL data, secrets, a Library revision, attachments, and search",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup(111);
+        const keyPair = yield* Effect.gen(function* () {
+          const secrets = yield* ServerSecretStore.ServerSecretStore;
+          yield* secrets.set("fixture", secretBytes);
+          return yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+        }).pipe(
+          Effect.provide(
+            ServerSecretStore.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.root, fixture.baseDir)),
+            ),
+          ),
+        );
+
+        const packageRoot = path.join(fixture.root, "library-source");
+        yield* writeFixture(
+          packageRoot,
+          "t3-package.json",
+          JSON.stringify({
+            schemaVersion: 1,
+            packageId,
+            version: "1.0.0",
+            components: [{ id: "docs", kind: "support", path: "docs" }],
+          }),
+        );
+        yield* writeFixture(packageRoot, "docs/guide.md", "Library backup fixture");
+        const { revision } = yield* Effect.gen(function* () {
+          const library = yield* PackageLibrary.PackageLibrary;
+          return yield* library.importDirectory({ sourcePath: packageRoot });
+        }).pipe(
+          Effect.provide(
+            PackageLibrary.layer.pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.root, fixture.baseDir)),
+            ),
+          ),
+        );
+
+        const preservedFiles = [
+          "service.env",
+          "userdata/settings.json",
+          "userdata/keybindings.json",
+          "userdata/desktop-settings.json",
+          "userdata/anonymous-id",
+          "userdata/themes/fixture.json",
+          "userdata/attachments/fixture.txt",
+        ];
+        const excludedFiles = [
+          "userdata/library/tmp/fixture",
+          "userdata/library/projections/fixture",
+          "userdata/server-owner.sqlite",
+          "userdata/server-runtime.json",
+          "userdata/logs/fixture.log",
+          "userdata/browser-artifacts/fixture",
+          "userdata/server-browser/fixture",
+          "userdata/secrets/fixture.bin.tmp",
+          "userdata/attachments/upload.part",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-wal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-shm",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-journal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite.lock",
+          "runtime/fixture",
+          "tools/fixture",
+          "worktrees/fixture",
+          "caches/fixture",
+        ];
+        for (const name of [...preservedFiles, ...excludedFiles]) {
+          yield* writeFixture(fixture.baseDir, name, "fixture");
+        }
+
+        const writer = yield* openDb(fixture.dbPath);
+        writer.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA wal_autocheckpoint = 0;
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+            created_at, updated_at, payload_json)
+          VALUES ('thread-1', 'project-1', 'Saved thread', 'codex', 'default', 'default',
+            '2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z', '{}');
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
+          VALUES ('message-1', 'thread-1', 'user', 0, '2026-09-01T00:00:00.000Z',
+            '2026-09-01T00:00:00.000Z', '{"text":"needle from the backed up thread"}');
+        INSERT INTO orchestration_v2_message_search (orchestration_v2_message_search)
+          VALUES ('delete-all');
+        BEGIN IMMEDIATE;
+        UPDATE orchestration_v2_projection_threads SET title = 'Uncommitted thread';
+      `);
+        assert.isTrue((yield* fs.stat(fixture.dbPath + "-wal")).size > 0n);
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        const create = backup.create({
+          ...archive,
+          baseDir: fixture.baseDir,
+          includeAttachments: true,
+        });
+        yield* create;
+        writer.exec("ROLLBACK");
+        assert.propertyVal(yield* Effect.flip(create), "reason", "exists");
+
+        const manifest = yield* backup.verify(archive);
+        assert.equal(manifest.environmentId, fixtureIdentity);
+        assert.equal(manifest.maxMigrationId, 111);
+        const names = manifest.sha256.map(({ name }) => name);
+        assert.isTrue(preservedFiles.every((name) => names.includes(name)));
+        assert.isFalse(excludedFiles.some((name) => names.includes(name)));
+        assert.isFalse(yield* fs.exists(fixture.target));
+
+        const restored = yield* backup.restore({
+          ...archive,
+          baseDir: fixture.target,
+          replace: false,
+          newIdentity: false,
+        });
+        assert.equal(restored.rollbackPath, undefined);
+        assert.equal(
+          yield* fs.readFileString(path.join(fixture.target, BACKUP_IDENTITY)),
+          fixtureIdentity + "\n",
+        );
+        assert.equal(
+          yield* fs.readFileString(path.join(fixture.target, "userdata/attachments/fixture.txt")),
+          "fixture",
+        );
+        const restoredDbPath = path.join(fixture.target, BACKUP_DATABASE);
+        assert.isFalse(yield* fs.exists(restoredDbPath + "-wal"));
+        assert.isFalse(yield* fs.exists(restoredDbPath + "-shm"));
+        const db = yield* openDb(restoredDbPath, true);
+        assert.deepEqual(db.prepare("PRAGMA journal_mode").get(), { journal_mode: "wal" });
+        assert.deepEqual(
+          db.prepare("SELECT max(migration_id) AS id FROM effect_sql_migrations").get(),
+          {
+            id: BUILD_MIGRATION_HEAD,
+          },
+        );
+        assert.deepEqual(
+          db.prepare("SELECT title FROM orchestration_v2_projection_threads").all(),
+          [{ title: "Saved thread" }],
+        );
+        const messages = db
+          .prepare(`
+        SELECT message_id FROM orchestration_v2_message_search AS search
+        JOIN orchestration_v2_projection_messages AS messages ON messages.rowid = search.rowid
+        WHERE orchestration_v2_message_search MATCH '"needle"'
+      `)
+          .all();
+        assert.deepEqual(messages, [{ message_id: "message-1" }]);
+
+        yield* Effect.gen(function* () {
+          const secrets = yield* ServerSecretStore.ServerSecretStore;
+          const saved = yield* secrets.get("fixture");
+          assert.isTrue(saved._tag === "Some" && Buffer.from(saved.value).equals(secretBytes));
+          const restoredKey = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+          assert.isTrue(restoredKey.publicKey === keyPair.publicKey);
+          const library = yield* PackageLibrary.PackageLibrary;
+          const guide = yield* library.readRevisionFile({
+            packageId: revision.packageId,
+            revisionId: revision.revisionId,
+            path: "docs/guide.md",
+          });
+          assert.equal(new TextDecoder().decode(guide), "Library backup fixture");
+        }).pipe(
+          Effect.provide(
+            Layer.merge(ServerSecretStore.layer, PackageLibrary.layer).pipe(
+              Layer.provide(ServerConfig.layerTest(fixture.root, fixture.target)),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect("refuses both an owned home and a recorded live PID", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+      const runtimePath = path.join(fixture.target, "userdata/server-runtime.json");
+      const restore = backup.restore({
+        ...archive,
+        baseDir: fixture.target,
+        replace: true,
+        newIdentity: false,
+      });
+      yield* writeFixture(fixture.target, "userdata/server-owner.sqlite", "");
+      const beforeLock = yield* snapshotHome(fixture.target);
+      yield* Effect.gen(function* () {
+        yield* ServerOwnership.holdServerOwnershipLock(runtimePath);
+        const error = yield* Effect.flip(restore);
+        assert.propertyVal(error, "reason", "live");
+      }).pipe(Effect.scoped);
+      assert.deepEqual(yield* snapshotHome(fixture.target), beforeLock);
+
+      yield* fs.remove(ServerOwnership.ownershipLockPath(path.dirname(runtimePath)));
+      const runtime = yield* makePersistedServerRuntimeState({
+        config: { host: undefined, devUrl: undefined },
+        port: 3773,
+      });
+      yield* persistServerRuntimeState({ path: runtimePath, state: runtime });
+      const before = yield* snapshotHome(fixture.target);
+      const error = yield* Effect.flip(restore);
+      assert.propertyVal(error, "reason", "live");
+      assert.deepEqual(yield* snapshotHome(fixture.target), before);
+    }),
+  );
+
+  it.effect.each([
+    { kind: "newer", id: BUILD_MIGRATION_HEAD + 1 },
+    { kind: "unknown", id: 100 },
+    { kind: "mismatched", id: 99 },
+    { kind: "missing", id: 98 },
+  ])("refuses a $kind migration without changing the target", ({ kind, id }) =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        if (kind === "mismatched") {
+          yield* sql`UPDATE effect_sql_migrations SET name = 'IncompatibleFixture'
+            WHERE migration_id = ${id}`;
+        } else if (kind === "missing") {
+          yield* sql`DELETE FROM effect_sql_migrations WHERE migration_id = ${id}`;
+        } else {
+          yield* sql`INSERT INTO effect_sql_migrations (migration_id, name, created_at)
+          VALUES (${id}, 'IncompatibleFixture', '2026-09-01T00:00:00.000Z')`;
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: fixture.dbPath })));
+
+      const absent = kind === "newer" || kind === "unknown";
+      const baseDir = absent ? path.join(fixture.target, "nested") : fixture.target;
+      if (!absent) yield* writeFixture(baseDir, "userdata/logs/old.log", "fixture");
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+      yield* backup.verify(archive);
+      const before = yield* snapshotHome(fixture.target);
+      const error = yield* Effect.flip(
+        backup.restore({ ...archive, baseDir, replace: true, newIdentity: false }),
+      );
+      expect.soft(error).toMatchObject({ reason: "schema", migrationId: id });
+      assert.deepEqual(yield* snapshotHome(fixture.target), before);
+    }),
+  );
+
+  it.effect("refuses an unsupported archive version without creating a target", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const header = Buffer.alloc(64);
+      header.write("T3BACKUP\x02");
+      yield* fs.writeFile(fixture.archivePath, header);
+      const before = yield* snapshotHome(fixture.target);
+      const error = yield* Effect.flip(
+        backup.restore({
+          archivePath: fixture.archivePath,
+          passphrase: fixture.passphrase,
+          baseDir: fixture.target,
+          replace: true,
+          newIdentity: false,
+        }),
+      );
+      assert.propertyVal(error, "reason", "format");
+      assert.deepEqual(yield* snapshotHome(fixture.target), before);
+    }),
+  );
+
+  it.effect.each([BACKUP_DATABASE, "userdata/secrets/fixture.bin"])(
+    "refuses occupied target state at %s without changing the target",
+    (name) =>
+      Effect.gen(function* () {
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        yield* writeFixture(fixture.target, name, "existing fixture");
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+        const before = yield* snapshotHome(fixture.target);
+        const error = yield* Effect.flip(
+          backup.restore({
+            ...archive,
+            baseDir: fixture.target,
+            replace: false,
+            newIdentity: false,
+          }),
+        );
+        assert.propertyVal(error, "reason", "occupied");
+        assert.deepEqual(yield* snapshotHome(fixture.target), before);
+      }),
+  );
+
+  it.effect("rechecks occupation under the lock and preserves a racing writer's state", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+      const dbPath = path.join(fixture.target, BACKUP_DATABASE);
+      const lockPath = ServerOwnership.ownershipLockPath(path.dirname(dbPath));
+      const fault = FileSystem.make({
+        ...fs,
+        lstat: (target) =>
+          target === dbPath
+            ? Effect.gen(function* () {
+                if (yield* fs.exists(lockPath)) yield* fs.writeFileString(dbPath, "racing fixture");
+                return yield* fs.lstat(target);
+              })
+            : fs.lstat(target),
+      });
+      const error = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
+        service.restore({
+          ...archive,
+          baseDir: fixture.target,
+          replace: false,
+          newIdentity: false,
+        }),
+      ).pipe(
+        Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+        Effect.provideService(FileSystem.FileSystem, fault),
+        Effect.flip,
+      );
+      assert.propertyVal(error, "reason", "occupied");
+      assert.equal(yield* fs.readFileString(dbPath), "racing fixture");
+      assert.deepEqual(yield* fs.readDirectory(fixture.target, { recursive: true }), [
+        "userdata",
+        BACKUP_DATABASE,
+      ]);
+    }),
+  );
+
+  it.effect("keeps moved state in a private rollback and rotates a clone's identity", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      const sourcePair = yield* Effect.gen(function* () {
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        return yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(fixture.root, fixture.baseDir)),
+          ),
+        ),
+      );
+
+      const clearedSecrets = [
+        "cloud-cli-desired-link",
+        "cloud-cli-oauth-token",
+        "cloud-endpoint-confirmed-origin",
+        "cloud-endpoint-http2-fallback",
+        "cloud-endpoint-runtime-config",
+        "cloud-health-jti-fixture",
+        "cloud-health-nonce-fixture",
+        "cloud-link-ed25519-private-key",
+        "cloud-link-ed25519-public-key",
+        "cloud-link-revoked",
+        "cloud-linked-user-id",
+        "cloud-mint-ed25519-public-key",
+        "cloud-mint-jti-fixture",
+        "cloud-mint-nonce-fixture",
+        "cloud-publish-agent-activity",
+        "cloud-hold-webhooks-while-offline",
+        "cloud-relay-environment-credential",
+        "cloud-relay-issuer",
+        "cloud-relay-url",
+        "dpop-proof-fixture",
+        "peer-link-fixture",
+        "peer-link-orphan",
+        "server-signing-key",
+        "mcp-oauth-signing-key",
+        "asset-access-signing-key",
+        "guest-share-signing-key",
+      ];
+      const retainedSecrets = [
+        "provider-auth-fixture",
+        "provider-config-fixture",
+        "provider-env-fixture",
+        "source-control-fixture",
+        "issue-tracker-fixture",
+        "usage-limit-source-fixture",
+        "text-generator-fixture",
+        "device-host-fixture",
+        "simlock-device-host-fixture",
+        "voice-cloud-fixture",
+        "secret-request-salt",
+        "secret-request-fixture",
+      ];
+      for (const name of [...clearedSecrets, ...retainedSecrets]) {
+        yield* writeFixture(fixture.baseDir, `userdata/secrets/${name}.bin`, "fixture");
+      }
+      const identityFiles = ["userdata/anonymous-id", "userdata/environment-id.recovery"];
+      for (const name of [...identityFiles, "userdata/settings.json"]) {
+        yield* writeFixture(fixture.baseDir, name, "fixture");
+      }
+      const retainedServiceEnv = "# fixture config\nPROVIDER_API_KEY=fixture\n";
+      const serviceEnv =
+        retainedServiceEnv +
+        'export T3CODE_DEV_AUTH_TOKEN="fixture\nfixture"\nTUNNEL_TOKEN=fixture\ntunnel_token_file=fixture\n';
+      yield* writeFixture(fixture.baseDir, "service.env", serviceEnv);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const db = yield* openDb(fixture.dbPath);
+          db.exec(`
+            INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+              VALUES ('session-fixture', 'client-fixture', '[]', 'bearer-access-token',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, created_at, expires_at)
+              VALUES ('pair-fixture', 'fixture', 'bearer-access-token', '[]', 'client-fixture',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO auth_connect_devices (proof_key_thumbprint, approved_at)
+              VALUES ('device-fixture', '2026-09-01T00:00:00.000Z');
+            INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest, removed_at)
+              VALUES ('enrollment-fixture', '{}', 'fixture', NULL),
+                ('removed-fixture', '{}', 'fixture', '2026-09-01T00:00:00.000Z');
+            INSERT INTO auth_team_host_links (enrollment_id, approval_id, team_id, team_name, profile,
+                permissions_json, challenge_jti, challenge_digest, approved_at, removed_at)
+              VALUES ('enrollment-fixture', 'active-approval', 'team-fixture', 'Team fixture', 'viewer',
+                '[]', 'active-challenge', 'active-digest', '2026-09-01T00:00:00.000Z', NULL),
+                ('enrollment-fixture', 'removed-approval', 'team-fixture', 'Team fixture', 'viewer',
+                '[]', 'removed-challenge', 'removed-digest', '2026-08-01T00:00:00.000Z',
+                '2026-08-02T00:00:00.000Z');
+            INSERT INTO auth_team_host_replay_uses (kind, namespace, jti, expires_at)
+              VALUES ('assertion', 'enrollment-fixture', 'fixture', '2099-09-01T00:00:00.000Z');
+            INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access,
+                linked_at, expires_at)
+              VALUES ('peer-fixture', 'peer-link-fixture', 'Peer fixture', '[]', 'read-only',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id,
+                workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+                created_by, creation_source, created_at, updated_at, last_run_status, run_count,
+                webhook_token, webhook_secret)
+              VALUES ('task-fixture', 'Fixture', 'Fixture', 0, '{"type":"webhook"}', 'project-fixture',
+                '{}', '{}', 'default', 'default', 'fixture', 'fixture', '2026-09-01T00:00:00.000Z',
+                '2026-09-01T00:00:00.000Z', 'idle', 0, 'fixture', 'fixture');
+          `);
+        }),
+      );
+
+      yield* writeFixture(fixture.baseDir, "userdata/attachments/excluded.txt", "excluded");
+      const oldState = [
+        BACKUP_DATABASE,
+        BACKUP_DATABASE + "-wal",
+        BACKUP_DATABASE + "-shm",
+        "userdata/secrets/old.bin",
+        "userdata/settings.json",
+        "userdata/attachments/old.txt",
+      ];
+      for (const name of oldState) yield* writeFixture(fixture.target, name, "old fixture");
+      yield* writeFixture(fixture.target, "userdata/logs/old.log", "untouched fixture");
+      const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+      yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: false });
+      const restore = { ...archive, baseDir: fixture.target, newIdentity: true };
+      const error = yield* Effect.flip(backup.restore({ ...restore, replace: false }));
+      assert.propertyVal(error, "reason", "occupied");
+      assert.equal(
+        yield* fs.readFileString(path.join(fixture.target, BACKUP_DATABASE)),
+        "old fixture",
+      );
+
+      const result = yield* backup.restore({ ...restore, replace: true });
+      const recovery = path.join(fixture.root, "recovery");
+      yield* backup.restore({ ...archive, baseDir: recovery, replace: false, newIdentity: false });
+      const rollbackPath = result.rollbackPath;
+      assert.isDefined(rollbackPath);
+      for (const name of oldState) {
+        assert.isTrue((yield* fs.readFileString(path.join(rollbackPath!, name))) === "old fixture");
+      }
+      if ((yield* HostProcess.Platform) !== "win32") {
+        assert.equal((yield* fs.stat(rollbackPath!)).mode & 0o777, 0o700);
+        assert.equal(
+          (yield* fs.stat(path.join(fixture.target, BACKUP_DATABASE))).mode & 0o777,
+          0o600,
+        );
+      }
+      assert.isFalse(yield* fs.exists(path.join(fixture.target, BACKUP_DATABASE + "-wal")));
+      assert.isFalse(
+        yield* fs.exists(path.join(fixture.target, "userdata/attachments/excluded.txt")),
+      );
+      assert.equal(
+        yield* fs.readFileString(path.join(fixture.target, "userdata/logs/old.log")),
+        "untouched fixture",
+      );
+      const id = yield* fs.readFileString(path.join(fixture.target, BACKUP_IDENTITY));
+      assert.match(id.trim(), /^[0-9a-f-]{36}$/);
+      assert.notEqual(id.trim(), fixtureIdentity);
+      assert.isTrue(
+        yield* fs.exists(
+          path.join(fixture.target, "userdata/secrets/cloud-link-ed25519-key-pair.bin"),
+        ),
+      );
+      const pair = yield* Effect.gen(function* () {
+        const secrets = yield* ServerSecretStore.ServerSecretStore;
+        return yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(ServerConfig.layerTest(fixture.root, fixture.target)),
+          ),
+        ),
+      );
+      assert.isTrue(pair.publicKey !== sourcePair.publicKey);
+
+      for (const [baseDir, clone] of [
+        [fixture.target, true],
+        [recovery, false],
+      ] as const) {
+        for (const name of clearedSecrets) {
+          expect
+            .soft(yield* fs.exists(path.join(baseDir, `userdata/secrets/${name}.bin`)), name)
+            .toBe(!clone);
+        }
+        for (const name of retainedSecrets) {
+          expect
+            .soft(
+              (yield* fs.readFileString(path.join(baseDir, `userdata/secrets/${name}.bin`))) ===
+                "fixture",
+              name,
+            )
+            .toBe(true);
+        }
+        for (const name of identityFiles) {
+          expect.soft(yield* fs.exists(path.join(baseDir, name)), name).toBe(!clone);
+        }
+        expect
+          .soft(
+            (yield* fs.readFileString(path.join(baseDir, "service.env"))) ===
+              (clone ? retainedServiceEnv : serviceEnv),
+            "service.env keeps unrelated settings only in a clone",
+          )
+          .toBe(true);
+        assert.isTrue(
+          (yield* fs.readFileString(path.join(baseDir, "userdata/settings.json"))) === "fixture",
+        );
+        const db = yield* openDb(path.join(baseDir, BACKUP_DATABASE), true);
+        for (const [table, originalRows] of [
+          ["auth_sessions", 1],
+          ["auth_pairing_links", 1],
+          ["auth_connect_devices", 1],
+          ["auth_team_host_enrollments", 2],
+          ["auth_team_host_links", 2],
+          ["auth_team_host_replay_uses", 1],
+          ["peer_environment_links", 1],
+        ] as const) {
+          expect
+            .soft(db.prepare(`SELECT count(*) AS rows FROM ${table}`).get()?.rows, table)
+            .toBe(clone ? 0 : originalRows);
+        }
+        const webhook = db
+          .prepare("SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id = ?")
+          .get("task-fixture");
+        expect
+          .soft(webhook?.webhook_token === "fixture", "source webhook URL credential")
+          .toBe(!clone);
+        if (clone) {
+          expect
+            .soft(
+              typeof webhook?.webhook_token === "string" &&
+                /^[\w-]{43}$/.test(webhook.webhook_token),
+              "new webhook URL credential",
+            )
+            .toBe(true);
+        }
+        assert.isTrue(webhook?.webhook_secret === "fixture");
+      }
+    }),
+  );
+
+  it.effect("rejects authenticated data that is not a valid SQLite snapshot", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const backup = yield* EnvironmentBackup.EnvironmentBackup;
+      const fixture = yield* setup();
+      yield* fs.writeFileString(fixture.dbPath, "fixture, not a database");
+      const { archivePath, passphrase } = fixture;
+      yield* Effect.promise(() =>
+        writeBackupArchive(
+          archivePath,
+          passphrase,
+          packBackupTar(
+            [
+              { name: BACKUP_DATABASE, path: fixture.dbPath },
+              { name: BACKUP_IDENTITY, path: path.join(fixture.baseDir, BACKUP_IDENTITY) },
+            ],
+            {
+              formatVersion: 1,
+              serverVersion: "test",
+              environmentId: fixtureIdentity,
+              maxMigrationId: 0,
+              migrations: [],
+            },
+          ),
+        ),
+      );
+      assert.propertyVal(
+        yield* Effect.flip(backup.verify({ archivePath, passphrase })),
+        "reason",
+        "database",
+      );
+    }),
+  );
+
+  it.effect.each(["existing", "absent"] as const)(
+    "preserves an %s target when publication fails partway through",
+    (targetState) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        const settings = "userdata/settings.json";
+        const library = "userdata/library/revisions";
+        yield* writeFixture(fixture.baseDir, settings, "archived fixture");
+        yield* writeFixture(fixture.baseDir, `${library}/fixture`, "archived revision");
+        const baseDir =
+          targetState === "absent" ? path.join(fixture.target, "nested") : fixture.target;
+        if (targetState === "existing") {
+          yield* writeFixture(baseDir, settings, "previous fixture");
+          yield* writeFixture(baseDir, BACKUP_DATABASE, "previous database");
+          yield* fs.chmod(path.join(baseDir, "userdata"), 0o755);
+        }
+        const archive = { archivePath: fixture.archivePath, passphrase: fixture.passphrase };
+        yield* backup.create({ ...archive, baseDir: fixture.baseDir, includeAttachments: true });
+
+        const targetLibrary = path.join(baseDir, library);
+        const before = yield* snapshotHome(fixture.target);
+        const fault = FileSystem.make({
+          ...fs,
+          rename: (from, to) =>
+            to === targetLibrary
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    pathOrDescriptor: to,
+                  }),
+                )
+              : fs.rename(from, to),
+        });
+        const error = yield* EnvironmentBackup.EnvironmentBackup.use((service) =>
+          service.restore({ ...archive, baseDir, replace: true, newIdentity: false }),
+        ).pipe(
+          Effect.provide(Layer.fresh(EnvironmentBackup.layer)),
+          Effect.provideService(FileSystem.FileSystem, fault),
+          Effect.flip,
+        );
+
+        assert.propertyVal(error, "reason", "publish");
+        assert.deepEqual(yield* snapshotHome(fixture.target), before);
+      }),
+  );
+
+  it.effect(
+    "rejects forged backups containing managed OMP gateway profile databases or sidecars",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        const privateMembers = [
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-wal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-shm",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-journal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite.lock",
+        ] as const;
+        for (const member of privateMembers) {
+          assert.isFalse(isBackupMemberName(member));
+        }
+
+        const forgedPath = path.join(fixture.baseDir, privateMembers[0]);
+        yield* writeFixture(fixture.baseDir, privateMembers[0], "synthetic-private-auth-db");
+        const { archivePath, passphrase } = fixture;
+        const packReason = yield* Effect.tryPromise({
+          try: () =>
+            writeBackupArchive(
+              archivePath,
+              passphrase,
+              packBackupTar(
+                [
+                  { name: BACKUP_DATABASE, path: fixture.dbPath },
+                  { name: BACKUP_IDENTITY, path: path.join(fixture.baseDir, BACKUP_IDENTITY) },
+                  { name: privateMembers[0], path: forgedPath },
+                ],
+                {
+                  formatVersion: 1,
+                  serverVersion: "test",
+                  environmentId: fixtureIdentity,
+                  maxMigrationId: BUILD_MIGRATION_HEAD,
+                  migrations: [],
+                },
+              ),
+            ),
+          catch: (cause) =>
+            typeof cause === "object" && cause !== null && "reason" in cause
+              ? String(cause.reason)
+              : String(cause),
+        }).pipe(Effect.flip);
+        assert.strictEqual(packReason, "entry");
+
+        const makeRawTarMember = (name: string, body: Buffer) => {
+          const header = Buffer.alloc(512);
+          header.write(name);
+          header.write("0000600\0", 100);
+          header.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
+          header.fill(32, 148, 156);
+          header.write("0", 156);
+          header.write("ustar\x0000", 257);
+          const checksum = header.reduce((sum, byte) => sum + byte, 0);
+          header.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148);
+          return [header, body, Buffer.alloc((512 - (body.length % 512)) % 512)];
+        };
+        async function* forgedTar() {
+          for (const chunk of makeRawTarMember(
+            privateMembers[0],
+            Buffer.from("synthetic-private-auth-db"),
+          )) {
+            yield chunk;
+          }
+          yield Buffer.alloc(1024);
+        }
+        const forgedArchivePath = path.join(fixture.root, "forged.t3backup");
+        yield* Effect.promise(() => writeBackupArchive(forgedArchivePath, passphrase, forgedTar()));
+
+        assert.propertyVal(
+          yield* Effect.flip(backup.verify({ archivePath: forgedArchivePath, passphrase })),
+          "reason",
+          "entry",
+        );
+        assert.propertyVal(
+          yield* Effect.flip(
+            backup.restore({
+              archivePath: forgedArchivePath,
+              passphrase,
+              baseDir: fixture.target,
+              replace: false,
+              newIdentity: false,
+            }),
+          ),
+          "reason",
+          "entry",
+        );
+      }),
+  );
+});

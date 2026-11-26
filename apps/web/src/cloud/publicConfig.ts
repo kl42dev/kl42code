@@ -1,8 +1,9 @@
+import { isWsReleaseVersion } from "@t3tools/shared/cliRelease";
 import {
   clerkFrontendApiHostnameFromPublishableKey,
   relayClerkTokenOptions,
 } from "@t3tools/shared/relayAuth";
-import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
+import { normalizeSecureRelayUrl, normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 export class CloudPublicConfigMissingError extends Schema.TaggedError<CloudPublicConfigMissingError>()(
@@ -45,17 +46,21 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
   const wsConnectUrl = trimNonEmpty(
     import.meta.env.VITE_T3CODE_WS_CONNECT_URL as string | undefined,
   );
+  const wsConnect =
+    wsConnectUrl !== null || isWsReleaseVersion(import.meta.env.APP_VERSION ?? "")
+      ? { url: normalizeWsConnectUrl(wsConnectUrl ?? "") }
+      : null;
   return {
     clerkPublishableKey: trimNonEmpty(
       import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined,
     ),
     clerkJwtTemplate: trimNonEmpty(import.meta.env.VITE_CLERK_JWT_TEMPLATE as string | undefined),
-    relayUrl: wsConnectUrl
+    relayUrl: wsConnect
       ? null
       : normalizeSecureRelayUrl(
           (import.meta.env.VITE_T3CODE_RELAY_URL as string | undefined) ?? "",
         ),
-    wsConnect: wsConnectUrl ? { url: normalizeSecureRelayUrl(wsConnectUrl) } : null,
+    wsConnect,
     relayTracing: {
       tracesUrl: normalizeSecureUrl(
         (import.meta.env.VITE_RELAY_OTLP_TRACES_URL as string | undefined) ?? "",
@@ -135,10 +140,6 @@ export function resolveRelayClerkTokenOptions() {
   return relayClerkTokenOptions(clerkJwtTemplate);
 }
 
-export function hasWsConnectPublicConfig(): boolean {
-  return resolveCloudPublicConfig().wsConnect !== null;
-}
-
-export function hasConnectRegistryPublicConfig(): boolean {
-  return Boolean(resolveCloudPublicConfig().wsConnect?.url) || hasCloudPublicConfig();
+export function isWsConnectAvailable(): boolean {
+  return !hasCloudPublicConfig();
 }

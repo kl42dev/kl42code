@@ -20,6 +20,7 @@ import {
 import { makeChildStdio, makeStderrTail, makeTerminationError } from "./_internal/stdio.ts";
 
 export interface CodexAppServerClientOptions {
+  readonly redactDiagnostics?: <A>(value: A) => A;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
   readonly logger?: (
@@ -229,6 +230,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     ...(options.logIncoming !== undefined ? { logIncoming: options.logIncoming } : {}),
     ...(options.logOutgoing !== undefined ? { logOutgoing: options.logOutgoing } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.redactDiagnostics ? { redactDiagnostics: options.redactDiagnostics } : {}),
     onNotification: dispatchNotification,
     onRequest: dispatchRequest,
     onTermination: (error) => Deferred.fail(termination, error).pipe(Effect.asVoid),
@@ -316,6 +318,11 @@ const makeChildProcessClient = Effect.fn(
   return yield* make(
     makeChildStdio(handle, stderrTail.awaitDrained),
     options,
-    makeTerminationError(handle, stderrTail.read),
+    makeTerminationError(
+      handle,
+      options.redactDiagnostics
+        ? stderrTail.read.pipe(Effect.map(options.redactDiagnostics))
+        : stderrTail.read,
+    ),
   );
 });

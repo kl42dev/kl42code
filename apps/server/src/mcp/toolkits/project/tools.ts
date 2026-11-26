@@ -12,6 +12,7 @@ import {
   RuntimeMode,
   ProviderInteractionMode,
   Project,
+  ProjectContextDefaults,
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectId,
@@ -68,6 +69,7 @@ const ProjectListTool = Tool.make("t3_project_list", {
   .annotate(Tool.Destructive, false);
 const ProjectReadTool = Tool.make("t3_project_read", {
   ...shared,
+  success: Schema.Struct({ ...Project.fields, ...ProjectContextDefaults.fields }),
   description: "Read one project: workspace and saved scripts.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,

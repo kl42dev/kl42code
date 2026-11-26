@@ -12,8 +12,10 @@ import {
 } from "@t3tools/contracts";
 import {
   TEAM_HOST_PERMISSIONS,
+  type TeamHostApprovedLink,
   type TeamHostEnrollmentId,
   type TeamHostSession,
+  type TeamHostTeamId,
   teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
@@ -466,6 +468,16 @@ export class SessionStore extends Context.Service<
     readonly removeTeamEnrollment: (
       id: TeamHostEnrollmentId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
+    readonly approveTeamLink: (input: {
+      readonly link: TeamHostApprovedLink;
+      readonly challengeJti: string;
+      readonly challengeDigest: string;
+      readonly expiresAtSeconds: number;
+    }) => Effect.Effect<"accepted" | "expired" | "conflict", SessionCredentialInternalError>;
+    readonly removeTeamLink: (
+      enrollmentId: TeamHostEnrollmentId,
+      teamId: TeamHostTeamId,
+    ) => Effect.Effect<"detached" | "absent" | "conflict", SessionCredentialInternalError>;
     readonly isTeamSessionActive: (
       sessionId: AuthSessionId,
       deadlineNanos: bigint,
@@ -614,7 +626,15 @@ function toAuthClientSession(input: Omit<AuthClientSession, "current">): AuthCli
 function teamHostFromRow(row: AuthSessions.AuthSessionRecord): TeamHostSession | undefined {
   if (row.teamEnrollmentId === null) return undefined;
   const profile = teamHostProfileForPermissions(row.scopes);
-  return profile === undefined ? undefined : { enrollmentId: row.teamEnrollmentId, profile };
+  if (profile === undefined) return undefined;
+  if ((row.teamId === null) !== (row.teamApprovalId === null)) return undefined;
+  return {
+    enrollmentId: row.teamEnrollmentId,
+    profile,
+    ...(row.teamId !== null && row.teamApprovalId !== null
+      ? { teamId: row.teamId, approvalId: row.teamApprovalId }
+      : {}),
+  };
 }
 
 function teamHostSessionFields(row: AuthSessions.AuthSessionRecord) {
@@ -846,7 +866,14 @@ const make = Effect.gen(function* () {
       issuedAt,
       expiresAt: sessionExpiresAt,
       ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-      ...(team ? { teamEnrollmentId: team.teamHost.enrollmentId } : {}),
+      ...(team
+        ? {
+            teamEnrollmentId: team.teamHost.enrollmentId,
+            ...(team.teamHost.teamId !== undefined && team.teamHost.approvalId !== undefined
+              ? { teamId: team.teamHost.teamId, teamApprovalId: team.teamHost.approvalId }
+              : {}),
+          }
+        : {}),
     } satisfies AuthSessions.CreateAuthSessionInput;
     const issued = {
       sessionId,
@@ -922,9 +949,13 @@ const make = Effect.gen(function* () {
   const issueTeam: SessionStore["Service"]["issueTeam"] = Effect.fn("SessionStore.issueTeam")(
     function* (input) {
       const { teamHost, assertion, proof } = input;
+      const subject =
+        teamHost.teamId === undefined
+          ? `team-host:${encodeURIComponent(teamHost.enrollmentId)}:${encodeURIComponent(input.accountId)}`
+          : `team-host:${encodeURIComponent(teamHost.enrollmentId)}:${encodeURIComponent(teamHost.teamId)}:${encodeURIComponent(input.accountId)}`;
       const { issued, sessionRecord } = yield* prepareSession(
         {
-          subject: `team-host:${encodeURIComponent(teamHost.enrollmentId)}:${encodeURIComponent(input.accountId)}`,
+          subject,
           method: "dpop-access-token",
           scopes: TEAM_HOST_PERMISSIONS[teamHost.profile],
           proofKeyThumbprint: proof.thumbprint,
@@ -946,6 +977,19 @@ const make = Effect.gen(function* () {
             }
             if (!(yield* enrollments.isActive(teamHost.enrollmentId))) {
               return yield* new TeamSessionRedemptionError({ reason: "inactive" });
+            }
+            if (teamHost.approvalId !== undefined) {
+              if (
+                teamHost.teamId === undefined ||
+                !(yield* enrollments.isLinkActive({
+                  enrollmentId: teamHost.enrollmentId,
+                  teamId: teamHost.teamId,
+                  approvalId: teamHost.approvalId,
+                  profile: teamHost.profile,
+                }))
+              ) {
+                return yield* new TeamSessionRedemptionError({ reason: "inactive" });
+              }
             }
             // Keep markers past proof expiry to tolerate a host clock correction.
             const pruneBefore = DateTime.subtract(now, { days: 1 });
@@ -999,6 +1043,58 @@ const make = Effect.gen(function* () {
       if (removed === undefined) return false;
       yield* publishRevoked(removed);
       return true;
+    },
+    Effect.uninterruptible,
+    teamWriteLock.withPermits(1),
+    Effect.mapError((cause) => new TeamEnrollmentRevocationError({ cause })),
+  );
+
+  const approveTeamLink: SessionStore["Service"]["approveTeamLink"] = Effect.fn(
+    "SessionStore.approveTeamLink",
+  )(
+    function* (input) {
+      const outcome = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const result = yield* enrollments.approveLink({ ...input, now });
+          if (result.status !== "accepted") {
+            return { status: result.status, revoked: [] as ReadonlyArray<AuthSessionId> };
+          }
+          const revoked = result.superseded
+            ? yield* authSessions.revokeByTeamLink(input.link.enrollmentId, input.link.teamId, now)
+            : [];
+          return { status: "accepted" as const, revoked };
+        }),
+      );
+      if (outcome.revoked.length > 0) {
+        yield* publishRevoked(outcome.revoked);
+      }
+      return outcome.status;
+    },
+    Effect.uninterruptible,
+    teamWriteLock.withPermits(1),
+    Effect.mapError((cause) => new TeamEnrollmentRevocationError({ cause })),
+  );
+
+  const removeTeamLink: SessionStore["Service"]["removeTeamLink"] = Effect.fn(
+    "SessionStore.removeTeamLink",
+  )(
+    function* (enrollmentId, teamId) {
+      const outcome = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const status = yield* enrollments.detachLink({ enrollmentId, teamId, now });
+          if (status !== "detached") {
+            return { status, revoked: [] as ReadonlyArray<AuthSessionId> };
+          }
+          const revoked = yield* authSessions.revokeByTeamLink(enrollmentId, teamId, now);
+          return { status, revoked };
+        }),
+      );
+      if (outcome.revoked.length > 0) {
+        yield* publishRevoked(outcome.revoked);
+      }
+      return outcome.status;
     },
     Effect.uninterruptible,
     teamWriteLock.withPermits(1),
@@ -1282,6 +1378,8 @@ const make = Effect.gen(function* () {
       if (
         Option.isNone(row) ||
         row.value.teamEnrollmentId !== input.teamHost.enrollmentId ||
+        (row.value.teamId ?? undefined) !== input.teamHost.teamId ||
+        (row.value.teamApprovalId ?? undefined) !== input.teamHost.approvalId ||
         row.value.revokedAt !== null ||
         input.audience !== "rpc" ||
         !input.proofKeyThumbprint ||
@@ -1624,6 +1722,8 @@ const make = Effect.gen(function* () {
     issue,
     issueTeam,
     removeTeamEnrollment,
+    approveTeamLink,
+    removeTeamLink,
     isTeamSessionActive,
     renew,
     extend,

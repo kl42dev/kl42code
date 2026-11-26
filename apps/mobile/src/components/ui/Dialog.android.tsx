@@ -20,9 +20,19 @@ import { useSyncExternalStore } from "react";
 import { m } from "../../i18n/messages";
 import { themeColorWithContrast } from "../../lib/mobileTheme";
 import type { Alert, AlertButton } from "react-native";
-import type { ConfirmDialogRequest, TextInputDialogRequest } from "./Dialog.types";
+import type {
+  ChoiceDialogOption,
+  ChoiceDialogRequest,
+  ConfirmDialogRequest,
+  TextInputDialogRequest,
+} from "./Dialog.types";
 
-export type { ConfirmDialogRequest, TextInputDialogRequest } from "./Dialog.types";
+export type {
+  ChoiceDialogOption,
+  ChoiceDialogRequest,
+  ConfirmDialogRequest,
+  TextInputDialogRequest,
+} from "./Dialog.types";
 
 type AlertRequest = {
   readonly title: Parameters<typeof Alert.alert>[0];
@@ -33,6 +43,7 @@ type AlertRequest = {
 
 type DialogRequest =
   | { readonly kind: "alert"; readonly request: AlertRequest }
+  | { readonly kind: "choose"; readonly request: ChoiceDialogRequest }
   | { readonly kind: "confirm"; readonly request: ConfirmDialogRequest }
   | { readonly kind: "text-input"; readonly request: TextInputDialogRequest };
 
@@ -99,6 +110,10 @@ export function prompt(request: TextInputDialogRequest): void {
   submitRequest({ kind: "text-input", request });
 }
 
+export function choose(request: ChoiceDialogRequest): void {
+  submitRequest({ kind: "choose", request });
+}
+
 export function Host() {
   const gt = useGT();
   const presented = useSyncExternalStore(subscribe, getPresented, getPresented);
@@ -116,6 +131,36 @@ export function Host() {
       presented.request.onConfirm(nativeInputValue ?? presented.request.initialValue);
     }
   };
+
+  if (presented?.kind === "choose") {
+    return (
+      <DialogPresentation
+        key={presented.id}
+        request={{
+          title: presented.request.title,
+          message: presented.request.message,
+          cancelText: presented.request.cancelText,
+          confirmText: "",
+        }}
+        choiceOptions={presented.request.options}
+        onChoiceSelect={(option) => {
+          if (!dismiss(presented.id)) return;
+          option.onSelect();
+        }}
+        alertActions={[
+          {
+            text: presented.request.cancelText ?? gt("Cancel"),
+            style: "cancel",
+            onPress: handleCancel,
+          },
+        ]}
+        dismissable
+        onAlertAction={() => handleCancel()}
+        onCancel={handleCancel}
+        onConfirm={handleConfirm}
+      />
+    );
+  }
 
   if (presented?.kind === "alert") {
     return (
@@ -177,7 +222,8 @@ function DialogPresentation(props: DialogPresentationProps) {
   const destructiveFill = themeColorWithContrast(colors["--color-danger-foreground"], "#ffffff");
   const renderAction = (action: AlertButton, index: number) => {
     const isDestructive = action.style === "destructive";
-    const isPrimary = isDestructive || index === actions.length - 1;
+    const isCancel = action.style === "cancel";
+    const isPrimary = !isCancel && (isDestructive || index === actions.length - 1);
     const Component = isPrimary ? Button : OutlinedButton;
     return (
       <Component
@@ -227,7 +273,27 @@ function DialogPresentation(props: DialogPresentationProps) {
             <Text style={titleTypography}>{props.request.title}</Text>
           </Column>
         </AlertDialog.Title>
-        {props.inputInitialValue !== undefined ? (
+        {props.choiceOptions !== undefined ? (
+          <AlertDialog.Text>
+            <Column modifiers={[verticalScroll()]} verticalArrangement={{ spacedBy: 8 }}>
+              {props.request.message ? (
+                <Text style={bodyTypography}>{props.request.message}</Text>
+              ) : null}
+              {props.choiceOptions.map((option) => (
+                <OutlinedButton
+                  key={option.id ?? option.label}
+                  onClick={() => props.onChoiceSelect?.(option)}
+                  colors={{
+                    containerColor: "#00000000",
+                    contentColor: colors["--color-foreground"],
+                  }}
+                >
+                  <Text style={bodyTypography}>{option.label}</Text>
+                </OutlinedButton>
+              ))}
+            </Column>
+          </AlertDialog.Text>
+        ) : props.inputInitialValue !== undefined ? (
           <AlertDialog.Text>
             <Column verticalArrangement={{ spacedBy: 16 }}>
               {props.request.message ? (
@@ -287,6 +353,8 @@ function DialogPresentation(props: DialogPresentationProps) {
 interface DialogPresentationProps {
   readonly alertActions?: readonly AlertButton[];
   readonly onAlertAction?: (action: AlertButton) => void;
+  readonly choiceOptions?: readonly ChoiceDialogOption[];
+  readonly onChoiceSelect?: (option: ChoiceDialogOption) => void;
   readonly dismissable?: boolean;
   readonly request: Pick<
     ConfirmDialogRequest,

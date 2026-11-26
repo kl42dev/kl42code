@@ -11,8 +11,14 @@ import {
   mergeToolActivityData,
 } from "@t3tools/shared/toolActivity";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import { boundProviderWebSnippet } from "@t3tools/provider-core/server/providerMediaText";
 import type {
+  ContextPolicyCapability,
+  ContextPolicyNegotiation,
+  ModelSelection,
+  OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadNativeMetadata,
+  ProviderSessionId,
   ThreadTokenUsageSnapshot,
   ToolLifecycleItemType,
 } from "@t3tools/contracts";
@@ -669,7 +675,10 @@ function boundToolCallOutputText(text: string): string {
 const RAW_OUTPUT_TEXT_FIELDS = ["content", "stdout", "stderr", "output"] as const;
 
 // rawOutput can duplicate cumulative output and bypass content limits.
-function boundToolCallRawOutput(rawOutput: unknown): unknown {
+function boundToolCallRawOutput(rawOutput: unknown, webFetch: boolean): unknown {
+  if (webFetch && typeof rawOutput === "string" && rawOutput.length > TOOL_CALL_CONTENT_MAX_CHARS) {
+    return boundProviderWebSnippet(rawOutput);
+  }
   if (!isRecord(rawOutput)) {
     return rawOutput;
   }
@@ -678,7 +687,7 @@ function boundToolCallRawOutput(rawOutput: unknown): unknown {
   for (const field of RAW_OUTPUT_TEXT_FIELDS) {
     const value = rawOutput[field];
     if (typeof value === "string" && value.length > TOOL_CALL_CONTENT_MAX_CHARS) {
-      bounded[field] = boundToolCallOutputText(value);
+      bounded[field] = webFetch ? boundProviderWebSnippet(value) : boundToolCallOutputText(value);
       changed = true;
     }
   }
@@ -721,6 +730,7 @@ function boundToolCallContentEntries(
 
 function extractTextContentFromToolCallContent(
   content: ReadonlyArray<EffectAcpSchema.ToolCallContent> | null | undefined,
+  webFetch: boolean,
 ): ExtractedToolCallContent {
   if (!content) {
     return { text: undefined, content: undefined };
@@ -736,6 +746,17 @@ function extractTextContentFromToolCallContent(
     return { text: undefined, content: boundToolCallContentEntries(content) };
   }
   const joined = chunks.join("\n");
+  if (webFetch && joined.length > TOOL_CALL_CONTENT_MAX_CHARS) {
+    // Tail clipping can remove a data URL's prefix and leave its payload behind.
+    const text = boundProviderWebSnippet(joined);
+    return {
+      text,
+      content: [
+        ...content.filter((entry) => toolCallContentText(entry) === undefined),
+        { type: "content", content: { type: "text", text } },
+      ],
+    };
+  }
   const tail = retainedToolCallOutputTail(joined);
   if (tail === undefined) {
     return { text: joined, content: boundToolCallContentEntries(content) };
@@ -837,6 +858,7 @@ function makeToolCallState(
   },
   options?: {
     readonly fallbackStatus?: "pending" | "inProgress" | "completed" | "failed";
+    readonly trackedKind?: string | undefined;
   },
 ): AcpToolCallState | undefined {
   const toolCallId = input.toolCallId.trim();
@@ -846,7 +868,8 @@ function makeToolCallState(
   const title = input.title?.trim() || undefined;
   const kind = normalizeToolKind(input.kind);
   const command = extractToolCallCommand(input.rawInput, title, kind);
-  const extractedContent = extractTextContentFromToolCallContent(input.content);
+  const webFetch = (input.kind === undefined ? options?.trackedKind : kind) === "fetch";
+  const extractedContent = extractTextContentFromToolCallContent(input.content, webFetch);
   const textContent = extractedContent.text;
   const normalizedTitle =
     title && title.toLowerCase() !== "terminal" && title.toLowerCase() !== "tool call"
@@ -885,7 +908,7 @@ function makeToolCallState(
     data.meta = input._meta;
   }
   if (input.rawOutput !== undefined) {
-    data.rawOutput = boundToolCallRawOutput(input.rawOutput);
+    data.rawOutput = boundToolCallRawOutput(input.rawOutput, webFetch);
   }
   if (input.content != null) {
     data.content = sanitizeAcpToolCallContent(extractedContent.content ?? input.content);
@@ -934,6 +957,7 @@ function parseTypedToolCallState(
   event: AcpToolCallUpdate,
   options?: {
     readonly fallbackStatus?: "pending" | "inProgress" | "completed" | "failed";
+    readonly trackedKind?: string | undefined;
   },
 ): AcpToolCallState | undefined {
   return makeToolCallState(
@@ -1432,7 +1456,10 @@ function boundToolCallRawPayload(
   };
 }
 
-export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotification): {
+export function parseSessionUpdateEvent(
+  params: EffectAcpSchema.SessionNotification,
+  trackedKind?: string,
+): {
   readonly modeId?: string;
   readonly events: ReadonlyArray<AcpParsedSessionEvent>;
 } {
@@ -1564,7 +1591,7 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       break;
     }
     case "tool_call_update": {
-      const toolCall = parseTypedToolCallState(upd);
+      const toolCall = parseTypedToolCallState(upd, { trackedKind });
       if (toolCall) {
         events.push({
           _tag: "ToolCallUpdated",
@@ -1697,4 +1724,132 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
   }
 
   return { ...(modeId !== undefined ? { modeId } : {}), events };
+}
+
+export const ACP_NEGOTIATED_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  requiresSessionCheck: true,
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
+export const ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY = {
+  mode: "none",
+  thresholds: 0,
+  canDisableRoutine: false,
+} as const satisfies ContextPolicyCapability;
+
+export function buildAcpContextPolicyNegotiation(input: {
+  readonly compactsContext: boolean;
+  readonly compactSessionSupported?: boolean;
+  readonly compactViaAdvertisedCommand?: boolean;
+  readonly advertisedCommandNames?: ReadonlySet<string>;
+  readonly providerSessionId: ProviderSessionId;
+  readonly providerThread: Pick<OrchestrationV2ProviderThread, "id" | "status" | "nativeThreadRef">;
+  readonly activeSessionId: string | null;
+  readonly generation: string | undefined;
+  readonly modelSelection: ModelSelection;
+}): ContextPolicyNegotiation | undefined {
+  if (!input.compactsContext) return undefined;
+  const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId;
+  if (
+    input.generation === undefined ||
+    input.generation.trim().length === 0 ||
+    nativeThreadId === undefined ||
+    nativeThreadId === null ||
+    nativeThreadId.trim().length === 0 ||
+    input.activeSessionId !== nativeThreadId ||
+    input.providerThread.status === "error" ||
+    input.providerThread.status === "closed" ||
+    input.providerThread.status === "archived"
+  ) {
+    return undefined;
+  }
+  const canCompact =
+    input.compactSessionSupported !== undefined
+      ? input.compactSessionSupported
+      : input.compactViaAdvertisedCommand === true
+        ? input.advertisedCommandNames?.has("compact") === true
+        : false;
+  return {
+    attachment: {
+      providerSessionId: input.providerSessionId,
+      providerThreadId: input.providerThread.id,
+      nativeThreadId,
+      generation: input.generation,
+    },
+    basis: { modelSelection: input.modelSelection },
+    canCompact,
+  };
+}
+
+export function withAcpContextPolicyNegotiation(
+  providerThread: OrchestrationV2ProviderThread,
+  negotiation: ContextPolicyNegotiation | undefined,
+): OrchestrationV2ProviderThread {
+  const { contextPolicyNegotiation: _previous, ...rest } = providerThread;
+  return negotiation === undefined ? rest : { ...rest, contextPolicyNegotiation: negotiation };
+}
+
+export function stripAcpContextPolicyMeasurement(
+  usage: ThreadTokenUsageSnapshot | null,
+): ThreadTokenUsageSnapshot | null {
+  if (usage === null || usage.policyMeasurement === undefined) return usage;
+  const { policyMeasurement: _measurement, ...displayUsage } = usage;
+  return displayUsage;
+}
+
+function isAcpDefaultModelAlias(model: string): boolean {
+  const trimmed = model.trim();
+  return trimmed.length === 0 || trimmed === "default" || trimmed === "auto";
+}
+
+export function liveAcpSessionModelId(input: {
+  readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined;
+  readonly models: EffectAcpSchema.SessionModelState | null | undefined;
+}): string | undefined {
+  const modelOption = findModelConfigOption(input.configOptions);
+  if (modelOption?.type === "select") {
+    const value = modelOption.currentValue.trim();
+    return value.length > 0 ? value : undefined;
+  }
+  const legacyModelId = input.models?.currentModelId.trim();
+  return legacyModelId !== undefined && legacyModelId.length > 0 ? legacyModelId : undefined;
+}
+
+export function resolveConfirmedAcpModelId(input: {
+  readonly requestedModel: string;
+  readonly appliedModel?: string | undefined;
+  readonly previousLiveModelId?: string | undefined;
+  readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined;
+  readonly models: EffectAcpSchema.SessionModelState | null | undefined;
+  readonly hasRequestedOptions: boolean;
+  readonly initialModelId?: string | undefined;
+}):
+  | { readonly confirmed: true; readonly confirmedModelId: string }
+  | { readonly confirmed: false } {
+  const requested = input.requestedModel.trim();
+  const liveModelId = liveAcpSessionModelId({
+    configOptions: input.configOptions,
+    models: input.models,
+  });
+  const applied = input.appliedModel?.trim() || undefined;
+  const isDefault = isAcpDefaultModelAlias(requested);
+  // A custom applier can return its unchanged live model when it cannot resolve a default.
+  if (applied !== undefined && (!isDefault || input.previousLiveModelId !== applied)) {
+    return liveModelId === undefined || liveModelId === applied
+      ? { confirmed: true, confirmedModelId: applied }
+      : { confirmed: false };
+  }
+  if (
+    !input.hasRequestedOptions &&
+    liveModelId !== undefined &&
+    (liveModelId === requested || (isDefault && liveModelId === input.initialModelId))
+  ) {
+    return { confirmed: true, confirmedModelId: liveModelId };
+  }
+  return { confirmed: false };
 }

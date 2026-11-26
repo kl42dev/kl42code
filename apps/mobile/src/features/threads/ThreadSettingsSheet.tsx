@@ -75,9 +75,11 @@ import {
 import { groupModelsBySubProvider } from "@t3tools/client-runtime/providerSubProviders";
 import { applyProviderOptionSelection } from "../../lib/providerOptions";
 import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import {
   rememberModelOptions,
   withRememberedModelOptions,
+  type ModelOptionMemoryScope,
 } from "../../state/use-model-option-memory";
 import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
 import { environmentCatalog } from "../../connection/catalog";
@@ -288,6 +290,7 @@ type ThreadSettingsSubmenuPage =
   | { readonly kind: "runtime" };
 
 type ThreadSettingsSessionProps = {
+  readonly canTightenLiveRuntime?: boolean;
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
   readonly cwd: string | null;
@@ -300,6 +303,7 @@ type ThreadSettingsSessionProps = {
   readonly reportedModelSelection?: ModelSelection | null;
   readonly onSelectModel: (option: ModelOption) => void;
   readonly restoreSelection?: (selection: ModelSelection) => ModelSelection;
+  readonly optionScope?: ModelOptionMemoryScope;
   readonly optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
   readonly runtimeMode: RuntimeMode;
@@ -535,7 +539,16 @@ function ThreadSettingsSessionProvider(
     props.providerGroups.flatMap((group) => group.models).find((option) => isApplied(option)) ??
     null;
   const runtimeModeChoices = withManagedRuntimeModeLimits(
-    runtimeModeChoicesForSupportedModes(displayedModel?.supportedRuntimeModes),
+    runtimeModeChoicesForSupportedModes(
+      props.canTightenLiveRuntime
+        ? (providerThreadRuntimeModes(
+            config?.providers.find(
+              ({ instanceId }) =>
+                instanceId === (displayedModel?.selection ?? props.selectedModel)?.instanceId,
+            ),
+          ) ?? displayedModel?.supportedRuntimeModes)
+        : displayedModel?.supportedRuntimeModes,
+    ),
     [config?.managedPolicy],
     messages,
   );
@@ -593,7 +606,12 @@ function ThreadSettingsSessionProvider(
       return;
     }
     if (pendingModel) {
-      rememberModelOptions(pendingModel.selection.instanceId, pendingModel.selection.model, next);
+      rememberModelOptions(
+        pendingModel.selection.instanceId,
+        pendingModel.selection.model,
+        next,
+        props.optionScope,
+      );
       setPendingModel({
         ...pendingModel,
         selection: { ...pendingModel.selection, options: next },
@@ -1498,8 +1516,12 @@ export function ExistingThreadSettingsRouteScreen({
 }: StaticScreenProps<ExistingThreadSettingsRouteParams>) {
   const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   // Reads the same environmentId/threadId params as the Thread route beneath it.
-  const { selectedThread, selectedThreadDetailRef, selectedEnvironmentRuntime } =
-    useThreadSelection();
+  const {
+    selectedThread,
+    selectedThreadDetailRef,
+    selectedThreadProject,
+    selectedEnvironmentRuntime,
+  } = useThreadSelection();
   const { selectedThreadCwd } = useSelectedThreadWorktree();
   const runtimeModeChange = useRuntimeModeChange(route.params.environmentId);
   // Streamed text would otherwise re-render the whole model picker on every delta.
@@ -1548,6 +1570,15 @@ export function ExistingThreadSettingsRouteScreen({
     draftKey,
     draftRuntimeMode: draftSettings.runtimeMode,
   });
+  const isScratchThread =
+    selectedThreadProject !== null &&
+    isScratchProject(
+      selectedThreadProject,
+      selectedEnvironmentRuntime?.serverConfig?.scratchWorkspaceRoot,
+    );
+  const optionScope: ModelOptionMemoryScope = isScratchThread ? "chat" : "code";
+  const restoreOptionSelection = (selection: ModelSelection) =>
+    withRememberedModelOptions(selection, optionScope);
   const picker = (
     <ThreadSettingsPickerScreen
       environmentId={selectedThread.environmentId}
@@ -1563,22 +1594,29 @@ export function ExistingThreadSettingsRouteScreen({
       onSelectModel={(option) =>
         updateModelSelection(
           withStoredThreadModelOptions(
-            withRememberedModelOptions(option.selection),
+            withRememberedModelOptions(option.selection, optionScope),
             selectedThread.modelSelection,
           ),
         )
       }
-      restoreSelection={withRememberedModelOptions}
+      restoreSelection={restoreOptionSelection}
+      optionScope={optionScope}
       optionDescriptors={resolveProviderOptionDescriptors({
         capabilities: currentModelOption?.capabilities,
         selections: modelSelection.options,
       })}
       onUpdateOptionSelections={(options) => {
-        rememberModelOptions(modelSelection.instanceId, modelSelection.model, options ?? []);
+        rememberModelOptions(
+          modelSelection.instanceId,
+          modelSelection.model,
+          options ?? [],
+          optionScope,
+        );
         updateModelSelection({ ...modelSelection, options });
       }}
       runtimeMode={runtimeModeControls.runtimeMode}
       onUpdateRuntimeMode={runtimeModeControls.onUpdateRuntimeMode}
+      canTightenLiveRuntime
       onClose={() => navigation.goBack()}
     />
   );
@@ -1589,6 +1627,7 @@ export function ExistingThreadSettingsRouteScreen({
 export function NewTaskThreadSettingsRouteScreen() {
   const flow = useNewTaskFlow();
   const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
+  const optionScope: ModelOptionMemoryScope = flow.isScratchDraft ? "chat" : "code";
   const optionDescriptors = resolveProviderOptionDescriptors({
     capabilities: flow.selectedModelOption?.capabilities,
     selections: flow.selectedModel?.options,
@@ -1605,7 +1644,8 @@ export function NewTaskThreadSettingsRouteScreen() {
       prompt={flow.prompt}
       onPromptChange={flow.setPrompt}
       onSelectModel={(option) => flow.setSelectedModelKey(option.key, option.selection.options)}
-      restoreSelection={withRememberedModelOptions}
+      restoreSelection={(selection) => withRememberedModelOptions(selection, optionScope)}
+      optionScope={optionScope}
       optionDescriptors={optionDescriptors}
       onUpdateOptionSelections={flow.setSelectedModelOptions}
       runtimeMode={flow.runtimeMode}
@@ -1614,3 +1654,4 @@ export function NewTaskThreadSettingsRouteScreen() {
     />
   );
 }
+import { providerThreadRuntimeModes } from "@t3tools/client-runtime/managed-provider-host";

@@ -1,7 +1,9 @@
 import {
+  type ManagedProviderHost,
   ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
+  type ServerProviderCapabilities,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,7 +15,9 @@ export interface UnavailableProviderSnapshotInput {
   readonly instanceId: ProviderInstanceId;
   readonly displayName?: string | undefined;
   readonly accentColor?: string | undefined;
+  readonly capabilities?: ServerProviderCapabilities | undefined;
   readonly reason: string;
+  readonly managedHost?: ManagedProviderHost;
   readonly checkedAt?: string;
 }
 
@@ -45,11 +49,13 @@ export const buildUnavailableProviderSnapshot = Effect.fn(
     ...base,
     instanceId: input.instanceId,
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
+    ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
     driver:
       typeof input.driverKind === "string"
         ? ProviderDriverKind.make(input.driverKind)
         : input.driverKind,
     availability: "unavailable",
     unavailableReason: input.reason,
+    ...(input.managedHost === undefined ? {} : { managedHost: input.managedHost }),
   };
 });

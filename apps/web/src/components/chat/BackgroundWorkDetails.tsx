@@ -26,8 +26,18 @@ export function BackgroundWorkDetails(props: {
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   readonly turnItems: ThreadStructure["turnItems"];
   readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly onOpenTasks?: (() => void) | undefined;
 }) {
   const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const streamsOutput = useCommandOutputStreaming(props.environmentId);
+  if (props.onOpenTasks !== undefined) {
+    return (
+      <InlineButton onClick={props.onOpenTasks}>
+        <T>Tasks</T>
+      </InlineButton>
+    );
+  }
   const kindLabel = (kind: string) => {
     switch (kind) {
       case "subagent":
@@ -42,8 +52,6 @@ export function BackgroundWorkDetails(props: {
         return kind.replaceAll("_", " ");
     }
   };
-  const [open, setOpen] = useState(false);
-  const streamsOutput = useCommandOutputStreaming(props.environmentId);
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger render={<InlineButton />}>

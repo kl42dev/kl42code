@@ -176,7 +176,9 @@ describe("layerSettingsWatcher", () => {
         applySecret: () => Effect.succeed([]),
       });
       yield* Layer.build(
-        layerSettingsWatcher(Stream.fromQueue(changes), initial).pipe(Layer.provide(mutator)),
+        layerSettingsWatcher(Stream.fromQueue(changes), initial, false).pipe(
+          Layer.provide(mutator),
+        ),
       );
       return {
         reloads: () => reloads,

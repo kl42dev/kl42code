@@ -19,10 +19,11 @@ export function pendingSidebarRouteReveal(
   reveal: SidebarRouteReveal,
   routeKey: string | null,
   inPlace = false,
+  routeIdentity = routeKey,
 ): string | null {
   if (routeKey === null) return null;
-  if (reveal.observedKey !== routeKey) {
-    reveal.observedKey = routeKey;
+  if (reveal.observedKey !== routeIdentity) {
+    reveal.observedKey = routeIdentity;
     reveal.pendingKey = routeKey;
     reveal.pendingInPlace = inPlace;
   }
@@ -36,13 +37,8 @@ export function completeSidebarRouteReveal(reveal: SidebarRouteReveal): void {
 // Each route change and each mount scroll to the open thread once. Render records
 // the route, so a thread left before its row mounted still counts as a change.
 // The row can mount after the route, once its shells arrive, so its ref scrolls.
-export function useActiveRowReveal(
-  reveal: SidebarRouteReveal,
-  routeKey: string | null,
-  inPlace = false,
-) {
+export function useActiveRowReveal(reveal: SidebarRouteReveal) {
   const mountRevealOwed = useRef(true);
-  pendingSidebarRouteReveal(reveal, routeKey, inPlace);
   // Returns a ref cleanup while it waits on a hidden row, so an unmount releases the wait.
   const revealRow = (row: HTMLElement | null, rowKey: string): (() => void) | undefined => {
     if (row === null) return undefined;
@@ -77,6 +73,7 @@ type RevealableThread = Parameters<typeof filterSidebarV2VisibleThreads>[0][numb
 export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   readonly reveal: SidebarRouteReveal;
   readonly routeKey: string | null;
+  readonly routeIdentity?: string;
   readonly routeKeyInPlace: boolean;
   readonly isSearching: boolean;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
@@ -85,7 +82,12 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
 }): { readonly pendingKey: string | null; readonly widensScope: boolean } {
   const { reveal, routeKey, isSearching, scopedProjectKeys, delegatedUnderParent, findThread } =
     input;
-  const pendingKey = pendingSidebarRouteReveal(reveal, routeKey, input.routeKeyInPlace);
+  const pendingKey = pendingSidebarRouteReveal(
+    reveal,
+    routeKey,
+    input.routeKeyInPlace,
+    input.routeIdentity,
+  );
   // Search results replace the thread list; the reveal waits for it to return.
   const thread = pendingKey === null || isSearching ? undefined : findThread(pendingKey);
   const widensScope =

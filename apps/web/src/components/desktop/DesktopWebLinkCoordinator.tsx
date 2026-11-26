@@ -22,7 +22,7 @@ import { requestConfirmDialog } from "../../confirmDialog";
 import { connectPairing } from "../../connection/onboarding";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { useComposerDraftStore } from "../../composerDraftStore";
-import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
+import { useStartThread } from "../../hooks/useHandleNewThread";
 import { useScratchProject } from "../../hooks/useScratchProject";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useOpenChangeRequestLink } from "../../lib/openPullRequestLink";
@@ -88,7 +88,7 @@ export function DesktopWebLinkCoordinator() {
   const openPullRequestsInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
   const openChangeRequest = useOpenChangeRequestLink();
   const { scratchEnvironmentId, openScratchProject } = useScratchProject();
-  const openThread = useNewThreadHandler();
+  const startDraft = useStartThread();
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const createAssetUrl = useAtomQueryRunner(assetEnvironment.createUrl, {
     reportFailure: false,
@@ -159,7 +159,10 @@ export function DesktopWebLinkCoordinator() {
     }
     const project = await openScratchProject(environmentId, gt("Could not open the link"));
     if (!project) return null;
-    const opened = await openThread(scopeProjectRef(project.environmentId, project.id));
+    const opened = await startDraft({
+      mode: "code",
+      code: { projectRef: scopeProjectRef(project.environmentId, project.id) },
+    });
     if (!opened) {
       reportFailure(url);
       return null;

@@ -55,6 +55,10 @@ export function getCommandPaletteOpener(): HTMLElement | null {
   return returnFocus.element;
 }
 
+export function getCommandPaletteOpenElement(): HTMLElement | null {
+  return useCommandPaletteStore.getState().open ? (returnFocus?.element ?? null) : null;
+}
+
 // The palette is only mounted on app-shell routes (not /pair, sign-in or
 // landings), so its shortcuts must stay inert elsewhere.
 let mountedPalettes = 0;

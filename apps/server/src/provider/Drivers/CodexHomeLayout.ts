@@ -5,7 +5,9 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as PlatformError from "effect/PlatformError";
 
+import type { ProviderContextFilesInstanceConfig } from "@t3tools/provider-core/server/contextFiles";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import type { ProviderManagedSkillRoot } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 export interface CodexHomeLayout {
@@ -13,6 +15,15 @@ export interface CodexHomeLayout {
   readonly sharedHomePath: string;
   readonly effectiveHomePath: string | undefined;
   readonly continuationKey: string;
+}
+
+export function codexContextFilesConfig(
+  layout: CodexHomeLayout,
+): ProviderContextFilesInstanceConfig {
+  return {
+    userConfigDir: layout.effectiveHomePath ?? layout.sharedHomePath,
+    ...(layout.mode === "authOverlay" ? { sharedUserConfigDir: layout.sharedHomePath } : {}),
+  };
 }
 
 const KNOWN_SHARED_DIRECTORIES = [
@@ -74,6 +85,18 @@ export const resolveCodexHomeLayout = Effect.fn("resolveCodexHomeLayout")(functi
 // Codex accepts bundled plugins only from this path under CODEX_HOME. The shared
 // config names the original home, so shadow homes must override it through their .tmp link.
 const BUNDLED_MARKETPLACE = "openai-bundled";
+
+export function codexManagedSkillRoots(
+  path: Path.Path,
+  layout: CodexHomeLayout,
+): ReadonlyArray<ProviderManagedSkillRoot> {
+  const homes = new Set([layout.sharedHomePath, layout.effectiveHomePath ?? layout.sharedHomePath]);
+  return [...homes].flatMap((home) => [
+    { directory: path.join(home, "plugins", "cache"), kind: "plugin" },
+    { directory: path.join(home, ".tmp", "bundled-marketplaces"), kind: "plugin" },
+    { directory: path.join(home, "skills", ".system"), kind: "builtIn" },
+  ]);
+}
 
 const quoteCliArg = (value: string) => `"${value.replace(/["\\$`]/g, "\\$&")}"`;
 

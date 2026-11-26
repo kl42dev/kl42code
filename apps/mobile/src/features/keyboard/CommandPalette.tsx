@@ -1,3 +1,5 @@
+import { startMobileThread } from "../threads/startMobileThread";
+import { useMobileSidebarMode } from "../home/useChatMode";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -21,7 +23,7 @@ import {
 } from "@t3tools/shared/paletteSearch";
 import { searchMatchHintLabel } from "@t3tools/shared/paletteSearchCopy";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   KeyboardAvoidingView,
   Modal,
@@ -60,7 +62,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { useWorkspaceEnvironments } from "../../state/workspace";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
-import { hasWsConnectPublicConfig } from "../cloud/publicConfig";
+import { isWsConnectAvailable } from "../cloud/publicConfig";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { ThreadSearchMatchExcerpt } from "../threads/thread-search-match";
 import { pickTriageEnvironment } from "../triage/triageTarget";
@@ -73,7 +75,14 @@ import {
   type CommandPaletteItem,
   type CommandPaletteResult,
 } from "./commandPaletteItems";
-import { parseActiveThreadPath, type HardwareKeyboardCommand } from "./hardwareKeyboardCommands";
+import {
+  getFocusedThreadTasksOpenerVersion,
+  hasFocusedThreadTasksOpener,
+  openFocusedThreadTasks,
+  parseActiveThreadPath,
+  subscribeToFocusedThreadTasksOpeners,
+  type HardwareKeyboardCommand,
+} from "./hardwareKeyboardCommands";
 import { threadJumpIndex } from "./threadKeyboardShortcuts";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { openSettings } from "../settings/settings-navigation";
@@ -82,6 +91,7 @@ import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspace
 
 const PALETTE_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "commandPalette",
+  "newTask",
   "paletteDismiss",
   "paletteNext",
   "palettePrevious",
@@ -103,6 +113,7 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   files: "doc.text",
   terminal: "terminal",
   review: PullRequestGlyph.pullRequest,
+  tasks: "info.circle",
   copyThreadReference: "link",
 };
 
@@ -229,6 +240,7 @@ export function CommandPalette(props: {
 }) {
   const navigation = useNavigation();
   const gt = useGT();
+  const [sidebarMode] = useMobileSidebarMode();
   const selectTab = useSelectWorkspaceTab();
   const { themeVariables } = useAppearancePreferences();
   const selectDetail = useSelectWorkspaceDetail();
@@ -293,6 +305,13 @@ export function CommandPalette(props: {
     triageEnvironmentId !== null &&
     serverConfigs.get(triageEnvironmentId)?.environment.capabilities.triage === true;
   const canShareWithGuest = useCanShareWithGuest(activeThreadRef?.environmentId ?? null);
+  const focusedTasksVersion = useSyncExternalStore(
+    subscribeToFocusedThreadTasksOpeners,
+    getFocusedThreadTasksOpenerVersion,
+    getFocusedThreadTasksOpenerVersion,
+  );
+  const canOpenFocusedTasks =
+    focusedTasksVersion >= 0 && hasFocusedThreadTasksOpener(activeThreadRef);
   const contentMatchByKey = new Map(
     search.matches
       .filter((match) => match.source === "user" || match.source === "assistant")
@@ -303,8 +322,9 @@ export function CommandPalette(props: {
       {
         key: "newTask",
         kind: "action",
-        title: gt("New thread in…"),
-        searchTerms: ["new task", "chat", "create", "project"],
+        title: sidebarMode === "chat" ? gt("New chat") : gt("New thread in…"),
+        searchTerms:
+          sidebarMode === "chat" ? ["new chat", "create"] : ["new task", "create", "project"],
         run: () => runCommand("newTask"),
       },
       {
@@ -342,13 +362,13 @@ export function CommandPalette(props: {
         searchTerms: ["connections", "server", "remote"],
         run: () => openSettings(navigation, "SettingsEnvironments"),
       },
-      ...(hasWsConnectPublicConfig()
+      ...(isWsConnectAvailable()
         ? [
             {
               key: "wsConnect",
               kind: "action" as const,
               title: gt("WS Connect"),
-              searchTerms: ["account", "sign in", "users", "team hosts"],
+              searchTerms: ["account", "display name", "sign in", "users", "team hosts"],
               run: () => openSettings(navigation, "SettingsWsConnect"),
             },
           ]
@@ -403,22 +423,21 @@ export function CommandPalette(props: {
     const activeProject = activeThread
       ? projectByKey.get(scopedProjectKey(activeThread.environmentId, activeThread.projectId))
       : null;
-    if (activeProject) {
+    if (activeProject && sidebarMode === "code") {
       actions.unshift({
         key: "newThread",
         kind: "action",
         title: gt("New thread in {project}", { project: activeProject.title }),
-        searchTerms: ["new task", "chat", "create"],
+        searchTerms: ["new task", "create"],
         run: () =>
-          selectDetail({
-            name: "Thread",
-            params: {
-              draft: {
-                requestId: uuidv4(),
-                environmentId: activeProject.environmentId,
-                projectId: activeProject.id,
-                title: activeProject.title,
-              },
+          startMobileThread({
+            mode: "code",
+            openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+            code: {
+              requestId: uuidv4(),
+              environmentId: activeProject.environmentId,
+              projectId: activeProject.id,
+              title: activeProject.title,
             },
           }),
       });
@@ -439,6 +458,17 @@ export function CommandPalette(props: {
           run: () => runCommand(command),
         })),
       );
+      if (canOpenFocusedTasks) {
+        actions.push({
+          key: "tasks",
+          kind: "action",
+          title: gt("Tasks"),
+          searchTerms: ["agent", "tasks", "running", "queue", "stop", "inspector"],
+          run: () => {
+            openFocusedThreadTasks(activeThreadRef);
+          },
+        });
+      }
       if (canShareWithGuest) {
         actions.push({
           key: "shareWithGuest",
@@ -464,15 +494,14 @@ export function CommandPalette(props: {
       }),
       searchTerms: [project.workspaceRoot, "new thread", "project"],
       run: () =>
-        selectDetail({
-          name: "Thread",
-          params: {
-            draft: {
-              requestId: uuidv4(),
-              environmentId: project.environmentId,
-              projectId: project.id,
-              title: project.title,
-            },
+        startMobileThread({
+          mode: "code",
+          openThreadRoute: (params) => selectDetail({ name: "Thread", params }),
+          code: {
+            requestId: uuidv4(),
+            environmentId: project.environmentId,
+            projectId: project.id,
+            title: project.title,
           },
         }),
     }));
@@ -521,10 +550,12 @@ export function CommandPalette(props: {
     return [...actions, ...projectItems, ...threadItems];
   }, [
     selectTab,
+    sidebarMode,
     activeThread,
     activeThreadRef,
     environments.length,
     canTriage,
+    canOpenFocusedTasks,
     canShareWithGuest,
     navigation,
     projects,
@@ -648,6 +679,8 @@ export function CommandPalette(props: {
   function onCommand(command: HardwareKeyboardCommand) {
     if (command === "commandPalette" || command === "paletteDismiss") {
       close();
+    } else if (command === "newTask") {
+      close(() => runCommand("newTask"));
     } else if (command === "paletteNext" || command === "palettePrevious") {
       setSelection(
         results[nextPaletteIndex(selectedIndex, command === "paletteNext" ? 1 : -1, results.length)]

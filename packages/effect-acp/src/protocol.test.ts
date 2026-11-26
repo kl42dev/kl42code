@@ -618,6 +618,143 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
     }),
   );
 
+  it.effect("keeps debug fallback protocol logs metadata-only when no logger is provided", () => {
+    const outgoingCanary = "iVBORw0KGgoACPDEBUGOUTGOING==";
+    const incomingCanary = "iVBORw0KGgoACPDEBUGINCOMING==";
+    const peerRequestId = "data:image/png;base64,iVBORw0KGgoACPIDFIXTURE==";
+    const decodeCanary = "acp-debug-decode-canary";
+    const debugEntries: Array<{
+      readonly message: string;
+      readonly annotations: Record<string, unknown>;
+    }> = [];
+
+    return Effect.gen(function* () {
+      const { stdio, input, output } = yield* makeInMemoryStdio();
+      const notificationReceived = yield* Deferred.make<void>();
+      const termination = yield* Deferred.make<AcpError.AcpError>();
+
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        logIncoming: true,
+        logOutgoing: true,
+        onTermination: (error) => Deferred.succeed(termination, error).pipe(Effect.asVoid),
+      });
+      yield* transport.incoming.pipe(
+        Stream.runForEach(() => Deferred.succeed(notificationReceived, undefined)),
+        Effect.forkScoped,
+      );
+
+      yield* transport.notify("x/image", {
+        content: [{ type: "image", mimeType: "image/png", data: outgoingCanary }],
+      });
+      yield* Queue.take(output);
+
+      yield* Queue.offer(
+        input,
+        encoder.encode(
+          `${encodeUnknownJsonString({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "session-1",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "image", mimeType: "image/png", data: incomingCanary },
+              },
+            },
+          })}\n`,
+        ),
+      );
+      yield* Deferred.await(notificationReceived);
+
+      yield* Queue.offer(
+        input,
+        encoder.encode(
+          `${encodeUnknownJsonString({
+            jsonrpc: "2.0",
+            id: peerRequestId,
+            method: "fixture/unsupported",
+          })}\n`,
+        ),
+      );
+      const response = JSON.parse(yield* Queue.take(output));
+      assert.propertyVal(response, "id", peerRequestId);
+
+      yield* Queue.offer(input, encoder.encode(`{"broken":"${decodeCanary}"\n`));
+      yield* Deferred.await(termination);
+
+      assert.isAtLeast(debugEntries.length, 5);
+      const serialized = encodeUnknownJsonString(debugEntries);
+      assert.notInclude(serialized, outgoingCanary);
+      assert.notInclude(serialized, incomingCanary);
+      assert.notInclude(serialized, peerRequestId);
+      assert.notInclude(serialized, decodeCanary);
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "outgoing" &&
+            annotations.stage === "decoded" &&
+            annotations.method === "x/image",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "outgoing" &&
+            annotations.stage === "raw" &&
+            annotations.payloadKind === "string" &&
+            typeof annotations.payloadBytes === "number",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "raw" &&
+            annotations.payloadKind === "string" &&
+            typeof annotations.payloadBytes === "number",
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "decoded" &&
+            annotations.payloadKind === "array" &&
+            annotations.itemCount === 1,
+        ),
+        true,
+      );
+      assert.equal(
+        debugEntries.some(
+          ({ annotations }) =>
+            annotations.direction === "incoming" &&
+            annotations.stage === "decode_failed" &&
+            annotations.operation === "decode-wire-message",
+        ),
+        true,
+      );
+    }).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ logLevel, message, fiber }) => {
+            if (logLevel === "Debug") {
+              debugEntries.push({
+                message: String([message].flat()),
+                annotations: fiber.getRef(References.CurrentLogAnnotations),
+              });
+            }
+          }),
+        ]),
+      ),
+      Effect.provideService(References.MinimumLogLevel, "Debug"),
+    );
+  });
+
   it.effect("fails notification encoding through the declared ACP error channel", () =>
     Effect.gen(function* () {
       const { stdio } = yield* makeInMemoryStdio();

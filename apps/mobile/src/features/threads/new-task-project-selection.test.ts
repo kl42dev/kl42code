@@ -273,7 +273,7 @@ describe("resolveDraftProjectSelection", () => {
 });
 
 describe("newTaskDestination", () => {
-  const picker = { draft: { requestId: "request" } };
+  const picker = { requestId: "request" };
 
   function destination(options: {
     readonly useLastProject: boolean | undefined;
@@ -308,9 +308,7 @@ describe("newTaskDestination", () => {
         filtered: projects[0],
         last: { environmentId: "environment", projectId: "remembered" },
       }),
-    ).toEqual({
-      draft: { requestId: "request", environmentId: "other-environment", projectId: "current" },
-    });
+    ).toEqual({ requestId: "request", environmentId: "other-environment", projectId: "current" });
   });
 
   it("starts in the thread list's filtered project ahead of the remembered one", () => {
@@ -322,9 +320,7 @@ describe("newTaskDestination", () => {
         filtered: projects[1],
         last: { environmentId: "environment", projectId: "bravo" },
       }),
-    ).toEqual({
-      draft: { requestId: "request", environmentId: "environment", projectId: "alpha" },
-    });
+    ).toEqual({ requestId: "request", environmentId: "environment", projectId: "alpha" });
   });
 
   it("opens the picker for an archived last project, but keeps an archived current one", () => {
@@ -337,14 +333,18 @@ describe("newTaskDestination", () => {
       }),
     ).toEqual(picker);
     expect(destination({ useLastProject: true, projects: [archived], current: archived })).toEqual({
-      draft: { requestId: "request", environmentId: "environment", projectId: "archived" },
+      requestId: "request",
+      environmentId: "environment",
+      projectId: "archived",
     });
   });
 
   it("treats an unset preference as on", () => {
     const projects = [makeProject("first"), makeProject("current")];
     expect(destination({ useLastProject: undefined, projects, current: projects[1] })).toEqual({
-      draft: { requestId: "request", environmentId: "environment", projectId: "current" },
+      requestId: "request",
+      environmentId: "environment",
+      projectId: "current",
     });
   });
 
@@ -356,9 +356,7 @@ describe("newTaskDestination", () => {
         projects,
         last: { environmentId: "other-environment", projectId: "chosen" },
       }),
-    ).toEqual({
-      draft: { requestId: "request", environmentId: "other-environment", projectId: "chosen" },
-    });
+    ).toEqual({ requestId: "request", environmentId: "other-environment", projectId: "chosen" });
   });
 
   it("ignores a remembered project id from another environment", () => {

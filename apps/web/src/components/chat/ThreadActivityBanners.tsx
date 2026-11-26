@@ -6,7 +6,9 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
 import {
+  type managedThreadRecovery,
   presentPendingBackgroundWork,
   presentProviderGoal,
   type RunStopPresentation,
@@ -34,6 +36,7 @@ import { Button, InlineButton } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import type { ComposerBannerStackItem } from "./ComposerBannerStack";
+import { RetryProviderHostRecoveryButton } from "../settings/RetryProviderHostRecoveryButton";
 import type { ThreadNowItem } from "./ThreadNow";
 
 export function extensionStatusBannerItem(
@@ -45,6 +48,35 @@ export function extensionStatusBannerItem(
     variant: "default",
     icon: <span>▸</span>,
     title: <output>{`Pi · ${statuses.map((status) => status.text).join(" · ")}`}</output>,
+  };
+}
+
+export function managedHostRecoveryBannerItem(
+  environmentId: EnvironmentId,
+  state: ReturnType<typeof managedThreadRecovery>,
+  resolve: MessageResolver,
+): ComposerBannerStackItem | null {
+  if (state === null) return null;
+  const { recovery, retryTarget } = state;
+  const { status, reason } = managedRecoveryPresentation(recovery, resolve);
+  const blocked = recovery.state === "blocked";
+  return {
+    id: "pi-durable-recovery",
+    variant: blocked ? "warning" : "info",
+    icon: blocked ? <TriangleAlertIcon /> : <CircleDashedIcon />,
+    title: <span role="status">{status}</span>,
+    ...(reason === null ? {} : { description: reason }),
+    ...(retryTarget === undefined
+      ? {}
+      : {
+          actions: (
+            <RetryProviderHostRecoveryButton
+              key={JSON.stringify([environmentId, retryTarget.attemptId])}
+              environmentId={environmentId}
+              target={retryTarget}
+            />
+          ),
+        }),
   };
 }
 
@@ -205,6 +237,8 @@ export function backgroundWorkNowItem(
     readonly stopping: boolean;
     readonly onStop: () => Promise<void>;
     readonly onOpenThread: (threadId: ThreadId) => void;
+    readonly onOpenTasks?: (() => void) | undefined;
+    readonly supportsThreadStop?: boolean | undefined;
   },
   resolve: MessageResolver = m,
 ): ThreadNowItem | null {
@@ -292,9 +326,16 @@ export function backgroundWorkNowItem(
           tasks={input.tasks}
           turnItems={input.turnItems}
           onOpenThread={onOpenThread}
+          onOpenTasks={input.onOpenTasks}
         />
         <InlineButton disabled={input.stopDisabled} onClick={() => void input.onStop()}>
-          {input.stopping ? <T>Stopping...</T> : <T context="verb, stops background work">Stop</T>}
+          {input.stopping ? (
+            <T>Stopping...</T>
+          ) : input.supportsThreadStop ? (
+            <T context="verb, stops active work on the thread">Stop thread</T>
+          ) : (
+            <T context="verb, stops background work">Stop</T>
+          )}
         </InlineButton>
       </>
     ),

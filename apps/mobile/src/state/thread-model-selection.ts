@@ -1,3 +1,4 @@
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -12,6 +13,9 @@ import * as Dialog from "../components/ui/Dialog";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
 import { appAtomRegistry } from "./atom-registry";
+import { saveMobilePreferences } from "./preferences";
+import { environmentProjects } from "./projects";
+import { environmentServerConfigsAtom } from "./server";
 import { readEnvironmentScope } from "./session";
 import { environmentThreadShells, threadEnvironment } from "./threads";
 import {
@@ -29,6 +33,20 @@ export function selectThreadModel(
   const modelSelection = { ...value };
   updateComposerDraftSettings(threadKey, { modelSelection });
   const thread = appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref));
+  if (thread) {
+    const project = appAtomRegistry.get(
+      environmentProjects.projectAtom({
+        environmentId: thread.environmentId,
+        projectId: thread.projectId,
+      }),
+    );
+    const config = appAtomRegistry.get(environmentServerConfigsAtom).get(thread.environmentId);
+    if (project && isScratchProject(project, config?.scratchWorkspaceRoot)) {
+      void runAtomCommand(appAtomRegistry, saveMobilePreferences, {
+        chatDefaultModelSelection: modelSelection,
+      });
+    }
+  }
   // Another instance replaces the live session, which may hold an open question; that pick
   // still waits for a sent message.
   if (

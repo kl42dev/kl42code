@@ -3,10 +3,12 @@ import {
   type ActivePromptSkillCreationRoots,
   type ActivePromptSkillScope,
   activePromptSkillCreationRoots,
+  activePromptSkillKey,
   activePromptSkillSlug,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   type EnvironmentId,
   MAX_ACTIVE_PROMPT_SKILLS,
@@ -14,17 +16,26 @@ import {
   type ProviderInstanceId,
   type ServerSettingsPatch,
   type ThreadId,
+  type ThreadInstructionSection,
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
-  activePromptChoices,
+  activePromptCatalogProblems,
+  activePromptCopyInstance,
+  activePromptManagerChoices,
+  activePromptSelectedCopy,
+  activePromptSkillFileActions,
+  isActivePromptConflict,
+  localActivePromptCatalog,
   resolveActivePromptsManagerProviders,
   resolveEffectiveActivePrompts,
-  resolveProviderSkillsForCwd,
+  summarizeActivePromptProviders,
   toggleActivePrompt,
-  type ActivePromptChoice,
+  unpinsAfterActivePromptDelete,
+  type ActivePromptCatalogChoice,
 } from "@t3tools/client-runtime/providerSkills";
+import { keyedThreadInstructions } from "@t3tools/client-runtime/thread-instructions";
 import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
 import { useGT } from "gt-react";
 import {
@@ -63,6 +74,13 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  ActivePromptT3InstructionDetail,
+  ActivePromptT3Instructions,
+  useThreadInstructions,
+} from "./ActivePromptT3Instructions";
+import { useActivePromptCatalog } from "./useActivePromptCatalog";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 
 export type ActivePromptsManagerScope = "thread" | "project" | "environment";
@@ -102,6 +120,10 @@ function skillFileHint(
 
 function formatScopeLabel(scope: string | undefined, gt: ReturnType<typeof useGT>): string | null {
   switch (scope) {
+    case "plugin":
+      return gt("Plugin", { $context: "active prompt skill managed by its provider" });
+    case "builtIn":
+      return gt("Built-in", { $context: "active prompt skill managed by its provider" });
     case "project":
     case "repo":
       return gt("Project");
@@ -132,6 +154,8 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const serverConfig = useServerConfigs().get(props.environmentId);
   const serverSettings = serverConfig?.settings;
   const canManageCapability = serverConfig?.environment.capabilities.activePromptsManage === true;
+  // Older servers list and resolve one provider's skills; the manager then shows that provider.
+  const catalogCapability = serverConfig?.environment.capabilities.activePromptsCatalog === true;
   const shell = useQuietThreadShell(
     props.threadId ? { environmentId: props.environmentId, threadId: props.threadId } : null,
   );
@@ -151,12 +175,39 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const resolvedInstanceId = provider?.instanceId;
   const providerLabel = (candidate: (typeof providers)[number]) =>
     candidate.displayName ?? candidate.instanceId;
-  const creationRoots = activePromptSkillCreationRoots(provider?.driver);
+  const labelOf = (instanceId: ProviderInstanceId) => {
+    const candidate = providers.find((entry) => entry.instanceId === instanceId);
+    return candidate ? providerLabel(candidate) : instanceId;
+  };
+  const creatableProviders = availableProviders.filter(
+    (candidate) => activePromptSkillCreationRoots(candidate.driver) !== null,
+  );
+  const [chosenCreateInstanceId, setChosenCreateInstanceId] = useState<
+    ProviderInstanceId | undefined
+  >(undefined);
+  // New still asks where: with the catalog, any provider T3 can create skills for.
+  const createProvider = catalogCapability
+    ? (creatableProviders.find((candidate) => candidate.instanceId === chosenCreateInstanceId) ??
+      creatableProviders.find((candidate) => candidate.instanceId === resolvedInstanceId) ??
+      creatableProviders[0])
+    : provider;
+  const createInstanceId = createProvider?.instanceId;
+  const creationRoots = activePromptSkillCreationRoots(createProvider?.driver);
 
   const { scanning } = useProviderWorkspaceSnapshotRefresh({
     environmentId: props.environmentId,
     gitCwd: props.gitCwd,
-    instanceId: resolvedInstanceId,
+    instanceId: catalogCapability ? undefined : resolvedInstanceId,
+  });
+  const canListSkills = useEnvironmentScope(props.environmentId, AuthOrchestrationReadScope);
+  const {
+    state: catalogState,
+    reload: reloadCatalog,
+    refresh: refreshCatalog,
+  } = useActivePromptCatalog({
+    environmentId: props.environmentId,
+    cwd: props.gitCwd,
+    enabled: catalogCapability && canListSkills,
   });
 
   const canOperate = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
@@ -184,6 +235,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, "refresh skills");
   const [rescanning, setRescanning] = useState(false);
   const rescanSkills = async () => {
+    setReloadNonce((n) => n + 1);
+    // The server rereads every provider's list once, so instances never invalidate each other.
+    if (catalogCapability) {
+      refreshCatalog();
+      return;
+    }
     if (resolvedInstanceId === undefined) return;
     setRescanning(true);
     await refreshProviders({
@@ -209,8 +266,25 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
       : (availableScopes[0] ?? "thread");
 
   const [activeScope, setActiveScope] = useState<ActivePromptsManagerScope>(defaultScope);
+  const { state: instructions, refresh: refreshInstructions } = useThreadInstructions({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    active: activeScope === "thread",
+    capability: serverConfig?.environment.capabilities.threadInstructionsRead === true,
+  });
+  const [instructionSelection, setInstructionSelection] = useState<ThreadInstructionSection | null>(
+    null,
+  );
+  const selectedInstructionEntry =
+    instructions.kind === "ready" && instructionSelection !== null
+      ? (keyedThreadInstructions(instructions.sections).find(
+          (entry) => entry.section === instructionSelection,
+        ) ?? null)
+      : null;
+  const selectedInstruction = selectedInstructionEntry?.section ?? null;
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [selectedCopyId, setSelectedCopyId] = useState<string | null>(null);
   const [panelMode, setPanelMode] = useState<"preview" | "edit" | "create">("preview");
   const [showRawPreview, setShowRawPreview] = useState(false);
 
@@ -237,7 +311,28 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     projectId: effectiveProjectId,
   });
 
-  const providerSkills = provider ? resolveProviderSkillsForCwd(provider, props.gitCwd) : [];
+  // Until the server answers, the lists this client holds stand in.
+  const catalog =
+    catalogState.catalog ??
+    localActivePromptCatalog(catalogCapability ? providers : availableProviders, props.gitCwd);
+  const catalogLoading = catalogCapability ? catalogState.loading : scanning;
+  const problems = activePromptCatalogProblems(catalogCapability ? catalog : null);
+  const pendingProviders = problems.pending.map(labelOf);
+  const staleProviders = problems.stale.map(labelOf);
+  const failedProviders = problems.failed.map(labelOf);
+  const unsupportedProviders = problems.unsupported.map(labelOf);
+  const recheckingProviders = new Set(
+    catalog.instances
+      .filter(({ retryAfterMs }) => retryAfterMs !== undefined)
+      .map(({ instanceId }) => instanceId),
+  );
+  const catalogReading = catalogState.loading || recheckingProviders.size > 0;
+  const catalogUnsettled =
+    catalogCapability &&
+    !catalogReading &&
+    (catalogState.failed ||
+      (catalogState.catalog !== null &&
+        (pendingProviders.length > 0 || staleProviders.length > 0 || failedProviders.length > 0)));
 
   const currentScopePins: ReadonlyArray<string> =
     activeScope === "thread"
@@ -246,7 +341,15 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
         ? effectiveState.inheritedDefaults
         : effectiveState.environmentDefaults;
 
-  const choices = activePromptChoices(currentScopePins, providerSkills);
+  const choices = activePromptManagerChoices({
+    catalogCapability,
+    pinned: currentScopePins,
+    catalog,
+    providers: catalogCapability ? providers : availableProviders,
+    provider,
+    cwd: props.gitCwd,
+    instanceId: activeScope === "thread" ? (threadInstanceId ?? null) : null,
+  });
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const filteredChoices = normalizedQuery
@@ -261,29 +364,43 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const activeChoices = filteredChoices.filter((choice) => choice.pinned);
   const inactiveChoices = filteredChoices.filter((choice) => !choice.pinned);
 
-  const selectedChoice: ActivePromptChoice | null =
-    selectedName === null
+  const selectedKey = selectedName === null ? null : activePromptSkillKey(selectedName);
+  const selectedChoice: ActivePromptCatalogChoice | null =
+    selectedKey === null
       ? (choices[0] ?? null)
-      : (choices.find((choice) => choice.name === selectedName) ?? choices[0] ?? null);
+      : (choices.find((choice) => activePromptSkillKey(choice.name) === selectedKey) ??
+        choices[0] ??
+        null);
   const selectedSkillName = selectedChoice?.name ?? null;
+  const selectedCopy = activePromptSelectedCopy(selectedChoice, selectedCopyId);
+  // A file is read, edited and deleted through an instance that lists that copy.
+  const detailInstanceId = catalogCapability
+    ? activePromptCopyInstance(selectedCopy, threadInstanceId)
+    : resolvedInstanceId;
+  const selectChoice = (name: string | null) => {
+    setInstructionSelection(null);
+    setSelectedName(name);
+    setSelectedCopyId(null);
+  };
 
   const detailRequestKey =
+    selectedInstruction === null &&
     panelMode !== "create" &&
     selectedSkillName !== null &&
     canManageCapability &&
     canReadFiles &&
-    resolvedInstanceId !== undefined
-      ? `${props.environmentId}\0${resolvedInstanceId}\0${props.gitCwd ?? ""}\0${selectedSkillName}\0${reloadNonce}`
+    detailInstanceId !== undefined
+      ? `${props.environmentId}\0${detailInstanceId}\0${props.gitCwd ?? ""}\0${selectedSkillName}\0${selectedCopy?.id ?? ""}\0${reloadNonce}`
       : null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the selected skill's file content from the environment RPC while the dialog is mounted
   useEffect(() => {
-    if (detailRequestKey === null || !selectedSkillName || !resolvedInstanceId) return;
+    if (detailRequestKey === null || !selectedSkillName || !detailInstanceId) return;
     let cancelled = false;
     void readSkillStable({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: detailInstanceId,
         cwd: props.gitCwd,
         skillName: selectedSkillName,
       },
@@ -305,10 +422,10 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     };
   }, [
     detailRequestKey,
+    detailInstanceId,
     props.environmentId,
     props.gitCwd,
     readSkillStable,
-    resolvedInstanceId,
     selectedSkillName,
   ]);
 
@@ -319,6 +436,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   const detailError =
     detailRequestKey !== null && loadedDetail?.key === detailRequestKey ? loadedDetail.error : null;
   const detailLoading = detailRequestKey !== null && loadedDetail?.key !== detailRequestKey;
+  const fileActions = activePromptSkillFileActions(selectedCopy, detail, canWriteFiles);
+  const management = detail?.managed ?? selectedCopy?.managed;
+  const detailScopeLabel = formatScopeLabel(
+    management ?? selectedCopy?.scope ?? selectedChoice?.scope,
+    gt,
+  );
 
   const canEditCurrentScope =
     activeScope === "thread" ? canOperate && props.threadId !== undefined : canWriteSettings;
@@ -390,25 +513,31 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   };
 
   const handleSaveEdit = async () => {
-    if (!selectedChoice || !resolvedInstanceId || !detail?.editable) return;
+    if (!selectedChoice || !detailInstanceId || !detail || !fileActions.editable) return;
     setSavingEdit(true);
     const result = await writeSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: detailInstanceId,
         cwd: props.gitCwd,
         skillName: selectedChoice.name,
         expectedRevision: detail.revision ?? "",
+        ...(detail.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
         content: editDraft,
       },
     });
     setSavingEdit(false);
     if (result._tag === "Failure") {
+      const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
         title: gt("Could not save prompt"),
-        description: thrownErrorMessage(squashAtomCommandFailure(result)),
+        description: thrownErrorMessage(error),
       });
+      if (isActivePromptConflict(error)) {
+        if (catalogCapability) reloadCatalog();
+        setReloadNonce((n) => n + 1);
+      }
       return;
     }
     const saved = result.value;
@@ -426,6 +555,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
       });
     }
     setPanelMode("preview");
+    if (catalogCapability) reloadCatalog();
     toastManager.add({
       type: "success",
       title: gt("Prompt saved"),
@@ -435,12 +565,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
 
   const handleCreateSkill = async () => {
     const trimmedName = newName.trim();
-    if (!trimmedName || !resolvedInstanceId) return;
+    if (!trimmedName || !createInstanceId) return;
     setCreating(true);
     const result = await createSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: createInstanceId,
         cwd: props.gitCwd,
         scope: newScope,
         name: trimmedName,
@@ -465,7 +595,9 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
         : [...currentScopePins, created.name];
       saveScopePins(next);
     }
-    setSelectedName(created.name);
+    // An undiscovered name has no row yet, so the list stays as it is.
+    selectChoice(created.discovered ? created.name : null);
+    if (catalogCapability) reloadCatalog();
     setNewName("");
     setNewDescription("");
     setNewBody("");
@@ -486,31 +618,45 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
   };
 
   const handleDeleteSkill = async () => {
-    if (!selectedChoice || !resolvedInstanceId) return;
+    if (!selectedChoice || !detailInstanceId || !fileActions.deletable) return;
     setDeleting(true);
     const result = await deleteSkill({
       environmentId: props.environmentId,
       input: {
-        instanceId: resolvedInstanceId,
+        instanceId: detailInstanceId,
         cwd: props.gitCwd,
         skillName: selectedChoice.name,
+        ...(detail?.fileId === undefined ? {} : { expectedFileId: detail.fileId }),
+        ...(detail?.revision === undefined ? {} : { expectedRevision: detail.revision }),
       },
     });
     setDeleting(false);
     if (result._tag === "Failure") {
+      const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
         title: gt("Could not delete prompt"),
-        description: thrownErrorMessage(squashAtomCommandFailure(result)),
+        description: thrownErrorMessage(error),
       });
+      if (isActivePromptConflict(error)) {
+        setConfirmingDelete(false);
+        if (catalogCapability) reloadCatalog();
+        setReloadNonce((n) => n + 1);
+      }
       return;
     }
     const removed = result.value;
-    if (selectedChoice.pinned && canEditCurrentScope) {
+    // Another copy may still deliver the pin, so it goes only when the server saw none left.
+    if (
+      selectedChoice.pinned &&
+      canEditCurrentScope &&
+      unpinsAfterActivePromptDelete(catalogCapability, removed)
+    ) {
       saveScopePins(toggleActivePrompt(currentScopePins, selectedChoice.name));
     }
     setConfirmingDelete(false);
-    setSelectedName(null);
+    selectChoice(null);
+    if (catalogCapability) reloadCatalog();
     setLoadedDetail(null);
     setPanelMode("preview");
     toastManager.add({
@@ -525,7 +671,9 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     (activeScope === "thread" && effectiveState.hasThreadOverride && canManageCapability) ||
     (activeScope === "project" && effectiveState.projectOverride !== undefined);
 
-  const missingCount = choices.filter((choice) => choice.pinned && !choice.available).length;
+  const missingCount = choices.filter(
+    (choice) => choice.pinned && choice.delivery === "missing",
+  ).length;
   const activeCount = currentScopePins.length;
 
   const statusDescription =
@@ -562,8 +710,23 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
     props.onOpenChange(false);
   };
 
-  const renderChoiceRow = (choice: ActivePromptChoice) => {
-    const isSelected = panelMode !== "create" && selectedChoice?.name === choice.name;
+  const providersText = (instanceIds: ReadonlyArray<ProviderInstanceId>) => {
+    const { shown, more } = summarizeActivePromptProviders(instanceIds, labelOf);
+    return more > 0
+      ? gt("{providers} +{count}", { providers: shown.join(", "), count: more })
+      : shown.join(", ");
+  };
+  // Marked on a thread only: defaults apply to threads of every provider.
+  const deliveredByT3 = (choice: ActivePromptCatalogChoice) =>
+    catalogCapability && activeScope === "thread" && choice.delivery === "elsewhere";
+  const offForThread = (choice: ActivePromptCatalogChoice) =>
+    catalogCapability && activeScope === "thread" && choice.delivery === "disabled";
+
+  const renderChoiceRow = (choice: ActivePromptCatalogChoice) => {
+    const isSelected =
+      selectedInstruction === null &&
+      panelMode !== "create" &&
+      selectedChoice?.name === choice.name;
     const scopeText = formatScopeLabel(choice.scope, gt);
     return (
       <div
@@ -581,7 +744,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
           type="button"
           className="flex min-w-0 flex-1 flex-col gap-0.5 text-left outline-none"
           onClick={() => {
-            setSelectedName(choice.name);
+            selectChoice(choice.name);
             setPanelMode("preview");
             setConfirmingDelete(false);
           }}
@@ -601,12 +764,25 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
           </span>
           <span className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
             {scopeText ? <span>{scopeText}</span> : null}
-            {!choice.available ? (
+            {offForThread(choice) ? (
+              <span className="text-warning-foreground">
+                {gt("Off", { $context: "a skill the thread's provider turned off" })}
+              </span>
+            ) : !choice.available ? (
               <span className="text-warning-foreground">{gt("Missing")}</span>
+            ) : deliveredByT3(choice) ? (
+              <span className="text-info-foreground">{gt("Delivered by T3")}</span>
             ) : choice.description ? (
               <span className="truncate">{choice.description}</span>
             ) : null}
           </span>
+          {catalogCapability && choice.instanceIds.length > 0 ? (
+            <span className="truncate text-2xs text-muted-foreground">
+              {providersText(choice.instanceIds)}
+              {choice.instanceIds.some((id) => recheckingProviders.has(id)) &&
+                ` · ${gt("Checking…")}`}
+            </span>
+          ) : null}
         </button>
         <div className="flex shrink-0 items-center pt-0.5">
           <Switch
@@ -673,7 +849,10 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                           ? "bg-background text-foreground shadow-xs"
                           : "text-muted-foreground hover:text-foreground",
                       )}
-                      onClick={() => setActiveScope(scope)}
+                      onClick={() => {
+                        if (scope !== activeScope) setInstructionSelection(null);
+                        setActiveScope(scope);
+                      }}
                     >
                       <span>{label}</span>
                       {count > 0 ? (
@@ -688,13 +867,78 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            {threadInstanceId === undefined && availableProviders.length > 1 ? (
+            {catalogCapability ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span tabIndex={0} className="font-medium text-foreground outline-none" />
+                  }
+                >
+                  {catalogState.failed && catalogState.catalog === null
+                    ? gt("Could not load the skills on this environment")
+                    : gt("Skills from {count} providers", { count: catalog.instances.length })}
+                  {catalogState.failed && catalogState.catalog !== null
+                    ? ` · ${gt("Could not refresh")}`
+                    : null}
+                  {pendingProviders.length > 0
+                    ? ` · ${
+                        catalogReading || catalogState.catalog === null
+                          ? gt("{count} still loading", { count: pendingProviders.length })
+                          : gt("{count} did not answer in time", {
+                              count: pendingProviders.length,
+                            })
+                      }`
+                    : null}
+                  {staleProviders.length > 0
+                    ? ` · ${gt("{count} may be out of date", { count: staleProviders.length })}`
+                    : null}
+                  {failedProviders.length > 0
+                    ? ` · ${gt("{count} could not be read", { count: failedProviders.length })}`
+                    : null}
+                </TooltipTrigger>
+                {pendingProviders.length > 0 ||
+                staleProviders.length > 0 ||
+                failedProviders.length > 0 ||
+                unsupportedProviders.length > 0 ? (
+                  <TooltipPopup side="bottom">
+                    {pendingProviders.length > 0 ? (
+                      <p>
+                        {gt("Still reading: {providers}", {
+                          providers: pendingProviders.join(", "),
+                        })}
+                      </p>
+                    ) : null}
+                    {staleProviders.length > 0 ? (
+                      <p>
+                        {gt("Refresh failed, showing an earlier list: {providers}", {
+                          providers: staleProviders.join(", "),
+                        })}
+                      </p>
+                    ) : null}
+                    {failedProviders.length > 0 ? (
+                      <p>
+                        {gt("Could not read: {providers}", {
+                          providers: failedProviders.join(", "),
+                        })}
+                      </p>
+                    ) : null}
+                    {unsupportedProviders.length > 0 ? (
+                      <p>
+                        {gt("Lists no skills: {providers}", {
+                          providers: unsupportedProviders.join(", "),
+                        })}
+                      </p>
+                    ) : null}
+                  </TooltipPopup>
+                ) : null}
+              </Tooltip>
+            ) : threadInstanceId === undefined && availableProviders.length > 1 ? (
               <Select
                 value={resolvedInstanceId ?? null}
                 onValueChange={(value) => {
                   if (value === null) return;
                   setChosenInstanceId(value as ProviderInstanceId);
-                  setSelectedName(null);
+                  selectChoice(null);
                   setPanelMode("preview");
                 }}
               >
@@ -713,6 +957,12 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               </Select>
             ) : provider ? (
               <span className="font-medium text-foreground">{providerLabel(provider)}</span>
+            ) : null}
+            {catalogUnsettled ? (
+              <Button size="xs" variant="ghost" onClick={() => void rescanSkills()}>
+                <RotateCcwIcon className="size-3" />
+                {gt("Retry")}
+              </Button>
             ) : null}
             <span className="min-w-0 truncate">
               {[props.environmentLabel, props.projectName, props.gitCwd]
@@ -757,7 +1007,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               onClick={() => void rescanSkills()}
             >
               <RefreshCwIcon
-                className={cn("size-3.5", (scanning || rescanning) && "animate-spin")}
+                className={cn("size-3.5", (catalogLoading || rescanning) && "animate-spin")}
               />
             </Button>
             {canManageCapability && canWriteFiles && creationRoots !== null ? (
@@ -767,6 +1017,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 onClick={() => {
                   setNewScope(props.gitCwd ? "project" : "user");
                   setPanelMode("create");
+                  setInstructionSelection(null);
                   setConfirmingDelete(false);
                 }}
               >
@@ -776,7 +1027,11 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             ) : null}
           </div>
 
-          {canManageCapability && canWriteFiles && provider && creationRoots === null ? (
+          {!catalogCapability &&
+          canManageCapability &&
+          canWriteFiles &&
+          provider &&
+          creationRoots === null ? (
             <p className="border-b px-3 py-2 text-xs text-muted-foreground">
               {gt(
                 "T3 Code can list and enable this provider's skills, but cannot create new ones for it.",
@@ -791,9 +1046,11 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
             >
               {choices.length === 0 ? (
                 <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-                  {scanning
+                  {catalogLoading
                     ? gt("Looking for skills…")
-                    : gt("This provider lists no skills here yet.")}
+                    : catalogCapability
+                      ? gt("No provider lists skills here yet.")
+                      : gt("This provider lists no skills here yet.")}
                 </div>
               ) : filteredChoices.length === 0 ? (
                 <div className="px-3 py-8 text-center text-xs text-muted-foreground">
@@ -838,12 +1095,27 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 </>
               )}
             </div>
+            <ActivePromptT3Instructions
+              state={instructions}
+              selected={selectedInstruction}
+              onRefresh={refreshInstructions}
+              onSelect={(section) => {
+                setInstructionSelection(section);
+                setPanelMode("preview");
+                setConfirmingDelete(false);
+              }}
+            />
           </ScrollArea>
         </div>
 
         {/* Right pane: Content preview, editor, or create form */}
         <div className="flex min-h-0 flex-col bg-background">
-          {panelMode === "create" ? (
+          {selectedInstructionEntry ? (
+            <ActivePromptT3InstructionDetail
+              key={selectedInstructionEntry.key}
+              section={selectedInstructionEntry.section}
+            />
+          ) : panelMode === "create" ? (
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex items-center justify-between border-b px-5 py-3">
                 <div>
@@ -865,6 +1137,35 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
 
               <ScrollArea className="min-h-0 flex-1">
                 <div className="space-y-4 p-5">
+                  {catalogCapability && creatableProviders.length > 1 ? (
+                    <div className="space-y-1.5">
+                      <span className="block font-medium text-xs text-foreground">
+                        {gt("Provider")}
+                      </span>
+                      <Select
+                        value={createInstanceId ?? null}
+                        onValueChange={(value) => {
+                          if (value !== null)
+                            setChosenCreateInstanceId(value as ProviderInstanceId);
+                        }}
+                      >
+                        <SelectTrigger size="sm" aria-label={gt("Provider")}>
+                          <SelectValue>
+                            {() =>
+                              createProvider ? providerLabel(createProvider) : gt("Provider")
+                            }
+                          </SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup align="start" alignItemWithTrigger={false}>
+                          {creatableProviders.map((candidate) => (
+                            <SelectItem key={candidate.instanceId} value={candidate.instanceId}>
+                              {providerLabel(candidate)}
+                            </SelectItem>
+                          ))}
+                        </SelectPopup>
+                      </Select>
+                    </div>
+                  ) : null}
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
                       <label
@@ -996,21 +1297,28 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                             : "secondary"
                       }
                     >
-                      {!selectedChoice.available
-                        ? gt("Missing")
-                        : selectedChoice.pinned
-                          ? gt("Active")
-                          : gt("Inactive")}
+                      {offForThread(selectedChoice)
+                        ? gt("Off", { $context: "a skill the thread's provider turned off" })
+                        : !selectedChoice.available
+                          ? gt("Missing")
+                          : selectedChoice.pinned
+                            ? gt("Active")
+                            : gt("Inactive")}
                     </Badge>
-                    {formatScopeLabel(selectedChoice.scope, gt) ? (
+                    {deliveredByT3(selectedChoice) ? (
+                      <Badge size="sm" variant="info">
+                        {gt("Delivered by T3")}
+                      </Badge>
+                    ) : null}
+                    {detailScopeLabel ? (
                       <Badge size="sm" variant="outline">
-                        {formatScopeLabel(selectedChoice.scope, gt)}
+                        {detailScopeLabel}
                       </Badge>
                     ) : null}
                   </div>
-                  {detail?.filePath || selectedChoice.path ? (
+                  {detail?.filePath || selectedCopy?.path ? (
                     <p className="truncate font-mono text-2xs text-muted-foreground">
-                      {detail?.filePath ?? selectedChoice.path}
+                      {detail?.filePath ?? selectedCopy?.path}
                     </p>
                   ) : null}
                 </div>
@@ -1027,7 +1335,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                       {gt("Open file")}
                     </Button>
                   ) : null}
-                  {detail?.editable && canWriteFiles ? (
+                  {detail !== null && fileActions.editable ? (
                     <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
                       <button
                         type="button"
@@ -1060,7 +1368,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                       </button>
                     </div>
                   ) : null}
-                  {detail?.deletable && canWriteFiles ? (
+                  {fileActions.deletable ? (
                     <Button
                       size="icon-xs"
                       variant="ghost"
@@ -1083,7 +1391,49 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 </div>
               </div>
 
-              {confirmingDelete && detail?.filePath ? (
+              {catalogCapability && selectedChoice.copies.length > 1 ? (
+                <div className="space-y-1 border-b px-5 py-2.5">
+                  <div className="text-2xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    {gt("Copies ({count})", { count: selectedChoice.copies.length })}
+                  </div>
+                  {selectedChoice.copies.map((copy) => {
+                    const off = copy.listings
+                      .filter((listing) => !listing.enabled)
+                      .map((listing) => listing.instanceId);
+                    return (
+                      <button
+                        key={copy.id}
+                        type="button"
+                        aria-pressed={copy.id === selectedCopy?.id}
+                        className={cn(
+                          "flex w-full min-w-0 flex-col rounded-md px-2 py-1 text-left text-xs",
+                          copy.id === selectedCopy?.id ? "bg-accent/70" : "hover:bg-accent/40",
+                        )}
+                        onClick={() => {
+                          setSelectedCopyId(copy.id);
+                          setConfirmingDelete(false);
+                          setPanelMode("preview");
+                        }}
+                      >
+                        <span className="truncate font-mono text-2xs">{copy.path}</span>
+                        <span className="truncate text-muted-foreground">
+                          {[
+                            formatScopeLabel(copy.managed ?? copy.scope, gt),
+                            providersText(copy.instanceIds),
+                            off.length === 0
+                              ? null
+                              : gt("Off in {providers}", { providers: providersText(off) }),
+                          ]
+                            .filter((part) => part !== null && part !== "")
+                            .join(" · ")}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+
+              {confirmingDelete && fileActions.deletable && detail?.filePath ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-destructive/8 px-5 py-2.5 text-xs">
                   <span className="min-w-0 flex-1 text-destructive-foreground">
                     {gt("Delete {path}?", { path: detail.filePath })}
@@ -1110,7 +1460,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                 </div>
               ) : null}
 
-              {panelMode === "edit" && detail?.editable ? (
+              {panelMode === "edit" && detail !== null && fileActions.editable ? (
                 <div className="flex min-h-0 flex-1 flex-col">
                   <div className="min-h-0 flex-1 p-4">
                     <textarea
@@ -1150,7 +1500,36 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
               ) : (
                 <ScrollArea className="min-h-0 flex-1">
                   <div className="space-y-3 p-5">
-                    {detailLoading ? (
+                    {offForThread(selectedChoice) && threadInstanceId !== undefined ? (
+                      <p className="text-xs text-warning-foreground">
+                        {gt(
+                          "{provider} turned this skill off, so it is not added to this thread's turns.",
+                          { provider: labelOf(threadInstanceId) },
+                        )}
+                      </p>
+                    ) : null}
+                    {deliveredByT3(selectedChoice) && threadInstanceId !== undefined ? (
+                      <p className="text-xs text-muted-foreground">
+                        {gt(
+                          "{provider} does not list this skill, so T3 Code reads another provider's copy and adds it to every turn.",
+                          { provider: labelOf(threadInstanceId) },
+                        )}
+                      </p>
+                    ) : null}
+                    {catalogCapability && selectedCopy === undefined ? (
+                      selectedChoice.delivery === "unknown" ? (
+                        <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
+                          <Spinner className="size-4" />
+                          <span>{gt("Looking for skills…")}</span>
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-warning/30 bg-warning/8 p-3 text-xs text-warning-foreground">
+                          {gt(
+                            "No provider on this environment lists this skill, so it is skipped until one does.",
+                          )}
+                        </div>
+                      )
+                    ) : detailLoading ? (
                       <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
                         <Spinner className="size-4" />
                         <span>{gt("Loading prompt content…")}</span>
@@ -1201,7 +1580,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                               "File exceeds the preview limit and is shown truncated (read-only).",
                             )}
                           </div>
-                        ) : !detail.editable && canWriteFiles ? (
+                        ) : !detail.editable && canWriteFiles && management === undefined ? (
                           <p className="text-xs text-muted-foreground">
                             {gt(
                               "Read-only here. T3 Code edits SKILL.md files in this project or your personal folders.",
@@ -1253,6 +1632,7 @@ function ActivePromptsManagerContent(props: ActivePromptsManagerDialogProps) {
                   onClick={() => {
                     setNewScope(props.gitCwd ? "project" : "user");
                     setPanelMode("create");
+                    setInstructionSelection(null);
                   }}
                 >
                   <PlusIcon className="size-3.5" />

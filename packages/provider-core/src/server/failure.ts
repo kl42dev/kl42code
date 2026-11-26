@@ -14,7 +14,11 @@ import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 
 import * as IdAllocator from "./IdAllocator.ts";
-import type { ProviderAdapterFailureReason } from "./ProviderAdapter.ts";
+import {
+  imageAttachmentFailureMessage,
+  isImageAttachmentFailureReason,
+  type ProviderAdapterFailureReason,
+} from "./ProviderAdapter.ts";
 import * as Schema from "effect/Schema";
 
 export class ContextHandoffBudgetError extends Schema.TaggedError<ContextHandoffBudgetError>()(
@@ -97,7 +101,7 @@ const CODEX_GOAL_VALIDATION_MESSAGE =
 const CODEX_ACCESS_REQUIREMENT_REJECTION =
   /invalid value for `(approval_policy|sandbox_mode)`: `([A-Za-z]{1,32})` is not in the allowed set /u;
 
-const PROVIDER_FAILURE_REASONS: Record<ProviderAdapterFailureReason, string> = {
+const PROVIDER_FAILURE_REASONS: Partial<Record<ProviderAdapterFailureReason, string>> = {
   previous_turn_active: "the previous turn is still running",
   attachment_unreadable: "an attachment could not be read",
 };
@@ -110,6 +114,7 @@ const PROVIDER_FAILURE_REASONS: Record<ProviderAdapterFailureReason, string> = {
 function curatedCauseMessages(cause: unknown): {
   readonly known: string | undefined;
   readonly category: string | undefined;
+  readonly code?: ProviderAdapterFailureReason;
 } {
   const seen = new Set<unknown>();
   let category: (typeof PROVIDER_FAILURE_CATEGORIES)[string];
@@ -201,6 +206,13 @@ function curatedCauseMessages(cause: unknown): {
           };
         case "ProviderAdapterProtocolError": {
           const typedReason = (cause as Record<string, unknown>).reason;
+          if (isImageAttachmentFailureReason(typedReason)) {
+            return {
+              known: imageAttachmentFailureMessage(typedReason),
+              category: categoryMessage(),
+              code: typedReason,
+            };
+          }
           if (
             category !== undefined &&
             typeof typedReason === "string" &&
@@ -325,7 +337,7 @@ export function makeProviderFailure(input: {
     ? REQUEST_TOO_LARGE_MESSAGE
     : (input.message ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
+  const rawCode = input.code ?? curated.code ?? stringField(input.cause, "code") ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
 

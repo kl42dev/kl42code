@@ -15,11 +15,11 @@ import { m } from "../i18n/messages";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { releaseDraftAttachments } from "./attachmentUploadQueue";
 
-export function discardComposerDraft(target: ComposerThreadTarget): void {
+export function discardComposerDraft(target: ComposerThreadTarget): boolean {
   const store = useComposerDraftStore.getState();
   const key = resolveComposerDraftKey(store, target);
   const draft = key === null ? undefined : store.draftsByThreadKey[key];
-  if (key === null || !draft) return;
+  if (key === null || !draft) return false;
   const session = store.draftThreadsByThreadKey[key];
   const logicalProjectKeys = Object.entries(store.logicalProjectDraftThreadKeyByLogicalProjectKey)
     .filter(([, draftKey]) => draftKey === key)
@@ -88,4 +88,5 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
     },
     commit: releaseDiscardedDraft,
   });
+  return true;
 }

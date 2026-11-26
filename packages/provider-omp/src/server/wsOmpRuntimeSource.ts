@@ -100,6 +100,55 @@ def activation(root, channel_major):
     return active, None if previous is None else validate_receipt(previous)
 
 
+def canonical_receipt(record):
+    if record is None:
+        return None
+    return {
+        'binarySha256': record['binarySha256'],
+        'ompCommit': record['ompCommit'],
+        'releaseTag': record['releaseTag'],
+        'sha256': record['sha256'],
+        't3Commit': record['t3Commit'],
+        'version': record['version'],
+    }
+
+
+def receipt_identity(root, channel_major):
+    launcher_present = (root / ('omp-bridge' if channel_major == 19 else 'omp')).exists()
+    try:
+        active, previous = activation(root, channel_major)
+        payload = {
+            'active': canonical_receipt(active),
+            'channelMajor': str(channel_major),
+            'launcherPresent': launcher_present,
+            'previous': canonical_receipt(previous),
+        }
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+        h = hashlib.sha256()
+        names = ('active-bridge.json',) if channel_major == 19 else ('active.json', 'previous.json')
+        for name in names:
+            p = root / name
+            h.update(name.encode('utf-8') + b'\0')
+            if p.exists():
+                h.update(p.read_bytes())
+            h.update(b'\0')
+        payload = {
+            'channelMajor': str(channel_major),
+            'corruptDigest': h.hexdigest(),
+            'launcherPresent': launcher_present,
+        }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+
+
+def verify_expected_receipt(root, channel_major, expected_receipt):
+    if expected_receipt is None:
+        return
+    if receipt_identity(root, channel_major) != expected_receipt:
+        raise RuntimeError('WS OMP runtime receipt changed; refresh and retry.')
+
+
 def runtime(root,record):
     destination = root / 'versions' / record['version']
     if receipt(destination / 'receipt.json') != record:
@@ -366,6 +415,25 @@ def activate(root, channel_major, candidate, active, previous, source):
         write_json(root / 'active.json', candidate)
 
 
+def deactivate(root, channel_major, active, previous):
+    if previous is not None:
+        raise RuntimeError('WS OMP has a previous receipt; use rollback instead of deactivate.')
+    launcher_name = 'omp-bridge' if channel_major == 19 else 'omp'
+    receipt_name = 'active-bridge.json' if channel_major == 19 else 'active.json'
+    if active is None and not (root / launcher_name).exists():
+        return False
+    with (root / 'run-18.lock').open('a+') as old, (root / 'run-19.lock').open('a+') as new:
+        if not (try_lock_runtime(old) and try_lock_runtime(new)):
+            raise RuntimeError('WS OMP runtime is still in use. Close its sessions and let its daemon exit before retrying.')
+        verify_native_idle(root)
+    for name in (receipt_name, launcher_name):
+        try:
+            (root / name).unlink()
+        except FileNotFoundError:
+            pass
+    return True
+
+
 def launch(root, channel_major, args):
     with ExitStack() as lifetime:
         with activation_lock(root):
@@ -414,19 +482,35 @@ def main():
             if channel_major not in CHANNELS:
                 raise ValueError('Unknown private WS OMP channel')
             args = args[2:]
+    expected_receipt = None
+    if args[:1] == ['--ws-expected-receipt']:
+        if len(args) < 2 or not SHA.fullmatch(args[1]):
+            raise ValueError('Invalid expected WS OMP receipt identity')
+        expected_receipt = args[1]
+        args = args[2:]
     if args == ['check']:
         release, _ = channel(channel_major)
         print(release['version'])
         return
-    if args[:1] not in (['check'], ['update'], ['install'], ['rollback']):
+    if args[:1] not in (['check'], ['update'], ['install'], ['rollback'], ['deactivate']):
+        if expected_receipt is not None:
+            raise ValueError('Unexpected --ws-expected-receipt on launch')
         launch(root, channel_major, args)
         return
     if len(args) != 1 and not (channel_major == 19 and args == ['rollback', '--legacy']):
-        raise ValueError('WS OMP supports check, update, install and rollback without upstream flags')
+        raise ValueError('WS OMP supports check, update, install, rollback and deactivate without upstream flags')
     root.mkdir(parents=True, exist_ok=True)
     with (root / 'update.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        verify_expected_receipt(root, channel_major, expected_receipt)
         active, previous = activation(root, channel_major)
+        if args[0] == 'deactivate':
+            with activation_lock(root):
+                verify_expected_receipt(root, channel_major, expected_receipt)
+                active, previous = activation(root, channel_major)
+                removed = deactivate(root, channel_major, active, previous)
+            print('WS OMP deactivated' if removed else 'WS OMP is already inactive', flush=True)
+            return
         source = (launcher.read_text().split('\n', 1)[1] if '__file__' in globals()
                   else sys.orig_argv[sys.orig_argv.index('-c') + 1])
         if args[0] == 'rollback':
@@ -435,6 +519,12 @@ def main():
                 raise RuntimeError('No previous WS OMP receipt for rollback')
             binary = runtime(root, target)
             with activation_lock(root):
+                verify_expected_receipt(root, channel_major, expected_receipt)
+                active, previous = activation(root, channel_major)
+                target = activation(root, 18)[0] if args[1:] else previous
+                if active is None or target is None:
+                    raise RuntimeError('No previous WS OMP receipt for rollback')
+                binary = runtime(root, target)
                 smoke(binary, target['version'])
                 if target == active:
                     print('WS OMP ' + target['version'] + ' is already active')
@@ -443,9 +533,11 @@ def main():
             print('WS OMP rolled back to ' + target['version'])
             return
         candidate, installed_binary = stage_release(root, channel_major)
-        if active is not None and active != candidate:
-            previous = active
         with activation_lock(root):
+            verify_expected_receipt(root, channel_major, expected_receipt)
+            active, previous = activation(root, channel_major)
+            if active is not None and active != candidate:
+                previous = active
             if installed_binary is not None:
                 smoke(installed_binary, candidate['version'])
             try:

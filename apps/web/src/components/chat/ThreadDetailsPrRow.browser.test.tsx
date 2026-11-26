@@ -104,7 +104,7 @@ vi.mock(import("../pullRequest/usePullRequestActions"), async (importOriginal) =
 
 vi.mock(import("~/hooks/useHandleNewThread"), async (original) => ({
   ...(await original()),
-  useNewThreadHandler: (() => state.newThread) as never,
+  useStartThread: (() => state.newThread) as never,
 }));
 vi.mock(import("~/state/sourceControlActions"), async (original) => ({
   ...(await original()),

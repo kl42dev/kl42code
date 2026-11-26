@@ -1,0 +1,89 @@
+const XML_SPACE = /[\t\r\n \ufeff]*/y;
+const DOCTYPE_SVG = /<!doctype\s+svg(?=[\t\r\n >])/iy;
+const TAG_NAME = /<(\/)?([a-z_][\w:.-]*)(?=[\t\r\n />])/iy;
+const MAX_OPEN_TAGS = 512;
+
+function sectionEnd(value: string, start: number, token: string): number | undefined {
+  const found = value.indexOf(token, start);
+  return found === -1 ? undefined : found + token.length;
+}
+
+function tagEnd(value: string, start: number, rejectBracket = false): number | undefined {
+  let attributeQuote: string | undefined;
+  for (let index = start; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === "<") return undefined;
+    if (attributeQuote !== undefined) {
+      if (char === attributeQuote) attributeQuote = undefined;
+    } else if (char === '"' || char === "'") {
+      attributeQuote = char;
+    } else if (rejectBracket && char === "[") {
+      return undefined;
+    } else if (char === ">") {
+      return index + 1;
+    }
+  }
+  return undefined;
+}
+
+export function rawSvgEnd(value: string, start: number): number | undefined {
+  const tags: string[] = [];
+  let index = start;
+  while (index < value.length) {
+    if (tags.length === 0) {
+      XML_SPACE.lastIndex = index;
+      XML_SPACE.exec(value);
+      index = XML_SPACE.lastIndex;
+    } else if (value[index] !== "<") {
+      const markup = sectionEnd(value, index, "<");
+      if (markup === undefined) return undefined;
+      index = markup - 1;
+    }
+    if (index >= value.length) return undefined;
+    const section = value.startsWith("<!--", index)
+      ? ["<!--", "-->"]
+      : value.startsWith("<![CDATA[", index) && tags.length > 0
+        ? ["<![CDATA[", "]]>"]
+        : value.startsWith("<?", index)
+          ? ["<?", "?>"]
+          : undefined;
+    if (section !== undefined) {
+      const end = sectionEnd(value, index + section[0]!.length, section[1]!);
+      if (end === undefined) return undefined;
+      index = end;
+      continue;
+    }
+    if (tags.length === 0) {
+      DOCTYPE_SVG.lastIndex = index;
+      if (DOCTYPE_SVG.test(value)) {
+        const end = tagEnd(value, DOCTYPE_SVG.lastIndex, true);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
+    }
+    TAG_NAME.lastIndex = index;
+    const tag = TAG_NAME.exec(value);
+    if (tag === null) return undefined;
+    const name = tag[2]!.toLowerCase();
+    const closing = tag[1] !== undefined;
+    if (tags.length === 0 && (name !== "svg" || closing)) return undefined;
+    if (closing) {
+      if (tags.pop() !== name) return undefined;
+      XML_SPACE.lastIndex = TAG_NAME.lastIndex;
+      XML_SPACE.exec(value);
+      if (value[XML_SPACE.lastIndex] !== ">") return undefined;
+      index = XML_SPACE.lastIndex + 1;
+    } else {
+      const end = tagEnd(value, TAG_NAME.lastIndex);
+      if (end === undefined) return undefined;
+      if (value[end - 2] !== "/") {
+        if (tags.length === MAX_OPEN_TAGS) return undefined;
+        tags.push(name);
+      }
+      index = end;
+    }
+    if (tags.length === 0) return index;
+  }
+  return undefined;
+}

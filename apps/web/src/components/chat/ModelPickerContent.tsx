@@ -1,3 +1,7 @@
+import {
+  gatewayImagesUnavailableMessage,
+  isGatewayProvider,
+} from "@t3tools/client-runtime/model-gateway-settings";
 import { T, useGT, useLocale, useMessages } from "gt-react";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import {
@@ -1252,6 +1256,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               onRequestClose={onRequestClose}
               onOpenProviderSetup={onOpenProviderSetup}
             />
+            {!isSearching &&
+            selectedEntry &&
+            isGatewayProvider(selectedEntry.snapshot) &&
+            isProviderInstancePickerReady(selectedEntry) ? (
+              <p className="px-3 py-1 text-xs text-muted-foreground">
+                {messages(gatewayImagesUnavailableMessage)}
+              </p>
+            ) : null}
             {props.listFooter}
           </div>
         </Combobox>

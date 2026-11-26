@@ -10,13 +10,15 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { canConfigurePiDurable } from "@t3tools/client-runtime/managed-provider-host";
 import { resolveProviderInstanceDisplayName as agentName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  AgentSessionSource,
+  type AgentSessionSource,
+  EXTERNAL_TRANSCRIPT_SOURCES,
   AuthProvidersManageScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
@@ -429,13 +431,17 @@ function useWelcomeAgents(environmentId: EnvironmentId) {
   return {
     providers,
     serverConfig,
-    ...groupWelcomeAgents(providers, serverConfig?.settings, agentName, (provider) =>
-      isManagedDriverAllowed(managedPolicy, provider.driver),
+    ...groupWelcomeAgents(
+      providers,
+      serverConfig?.settings,
+      agentName,
+      (provider) => isManagedDriverAllowed(managedPolicy, provider.driver),
+      canConfigurePiDurable(serverConfig?.environment.capabilities, managedPolicy),
     ),
   };
 }
 
-const isImportSource = Schema.is(AgentSessionSource);
+const isImportSource = Schema.is(Schema.Literals(EXTERNAL_TRANSCRIPT_SOURCES));
 
 // The setup card opens below a long list, so bring it into view once.
 const revealOnMount = (node: HTMLElement | null) => node?.scrollIntoView({ block: "nearest" });
@@ -1947,7 +1953,7 @@ function ImportCandidateRow({
   );
 }
 
-const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
+const IMPORT_SOURCE_NAMES: Record<(typeof EXTERNAL_TRANSCRIPT_SOURCES)[number], string> = {
   claudeAgent: "Claude Code",
   codex: "Codex",
   pi: "Pi",
@@ -1955,7 +1961,7 @@ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
 };
 function useImportSourcesLabel() {
   return new Intl.ListFormat(useLocale(), { type: "conjunction" }).format(
-    AgentSessionSource.literals.map((source) => IMPORT_SOURCE_NAMES[source]),
+    EXTERNAL_TRANSCRIPT_SOURCES.map((source) => IMPORT_SOURCE_NAMES[source]),
   );
 }
 
@@ -1980,7 +1986,7 @@ function ImportRowMeta({
         : relative.value;
   return (
     <span className="ml-auto grid shrink-0 grid-cols-[repeat(4,1rem)_2.5rem_2.25rem] items-center gap-x-1 text-xs text-muted-foreground tabular-nums">
-      {AgentSessionSource.literals.map((source) => (
+      {EXTERNAL_TRANSCRIPT_SOURCES.map((source) => (
         <span key={source} className="flex size-4 items-center justify-center">
           {sources?.includes(source) ? (
             <span role="img" aria-label={IMPORT_SOURCE_NAMES[source]}>

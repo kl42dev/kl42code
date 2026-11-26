@@ -39,13 +39,26 @@ export function SegmentedControl<Value extends string | number>(
     Platform.OS,
     themeId,
   );
-  const minHeight = props.size === "compact" ? 32 : Platform.OS === "android" ? 40 : 36;
+  const disabled = Boolean(props.disabled);
+  const minHeight =
+    props.size === "touch"
+      ? Platform.OS === "android"
+        ? 48
+        : 44
+      : props.size === "compact"
+        ? 32
+        : Platform.OS === "android"
+          ? 40
+          : 36;
+  const itemMinHeight = props.size === "touch" ? minHeight : minHeight - 6;
 
   return (
     <View collapsable={false} className={props.className}>
       <View
         onLayout={(event) => setLayout(event.nativeEvent.layout)}
-        className="flex-row rounded-full p-[3px]"
+        className={
+          disabled ? "flex-row rounded-full p-[3px] opacity-50" : "flex-row rounded-full p-[3px]"
+        }
         style={{
           minHeight,
           backgroundColor: trackColor,
@@ -70,10 +83,13 @@ export function SegmentedControl<Value extends string | number>(
               key={`${typeof option.value}:${option.value}`}
               accessibilityRole={props.role ?? "button"}
               accessibilityLabel={option.accessibilityLabel ?? option.label}
-              accessibilityState={{ selected }}
-              onPress={() => props.onSelect(option.value)}
+              accessibilityState={{ selected, disabled }}
+              disabled={disabled}
+              onPress={() => {
+                if (!disabled) props.onSelect(option.value);
+              }}
               className="flex-1 items-center justify-center rounded-full px-2 py-1 active:opacity-70"
-              style={{ minHeight: minHeight - 6 }}
+              style={{ minHeight: itemMinHeight }}
             >
               <AppText
                 textRole="footnote"

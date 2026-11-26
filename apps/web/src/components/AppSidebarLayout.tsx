@@ -18,6 +18,7 @@ import {
   threadUndoClaimsShortcut,
   undoLatestThreadAction,
 } from "../hooks/showThreadUndoNotice";
+import { toggleSidebarMode } from "../hooks/useChatMode";
 import { getLocalStorageItem, removeLocalStorageItem } from "../hooks/useLocalStorage";
 import {
   isRichTextBoldShortcut,
@@ -304,6 +305,14 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): () 
     registerNavigationHistoryCommands(router),
     registerWorkspaceFocusCommands(router),
     registerPullRequestsEscapeCommand(router),
+    registerCommands({
+      "sidebar.switchMode": (event) => {
+        if (isCommandPaletteOpen() || isModelPickerOpen()) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        toggleSidebarMode();
+      },
+    }),
     registerMenuAction("open-settings", () => {
       if (!/^\/settings(\/|$)/.test(router.state.location.pathname))
         void router.navigate({ to: "/settings" });

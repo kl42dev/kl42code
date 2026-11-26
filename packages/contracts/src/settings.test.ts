@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
@@ -458,6 +459,42 @@ it("validates remote device hosts and rejects ambiguous host ids", () => {
 });
 
 describe("ServerSettings project overrides across versions", () => {
+  it("decodes context defaults only in a per-project patch and keeps revision input out", () => {
+    const projectId = ProjectId.make("project-a");
+    const contextPolicy = { mode: "threshold", at: { unit: "windowShare", basisPoints: 8_000 } };
+    const contextRescueOrder = ["promotion", "soft", "snapcompact", "handoff", "shake"];
+    const patch = decodeClientServerSettingsPatch({
+      contextPolicy,
+      contextRescueOrder,
+      projectContextDefaults: {
+        [projectId]: {
+          contextPolicy,
+          contextRescueOrder,
+          contextPolicyRevision: "caller-policy-revision",
+          contextRescueOrderRevision: "caller-order-revision",
+        },
+      },
+    });
+    expect(patch).toEqual({
+      projectContextDefaults: { [projectId]: { contextPolicy, contextRescueOrder } },
+    });
+    expect(
+      decodeClientServerSettingsPatch({
+        projectContextDefaults: { [projectId]: { contextPolicy: null } },
+      }),
+    ).toEqual({ projectContextDefaults: { [projectId]: { contextPolicy: null } } });
+    expect(() =>
+      decodeClientServerSettingsPatch({
+        projectContextDefaults: { [projectId]: { contextPolicy: { mode: "providerDefaults" } } },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeClientServerSettingsPatch({
+        projectContextDefaults: { [projectId]: { contextRescueOrder: ["shake", "shake"] } },
+      }),
+    ).toThrow();
+  });
+
   it("sends back an override key from a newer server when an older client edits the entry", () => {
     const projectId = ProjectId.make("project-a");
     // As an older client reads a newer server's settings, with one key it does not know.
@@ -580,4 +617,44 @@ it("keeps trusted overlay suffixes in the settings file only", () => {
     input.trustedOverlayDomainSuffixes,
   );
   expect(decodeServerSettingsPatch(input)).toEqual({});
+});
+
+describe("followUpBehavior settings", () => {
+  it("round-trips Restart while remaining readable by released clients", () => {
+    const releasedSettings = Schema.Struct({
+      followUpBehavior: Schema.Literals(["queue", "steer"]).pipe(
+        Schema.withDecodingDefault(Effect.succeed("steer")),
+      ),
+      wordWrap: Schema.Boolean,
+    });
+    const stored = encodeClientSettings(
+      decodeClientSettings({ followUpBehavior: "restart", wordWrap: false }),
+    );
+    expect(Schema.decodeUnknownSync(releasedSettings)(stored)).toEqual({
+      followUpBehavior: "queue",
+      wordWrap: false,
+    });
+    const restarted = decodeClientSettings(stored);
+    expect(restarted.followUpBehavior).toBe("restart");
+    const changed = encodeClientSettings({ ...restarted, followUpBehavior: "queue" });
+    expect(decodeClientSettings(changed).followUpBehavior).toBe("queue");
+
+    for (const followUpBehavior of ["queue", "steer"] as const) {
+      const legacy = Schema.encodeSync(releasedSettings)({ followUpBehavior, wordWrap: false });
+      expect(decodeClientSettings(legacy)).toMatchObject({ followUpBehavior, wordWrap: false });
+    }
+  });
+
+  it("accepts queue, steer, and restart, and falls back to steer on missing or unknown values", () => {
+    expect(decodeClientSettings({}).followUpBehavior).toBe("steer");
+    for (const value of ["queue", "steer", "restart"] as const) {
+      expect(decodeClientSettings({ followUpBehavior: value }).followUpBehavior).toBe(value);
+      expect(decodeClientSettingsPatch({ followUpBehavior: value })).toEqual({
+        followUpBehavior: value,
+      });
+    }
+    expect(decodeClientSettings({ followUpBehavior: "reject" }).followUpBehavior).toBe("steer");
+    expect(decodeClientSettings({ followUpBehavior: 42 }).followUpBehavior).toBe("steer");
+    expect(decodeClientSettingsPatch({ followUpBehavior: "reject" })).toEqual({});
+  });
 });

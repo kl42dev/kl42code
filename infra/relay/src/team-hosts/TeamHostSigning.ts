@@ -1,3 +1,11 @@
+import {
+  TEAM_HOST_LINK_APPROVAL_TYP,
+  TEAM_HOST_LINK_CHALLENGE_TYP,
+  TEAM_HOST_SCOPED_ASSERTION_TYP,
+  TeamHostLinkApprovalProofClaims,
+  type TeamHostLinkChallengeClaims,
+  type TeamHostScopedAssertionClaims,
+} from "@t3tools/contracts/teamHostAccess";
 import { TeamHostHttpsOrigin } from "@t3tools/contracts/teamHostRelay";
 import {
   decodeRelayJwt,
@@ -64,6 +72,17 @@ export class TeamHostSigning extends Context.Service<
     readonly signAssertion: (
       payload: TeamHostAssertion,
     ) => Effect.Effect<Redacted.Redacted<string>, RelayJwtError>;
+    readonly signLinkChallenge: (
+      payload: TeamHostLinkChallengeClaims,
+    ) => Effect.Effect<Redacted.Redacted<string>, RelayJwtError>;
+    readonly signScopedAssertion: (
+      payload: TeamHostScopedAssertionClaims,
+    ) => Effect.Effect<Redacted.Redacted<string>, RelayJwtError>;
+    readonly verifyLinkApproval: (input: {
+      readonly proof: Redacted.Redacted<string>;
+      readonly environmentId: string;
+      readonly environmentPublicKey: string;
+    }) => Effect.Effect<TeamHostLinkApprovalProofClaims, RelayJwtError>;
     readonly verifyAcceptance: (input: {
       readonly proof: Redacted.Redacted<string>;
       readonly environmentId: string;
@@ -156,6 +175,35 @@ const make = Effect.fn("wsConnect.teamHosts.loadSigningKey")(function* ({
       Effect.map(Redacted.make),
     );
   });
+  const signLinkChallenge = Effect.fn("wsConnect.teamHosts.signLinkChallenge")(function* (
+    payload: TeamHostLinkChallengeClaims,
+  ) {
+    return yield* signRelayJwt({ privateKey, typ: TEAM_HOST_LINK_CHALLENGE_TYP, payload }).pipe(
+      Effect.provideService(Signature.Signature, signature),
+      Effect.map(Redacted.make),
+    );
+  });
+  const signScopedAssertion = Effect.fn("wsConnect.teamHosts.signScopedAssertion")(function* (
+    payload: TeamHostScopedAssertionClaims,
+  ) {
+    return yield* signRelayJwt({ privateKey, typ: TEAM_HOST_SCOPED_ASSERTION_TYP, payload }).pipe(
+      Effect.provideService(Signature.Signature, signature),
+      Effect.map(Redacted.make),
+    );
+  });
+  const verifyLinkApproval: TeamHostSigning["Service"]["verifyLinkApproval"] = Effect.fn(
+    "wsConnect.teamHosts.verifyLinkApproval",
+  )(
+    ({ proof, environmentId, environmentPublicKey }) =>
+      verifyRelayJwt(TeamHostLinkApprovalProofClaims, {
+        publicKey: environmentPublicKey,
+        token: Redacted.value(proof),
+        typ: TEAM_HOST_LINK_APPROVAL_TYP,
+        issuer: teamHostAudience(environmentId),
+        audience: issuer,
+      }),
+    Effect.provideService(Signature.Signature, signature),
+  );
 
   const verifyAcceptance: TeamHostSigning["Service"]["verifyAcceptance"] = Effect.fn(
     "wsConnect.teamHosts.verifyAcceptance",
@@ -185,6 +233,9 @@ const make = Effect.fn("wsConnect.teamHosts.loadSigningKey")(function* ({
     thumbprint,
     signChallenge,
     signAssertion,
+    signLinkChallenge,
+    signScopedAssertion,
+    verifyLinkApproval,
     verifyAcceptance,
   });
 });

@@ -185,9 +185,11 @@ describe("DesktopLifecycle", () => {
       });
 
       const layerDesktopShutdown = Layer.succeed(DesktopShutdown.DesktopShutdown, {
-        request: Effect.sync(() => {
-          events.push("request");
-        }).pipe(Effect.andThen(Deferred.succeed(shutdownRequested, undefined)), Effect.asVoid),
+        request: (intent) =>
+          Effect.sync(() => {
+            events.push(`request:${intent}`);
+          }).pipe(Effect.andThen(Deferred.succeed(shutdownRequested, undefined)), Effect.asVoid),
+        intent: Effect.succeed("quit" as const),
         awaitRequest: Deferred.await(shutdownRequested),
         markComplete: Deferred.succeed(allowShutdown, undefined).pipe(Effect.asVoid),
         awaitComplete: Deferred.await(allowShutdown),
@@ -222,8 +224,8 @@ describe("DesktopLifecycle", () => {
           yield* Deferred.succeed(allowShutdown, undefined);
           yield* Deferred.await(quitRequested);
 
-          assert.deepEqual(eventsBeforeCleanup, ["flush", "destroy", "request"]);
-          assert.deepEqual(events, ["flush", "destroy", "request", "quit"]);
+          assert.deepEqual(eventsBeforeCleanup, ["flush", "destroy", "request:quit"]);
+          assert.deepEqual(events, ["flush", "destroy", "request:quit", "quit"]);
         }),
       ).pipe(Effect.provide(layer));
     }),

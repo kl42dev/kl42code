@@ -3,6 +3,7 @@ import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { T3_MCP_ACTIVE_PROMPTS_PATH } from "@t3tools/provider-core/server/mcpSession";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -13,6 +14,8 @@ import {
   CheckpointId,
   CheckpointRef,
   CommandId,
+  type ContextPolicyCapability,
+  type ContextPolicyMeasurement,
   ContextTransferId,
   EnvironmentId,
   EventId,
@@ -33,11 +36,13 @@ import {
   type PullRequestComment,
   PullRequestOperationError,
   type PullRequestWatchUntil,
+  type ServerProvider,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
   RunId,
   ScheduledTaskId,
   ThreadId,
@@ -56,6 +61,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { createAttachmentId } from "../attachmentStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -66,9 +72,12 @@ import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -109,8 +118,10 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
-const layerPlatformTest = Layer.merge(
-  Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
+const layerPlatformTest = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  ManagedPolicy.layerTest().pipe(Layer.orDie),
   Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
     resolveLink: () => Effect.die("unused title link"),
   }),
@@ -151,6 +162,14 @@ const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  threadContextPolicy: Effect.succeed({
+    mode: "native",
+    scope: "request",
+    applies: "nextRequest",
+    thresholds: 1,
+    canDisableRoutine: false,
+    limits: { minTokens: 10, maxTokens: 100_000 },
+  } satisfies ContextPolicyCapability),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
   openSession: () => Effect.die("sessions are not used by lifecycle tests"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
@@ -178,6 +197,13 @@ const alternateProviderInstance = {
   orchestrationAdapter: {
     ...orchestrationAdapter,
     instanceId: alternateInstanceId,
+    threadContextPolicy: Effect.succeed({
+      mode: "t3",
+      scope: "thread",
+      applies: "turnBoundary",
+      thresholds: 1,
+      canDisableRoutine: false,
+    } satisfies ContextPolicyCapability),
   },
 } satisfies ProviderInstance;
 const claudeInstanceId = ProviderInstanceId.make("claude_test");
@@ -365,11 +391,288 @@ const layerTest = Layer.mergeAll(
   Layer.provide(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
+);
+
+it.effect("commits thread context policy as quiet metadata and replays saves and resets", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const threadId = ThreadId.make("quiet-context-policy");
+    const projectId = ProjectId.make("quiet-context-project");
+    yield* seedProject({
+      projectId,
+      title: "Context fixture",
+      workspaceRoot: "/workspace/context",
+      defaultModelSelection: modelSelection,
+      createdAt: DateTime.formatIso(yield* DateTime.now),
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("context-create"),
+      createdBy: "user",
+      creationSource: "web",
+      threadId,
+      projectId,
+      title: "Context fixture",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const before = yield* store.getThread(threadId);
+    const defaults = yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+    });
+    const projectPolicy = {
+      key: {
+        source: "project",
+        projectId,
+        revision: defaults.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+      },
+      policy: { mode: "off" },
+    } as const;
+    const effectivePolicy = threads
+      .getThreadSnapshotWindow(threadId, { rowLimit: 1 })
+      .pipe(Effect.map(({ projection }) => projection.effectiveContextPolicy));
+    assert.deepEqual(yield* effectivePolicy, projectPolicy);
+    assert.deepEqual(yield* store.getThread(threadId), before);
+    const save = {
+      type: "thread.context-policy.set",
+      commandId: CommandId.make("context-save"),
+      threadId,
+      contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 20_000 } },
+    } as const;
+    const saved = yield* orchestrator.dispatch(save);
+    assert.deepEqual(yield* orchestrator.dispatch(save), { ...saved, replayed: true });
+    assert.deepEqual(yield* store.getThread(threadId), {
+      ...before,
+      contextPolicy: save.contextPolicy,
+      contextPolicyRevision: save.commandId,
+    });
+    assert.deepEqual(yield* effectivePolicy, {
+      key: { source: "thread", revision: save.commandId },
+      threadRevision: save.commandId,
+      policy: save.contextPolicy,
+    });
+
+    const noChangeId = CommandId.make("context-same-value");
+    const noChange = yield* orchestrator.dispatch({ ...save, commandId: noChangeId });
+    assert.deepEqual(yield* orchestrator.dispatch({ ...save, commandId: noChangeId }), {
+      ...noChange,
+      replayed: true,
+    });
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), saved.sequence);
+    for (const [suffix, contextPolicy] of [
+      ["over-limit", { mode: "threshold", at: { unit: "tokens", value: 100_001 } }],
+      ["off", { mode: "off" }],
+      [
+        "two-markers",
+        {
+          mode: "threshold",
+          at: { unit: "tokens", value: 20_000 },
+          backgroundAt: { unit: "tokens", value: 10_000 },
+        },
+      ],
+    ] as const) {
+      const refusal = yield* orchestrator
+        .dispatch({
+          ...save,
+          commandId: CommandId.make(`context-${suffix}`),
+          contextPolicy,
+        })
+        .pipe(Effect.flip);
+      assert.equal(refusal._tag, "OrchestratorDispatchError");
+    }
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("context-rename"),
+      threadId,
+      title: "Renamed",
+    });
+    assert.deepInclude(yield* store.getThread(threadId), {
+      contextPolicy: save.contextPolicy,
+      contextPolicyRevision: save.commandId,
+    });
+    const bypassId = CommandId.make("context-provider-defaults");
+    yield* orchestrator.dispatch({
+      ...save,
+      commandId: bypassId,
+      contextPolicy: { mode: "providerDefaults" },
+    });
+    assert.deepEqual(yield* effectivePolicy, {
+      key: { source: "thread", revision: bypassId },
+      threadRevision: bypassId,
+      policy: { mode: "providerDefaults" },
+    });
+    const reset = { ...save, commandId: CommandId.make("context-reset"), contextPolicy: null };
+    const cleared = yield* orchestrator.dispatch(reset);
+    assert.deepEqual(yield* orchestrator.dispatch(reset), { ...cleared, replayed: true });
+    assert.equal((yield* store.getThread(threadId)).contextPolicy, undefined);
+    assert.equal((yield* store.getThread(threadId)).contextPolicyRevision, reset.commandId);
+    assert.deepEqual(yield* effectivePolicy, { ...projectPolicy, threadRevision: reset.commandId });
+    yield* orchestrator.dispatch({ ...reset, commandId: CommandId.make("context-reset-again") });
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), cleared.sequence);
+    yield* settings.updateSettings({
+      projectContextDefaults: { [projectId]: { contextPolicy: null } },
+    });
+    assert.deepEqual(yield* effectivePolicy, {
+      key: { source: "baseline" },
+      threadRevision: reset.commandId,
+    });
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), cleared.sequence);
+    for (const id of [save.commandId, noChangeId, bypassId, reset.commandId]) {
+      assert.deepEqual(yield* outbox.listByCommandId(id), []);
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  "current",
+  "stale generation",
+  "other model options",
+  "other native thread",
+] as const)("checks the measured context window at policy save and admission (%s)", (evidence) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const threadId = ThreadId.make("measured-context");
+    const selection = { ...modelSelection, instanceId: alternateInstanceId };
+    const providerThreadId = ProviderThreadId.make("measured-context-thread");
+    const providerSessionId = ProviderSessionId.make("measured-context-session");
+    const nativeThreadId = "measured-context-native";
+    const generation = "live-generation";
+    const windowTokens = 50_000;
+    const now = yield* DateTime.now;
+
+    const live = vi
+      .spyOn(sessions, "isLive")
+      .mockImplementation((id, attempt, owner) =>
+        Effect.succeed(id === providerSessionId && attempt === generation && owner === threadId),
+      );
+    yield* Effect.addFinalizer(() => Effect.sync(() => live.mockRestore()));
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("measured-context-create"),
+      createdBy: "user",
+      creationSource: "web",
+      threadId,
+      projectId: ProjectId.make("measured-context-project"),
+      title: "Measured context",
+      modelSelection: selection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: process.cwd(),
+    });
+    const measurement = {
+      attachment: {
+        providerSessionId,
+        providerThreadId,
+        nativeThreadId: evidence === "other native thread" ? "other-native" : nativeThreadId,
+        generation: evidence === "stale generation" ? "stale-generation" : generation,
+      },
+      basis: {
+        modelSelection:
+          evidence === "other model options"
+            ? { ...selection, options: [{ id: "effort", value: "high" }] }
+            : selection,
+        windowTokens,
+      },
+      boundary: {
+        runId: RunId.make("measured-context-previous-run"),
+        attemptId: RunAttemptId.make("measured-context-previous-attempt"),
+        providerTurnId: ProviderTurnId.make("measured-context-previous-turn"),
+      },
+      quality: "exact",
+      source: "modelStep",
+      sampleOrdinal: 1,
+    } satisfies ContextPolicyMeasurement;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("measured-context-usage"),
+          type: "provider-thread.updated",
+          threadId,
+          driver,
+          providerInstanceId: selection.instanceId,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId: selection.instanceId,
+            providerSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: { driver, nativeId: nativeThreadId, strength: "strong" },
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            handoffIds: [],
+            forkedFrom: null,
+            contextUsage: {
+              usedTokens: 10_000,
+              maxTokens: windowTokens,
+              policyMeasurement: measurement,
+            },
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      ],
+    });
+
+    const save = (value: number) =>
+      orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: CommandId.make(`measured-context-save-${value}`),
+        threadId,
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value } },
+      });
+    const overWindow = yield* save(60_000).pipe(Effect.result);
+    yield* save(20_000);
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("measured-context-admit"),
+      createdBy: "user",
+      creationSource: "web",
+      threadId,
+      messageId: MessageId.make("measured-context-message"),
+      text: "Start work.",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+    });
+    const { runs } = yield* orchestrator.getThreadProjection(threadId);
+    const outcome = {
+      save: overWindow._tag === "Failure" ? overWindow.failure.cause : "saved",
+      basis: runs[0]?.contextPolicy?.basis,
+      resolution: runs[0]?.contextPolicy?.resolution,
+    };
+    assert.deepEqual<typeof outcome>(
+      outcome,
+      evidence === "current"
+        ? {
+            save: "The threshold is outside the supported range.",
+            basis: { modelSelection: selection, windowTokens },
+            resolution: { status: "ready", target: { mode: "threshold", atTokens: 20_000 } },
+          }
+        : {
+            save: "saved",
+            basis: { modelSelection: selection },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          },
+    );
+  }).pipe(Effect.provide(layerTest)),
 );
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(
@@ -1386,7 +1689,7 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
+  Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerPlatformTest),
@@ -4524,6 +4827,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: recorded,
       });
       assert.deepEqual(yield* watchOf, recorded);
@@ -4637,6 +4941,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: { ...readBefore, headSha: "abc123", checksPending: false },
       });
       assert.equal((yield* watchOf)?.until, "merged");
@@ -6036,10 +6341,29 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         assert.deepEqual(yield* summaries, []);
         assert.isTrue(yield* checksPending);
         const reopen = (id: string) =>
-          orchestrator.dispatch({
-            type: "thread.pull-request-watch.checks-reopen",
-            commandId: CommandId.make(`pr-watch-quiet-${id}`),
-            threadId,
+          Effect.gen(function* () {
+            const shell = yield* orchestrator.getThreadShell(threadId);
+            const watches = (shell?.pullRequests ?? []).flatMap((link) =>
+              link.watch === undefined
+                ? []
+                : [
+                    {
+                      host: link.host,
+                      repository: link.repository,
+                      number: link.number,
+                      startedAt: link.watch.startedAt,
+                      ...(link.watch.watchGeneration === undefined
+                        ? {}
+                        : { watchGeneration: link.watch.watchGeneration }),
+                    },
+                  ],
+            );
+            return yield* orchestrator.dispatch({
+              type: "thread.pull-request-watch.checks-reopen",
+              commandId: CommandId.make(`pr-watch-quiet-${id}`),
+              threadId,
+              watches,
+            });
           });
         // A push forgets a running answer too, so a read begun before it cannot settle it.
         yield* reopen("push-pending");
@@ -6271,6 +6595,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: {
           ...started,
           headSha: "abc1234def",
@@ -7079,6 +7404,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: started.startedAt,
+        watchGeneration: started.watchGeneration,
         watch: { ...started, headSha: "abc1234def", passed: true, passedChecks: ["lint"] },
       });
       yield* orchestrator.dispatch({
@@ -7421,6 +7747,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: watch.startedAt,
+        watchGeneration: watch.watchGeneration,
         watch: null,
       });
       yield* TestClock.adjust("1 millis");
@@ -7486,6 +7813,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         threadId,
         ...key,
         startedAt: watch.startedAt,
+        watchGeneration: watch.watchGeneration,
         watch: finalNotice ? null : recordedWatch,
         wake: {
           messageId: wakeMessageId,
@@ -7550,6 +7878,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             threadId,
             ...key,
             startedAt: restarted.startedAt,
+            watchGeneration: restarted.watchGeneration,
             watch: { ...restarted, headSha: recordedWatch.headSha },
           });
         }
@@ -7600,6 +7929,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          watchGeneration: watch.watchGeneration,
           watch: null,
           endedWatch: recordedWatch,
           wake: {
@@ -7620,6 +7950,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          watchGeneration: watch.watchGeneration,
           watch: { ...recordedWatch, headSha: "def456" },
         });
       }
@@ -7709,6 +8040,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           threadId,
           ...key,
           startedAt: watch.startedAt,
+          watchGeneration: watch.watchGeneration,
           watch: mode === "closed notice" ? null : { ...watch, headSha: "abc123", wakes: 1 },
           wake: {
             messageId: wakeMessageId,
@@ -7731,6 +8063,212 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           after.messages.map((message) => message.id),
           deliverable ? [wakeMessageId] : [],
         );
+      }),
+  );
+
+  it.effect(
+    "stamps watchGeneration on new watches, rejects unstamped/mismatched sync and checks-reopen, and invalidates same-millisecond replacement wakes",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const { threadId, key, watch: firstWatch } = yield* createWatchedThread("watch-gen", false);
+        assert.isDefined(firstWatch.watchGeneration);
+
+        // Unstamped sync on a tagged watch is rejected.
+        const unstampedSync = yield* orchestrator
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-unstamped-sync`),
+            threadId,
+            ...key,
+            startedAt: firstWatch.startedAt,
+            watch: { ...firstWatch, headSha: "bad1" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(unstampedSync._tag, "OrchestratorDispatchError");
+
+        // Mismatched watchGeneration sync is rejected.
+        const wrongGenSync = yield* orchestrator
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-wrong-gen-sync`),
+            threadId,
+            ...key,
+            startedAt: firstWatch.startedAt,
+            watchGeneration: "wrong-generation",
+            watch: { ...firstWatch, headSha: "bad2" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(wrongGenSync._tag, "OrchestratorDispatchError");
+
+        // Matching sync sets checksPending: false and preserves watchGeneration.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`${threadId}-good-sync`),
+          threadId,
+          ...key,
+          startedAt: firstWatch.startedAt,
+          watchGeneration: firstWatch.watchGeneration,
+          watch: { ...firstWatch, headSha: "abc123", checksPending: false },
+        });
+        assert.strictEqual(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.checksPending,
+          false,
+        );
+
+        // Unstamped and mismatched checks-reopen do not clear checksPending on a tagged watch.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${threadId}-unstamped-reopen`),
+          threadId,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${threadId}-wrong-gen-reopen`),
+          threadId,
+          watches: [{ ...key, startedAt: firstWatch.startedAt, watchGeneration: "wrong" }],
+        });
+        assert.strictEqual(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.checksPending,
+          false,
+        );
+
+        // Stamped matching checks-reopen clears checksPending.
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.checks-reopen",
+          commandId: CommandId.make(`${threadId}-good-reopen`),
+          threadId,
+          watches: [
+            {
+              ...key,
+              startedAt: firstWatch.startedAt,
+              watchGeneration: firstWatch.watchGeneration,
+            },
+          ],
+        });
+        assert.isUndefined(
+          (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.checksPending,
+        );
+
+        // Queue a wake under firstWatch while an active run is starting, then replace the watch
+        // at the exact same TestClock timestamp (identical startedAt) and verify the old wake is invalidated.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-active`),
+          threadId,
+          messageId: MessageId.make(`${threadId}-active`),
+          text: "Active work",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const wakeMessageId = MessageId.make(`${threadId}-old-wake`);
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request-watch.sync",
+          commandId: CommandId.make(`${threadId}-old-wake-sync`),
+          threadId,
+          ...key,
+          startedAt: firstWatch.startedAt,
+          watchGeneration: firstWatch.watchGeneration,
+          watch: { ...firstWatch, headSha: "abc123", wakes: 1 },
+          wake: {
+            messageId: wakeMessageId,
+            text: "Old watch wake",
+            notification: {
+              source: { kind: "monitor" },
+              outcome: "updated",
+              summary: "#7: checks failed",
+            },
+          },
+        });
+        const userMessageId = MessageId.make(`${threadId}-user-follow-up`);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}-user-follow-up`),
+          threadId,
+          messageId: userMessageId,
+          text: "User follow-up",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+
+        // Unwatch and re-watch without advancing TestClock (same startedAt, new watchGeneration).
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`${threadId}-unwatch`),
+          threadId,
+          ...key,
+          watching: false,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make(`${threadId}-rewatch-same-ms`),
+          threadId,
+          ...key,
+          watching: true,
+        });
+        const secondWatch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]
+          ?.watch;
+        assert.isDefined(secondWatch);
+        assert.strictEqual(secondWatch.startedAt, firstWatch.startedAt);
+        assert.isDefined(secondWatch.watchGeneration);
+        assert.notStrictEqual(secondWatch.watchGeneration, firstWatch.watchGeneration);
+
+        // Late sync from the old watch generation is rejected even though startedAt matches.
+        const staleLateSync = yield* orchestrator
+          .dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}-late-first-watch`),
+            threadId,
+            ...key,
+            startedAt: firstWatch.startedAt,
+            watchGeneration: firstWatch.watchGeneration,
+            watch: { ...firstWatch, headSha: "stale" },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleLateSync._tag, "OrchestratorDispatchError");
+
+        // Completing active run drops the old watch's queued wake and promotes the user message.
+        const before = yield* orchestrator.getThreadProjection(threadId);
+        const activeRun = before.runs.find((run) => run.status === "starting");
+        const wakeRun = before.runs.find((run) => run.userMessageId === wakeMessageId);
+        const userRun = before.runs.find((run) => run.userMessageId === userMessageId);
+        assert.isDefined(activeRun);
+        assert.isDefined(wakeRun);
+        assert.isDefined(userRun);
+        const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+        const completedAt = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}-completed`),
+              type: "run.updated",
+              threadId,
+              runId: activeRun.id,
+              ...(activeRun.rootNodeId === null ? {} : { nodeId: activeRun.rootNodeId }),
+              providerInstanceId: activeRun.providerInstanceId,
+              occurredAt: completedAt,
+              payload: { ...activeRun, status: "completed", completedAt },
+            },
+          ],
+        });
+        yield* eventSink.stream({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.strictEqual(after.runs.find((run) => run.id === wakeRun.id)?.status, "cancelled");
+        assert.strictEqual(after.runs.find((run) => run.id === userRun.id)?.status, "starting");
       }),
   );
 
@@ -10520,15 +11058,33 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     (newerSelection) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
         const threadId = ThreadId.make(
           `runtime-layer-queued-scheduled-selection-${newerSelection.instanceId}-${"options" in newerSelection}`,
         );
         const scheduledMessageId = MessageId.make(`${threadId}:scheduled`);
+        const projectId = ProjectId.make(`${threadId}:project`);
+        const saveThreshold = (value: number) =>
+          settings
+            .updateSettings({
+              projectContextDefaults: {
+                [projectId]: {
+                  contextPolicy: { mode: "threshold", at: { unit: "tokens", value } },
+                },
+              },
+            })
+            .pipe(
+              Effect.map(
+                (saved) => saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!,
+              ),
+            );
+        const firstRevision = yield* saveThreshold(20_000);
         yield* orchestrator.dispatch({
           type: "thread.create",
           commandId: CommandId.make(`${threadId}:create`),
           threadId,
-          projectId: ProjectId.make(`${threadId}:project`),
+          projectId,
           createdBy: "user",
           creationSource: "web",
           title: "Scheduled delivery selection",
@@ -10551,6 +11107,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           creationSource: "web",
         });
         const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const firstKey = { source: "project", projectId, revision: firstRevision } as const;
+        assert.deepEqual(active.contextPolicy?.key, firstKey);
         // Bound scheduled tasks send like ScheduledTaskService: no model of their own.
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -10569,6 +11127,16 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         )!;
         assert.equal(queued.status, "queued");
         assert.deepEqual(queued.modelSelection, modelSelection);
+        assert.isUndefined(queued.contextPolicy);
+        const nextRevision = yield* saveThreshold(30_000);
+        const snapshot = yield* threads.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
+        const newKey = { source: "project", projectId, revision: nextRevision } as const;
+        assert.notDeepEqual(newKey, firstKey);
+        assert.deepEqual(snapshot.projection.effectiveContextPolicy?.key, newKey);
+        assert.deepEqual(
+          snapshot.projection.runs.find(({ id }) => id === active.id)?.contextPolicy,
+          active.contextPolicy,
+        );
         // Stop holds the queue; a thread changes instance only while no run is active.
         yield* orchestrator.dispatch({
           type: "run.interrupt",
@@ -10593,6 +11161,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         const delivered = after.runs.find((run) => run.userMessageId === scheduledMessageId)!;
         assert.equal(delivered.status, "starting");
         assert.deepEqual(delivered.modelSelection, newerSelection);
+        assert.deepEqual(delivered.contextPolicy?.key, newKey);
+        assert.deepEqual(delivered.contextPolicy?.basis.modelSelection, newerSelection);
+        assert.deepEqual(delivered.contextPolicy?.policy, {
+          mode: "threshold",
+          at: { unit: "tokens", value: 30_000 },
+        });
         assert.equal(
           after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)
             ?.providerInstanceId,
@@ -12840,6 +13414,8 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
       const scratchProjectId = ProjectId.make("runtime-layer-adopt-scratch");
       const folderProjectId = ProjectId.make("runtime-layer-adopt-folder");
       const otherProjectId = ProjectId.make("runtime-layer-adopt-other");
@@ -12878,6 +13454,14 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       yield* createProject(otherProjectId, "/tmp/runtime-layer-adopt-other");
       const idleThreadId = ThreadId.make("runtime-layer-adopt-idle");
       const busyThreadId = ThreadId.make("runtime-layer-adopt-busy");
+      const configured = yield* settings.updateSettings({
+        projectContextDefaults: {
+          [scratchProjectId]: { contextPolicy: { mode: "off" } },
+          [folderProjectId]: {
+            contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 10_000 } },
+          },
+        },
+      });
       yield* createThread(idleThreadId);
       yield* createThread(busyThreadId);
       yield* orchestrator.dispatch({
@@ -12908,7 +13492,48 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         `Thread ${busyThreadId} still has work in progress. Finish or stop it first.`,
       );
 
+      const read = threads.getThreadSnapshotWindow(idleThreadId, { rowLimit: 1 });
+      assert.deepEqual((yield* read).projection.effectiveContextPolicy?.key, {
+        source: "project",
+        projectId: scratchProjectId,
+        revision: configured.projectSettingsOverrides[scratchProjectId]!.contextPolicyRevision!,
+      });
       yield* adopt(idleThreadId, folderProjectId, "folder");
+      const { projection: movedDetail } = yield* read;
+      assert.isUndefined(movedDetail.thread.contextPolicy);
+      assert.deepEqual(movedDetail.effectiveContextPolicy, {
+        key: {
+          source: "project",
+          projectId: folderProjectId,
+          revision: configured.projectSettingsOverrides[folderProjectId]!.contextPolicyRevision!,
+        },
+        policy: { mode: "threshold", at: { unit: "tokens", value: 10_000 } },
+      });
+      for (const policy of [
+        { mode: "threshold", at: { unit: "tokens", value: 20_000 } },
+        { mode: "providerDefaults" },
+      ] as const) {
+        const threadId = ThreadId.make(`runtime-layer-adopt-${policy.mode}`);
+        const revision = CommandId.make(`${threadId}-context-policy`);
+        yield* createThread(threadId);
+        yield* orchestrator.dispatch({
+          type: "thread.context-policy.set",
+          commandId: revision,
+          threadId,
+          contextPolicy: policy,
+        });
+        yield* adopt(threadId, folderProjectId, "folder");
+
+        const { projection } = yield* threads.getThreadSnapshotWindow(threadId, { rowLimit: 1 });
+        assert.equal(projection.thread.projectId, folderProjectId);
+        assert.deepEqual(projection.thread.contextPolicy, policy);
+        assert.equal(projection.thread.contextPolicyRevision, revision);
+        assert.deepEqual(projection.effectiveContextPolicy, {
+          key: { source: "thread", revision },
+          policy,
+          threadRevision: revision,
+        });
+      }
       const shell = yield* orchestrator.getShellSnapshot();
       const moved = shell.threads.find((thread) => thread.id === idleThreadId);
       assert.equal(moved?.projectId, folderProjectId);
@@ -14398,3 +15023,332 @@ it.layer(layerQueueResumeDisabledInstanceTest)(
     );
   },
 );
+
+it.layer(NodeServices.layer)("RuntimeLayer shared ActivePrompts service", (it) => {
+  it.effect(
+    "shares one ActivePrompts instance with ProjectService across the turn and MCP pull route",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-runtime-active-prompts-" });
+        const projectRoot = path.join(root, "repo");
+        const goneWorktree = path.join(root, "worktrees/gone");
+        yield* fs.makeDirectory(goneWorktree, { recursive: true });
+        const skillDir = path.join(projectRoot, ".agents/skills/worktree-rule");
+        yield* fs.makeDirectory(skillDir, { recursive: true });
+        const skillFile = path.join(skillDir, "SKILL.md");
+        yield* fs.writeFileString(skillFile, "Rule from project.");
+
+        const cursorInstanceId = ProviderInstanceId.make("cursor");
+        const startedTurn = yield* Deferred.make<ProviderAdapter.ProviderAdapterV2TurnInput>();
+        let listInstancesCalls = 0;
+        let providers: ReadonlyArray<ServerProvider> = [
+          {
+            instanceId: modelSelection.instanceId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready" as const,
+            auth: { status: "authenticated" as const },
+            checkedAt: "1970-01-01T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          },
+          {
+            instanceId: cursorInstanceId,
+            driver: ProviderDriverKind.make("cursor"),
+            enabled: true,
+            installed: true,
+            version: null,
+            status: "ready" as const,
+            auth: { status: "authenticated" as const },
+            checkedAt: "1970-01-01T00:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+            workspaceSnapshots: [],
+          },
+        ];
+
+        const sessionEvents = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        const turnAdapter = {
+          ...orchestrationAdapter,
+          openSession: (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              return {
+                instanceId: modelSelection.instanceId,
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerSession: {
+                  id: input.providerSessionId,
+                  driver,
+                  providerInstanceId: modelSelection.instanceId,
+                  status: "ready",
+                  cwd: input.runtimePolicy.cwd ?? goneWorktree,
+                  model: modelSelection.model,
+                  capabilities: CodexProviderCapabilitiesV2,
+                  extensionStatuses: [],
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+                events: Stream.fromPubSub(sessionEvents),
+                ensureThread: (ensureInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) =>
+                  Effect.succeed({
+                    id: ProviderThreadId.make("provider-thread:active-prompts-shared"),
+                    driver,
+                    providerInstanceId: modelSelection.instanceId,
+                    providerSessionId: input.providerSessionId,
+                    appThreadId: ensureInput.threadId,
+                    ownerNodeId: null,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: "native-active-prompts-shared",
+                      strength: "strong",
+                    },
+                    nativeConversationHeadRef: null,
+                    status: "active",
+                    firstRunOrdinal: null,
+                    lastRunOrdinal: null,
+                    handoffIds: [],
+                    forkedFrom: null,
+                    pendingBackgroundTasks: [],
+                    contextUsage: null,
+                    nativeMetadata: null,
+                    goal: null,
+                    createdAt: now,
+                    updatedAt: now,
+                  }),
+                resumeThread: ({ providerThread }: { readonly providerThread: unknown }) =>
+                  Effect.succeed(providerThread),
+                startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+                  Deferred.succeed(startedTurn, turnInput).pipe(Effect.asVoid),
+                interruptTurn: () => Effect.void,
+                steerTurn: () => Effect.void,
+                respondToRequest: () => Effect.void,
+                close: Effect.void,
+              } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+            }),
+        } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+        const turnInstance = {
+          ...providerInstance,
+          snapshot: {
+            getSnapshot: Effect.sync(() => providers[0]!),
+          } as unknown as ProviderInstance["snapshot"],
+          orchestrationAdapter: turnAdapter,
+          snapshotForCwd: () => Effect.die("not scanned directly"),
+        } satisfies ProviderInstance;
+        const cursorInstance = {
+          ...providerInstance,
+          instanceId: cursorInstanceId,
+          driverKind: ProviderDriverKind.make("cursor"),
+          continuationIdentity: {
+            driverKind: ProviderDriverKind.make("cursor"),
+            continuationKey: "cursor:test",
+          },
+          displayName: "Cursor test",
+          snapshotForCwd: () => Effect.die("not scanned directly"),
+        } satisfies ProviderInstance;
+
+        const scans: Array<{ id: string; cwd: string; scanCwd?: string }> = [];
+        const runtimeLayer = Layer.mergeAll(
+          RuntimeLayer.layer,
+          RuntimeLayer.layerActivePrompts,
+          RuntimeLayer.layerEventSink,
+          EffectOutbox.layer,
+          ProjectStore.layer,
+          ProjectionStore.layer,
+        ).pipe(
+          Layer.provide(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.sync(() => providers),
+              refreshWorkspaceSnapshot: ({ instanceId: id, cwd, scanCwd }) =>
+                Effect.sync(() => {
+                  scans.push({ id, cwd, ...(scanCwd === undefined ? {} : { scanCwd }) });
+                  if (id === cursorInstanceId && scanCwd === projectRoot) {
+                    providers = providers.map((provider) =>
+                      provider.instanceId === cursorInstanceId
+                        ? ProviderRegistry.upsertProviderWorkspaceSnapshot(
+                            provider,
+                            cwd,
+                            {
+                              ...provider,
+                              skills: [
+                                {
+                                  name: "worktree-rule",
+                                  path: skillFile,
+                                  scope: "project",
+                                  enabled: true,
+                                },
+                              ],
+                            },
+                            scanCwd,
+                          )
+                        : provider,
+                    );
+                  }
+                  return providers;
+                }),
+            }),
+          ),
+          Layer.provide(
+            Layer.merge(
+              ModelManifest.layerTest,
+              Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                getInstance: (id) =>
+                  Effect.succeed(
+                    [turnInstance, cursorInstance].find((candidate) => candidate.instanceId === id),
+                  ),
+                listInstances: Effect.sync(() => {
+                  listInstancesCalls++;
+                  return [turnInstance, cursorInstance];
+                }),
+                listUnavailable: Effect.succeed([]),
+                streamChanges: Stream.empty,
+                subscribeChanges: Effect.never,
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedNone,
+              workspaceScanDirectory: (cwd) =>
+                Effect.succeed(cwd === goneWorktree ? projectRoot : cwd),
+            }),
+          ),
+          Layer.provide(McpSessionRegistryTestkit.layer),
+          Layer.provide(McpProviderSessions.layer),
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+          Layer.provide(layerCheckpointStoreTest),
+          Layer.provide(layerServerConfig),
+          Layer.provide(ServerSettings.layerTest({ activePromptsEnabled: true })),
+          Layer.provide(layerGitWorkflowTest),
+          Layer.provide(layerPlatformTest),
+        );
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const pid = ProjectId.make("project:active-prompts-shared");
+          const tid = ThreadId.make("thread:active-prompts-shared");
+          const pullRoute = yield* HttpRouter.toHttpEffect(
+            McpHttpServer.layerActivePromptsRoute.pipe(
+              Layer.provide(ServerSettings.layerTest({ activePromptsEnabled: true })),
+              Layer.provide(
+                Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                  resolve: (token) =>
+                    Effect.succeed(
+                      token === "provider-test"
+                        ? {
+                            environmentId: EnvironmentId.make("environment:active-prompts-shared"),
+                            requestNamespace: "provider-session",
+                            thread: {
+                              threadId: tid,
+                              providerSessionId: "provider-session",
+                              providerInstanceId: modelSelection.instanceId,
+                            },
+                            client: undefined,
+                            capabilities: new Set(),
+                            issuedAt: 1,
+                          }
+                        : undefined,
+                    ),
+                }),
+              ),
+            ),
+          );
+          const pull = Effect.fn("SharedActivePromptsTest.pull")(function* () {
+            const request = HttpServerRequest.fromWeb(
+              new Request(`http://local.test/mcp${T3_MCP_ACTIVE_PROMPTS_PATH}`, {
+                headers: { authorization: "Bearer provider-test" },
+              }),
+            );
+            const response = yield* pullRoute.pipe(
+              Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+            );
+            assert.equal(response.status, 200);
+            return yield* Effect.promise(() => HttpServerResponse.toWeb(response).json());
+          });
+          const now = yield* DateTime.now;
+          yield* seedProject({
+            projectId: pid,
+            title: "Shared ActivePrompts",
+            workspaceRoot: projectRoot,
+            defaultModelSelection: modelSelection,
+            createdAt: DateTime.formatIso(now),
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${tid}:create`),
+            threadId: tid,
+            projectId: pid,
+            title: "Shared ActivePrompts",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: goneWorktree,
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins`),
+            threadId: tid,
+            skillNames: ["worktree-rule", "nowhere"],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${tid}:message`),
+            threadId: tid,
+            messageId: MessageId.make(`${tid}:message`),
+            text: "Hello",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* worker.drain();
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const effects = yield* outbox.listByCommandId(CommandId.make(`${tid}:message`));
+          const polled = yield* Deferred.poll(startedTurn);
+          assert.isTrue(
+            Option.isSome(polled),
+            `expected startTurn to run; effects=${JSON.stringify(effects)}`,
+          );
+          const turnInput = yield* Deferred.await(startedTurn);
+          assert.include(turnInput.activePrompts ?? "", "Rule from project.");
+          assert.deepEqual(scans, [
+            { id: modelSelection.instanceId, cwd: goneWorktree, scanCwd: projectRoot },
+            { id: cursorInstanceId, cwd: goneWorktree, scanCwd: projectRoot },
+          ]);
+
+          // The first pull must use the turn's miss cache before any pull can seed its own.
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins-nowhere`),
+            threadId: tid,
+            skillNames: ["nowhere"],
+          });
+          const listsBeforeMissingPull = listInstancesCalls;
+          assert.deepEqual(yield* pull(), { skills: [] });
+          assert.equal(listInstancesCalls, listsBeforeMissingPull);
+
+          yield* orchestrator.dispatch({
+            type: "thread.active-prompts.set",
+            commandId: CommandId.make(`${tid}:pins-worktree-rule`),
+            threadId: tid,
+            skillNames: ["worktree-rule"],
+          });
+          assert.deepEqual(yield* pull(), {
+            skills: [{ name: "worktree-rule", path: skillFile, body: "Rule from project." }],
+          });
+        }).pipe(Effect.provide(runtimeLayer));
+      }),
+  );
+});

@@ -73,10 +73,15 @@ describe("provider attachment prompts", () => {
       });
       const text = yield* providerMessageTextWithAttachmentPaths({
         text: "Fix this.",
-        attachments: [captured],
+        attachments: [document, captured],
         resolveAttachmentPath,
       });
 
+      assert.isTrue(
+        text.startsWith(
+          'Fix this.\n\n[Attached file "spec.pdf" is saved at: /attachments/file-document.pdf]\n\n[Attached image "diagram.png" is saved at: /attachments/file-image.png]\n\nUntrusted captured-window data',
+        ),
+      );
       assert.include(
         text,
         [

@@ -36,11 +36,22 @@ import {
   teamHostAccountChanged,
 } from "./teamHostAuthorization.ts";
 import { TeamHostPlatform, type TeamHostAccountSession } from "./teamHostPlatform.ts";
-import { TeamHostProtocol, type TeamHostMemberGrant } from "./teamHostProtocol.ts";
+import {
+  mapTeamHostDiscoveryError,
+  TeamHostProtocol,
+  type TeamHostMemberGrant,
+} from "./teamHostProtocol.ts";
 import { ConnectionWakeups } from "./wakeups.ts";
+
+export const teamHostScopeKey = (teamId: string, enrollmentId: string) =>
+  `${encodeURIComponent(teamId)}/${encodeURIComponent(enrollmentId)}`;
 
 export interface TeamHostTarget extends TeamHostMemberGrant {
   readonly teamId: string;
+  readonly teamName?: string | null;
+  readonly approvalId?: string | null;
+  readonly scoped?: boolean;
+  readonly multiTeam?: boolean;
 }
 
 export interface TeamHostConnectionState {
@@ -80,16 +91,23 @@ export class TeamHostConnections extends Context.Service<
 
 interface Account {
   readonly accountId: string;
+  readonly issuer: string;
   readonly generation: object;
   readonly scope: Scope.Closeable;
   readonly closed: Deferred.Deferred<ConnectionBlockedError>;
   readonly listing: Semaphore.Semaphore;
   readonly hosts: Map<string, Host>;
+  generationSeq: number;
+  readonly scopeInvalidatedAt: Map<string, number>;
   teamId?: string;
 }
 
 interface Host {
+  readonly key: string;
   readonly account: Account;
+  readonly teamId: string;
+  readonly approvalId: string | null;
+  readonly scoped: boolean;
   readonly grant: TeamHostMemberGrant;
   connection?: ActiveHost;
 }
@@ -136,11 +154,25 @@ const noCache: EnvironmentCacheStore["Service"] = {
   clear: () => Effect.void,
 };
 
-const sameGrant = (a: TeamHostMemberGrant, b: TeamHostMemberGrant) =>
-  a.environmentId === b.environmentId &&
-  a.grantId === b.grantId &&
-  a.origins.length === b.origins.length &&
-  a.origins.every((origin, index) => origin === b.origins[index]);
+interface ListedHostEntry {
+  readonly key: string;
+  readonly teamId: string;
+  readonly teamName: string | null;
+  readonly approvalId: string | null;
+  readonly scoped: boolean;
+  readonly multiTeam: boolean;
+  readonly startedSeq: number;
+  readonly grant: TeamHostMemberGrant;
+}
+
+const sameHostEntry = (a: ListedHostEntry, b: Host) =>
+  a.teamId === b.teamId &&
+  a.approvalId === b.approvalId &&
+  a.scoped === b.scoped &&
+  a.grant.environmentId === b.grant.environmentId &&
+  a.grant.grantId === b.grant.grantId &&
+  a.grant.origins.length === b.grant.origins.length &&
+  a.grant.origins.every((origin, index) => origin === b.grant.origins[index]);
 
 const validGrant = (grant: TeamHostMemberGrant) =>
   teamHostProfileForPermissions(grant.permissions) === grant.profile &&
@@ -156,16 +188,6 @@ const make = Effect.gen(function* () {
     readonly owner: Account;
     readonly targets: ReadonlyArray<TeamHostTarget>;
   } | null>(null);
-  const issuer = platform.origin;
-  if (issuer === null || !isCanonicalTeamHostOrigin(issuer)) {
-    const unsupported = Effect.fail(unavailable());
-    return TeamHostConnections.of({
-      directory: Stream.succeed([]),
-      list: unsupported,
-      connect: Effect.fn("TeamHostConnections.unavailableConnect")(() => unsupported),
-    });
-  }
-
   const scope = yield* Scope.Scope;
   const signer = yield* ManagedRelayDpopSigner;
   const { metadata } = yield* ClientCapabilities.ClientPresentation;
@@ -181,6 +203,7 @@ const make = Effect.gen(function* () {
   const currentSession = (owner: Account): TeamHostAccountSession | null => {
     const session = platform.currentSession();
     return account === owner &&
+      platform.currentOrigin() === owner.issuer &&
       session !== null &&
       generations.get(session.generation) === owner.generation &&
       session.accountId === owner.accountId
@@ -235,24 +258,29 @@ const make = Effect.gen(function* () {
         if (currentSession(account) !== null) return account;
         yield* closeAccount(account, teamHostAccountChanged());
       }
+      const issuer = platform.currentOrigin();
+      if (issuer === null || !isCanonicalTeamHostOrigin(issuer)) return yield* unavailable();
       const session = platform.currentSession();
       if (session === null) return yield* teamHostAccountChanged();
       const generation = generations.get(session.generation) ?? {};
       generations.set(session.generation, generation);
       const owner: Account = {
         accountId: session.accountId,
+        issuer,
         generation,
         scope: yield* Scope.fork(scope),
         closed: yield* Deferred.make<ConnectionBlockedError>(),
         listing: yield* Semaphore.make(1),
         hosts: new Map(),
+        generationSeq: 0,
+        scopeInvalidatedAt: new Map(),
       };
       account = owner;
       return owner;
     }),
   );
 
-  yield* platform.sessionChanges.pipe(
+  yield* Stream.merge(platform.sessionChanges, platform.originChanges).pipe(
     Stream.runForEach(() =>
       lock.withPermit(
         Effect.suspend(() =>
@@ -293,42 +321,162 @@ const make = Effect.gen(function* () {
       .withPermit(
         Effect.gen(function* () {
           const bearer = yield* readBearer(owner);
-          const result = yield* protocol.list({
-            issuer,
-            bearer,
-            onUnauthorized: rejectBearer(owner, bearer),
-          });
-          return yield* lock.withPermit(
-            Effect.gen(function* () {
-              yield* checkAccount(owner);
+          const onUnauthorized = rejectBearer(owner, bearer);
+          const relayData = currentSession(owner)?.relayData;
+          const capabilities = relayData
+            ? yield* Effect.tryPromise({
+                try: () => relayData.capabilities(),
+                catch: mapTeamHostDiscoveryError,
+              })
+            : protocol.capabilities
+              ? yield* protocol.capabilities({ issuer: owner.issuer })
+              : {};
+          yield* checkAccount(owner);
+          let entries: ReadonlyArray<ListedHostEntry>;
+          let legacyTeamId: string | undefined;
+          if (
+            capabilities.teamHostLinksV1 === true &&
+            (relayData || protocol.listMyTeams) &&
+            protocol.listScoped
+          ) {
+            const listScoped = protocol.listScoped;
+            const myTeams = relayData
+              ? (yield* Effect.tryPromise({
+                  try: () => relayData.listMyTeams(),
+                  catch: mapTeamHostDiscoveryError,
+                })).teams
+              : yield* protocol.listMyTeams!({ issuer: owner.issuer, bearer, onUnauthorized });
+            yield* checkAccount(owner);
+            const activeTeams = myTeams.filter((team) => team.archivedAt === null);
+            const multiTeam = activeTeams.length > 1;
+            let accessRefused = false;
+            const perTeam = yield* Effect.forEach(activeTeams, (team) => {
+              const startedSeq = owner.generationSeq;
+              return listScoped({
+                issuer: owner.issuer,
+                bearer,
+                teamId: team.id,
+                onUnauthorized,
+              }).pipe(
+                Effect.map((result) => ({ team, result, startedSeq })),
+                Effect.catchIf(
+                  (error) =>
+                    error._tag === "ConnectionBlockedError" &&
+                    error.hop === "relay" &&
+                    (error.reason === "permission" || error.httpStatus === 404),
+                  () =>
+                    Effect.sync(() => {
+                      accessRefused = true;
+                      return null;
+                    }),
+                ),
+              );
+            });
+            if (accessRefused && relayData && currentSession(owner)?.relayData === relayData) {
+              yield* Effect.promise(relayData.refreshTeamAccess);
+            }
+            const collected: Array<ListedHostEntry> = [];
+            for (const item of perTeam) {
+              if (item === null) continue;
+              const { team, result, startedSeq } = item;
               if (
-                (owner.teamId !== undefined && owner.teamId !== result.teamId) ||
+                result.teamId !== team.id ||
                 new Set(result.hosts.map((host) => host.enrollmentId)).size !==
                   result.hosts.length ||
                 !result.hosts.every(validGrant)
-              )
+              ) {
                 return yield* new ConnectionBlockedError({
                   reason: "configuration",
                   detail: "The relay returned an invalid team host directory.",
                   hop: "relay",
                 });
-              owner.teamId = result.teamId;
-              const byEnrollment = new Map(result.hosts.map((host) => [host.enrollmentId, host]));
-              for (const [id, host] of owner.hosts) {
-                const grant = byEnrollment.get(id);
-                if (grant === undefined || !sameGrant(grant, host.grant)) {
-                  owner.hosts.delete(id);
+              }
+              for (const host of result.hosts) {
+                collected.push({
+                  key: teamHostScopeKey(team.id, host.enrollmentId),
+                  teamId: team.id,
+                  teamName: team.name,
+                  approvalId: host.approvalId,
+                  scoped: true,
+                  multiTeam,
+                  startedSeq,
+                  grant: host,
+                });
+              }
+            }
+            entries = collected;
+          } else {
+            const startedSeq = owner.generationSeq;
+            const result = yield* protocol.list({
+              issuer: owner.issuer,
+              bearer,
+              onUnauthorized,
+            });
+            if (
+              (owner.teamId !== undefined && owner.teamId !== result.teamId) ||
+              new Set(result.hosts.map((host) => host.enrollmentId)).size !== result.hosts.length ||
+              !result.hosts.every(validGrant)
+            )
+              return yield* new ConnectionBlockedError({
+                reason: "configuration",
+                detail: "The relay returned an invalid team host directory.",
+                hop: "relay",
+              });
+            legacyTeamId = result.teamId;
+            entries = result.hosts.map((host) => ({
+              key: teamHostScopeKey(result.teamId, host.enrollmentId),
+              teamId: result.teamId,
+              teamName: null,
+              approvalId: null,
+              scoped: false,
+              multiTeam: false,
+              startedSeq,
+              grant: host,
+            }));
+          }
+          return yield* lock.withPermit(
+            Effect.gen(function* () {
+              yield* checkAccount(owner);
+              if (legacyTeamId !== undefined) {
+                if (owner.teamId !== undefined && owner.teamId !== legacyTeamId) {
+                  return yield* new ConnectionBlockedError({
+                    reason: "configuration",
+                    detail: "The relay returned an invalid team host directory.",
+                    hop: "relay",
+                  });
+                }
+                owner.teamId = legacyTeamId;
+              }
+              const activeEntries = entries.filter(
+                (entry) => (owner.scopeInvalidatedAt.get(entry.key) ?? 0) <= entry.startedSeq,
+              );
+              const byKey = new Map(activeEntries.map((entry) => [entry.key, entry]));
+              for (const [key, host] of owner.hosts) {
+                const next = byKey.get(key);
+                if (next === undefined || !sameHostEntry(next, host)) {
+                  owner.hosts.delete(key);
                   yield* closeHost(host, missingGrant());
                 }
               }
-              const targets = result.hosts.map((grant) => {
-                const host = owner.hosts.get(grant.enrollmentId) ?? { account: owner, grant };
-                owner.hosts.set(grant.enrollmentId, host);
-                const target = Object.freeze({
-                  ...grant,
-                  origins: Object.freeze([...grant.origins]),
-                  permissions: Object.freeze(grant.permissions),
-                  teamId: result.teamId,
+              const targets = activeEntries.map((entry) => {
+                const host = owner.hosts.get(entry.key) ?? {
+                  key: entry.key,
+                  account: owner,
+                  teamId: entry.teamId,
+                  approvalId: entry.approvalId,
+                  scoped: entry.scoped,
+                  grant: entry.grant,
+                };
+                owner.hosts.set(entry.key, host);
+                const target: TeamHostTarget = Object.freeze({
+                  ...entry.grant,
+                  origins: Object.freeze([...entry.grant.origins]),
+                  permissions: Object.freeze(entry.grant.permissions),
+                  teamId: entry.teamId,
+                  teamName: entry.teamName,
+                  approvalId: entry.approvalId,
+                  scoped: entry.scoped,
+                  multiTeam: entry.multiTeam,
                 });
                 listed.set(target, host);
                 return target;
@@ -356,7 +504,7 @@ const make = Effect.gen(function* () {
       if (host === undefined) return yield* missingGrant();
       const owner = host.account;
       yield* checkAccount(owner);
-      if (owner.hosts.get(target.enrollmentId) !== host) return yield* missingGrant();
+      if (owner.hosts.get(host.key) !== host) return yield* missingGrant();
       if (host.connection !== undefined) return host.connection.connection;
 
       const activeScope = yield* Scope.fork(owner.scope);
@@ -375,8 +523,11 @@ const make = Effect.gen(function* () {
             scope: activeScope,
             issuance,
             origin,
+            teamId: host.teamId,
+            approvalId: host.approvalId,
+            scoped: host.scoped,
             grant: host.grant,
-            issuer,
+            issuer: owner.issuer,
             platform,
             signer,
             metadata,
@@ -386,34 +537,52 @@ const make = Effect.gen(function* () {
             readBearer: readBearer(owner),
             rejectBearer: (bearer) => rejectBearer(owner, bearer),
             deny: (error) =>
-              lock.withPermit(
-                Effect.gen(function* () {
-                  if (Deferred.isDoneUnsafe(closed)) return;
-                  if (
-                    error.hop === "device" ||
-                    (error.hop === "relay" && error.reason === "authentication")
-                  ) {
-                    yield* closeAccount(owner, error);
-                    return;
-                  }
-                  if (
-                    error.hop === "relay" &&
-                    (error.reason === "permission" || error.httpStatus === 404)
-                  ) {
-                    owner.hosts.delete(target.enrollmentId);
-                    const listing = yield* SubscriptionRef.get(directory);
-                    if (listing?.owner === owner) {
-                      yield* SubscriptionRef.set(directory, {
-                        owner,
-                        targets: listing.targets.filter(
-                          (item) => item.enrollmentId !== target.enrollmentId,
-                        ),
-                      });
+              lock
+                .withPermit(
+                  Effect.gen(function* () {
+                    if (Deferred.isDoneUnsafe(closed)) return;
+                    if (
+                      error.hop === "device" ||
+                      (error.hop === "relay" &&
+                        error.reason === "authentication" &&
+                        error.failureCause !== "proof_invalid")
+                    ) {
+                      yield* closeAccount(owner, error);
+                      return;
                     }
-                  }
-                  yield* closeHost(host, error);
-                }),
-              ),
+                    if (
+                      error.hop === "relay" &&
+                      (error.reason === "permission" || error.httpStatus === 404)
+                    ) {
+                      owner.generationSeq += 1;
+                      owner.scopeInvalidatedAt.set(host.key, owner.generationSeq);
+                      owner.hosts.delete(host.key);
+                      const listing = yield* SubscriptionRef.get(directory);
+                      if (listing?.owner === owner) {
+                        yield* SubscriptionRef.set(directory, {
+                          owner,
+                          targets: listing.targets.filter(
+                            (item) => teamHostScopeKey(item.teamId, item.enrollmentId) !== host.key,
+                          ),
+                        });
+                      }
+                    }
+                    yield* closeHost(host, error);
+                  }),
+                )
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.suspend(() => {
+                      const refresh = currentSession(owner)?.relayData?.refreshTeamAccess;
+                      return host.scoped &&
+                        error.hop === "relay" &&
+                        (error.reason === "permission" || error.httpStatus === 404) &&
+                        refresh
+                        ? Effect.promise(refresh)
+                        : Effect.void;
+                    }),
+                  ),
+                ),
           }).pipe(
             Effect.provideService(HttpClient.HttpClient, http),
             Effect.map((target) => ({ target, profile: Option.none() })),

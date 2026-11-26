@@ -1,6 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  isProviderSkillListPending,
   ProviderDriverKind,
   type AntigravitySettings,
   type ProviderSetupError,
@@ -410,6 +411,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const { message: _previousMessage, ...draft } = state.draft;
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
+      const skills =
+        (isProviderSkillListPending(workspace) ? undefined : workspace?.skills) ??
+        (cwd ? discoveredSkills.get(cwd) : undefined);
       return {
         authRevision: state.authRevision + 1,
         draft: {
@@ -434,7 +438,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                     cwd,
                     checkedAt: updatedAt,
                     slashCommands: workspace?.slashCommands ?? draft.slashCommands,
-                    skills: workspace?.skills ?? discoveredSkills.get(cwd) ?? [],
+                    skills: skills ?? [],
+                    ...(skills === undefined ? { skillsPending: true as const } : {}),
                   },
                 ].slice(-MAX_WORKSPACE_SNAPSHOTS),
               }
@@ -465,6 +470,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     yield* SubscriptionRef.update(metadata, (state) => {
       if (state.draft.auth.status === "unauthenticated") return state;
+      const workspace = state.draft.workspaceSnapshots?.find((entry) => entry.cwd === cwd);
+      const skills =
+        (isProviderSkillListPending(workspace) ? undefined : workspace?.skills) ??
+        (cwd ? discoveredSkills.get(cwd) : undefined);
       return {
         ...state,
         draft: {
@@ -478,10 +487,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
                     cwd,
                     checkedAt: updatedAt,
                     slashCommands,
-                    skills:
-                      state.draft.workspaceSnapshots?.find((entry) => entry.cwd === cwd)?.skills ??
-                      discoveredSkills.get(cwd) ??
-                      [],
+                    skills: skills ?? [],
+                    ...(skills === undefined ? { skillsPending: true as const } : {}),
                   },
                 ].slice(-MAX_WORKSPACE_SNAPSHOTS),
               }
@@ -524,10 +531,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
 
   const snapshotForCwd = Effect.fn("AntigravityProvider.snapshotForCwd")(function* (
-    cwd: string,
+    cwd: string | undefined,
     skills?: ServerProvider["skills"],
   ) {
-    if (skills) {
+    if (cwd !== undefined && skills) {
       discoveredSkills.set(cwd, skills);
       yield* SubscriptionRef.update(metadata, (state) =>
         state.draft.workspaceSnapshots?.some((entry) => entry.cwd === cwd)
@@ -536,7 +543,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               draft: {
                 ...state.draft,
                 workspaceSnapshots: state.draft.workspaceSnapshots.map((entry) =>
-                  entry.cwd === cwd ? { ...entry, skills } : entry,
+                  entry.cwd === cwd ? { ...entry, skills, skillsPending: undefined } : entry,
                 ),
               },
             }
@@ -544,6 +551,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       );
     }
     const snapshot = yield* getSnapshot;
+    if (cwd === undefined) return { ...snapshot, skills: skills ?? snapshot.skills };
     const workspace = snapshot.workspaceSnapshots?.find((entry) => entry.cwd === cwd);
     const resolvedSkills = skills ?? workspace?.skills ?? discoveredSkills.get(cwd) ?? [];
     return workspace

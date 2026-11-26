@@ -3,6 +3,12 @@
   "updatedAt": "2026-11-22T09:35:00Z",
   "compatibility": [
     {
+      "driver": "piDurable",
+      "t3CodeRange": ">=0.1.0",
+      "recommendedRange": "1.6.0",
+      "ranges": [{ "range": "1.6.0", "status": "supported" }]
+    },
+    {
       "driver": "codex",
       "t3CodeRange": ">=0.0.44",
       "recommendedRange": ">=0.159.0",

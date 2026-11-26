@@ -1,3 +1,4 @@
+import { gatewayImageBlockReason } from "@t3tools/client-runtime/model-gateway-settings";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../lib/changeRequestTerm";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -103,6 +104,7 @@ import {
   threadOutboxShellStatusesAtom,
 } from "./use-thread-outbox";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
+import { APPROVAL_WAITING_QUEUE_NOTICE } from "@t3tools/client-runtime/state/thread-requests";
 import { workspaceConnections } from "./workspace";
 
 const threadOutboxDebug = createDebugLogger("thread-outbox");
@@ -883,6 +885,11 @@ export function createThreadOutboxDelivery(): {
       );
       return yield* restoreQueuedMessage(queuedMessage, `${title}. ${detail}`);
     }
+    const imageBlockReason = gatewayImageBlockReason(
+      settings.modelSelection.instanceId,
+      queuedMessage.attachments,
+    );
+    if (imageBlockReason) return yield* restoreQueuedMessage(queuedMessage, m(imageBlockReason));
     // The server would refuse this mode in settings sync, which retries forever; stop first.
     const runtimeModeDenial = managedRuntimeModeDenial(
       serverConfig.managedPolicy,
@@ -1014,7 +1021,21 @@ export function createThreadOutboxDelivery(): {
         runtimeMode: sendSettings.runtimeMode,
         interactionMode: sendSettings.interactionMode,
         createdAt: queuedMessage.createdAt,
-        dispatchMode: queuedMessage.dispatchMode ?? "start",
+        // Earlier builds represented an unbound steer as auto, which could retarget on reconnect.
+        dispatchMode:
+          queuedMessage.dispatchMode === "auto" ? "queue" : (queuedMessage.dispatchMode ?? "start"),
+        ...(queuedMessage.activeRunTarget === undefined
+          ? {}
+          : { activeRunTarget: queuedMessage.activeRunTarget }),
+        ...(queuedMessage.restoreToDraft === false
+          ? {}
+          : {
+              onApprovalWaiting: () =>
+                setThreadComposerError(
+                  scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId),
+                  m(APPROVAL_WAITING_QUEUE_NOTICE),
+                ),
+            }),
         ...(queuedMessage.freshContext ? { freshContext: true } : {}),
         resendAfterSocketLoss: false,
       },
@@ -1070,6 +1091,11 @@ export function createThreadOutboxDelivery(): {
       );
       return yield* restoreQueuedMessage(queuedMessage, `${title}. ${detail}`);
     }
+    const imageBlockReason = gatewayImageBlockReason(
+      settings.modelSelection.instanceId,
+      queuedMessage.attachments,
+    );
+    if (imageBlockReason) return yield* restoreQueuedMessage(queuedMessage, m(imageBlockReason));
     const runtimeModeDenial = managedRuntimeModeDenial(
       serverConfig.managedPolicy,
       settings.runtimeMode,

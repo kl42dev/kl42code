@@ -60,7 +60,6 @@ const PI_PRESENTATION = {
   displayName: "Pi",
   showInteractionModeToggle: false,
   supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
-  reportsContextWindow: true,
 } as const;
 
 const VERSION_PROBE_TIMEOUT_MS = 10_000;
@@ -599,6 +598,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
+      skillsUnread: true,
       probe: {
         installed: true,
         version,
@@ -615,6 +615,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
+      skillsUnread: true,
       probe: {
         installed: true,
         version,

@@ -1,20 +1,22 @@
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestsOf } from "../threadPullRequests.ts";
-import type {
-  ThreadLinkedPullRequest,
-  EnvironmentId,
-  MessageId,
-  OrchestrationProjectShell,
-  OrchestrationV2ProviderGoal,
-  OrchestrationV2RunStatus,
-  OrchestrationV2ProviderFailureClass,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2ThreadShell,
-  PlanId,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
+import {
+  recoverySuspendsLiveWork,
+  type ThreadLinkedPullRequest,
+  type EnvironmentId,
+  type ManagedProviderRunRecovery,
+  type MessageId,
+  type OrchestrationProjectShell,
+  type OrchestrationV2ProviderGoal,
+  type OrchestrationV2RunStatus,
+  type OrchestrationV2ProviderFailureClass,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
+  type PlanId,
+  type ProjectId,
+  type ProviderInstanceId,
+  type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { mFallback, msg } from "gt-i18n";
@@ -109,6 +111,7 @@ export interface ThreadRuntimeSummary {
   readonly status: OrchestrationV2RunStatus | "idle";
   readonly activeRunId: RunId | null;
   readonly activityStartedAt?: string | null | undefined;
+  readonly managedHostRecovery?: ManagedProviderRunRecovery | null | undefined;
   readonly providerInstanceId: ProviderInstanceId;
   readonly providerName: string | null;
   readonly lastError: string | null;
@@ -124,7 +127,12 @@ export interface ThreadRuntimeSummary {
 export type ThreadStructureRuntime = Omit<ThreadRuntimeSummary, "updatedAt">;
 
 export function threadRuntimeIsActive(runtime: ThreadStructureRuntime | null | undefined): boolean {
-  return runtime !== null && runtime !== undefined && threadRunStatusIsActive(runtime.status);
+  return (
+    runtime !== null &&
+    runtime !== undefined &&
+    !recoverySuspendsLiveWork(runtime.managedHostRecovery) &&
+    threadRunStatusIsActive(runtime.status)
+  );
 }
 
 export function threadRuntimeCanArchive(runtime: ThreadRuntimeSummary | null | undefined): boolean {
@@ -240,17 +248,21 @@ function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary 
   const parkAtIdle =
     backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) &&
     thread.status !== "failed";
-  if (thread.latestRunId === null && !parkAtIdle) {
+  const managedHostRecovery = thread.managedHostRecovery ?? null;
+  const recoverySuspended = recoverySuspendsLiveWork(managedHostRecovery);
+  if (thread.latestRunId === null && !parkAtIdle && managedHostRecovery === null) {
     return null;
   }
   const status = parkAtIdle ? "idle" : (thread.activityRunStatus ?? thread.status);
   return {
     status,
     activeRunId: thread.activeRunId,
-    activityStartedAt:
-      thread.activityRunStartedAt === undefined
+    activityStartedAt: recoverySuspended
+      ? null
+      : thread.activityRunStartedAt === undefined
         ? undefined
         : nullableIso(thread.activityRunStartedAt),
+    ...(managedHostRecovery === null ? {} : { managedHostRecovery }),
     providerInstanceId: thread.providerInstanceId,
     providerName: null,
     lastError: thread.lastError ?? null,
@@ -397,8 +409,12 @@ export function resolveThreadWorkingStartedAt(input: {
     ThreadRunSummary,
     "runId" | "startedAt" | "requestedAt" | "completedAt"
   > | null;
-  readonly runtime: Pick<ThreadRuntimeSummary, "activeRunId" | "activityStartedAt"> | null;
+  readonly runtime: Pick<
+    ThreadRuntimeSummary,
+    "activeRunId" | "activityStartedAt" | "managedHostRecovery"
+  > | null;
 }): string | null {
+  if (recoverySuspendsLiveWork(input.runtime?.managedHostRecovery)) return null;
   const valid = (value: string | null | undefined) =>
     value != null && Number.isFinite(Date.parse(value)) ? value : null;
   if (input.runtime?.activityStartedAt !== undefined) return valid(input.runtime.activityStartedAt);

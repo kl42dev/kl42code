@@ -33,6 +33,39 @@ Running `codex login` does not change a managed ChatGPT connection. In
 and complete the wizard. Then select that instance from the thread's model
 picker. See [Use multiple accounts](#use-multiple-accounts).
 
+## Use a custom API endpoint
+
+Open your Codex instance in **Settings > Providers** and set its **Endpoint**
+to a Responses-compatible base URL. Enter the endpoint's API key or bearer
+token if it requires one. T3 Code stores the credential on the selected server.
+The instance shows whether a credential is saved and where the effective
+endpoint comes from.
+
+For managed Codex, the custom endpoint uses its own credential and the
+existing ChatGPT connection stays available for when you clear the endpoint.
+Enable **Ignore the machine's provider variables** to exclude inherited OpenAI
+settings from this instance. Managed Codex enables this by default. Variables
+you set on the instance still apply, subject to the endpoint's own URL and
+credential.
+
+Changes take effect the next time a Codex session starts. **Clear credential**
+keeps the URL. **Clear endpoint** removes the URL and saved credential so
+Codex uses its usual routing with the current isolation setting.
+
+## Use Kimi or GLM with Codex
+
+In **Settings > Providers**, choose the environment that runs Codex and select
+**Add gateway preset**. Choose Codex and Kimi or GLM. Enter the vendor's coding
+plan key if needed, then add the preset and select it in the model picker.
+The preset uses text and tools with the vendor's default reasoning. Images
+and app-generated text such as thread titles are unavailable.
+
+T3 Code stores one key per vendor on the selected environment. An agent with
+full access on that machine can reach the keys. Clearing a vendor's key stops
+all of its presets there. Removing a preset keeps its thread history and the
+shared key. After removing the vendor's last preset, you can still choose
+**Clear key** under that vendor in **Gateway presets**.
+
 ## Allow more time for provider checks
 
 If an authenticated Codex installation reports “Timed out while checking Codex

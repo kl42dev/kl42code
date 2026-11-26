@@ -1,3 +1,5 @@
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import * as ModelGatewayConfiguration from "./gateway/ModelGatewayConfiguration.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
@@ -25,6 +27,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as NetAddress from "effect/net/NetAddress";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -37,8 +40,10 @@ import {
   authScopeResponse,
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
+  GatewayConfigurationError,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
   AuthSessionId,
@@ -64,6 +69,7 @@ import {
   OrchestrationV2SearchThreadError,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
+  ThreadTasksError,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
@@ -90,7 +96,9 @@ import {
   ProviderUploadFeedbackError,
   ProviderSetupError,
   RelayClientInstallFailedError,
+  RetryProviderHostRecoveryError,
   type RelayClientInstallProgressEvent,
+  type GatewayPreset,
   type ServerConfig as ClientServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
@@ -168,10 +176,8 @@ import {
   type ShellApplicationEvent,
 } from "./orchestration-v2/ShellStream.ts";
 import { ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION } from "./orchestration-v2/ProjectionStore.ts";
-import {
-  coalesceLiveUpdatedEvents,
-  coalesceThreadLiveStream,
-} from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
+import { streamThreadWithContextPolicy } from "./orchestration-v2/ThreadContextPolicyStream.ts";
+import { coalesceLiveUpdatedEvents } from "./orchestration-v2/ThreadLiveEventCoalescer.ts";
 import {
   buildBoundedThreadStreamSnapshot,
   decideThreadResume,
@@ -193,12 +199,15 @@ import {
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
+import * as ThreadTasksService from "./orchestration-v2/ThreadTasksService.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
+import * as PiDurableProviderManagement from "./provider/PiDurableProviderManagement.ts";
+import * as PiDurableRecovery from "./provider/PiDurableRecovery.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
@@ -260,7 +269,11 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
-import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
+import {
+  requiredScopeForDeviceList,
+  rpcAuthorizationError,
+  unsupportedThreadTaskAction,
+} from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -276,6 +289,14 @@ import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
+import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
+import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
+import {
+  ThreadTaskStopService,
+  ThreadTasksPolicyService,
+} from "./orchestration-v2/ThreadTaskStopService.ts";
+import type { ThreadTasksAuthority } from "./orchestration-v2/ThreadTasksService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
@@ -355,9 +376,16 @@ const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>
   };
 });
 
+type LiveConfigUpdate =
+  | ServerConfigStreamEvent
+  | {
+      readonly type: "gatewayConfiguredVendorsChanged";
+      readonly vendors: readonly GatewayPreset[];
+    };
+
 export const withLateConfigDiscovery = <E, R>(
   config: ClientServerConfig,
-  liveUpdates: Stream.Stream<ServerConfigStreamEvent, E, R>,
+  liveUpdates: Stream.Stream<LiveConfigUpdate, E, R>,
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
@@ -427,7 +455,14 @@ export const withLateConfigDiscovery = <E, R>(
           case "providerStatuses":
             return [{ ...current, providers: event.payload.providers }, [event]];
           case "settingsUpdated":
-            return [{ ...current, settings: event.payload.settings }, [event]];
+            return [{ ...current, ...event.payload }, [event]];
+          case "gatewayConfiguredVendorsChanged": {
+            const payload = {
+              settings: current.settings,
+              modelGatewayConfiguredVendors: event.vendors,
+            };
+            return [{ ...current, ...payload }, [{ version: 1, type: "settingsUpdated", payload }]];
+          }
           // Themes and usage-limit sources survive snapshots because snapshots never include them.
           default:
             return [current, [event]];
@@ -478,6 +513,7 @@ function workspaceSnapshotOrCatalog(
       slashCommands: provider.slashCommands,
       slashCommandsPending: true,
       skills: provider.skills,
+      skillsPending: true as const,
     },
   ];
 }
@@ -944,6 +980,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     teamHost = false,
   ) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
     const dedupeBodies = input.acceptDedupedBodies === true;
     // Replay, snapshot, and live tail share one deduper: it must see every delivered record.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) =>
@@ -970,22 +1007,32 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           threadId: input.threadId,
           afterSequence,
         })
-        .pipe(
-          Stream.map(threadStreamEventItem),
-          (stream) =>
-            teamHost
-              ? Stream.map(stream, (item) => ({ ...item, event: teamHostThreadEvent(item.event) }))
-              : stream,
-          coalesceThreadLiveStream,
-          Stream.mapError(
-            (cause) =>
-              new OrchestrationV2GetThreadProjectionError({
-                threadId: input.threadId,
-                message: `Failed while streaming orchestration V2 thread ${input.threadId}`,
-                cause,
-              }),
-          ),
+        .pipe(Stream.map(threadStreamEventItem), (stream) =>
+          teamHost
+            ? Stream.map(stream, (item) => ({ ...item, event: teamHostThreadEvent(item.event) }))
+            : stream,
         );
+
+    const withLiveTail = (
+      initial: Parameters<typeof streamThreadWithContextPolicy>[0],
+      sequence: number,
+    ) =>
+      streamThreadWithContextPolicy(
+        initial,
+        eventStreamFrom(sequence),
+        input.requestCompletionMarker === true,
+        serverSettings,
+      ).pipe(
+        Stream.mapError(
+          (cause) =>
+            new OrchestrationV2GetThreadProjectionError({
+              threadId: input.threadId,
+              message: `Failed while streaming orchestration V2 thread ${input.threadId}`,
+              cause,
+            }),
+        ),
+        withLiveDedupe,
+      );
 
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
       applicationEvents
@@ -1016,11 +1063,6 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               }),
           ),
         );
-
-    const completionMarker =
-      input.requestCompletionMarker === true
-        ? Stream.make({ kind: "synchronized" as const })
-        : Stream.empty;
 
     const snapshotThenLive = Effect.fn("ws.orchestrationV2.threadSnapshotThenLive")(function* () {
       const useBoundedSnapshot = shouldUseBoundedThreadSnapshot(input);
@@ -1062,15 +1104,19 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
               projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
             };
           })();
-      return rpcInitialItems([snapshotItem]).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(snapshotSequence)),
-        withLiveDedupe,
-      );
+      return withLiveTail({ snapshot: snapshotItem }, snapshotSequence);
     });
 
     // Subscribe before reading persisted events to retain concurrent publishes; clients dedupe overlap by sequence.
     if (input.afterSequence !== undefined) {
+      // Read the policy basis before the replay cut so it cannot include metadata still in the live tail.
+      let thread =
+        input.requestCompletionMarker === true
+          ? yield* threadManagement.getThreadRecords(input.threadId, []).pipe(
+              Effect.map(({ thread }) => (thread.deletedAt === null ? thread : null)),
+              Effect.orElseSucceed(() => null),
+            )
+          : null;
       const highWater = yield* applicationEvents.latestAgentSequence(input.threadId).pipe(
         Effect.mapError(
           (cause) =>
@@ -1164,11 +1210,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (plan.mode === "snapshot") {
         return yield* snapshotThenLive();
       }
-      return rpcInitialItems(replay).pipe(
-        Stream.concat(completionMarker),
-        Stream.concat(eventStreamFrom(highWater)),
-        withLiveDedupe,
-      );
+      if (input.requestCompletionMarker === true) {
+        for (const { event } of replay) {
+          if (event.type === "thread.metadata-updated") thread = event.payload;
+          if (event.type === "thread.deleted") thread = null;
+        }
+      }
+      return withLiveTail({ replay, thread }, highWater);
     }
 
     return yield* snapshotThenLive();
@@ -1471,7 +1519,10 @@ export const layerWsRpc = (
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
-  settingsClient: { readonly secretReferences: boolean },
+  settingsClient: {
+    readonly secretReferences: boolean;
+    readonly trustedGatewayKeyTransport?: boolean;
+  },
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -1479,6 +1530,10 @@ export const layerWsRpc = (
       const teamHost = currentSession.teamHost;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const threadTasks = yield* ThreadTasksService.ThreadTasksService;
+      const threadInstructions = yield* ThreadInstructions.ThreadInstructions;
+      const threadTools = yield* ThreadToolsService.ThreadToolsService;
+      const threadContextFiles = yield* ThreadContextFiles.ThreadContextFiles;
       const intakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
@@ -1539,6 +1594,13 @@ export const layerWsRpc = (
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
+      const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+      const threadTasksAuthority = (): ThreadTasksAuthority => ({
+        audience: teamHost !== undefined ? teamHost.profile : "ordinary",
+        sessionId: currentSessionId,
+        principal: currentSession.subject,
+        scopes: currentSession.scopes,
+      });
       const random = yield* SecureRandom.SecureRandom;
       // RPC client ids are only unique within one socket; terminals share viewers across sockets.
       const terminalViewerPrefix = yield* random.uuidV4();
@@ -1586,6 +1648,10 @@ export const layerWsRpc = (
       const portDiscovery = yield* PortScanner.PortDiscovery;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+      const managedProviderHosts = yield* PiDurableProviderManagement.PiDurableProviderManagement;
+      const piDurableRecovery = Option.getOrUndefined(
+        yield* Effect.serviceOption(PiDurableRecovery.PiDurableRecovery),
+      );
       const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
       const acpRegistryRuntimeCoordinator =
         yield* AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator;
@@ -1600,6 +1666,7 @@ export const layerWsRpc = (
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const gatewayCredentials = yield* GatewayCredentials.GatewayCredentials;
       const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
       const ompConfiguration = yield* makeOmpConfiguration;
       const secretResolver = yield* SecretResolver.SecretResolver;
@@ -1880,6 +1947,7 @@ export const layerWsRpc = (
             environment: yield* serverEnvironment.getDescriptor,
             auth: yield* serverAuth.getDescriptor(),
             serverTime: DateTime.formatIso(yield* DateTime.now),
+            profile: teamHost.profile,
             ...(teamHost.profile === "trusted-operator"
               ? {
                   operator: {
@@ -1964,6 +2032,7 @@ export const layerWsRpc = (
             otlpLogsEnabled: config.otlpLogsUrl !== undefined,
           },
           settings,
+          modelGatewayConfiguredVendors: yield* gatewayCredentials.configuredVendors(),
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
@@ -2242,6 +2311,22 @@ export const layerWsRpc = (
               createdByT3,
             })),
           ),
+        [WS_METHODS.threadInstructionsRead]: ({ threadId }) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
+            Effect.andThen(threadInstructions.read(threadId)),
+          ),
+        [WS_METHODS.threadContextFilesList]: ({ threadId }) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
+            Effect.andThen(
+              threadContextFiles.list(threadId, {
+                includeHostEntries: currentSession.scopes.includes(AuthFilesystemReadScope),
+              }),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(threadTools.read(input, currentSession)),
+          ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
@@ -2425,6 +2510,70 @@ export const layerWsRpc = (
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
               Effect.andThen(subscribeOrchestrationV2Thread(input, teamHost !== undefined)),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const environmentId = yield* serverEnvironment.getEnvironmentId;
+              return threadTasks.subscribe({
+                owner: { environmentId, threadId: input.threadId },
+                authority: {
+                  audience: teamHost === undefined ? "ordinary" : teamHost.profile,
+                  sessionId: currentSessionId,
+                  principal: currentSession.subject,
+                  scopes: currentSession.scopes,
+                },
+                ...(input.targets === undefined ? {} : { targets: input.targets }),
+              });
+            }),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(
+              serverEnvironment.getDescriptor.pipe(
+                Effect.flatMap((descriptor) => {
+                  if (descriptor.capabilities.threadTaskActionsV1 !== true) {
+                    return unsupportedThreadTaskAction;
+                  }
+                  return Option.match(threadTaskStopOpt, {
+                    onNone: () => unsupportedThreadTaskAction,
+                    onSome: (service) =>
+                      service.apply({
+                        owner: {
+                          environmentId: descriptor.environmentId,
+                          threadId: input.threadId,
+                        },
+                        authority: threadTasksAuthority(),
+                        request: input,
+                      }),
+                  });
+                }),
+              ),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(
+              serverEnvironment.getDescriptor.pipe(
+                Effect.flatMap((descriptor) => {
+                  if (descriptor.capabilities.threadTaskActionsV1 !== true) {
+                    return Effect.fail(new ThreadTasksError({ reason: "unavailable" }));
+                  }
+                  return Option.match(threadTaskStopOpt, {
+                    onNone: () => Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+                    onSome: (service) =>
+                      service.read({
+                        owner: {
+                          environmentId: descriptor.environmentId,
+                          threadId: input.threadId,
+                        },
+                        authority: threadTasksAuthority(),
+                        request: input,
+                      }),
+                  });
+                }),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
@@ -2756,6 +2905,10 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.serverUpdateProvider]: (input) =>
           providerMaintenanceRunner.updateProvider(input),
+        [WS_METHODS.serverStopProviderHost]: (input) => managedProviderHosts.stop(input),
+        [WS_METHODS.serverRetryProviderHostRecovery]: (input) =>
+          piDurableRecovery?.retry(input) ??
+          Effect.fail(new RetryProviderHostRecoveryError({ reason: "unavailable" })),
         [WS_METHODS.providerConsumeResetCredit]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
@@ -2837,6 +2990,8 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
           peerLinks.unlink(environmentId).pipe(Effect.map((removed) => ({ removed }))),
         [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
+        [WS_METHODS.peerLinksSubscribeThreadTasks]: (input) =>
+          peerThreadRelay.subscribeTasks(input),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerThreadRelay.historyPage(input)),
@@ -2871,6 +3026,12 @@ export const layerWsRpc = (
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
             return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
           }),
+        [WS_METHODS.serverConfigureModelGateway]: (input) =>
+          settingsClient.trustedGatewayKeyTransport !== true &&
+          (input.operation === "replaceVendorKey" ||
+            (input.operation === "createPreset" && input.key !== undefined))
+            ? Effect.fail(new GatewayConfigurationError({ reason: "insecure-transport" }))
+            : ModelGatewayConfiguration.configure(input),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
         [WS_METHODS.serverCheckSecretSource]: (input) => secretCheck.check(input.source),
         [WS_METHODS.serverGetTraceDiagnostics]: (_input) =>
@@ -3096,6 +3257,7 @@ export const layerWsRpc = (
         [WS_METHODS.projectSetupPreview]: (input) => projectSetup.preview(input),
         [WS_METHODS.projectSetupApply]: (input) => projectSetup.apply(input),
         [WS_METHODS.projectSetupAdvise]: (input) => projectSetup.advise(input),
+        [WS_METHODS.activePromptsListSkills]: (input) => activePrompts.listSkills(input),
         [WS_METHODS.activePromptsReadSkill]: (input) => activePrompts.readSkill(input),
         [WS_METHODS.activePromptsWriteSkill]: (input) => activePrompts.writeSkill(input),
         [WS_METHODS.activePromptsCreateSkill]: (input) => activePrompts.createSkill(input),
@@ -3600,6 +3762,7 @@ export const layerWsRpc = (
               // Buffer changes through discovery and the initial snapshot's send.
               const keybindingsChanges = yield* keybindings.subscribeChanges;
               const settingsChanges = yield* serverSettings.subscribeChanges;
+              const gatewayKeyChanges = yield* gatewayCredentials.subscribeChanges;
               const remoteTargets = yield* Effect.forkScoped(remoteOpenTargets.resolveTargets(), {
                 startImmediately: true,
               });
@@ -3698,13 +3861,20 @@ export const layerWsRpc = (
                   payload: { settings },
                 })),
               );
+              const gatewayPresenceUpdates = gatewayKeyChanges.pipe(
+                Stream.mapEffect(() => gatewayCredentials.configuredVendors()),
+                Stream.map((vendors) => ({
+                  type: "gatewayConfiguredVendorsChanged" as const,
+                  vendors,
+                })),
+              );
 
               const liveUpdates = Stream.merge(
                 keybindingsUpdates,
                 Stream.merge(
                   providerStatuses,
                   Stream.merge(
-                    settingsUpdates,
+                    Stream.merge(settingsUpdates, gatewayPresenceUpdates),
                     Stream.merge(environmentThemeUpdates, usageLimitSourceUpdates),
                   ),
                 ),
@@ -3752,7 +3922,9 @@ export const layerWsRpc = (
                 Stream.filter((event) => event.sequence > snapshot.sequence),
               );
               const events = Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
-              return teamHost === undefined ? events : events.pipe(Stream.map(teamHostLifecycle));
+              return teamHost === undefined
+                ? events
+                : events.pipe(Stream.map((event) => teamHostLifecycle(event, teamHost.profile)));
             }),
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
@@ -3836,6 +4008,18 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
+function trustedGatewayKeyTransport(request: HttpServerRequest.HttpServerRequest, url: URL) {
+  const socket = NodeHttpServerRequest.toIncomingMessage(request).socket;
+  const address = NetAddress.ipFromString(socket?.remoteAddress ?? "");
+  const loopback =
+    address._tag === "Success" && NetAddress.isLoopback(NetAddress.toCanonical(address.success));
+  const forwardedProto = request.headers["x-forwarded-proto"];
+  if (loopback && forwardedProto !== undefined) {
+    return forwardedProto === "https" && url.protocol === "https:";
+  }
+  return loopback || (socket !== undefined && "encrypted" in socket && socket.encrypted === true);
+}
+
 const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
   ...RpcSerialization.json,
   makeUnsafe: () => {
@@ -3853,6 +4037,7 @@ const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerializ
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
+    const threadTools = yield* ThreadToolsService.ThreadToolsService;
     const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
     const npmRelease = yield* NpmRelease.NpmRelease;
     const pullRequests = yield* PullRequestService.PullRequestService;
@@ -3864,7 +4049,10 @@ export const layer = Layer.unwrap(
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
+    const threadTasks = yield* ThreadTasksService.ThreadTasksService;
     const activePrompts = yield* ActivePrompts.ActivePrompts;
+    const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+    const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -3942,6 +4130,7 @@ export const layer = Layer.unwrap(
                           .pipe(Effect.ignore);
                   },
                   teamAdmission,
+                  Option.getOrUndefined(tasksPolicyOpt),
                 ),
                 rpcInstrumentationLayer,
               ),
@@ -3951,15 +4140,22 @@ export const layer = Layer.unwrap(
           return httpEffect;
         }).pipe(
           Effect.provide(
-            layerWsRpc(
-              session,
-              clientAnalyticsProps,
-              serverBrowser,
-              reportProfiles,
-              readSettingsClient(url.value),
-            ).pipe(
+            layerWsRpc(session, clientAnalyticsProps, serverBrowser, reportProfiles, {
+              ...readSettingsClient(url.value),
+              trustedGatewayKeyTransport: trustedGatewayKeyTransport(request, url.value),
+            }).pipe(
               Layer.provideMerge(
                 teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
+              ),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(ThreadToolsService.ThreadToolsService, threadTools),
+                  Layer.succeed(ThreadTasksService.ThreadTasksService, threadTasks),
+                  Option.match(threadTaskStopOpt, {
+                    onNone: () => Layer.empty,
+                    onSome: (service) => Layer.succeed(ThreadTaskStopService, service),
+                  }),
+                ),
               ),
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),

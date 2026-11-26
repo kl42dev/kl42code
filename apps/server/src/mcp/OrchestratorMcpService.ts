@@ -1,6 +1,7 @@
 import {
   CommandId,
   type RunId,
+  isOrchestrationV2SubagentCancelledForRun,
   isProviderAvailable,
   MessageId,
   type ModelSelection,
@@ -1915,7 +1916,8 @@ const make = Effect.gen(function* () {
           )
         : workState === "result_available"
           ? // A cancelled task's finished turn settles it as interrupted.
-            task.cancelledRunId !== undefined && runStatus === "completed"
+            isOrchestrationV2SubagentCancelledForRun(task, taskResultRun ?? childRun) &&
+            runStatus === "completed"
             ? "interrupted"
             : runStatus
           : runStatus === "queued" || runStatus === "starting"

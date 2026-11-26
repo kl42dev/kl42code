@@ -90,26 +90,60 @@ cannot add more until you are under the limit again.
 
 ## Share a server in WS Connect
 
-Sign in to your team's WS Connect relay under **Settings → Connections → WS Connect** on web,
-desktop or mobile. Open a server listed under **Team servers**.
-A grant gives you direct access over one of the host's approved HTTPS addresses,
-including a reachable address on a private network.
+Open **Settings → Connections → WS Connect** on web, desktop or mobile. Check the relay address
+before signing in. To enter a custom address, use the HTTPS origin, such as `https://connect.example.com`,
+and select **Save address**. **Use default address** removes your override. Confirming a change to
+the active relay signs you out, clears the saved sign-in on this device, and disconnects Team servers.
+
+On a relay with invitations, an installation administrator can invite you from **Accounts**.
+Open **Use an invitation code** while signed out to activate your account or reset your password.
+A code is shown once to the administrator and expires in 48 hours. In **Sessions** you can see
+where you are signed in and sign out everywhere, including on the current device.
+
+Under **Teams**, installation administrators can create, archive and restore teams. Team
+administrators can rename their team and manage its roster. To add someone, open **Add member**,
+search by display name or username, select the account and confirm. If **Add member** asks for an
+account ID, use the ID shown with the person's WS Connect sessions. **Appoint team administrator**
+also uses that ID.
+
+Closing an account reserves its username and keeps its Private Library. In **Closed Libraries**,
+an installation administrator can inspect it, preview transfer to a team they administer, or
+preview permanent deletion. Inspections appear in the action record. Installation and team
+administrators can view the records available to their role when the relay supports it.
+
+Sign in to your relay and open a server listed under **Team servers**. When you
+belong to several teams, servers are grouped by team; if a host is linked to more
+than one of your teams, choose the team you want to connect through. A grant gives
+you direct access over one of the host's approved HTTPS addresses, including a
+reachable address on a private network.
 
 **Viewer** can read the host's shared threads. **Trusted Operator** can also start
 threads, including in a scratch project, send messages in existing threads, and
-run agents with the authority of the account running T3 Code. Share environments
-whose projects and thread history are suitable for the whole team.
+run agents with the authority of the account running T3 Code. Every team linked to
+a host sees the same threads on that machine, so share environments whose projects
+and thread history are suitable for every linked team.
 
-To share a host, open **Manage team servers** as a relay administrator with an
-administrator connection to the host. Enter the HTTPS addresses members can reach
-and choose the highest profile the host will allow. Review the relay key before
-approving on the host. Compare the host key fingerprint in the review with the
-fingerprint shown by the host administrator, then confirm it and complete enrollment.
-Grant each member their profile after the enrollment is active.
+To share a host with its first team, open **Manage team servers** as an administrator
+with an administrator connection to the host. Enter the HTTPS addresses members can
+reach and choose the highest profile the host will allow. Review the relay key before
+approving on the host, verify the host key fingerprint, and complete enrollment.
 
-Revoking a grant stops renewal. A session already issued expires within its short
-lease. Unlinking on the host ends its active team sessions immediately. Work already
-started by an agent continues on the host.
+To link an enrolled host to an additional team, a team administrator starts a link
+for their team with a chosen access ceiling, and the host administrator approves it
+on the host after reviewing the team name, team identifier, ceiling, and shared-thread notice. When
+the team administrator and host administrator use different devices, copy the link
+challenge to the host administrator for approval and paste the resulting approval
+proof back to complete the link. Both copied values are signed for that link, expire
+in five minutes, and work once. Grant each member their profile within that team
+once the link is active.
+
+Revoking a grant stops renewal, and any session already issued expires within its
+short lease. Detaching a team on the relay stops new access for that team; detaching
+it on the host ends that team's active sessions immediately without disconnecting
+other linked teams. Disabling the host on the relay stops new access for all linked
+teams; unlinking the host on the host machine ends active sessions for all linked
+teams. Installation administrators can view and disable any enrolled team server under
+**Team servers in this installation**, including when its primary team is archived. Work already started by an agent continues on the host.
 
 ## NetBird
 

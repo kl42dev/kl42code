@@ -1,0 +1,1752 @@
+{
+  "pin": {
+    "cli": "0.171.0-alpha.13",
+    "binarySha256": "3b6d00deea5fabc50ad34be1872b8e4ead1638d23c68fabb7837edc07f0cf1e0"
+  },
+  "nativeRequests": {
+    "mixedAttachment": {
+      "captureCase": "codex-durable-attachment",
+      "phase": "mixed-attachment",
+      "requestOrdinal": 0,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAFaADAAQAAAABAAAADQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgADQAVAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAv/aAAwDAQACEQMRAD8A8C8MGbRNEj174fmXRtBuC8Caj4QePwDokpJJkhj8aeJ/M1XUG3KTLpboFZlMkTbbVcnhgzaJokevfD8y6NoNwXgTUfCDx+AdElJJMkMfjTxP5mq6g25SZdLdArMpkibbarmX9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMrybz9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMryb+DEY7Dw9p7VxXLG8rqTtH3rOVvijpK0Y+8rPvEtUtrW8vdS18tdHrrLeWt0uZ2j8K+FrnVNGivPh34Zn1PRGZxFP4N+EEXi/RmYHDiLVfFMqapK4bIkWUbY2ykfyAV0f/CC/EH/AKErxh/4j14Y/wDkivjLxV8fPCPiXWZdW1f4cweMbmRUVtS8Za9rmr6zIFGAst3Y3umQMiD5YwtqpVQASx+Y87/wt74ff9ER8H/+Bfif/wCXld5FktvwVvwX4vq9XZux/9k=",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "thread_id": "<fixture>",
+          "turn_id": "<fixture>",
+          "session_id": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "x-codex-window-id": "<fixture>"
+        }
+      }
+    },
+    "httpMcpScreenshots": {
+      "captureCase": "codex-durable-mcp",
+      "phase": "html_preview",
+      "requestOrdinal": 1,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-5",
+            "name": "preview_snapshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-6"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-7",
+            "call_id": "fixture-id-6",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-8",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-9",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-10",
+            "name": "device_screenshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-11"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-12",
+            "call_id": "fixture-id-11",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAARCAIAAACuMzAjAAAAMUlEQVR4nGMQgID/UCCABsgVZ6CyeTA+A5XNQzd3NByoa95oOKCKj4bDaDggi9MqHADfNy19kj6GIAAAAABJRU5ErkJggg==",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-13",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-14",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-15",
+            "name": "html_preview",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-16"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-17",
+            "call_id": "fixture-id-16",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "mcp__fixture",
+            "description": "<fixture>",
+            "tools": [
+              {
+                "type": "function",
+                "name": "device_screenshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "function",
+                "name": "html_preview",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "function",
+                "name": "preview_snapshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "root_turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "turn_id": "<fixture>",
+          "session_id": "<fixture>",
+          "thread_id": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "x-codex-installation-id": "<fixture>"
+        }
+      }
+    },
+    "parallelHttpMcp": {
+      "captureCase": "codex-durable-parallel",
+      "phase": "parallel-distinct",
+      "requestOrdinal": 1,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-5",
+            "name": "preview_snapshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-6"
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-7",
+            "name": "device_screenshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-8"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-9",
+            "call_id": "fixture-id-6",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-10",
+            "call_id": "fixture-id-8",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAARCAIAAACuMzAjAAAAMUlEQVR4nGMQgID/UCCABsgVZ6CyeTA+A5XNQzd3NByoa95oOKCKj4bDaDggi9MqHADfNy19kj6GIAAAAABJRU5ErkJggg==",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "mcp__fixture",
+            "description": "<fixture>",
+            "tools": [
+              {
+                "type": "function",
+                "name": "device_screenshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "function",
+                "name": "preview_snapshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "session_id": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "turn_id": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "thread_id": "<fixture>"
+        }
+      }
+    },
+    "parallelDynamicTools": {
+      "captureCase": "codex-durable-dynamic-parallel",
+      "phase": "parallel-distinct",
+      "requestOrdinal": 1,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-7",
+            "name": "preview_snapshot",
+            "arguments": "{}",
+            "call_id": "fixture-id-5"
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-8",
+            "name": "device_screenshot",
+            "arguments": "{}",
+            "call_id": "fixture-id-6"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-9",
+            "call_id": "fixture-id-5",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-10",
+            "call_id": "fixture-id-6",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAARCAIAAACuMzAjAAAAMUlEQVR4nGMQgID/UCCABsgVZ6CyeTA+A5XNQzd3NByoa95oOKCKj4bDaDggi9MqHADfNy19kj6GIAAAAABJRU5ErkJggg==",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "preview_snapshot",
+            "description": "<fixture>",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          },
+          {
+            "type": "function",
+            "name": "device_screenshot",
+            "description": "<fixture>",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "x-codex-installation-id": "<fixture>",
+          "thread_id": "<fixture>",
+          "turn_id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "session_id": "<fixture>"
+        }
+      }
+    },
+    "nativeViewImage": {
+      "captureCase": "codex-durable-native",
+      "phase": "native-image-read",
+      "requestOrdinal": 1,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-5",
+            "name": "view_image",
+            "arguments": "{}",
+            "call_id": "fixture-id-6"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-7",
+            "call_id": "fixture-id-6",
+            "output": [
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "view_image",
+            "description": "<fixture>",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "<fixture>"
+                }
+              },
+              "required": ["<fixture>"],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "x-codex-installation-id": "<fixture>",
+          "thread_id": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "turn_id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "session_id": "<fixture>"
+        }
+      }
+    },
+    "sameIdAttachmentResumeAfterSourceDeletion": {
+      "captureCase": "codex-durable-attachment",
+      "phase": "fresh-process-source-remove",
+      "requestOrdinal": 0,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAFaADAAQAAAABAAAADQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgADQAVAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAv/aAAwDAQACEQMRAD8A8C8MGbRNEj174fmXRtBuC8Caj4QePwDokpJJkhj8aeJ/M1XUG3KTLpboFZlMkTbbVcnhgzaJokevfD8y6NoNwXgTUfCDx+AdElJJMkMfjTxP5mq6g25SZdLdArMpkibbarmX9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMrybz9mixP7Xvxh1zw/oJi0LVtO0OXVJfEni+IePtbuobaa3g+ySHUjDp6LmZTFNFYpPGsYQSMryb+DEY7Dw9p7VxXLG8rqTtH3rOVvijpK0Y+8rPvEtUtrW8vdS18tdHrrLeWt0uZ2j8K+FrnVNGivPh34Zn1PRGZxFP4N+EEXi/RmYHDiLVfFMqapK4bIkWUbY2ykfyAV0f/CC/EH/AKErxh/4j14Y/wDkivjLxV8fPCPiXWZdW1f4cweMbmRUVtS8Za9rmr6zIFGAst3Y3umQMiD5YwtqpVQASx+Y87/wt74ff9ER8H/+Bfif/wCXld5FktvwVvwX4vq9XZux/9k=",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-5",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-6",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-7",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-8",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-9",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-10",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          }
+        ],
+        "tools": [],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "x-codex-turn-metadata": "<fixture>",
+          "session_id": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "turn_id": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "thread_id": "<fixture>",
+          "root_turn_id": "<fixture>"
+        }
+      }
+    },
+    "sameIdToolResultResume": {
+      "captureCase": "codex-durable-mcp",
+      "phase": "fresh-process",
+      "requestOrdinal": 0,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-5",
+            "name": "preview_snapshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-6"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-7",
+            "call_id": "fixture-id-6",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-8",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-9",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-10",
+            "name": "device_screenshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-11"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-12",
+            "call_id": "fixture-id-11",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAARCAIAAACuMzAjAAAAMUlEQVR4nGMQgID/UCCABsgVZ6CyeTA+A5XNQzd3NByoa95oOKCKj4bDaDggi9MqHADfNy19kj6GIAAAAABJRU5ErkJggg==",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-13",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-14",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-15",
+            "name": "html_preview",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-16"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-17",
+            "call_id": "fixture-id-16",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-18",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-19",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "status": "completed",
+            "id": "fixture-id-20",
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "<fixture>",
+                "annotations": []
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-21",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "mcp__fixture",
+            "description": "<fixture>",
+            "tools": [
+              {
+                "type": "function",
+                "name": "device_screenshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "function",
+                "name": "html_preview",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "function",
+                "name": "preview_snapshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "root_turn_id": "<fixture>",
+          "turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "thread_id": "<fixture>",
+          "session_id": "<fixture>",
+          "x-codex-window-id": "<fixture>"
+        }
+      }
+    },
+    "steeredAttachment": {
+      "captureCase": "codex-process-steer",
+      "phase": "steer",
+      "requestOrdinal": 1,
+      "discoveryStatus": 200,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-5",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB0AAAARCAIAAACuMzAjAAAAMUlEQVR4nGMQgID/UCCABsgVZ6CyeTA+A5XNQzd3NByoa95oOKCKj4bDaDggi9MqHADfNy19kj6GIAAAAABJRU5ErkJggg==",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "x-codex-installation-id": "<fixture>",
+          "session_id": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "thread_id": "<fixture>",
+          "turn_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "root_turn_id": "<fixture>"
+        }
+      }
+    },
+    "httpMcpImageBearingError": {
+      "captureCase": "codex-durable-image-error",
+      "phase": "image-bearing-error",
+      "requestOrdinal": 1,
+      "discoveryStatus": 400,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-5",
+            "name": "preview_snapshot",
+            "namespace": "mcp__fixture",
+            "arguments": "{}",
+            "call_id": "fixture-id-6"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-7",
+            "call_id": "fixture-id-6",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "mcp__fixture",
+            "description": "<fixture>",
+            "tools": [
+              {
+                "type": "function",
+                "name": "preview_snapshot",
+                "description": "<fixture>",
+                "strict": false,
+                "parameters": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": false
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "thread_id": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "session_id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "turn_id": "<fixture>",
+          "x-codex-window-id": "<fixture>"
+        }
+      }
+    },
+    "dynamicImageBearingError": {
+      "captureCase": "codex-durable-dynamic-image-error",
+      "phase": "image-bearing-error",
+      "requestOrdinal": 1,
+      "discoveryStatus": 400,
+      "body": {
+        "model": "kimi-k3.1-pro",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "status": "completed",
+            "id": "fixture-id-6",
+            "name": "preview_snapshot",
+            "arguments": "{}",
+            "call_id": "fixture-id-5"
+          },
+          {
+            "type": "function_call_output",
+            "id": "fixture-id-7",
+            "call_id": "fixture-id-5",
+            "output": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABUAAAANCAIAAADJ8LI3AAAAJElEQVR4nGMQQAX/oUCASHEGMvXBxBnI1Idu/6j7R90/EO4HAGFuLXSzuEkjAAAAAElFTkSuQmCC",
+                "detail": "high"
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "preview_snapshot",
+            "description": "<fixture>",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "x-codex-window-id": "<fixture>",
+          "x-codex-turn-metadata": "<fixture>",
+          "thread_id": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "turn_id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "session_id": "<fixture>"
+        }
+      }
+    },
+    "textOnlyAttachmentRefused": {
+      "captureCase": "codex-durable-text-only",
+      "phase": "text-only",
+      "requestOrdinal": 0,
+      "discoveryStatus": 400,
+      "body": {
+        "model": "glm-5.3",
+        "stream": true,
+        "input": [
+          {
+            "type": "message",
+            "id": "fixture-id-1",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-2",
+            "role": "developer",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-3",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "id": "fixture-id-4",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              },
+              {
+                "type": "input_text",
+                "text": "<fixture>"
+              }
+            ]
+          }
+        ],
+        "tools": [],
+        "tool_choice": "auto",
+        "parallel_tool_calls": true,
+        "reasoning": {
+          "effort": "none"
+        },
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "<fixture>",
+        "client_metadata": {
+          "x-codex-turn-metadata": "<fixture>",
+          "x-codex-installation-id": "<fixture>",
+          "session_id": "<fixture>",
+          "thread_id": "<fixture>",
+          "x-codex-window-id": "<fixture>",
+          "root_turn_id": "<fixture>",
+          "turn_id": "<fixture>"
+        }
+      }
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/responses",
+    "headerNames": [
+      "accept",
+      "accept-encoding",
+      "authorization",
+      "content-length",
+      "content-type",
+      "host",
+      "originator",
+      "session-id",
+      "thread-id",
+      "user-agent",
+      "x-client-request-id",
+      "x-codex-beta-features",
+      "x-codex-turn-metadata",
+      "x-codex-window-id"
+    ]
+  }
+}

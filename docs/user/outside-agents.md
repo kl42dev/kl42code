@@ -74,11 +74,13 @@ picked there. With another code, choose what the agent may do here: **Auto** is
 selected by default, or the closest lower mode allowed by your organization’s
 policy. Approving without a code starts at **Read only**:
 
-- **Read only** lets the agent read projects and threads and see
-  the available providers and models. It cannot change anything.
+- **Read only** lets the agent read projects, threads, and issues from the
+  environment's connected trackers and see the available providers and models.
+  It cannot change anything.
 - **Supervised** through **Full access** also let it start, message and stop
-  threads in every project. A thread it starts or steers cannot run with more
-  permissions than the mode you chose.
+  threads in every project, and file, comment on, change, and link issues using
+  the environment's connected trackers. A thread it starts or steers cannot run
+  with more permissions than the mode you chose.
 
 ## What outside agents can call
 

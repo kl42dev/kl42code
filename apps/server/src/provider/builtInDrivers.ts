@@ -6,6 +6,7 @@ import { AntigravityDriver, type AntigravityDriverEnv } from "./Drivers/Antigrav
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import { OmlxDriver, type OmlxDriverEnv } from "./Drivers/OmlxDriver.ts";
+import { PiDurableDriver } from "./Drivers/PiDurableDriver.ts";
 import { CursorDriver, type CursorDriverEnv } from "@t3tools/provider-cursor/server";
 import { FxDriver, type FxDriverEnv } from "@t3tools/provider-fx/server";
 import { GrokDriver, type GrokDriverEnv } from "@t3tools/provider-grok/server";
@@ -15,6 +16,7 @@ import { PiDriver, type PiDriverEnv } from "@t3tools/provider-pi/server";
 import { OmpDriver, type OmpDriverEnv } from "@t3tools/provider-omp/server";
 import type {
   AnyProviderDriver,
+  ProviderDriver,
   ProviderUsageReaderEnv,
 } from "@t3tools/provider-core/server/driver";
 import { KiroDriver, type KiroDriverEnv } from "@t3tools/provider-kiro/server";
@@ -30,6 +32,7 @@ export type BuiltInDriversEnv =
   | KiroDriverEnv
   | OpenCodeDriverEnv
   | PiDriverEnv
+  | (typeof PiDurableDriver extends ProviderDriver<infer _Config, infer Env> ? Env : never)
   | OmpDriverEnv
   | MuseDriverEnv
   | OmlxDriverEnv;
@@ -44,6 +47,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   AntigravityDriver,
   KiroDriver,
   PiDriver,
+  PiDurableDriver,
   OmpDriver,
   MuseDriver,
   OmlxDriver,

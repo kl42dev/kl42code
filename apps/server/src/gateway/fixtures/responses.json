@@ -1,0 +1,501 @@
+{
+  "pin": {
+    "cli": "0.171.0-alpha.13"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/v1/responses",
+    "headerNames": ["authorization", "content-type"]
+  },
+  "observedAuxiliaryRequests": [
+    {
+      "method": "GET",
+      "path": "/v1/models?client_version=0.171.0",
+      "headerNames": ["authorization"],
+      "disposition": "disable-discovery"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/responses",
+      "headerNames": ["authorization", "upgrade"],
+      "disposition": "disable-websocket"
+    }
+  ],
+  "modelList": {
+    "data": [
+      {
+        "id": "glm-5.3",
+        "model": "glm-5.3",
+        "displayName": "GLM-5.3",
+        "description": "Synthetic gateway catalog entry.",
+        "hidden": false,
+        "isDefault": true,
+        "inputModalities": ["text"],
+        "defaultReasoningEffort": "none",
+        "supportedReasoningEfforts": [
+          { "reasoningEffort": "none", "description": "Vendor default." }
+        ]
+      }
+    ],
+    "nextCursor": null
+  },
+  "nativeRequests": {
+    "text": {
+      "model": "glm-5.3",
+      "stream": true,
+      "input": [
+        {
+          "type": "message",
+          "id": "msg_fixture_1",
+          "role": "developer",
+          "content": [{ "type": "input_text", "text": "<fixture instructions>" }]
+        },
+        {
+          "type": "message",
+          "id": "msg_fixture_2",
+          "role": "developer",
+          "content": [
+            { "type": "input_text", "text": "<fixture instructions>" },
+            { "type": "input_text", "text": "<fixture instructions>" }
+          ]
+        },
+        {
+          "type": "message",
+          "id": "msg_fixture_3",
+          "role": "user",
+          "content": [
+            { "type": "input_text", "text": "<fixture context>" },
+            { "type": "input_text", "text": "<fixture context>" }
+          ]
+        },
+        {
+          "type": "message",
+          "id": "msg_fixture_4",
+          "role": "user",
+          "content": [{ "type": "input_text", "text": "<fixture prompt>" }]
+        }
+      ],
+      "tool_choice": "auto",
+      "parallel_tool_calls": true,
+      "reasoning": { "effort": "none" },
+      "store": false,
+      "include": ["reasoning.encrypted_content"],
+      "prompt_cache_key": "<fixture>",
+      "client_metadata": {
+        "turn_id": "<fixture>",
+        "thread_id": "<fixture>",
+        "root_turn_id": "<fixture>",
+        "x-codex-installation-id": "<fixture>",
+        "x-codex-turn-metadata": "<fixture>",
+        "session_id": "<fixture>",
+        "x-codex-window-id": "<fixture>"
+      },
+      "tools": [
+        {
+          "type": "function",
+          "name": "exec_command",
+          "strict": false,
+          "description": "<fixture tool description>",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "cmd": { "type": "string", "description": "<fixture>" },
+              "justification": { "type": "string", "description": "<fixture>" },
+              "login": { "type": "boolean", "description": "<fixture>" },
+              "max_output_tokens": { "type": "number", "description": "<fixture>" },
+              "prefix_rule": {
+                "type": "array",
+                "description": "<fixture>",
+                "items": { "type": "string" }
+              },
+              "sandbox_permissions": {
+                "type": "string",
+                "description": "<fixture>",
+                "enum": ["use_default", "require_escalated"]
+              },
+              "shell": { "type": "string", "description": "<fixture>" },
+              "tty": { "type": "boolean", "description": "<fixture>" },
+              "workdir": { "type": "string", "description": "<fixture>" },
+              "yield_time_ms": { "type": "number", "description": "<fixture>" }
+            },
+            "required": ["cmd"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    "toolHistory": [
+      {
+        "type": "function_call",
+        "status": "completed",
+        "id": "fc_fixture",
+        "name": "exec_command",
+        "arguments": "{\"cmd\":\"printf fixture-result-42\"}",
+        "call_id": "call_fixture"
+      },
+      {
+        "type": "function_call_output",
+        "id": "tool_result_fixture",
+        "call_id": "call_fixture",
+        "output": "fixture-result-42"
+      }
+    ],
+    "resumedHistory": [
+      {
+        "type": "message",
+        "status": "completed",
+        "id": "msg_fixture_5",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "Fixture result is 42.", "annotations": [] }]
+      },
+      {
+        "type": "message",
+        "id": "msg_fixture_6",
+        "role": "user",
+        "content": [{ "type": "input_text", "text": "<fixture prompt>" }]
+      }
+    ]
+  },
+  "exchanges": [
+    {
+      "body": {
+        "model": "glm-5.3",
+        "stream": true,
+        "store": false,
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Request a fixture value."
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "fixture_echo",
+            "description": "Return a fixture value.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": ["value"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "parallel_tool_calls": false,
+        "max_output_tokens": 128
+      },
+      "events": [
+        {
+          "type": "response.created",
+          "sequence_number": 0,
+          "response": {
+            "id": "resp_fixture_1",
+            "object": "response",
+            "created_at": 1,
+            "model": "glm-5.3",
+            "incomplete_details": null,
+            "status": "in_progress",
+            "output": [],
+            "usage": null
+          }
+        },
+        {
+          "type": "response.in_progress",
+          "sequence_number": 1,
+          "response": {
+            "id": "resp_fixture_1",
+            "object": "response",
+            "created_at": 1,
+            "model": "glm-5.3",
+            "incomplete_details": null,
+            "status": "in_progress",
+            "output": [],
+            "usage": null
+          }
+        },
+        {
+          "type": "response.output_item.added",
+          "sequence_number": 2,
+          "output_index": 0,
+          "item": {
+            "type": "function_call",
+            "id": "fc_fixture",
+            "call_id": "call_fixture",
+            "name": "fixture_echo",
+            "arguments": "",
+            "status": "in_progress"
+          }
+        },
+        {
+          "type": "response.function_call_arguments.delta",
+          "sequence_number": 3,
+          "item_id": "fc_fixture",
+          "output_index": 0,
+          "delta": "{\"value\":"
+        },
+        {
+          "type": "response.function_call_arguments.delta",
+          "sequence_number": 4,
+          "item_id": "fc_fixture",
+          "output_index": 0,
+          "delta": "\"seed\"}"
+        },
+        {
+          "type": "response.function_call_arguments.done",
+          "sequence_number": 5,
+          "item_id": "fc_fixture",
+          "output_index": 0,
+          "arguments": "{\"value\":\"seed\"}",
+          "name": "fixture_echo"
+        },
+        {
+          "type": "response.output_item.done",
+          "sequence_number": 6,
+          "output_index": 0,
+          "item": {
+            "type": "function_call",
+            "id": "fc_fixture",
+            "call_id": "call_fixture",
+            "name": "fixture_echo",
+            "arguments": "{\"value\":\"seed\"}",
+            "status": "completed"
+          }
+        },
+        {
+          "type": "response.completed",
+          "sequence_number": 7,
+          "response": {
+            "id": "resp_fixture_1",
+            "object": "response",
+            "created_at": 1,
+            "model": "glm-5.3",
+            "incomplete_details": null,
+            "status": "completed",
+            "output": [
+              {
+                "type": "function_call",
+                "id": "fc_fixture",
+                "call_id": "call_fixture",
+                "name": "fixture_echo",
+                "arguments": "{\"value\":\"seed\"}",
+                "status": "completed"
+              }
+            ],
+            "usage": {
+              "input_tokens": 13,
+              "input_tokens_details": {
+                "cached_tokens": 2
+              },
+              "output_tokens": 5,
+              "output_tokens_details": {
+                "reasoning_tokens": 1
+              },
+              "total_tokens": 18
+            }
+          }
+        }
+      ]
+    },
+    {
+      "body": {
+        "model": "glm-5.3",
+        "stream": true,
+        "store": false,
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Request a fixture value."
+              }
+            ]
+          },
+          {
+            "type": "function_call",
+            "id": "fc_fixture",
+            "call_id": "call_fixture",
+            "name": "fixture_echo",
+            "arguments": "{\"value\":\"seed\"}",
+            "status": "completed"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_fixture",
+            "output": "fixture-result-42"
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "name": "fixture_echo",
+            "description": "Return a fixture value.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": ["value"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "parallel_tool_calls": false,
+        "max_output_tokens": 128
+      },
+      "events": [
+        {
+          "type": "response.created",
+          "sequence_number": 0,
+          "response": {
+            "id": "resp_fixture_2",
+            "object": "response",
+            "created_at": 1,
+            "model": "glm-5.3",
+            "incomplete_details": null,
+            "status": "in_progress",
+            "output": [],
+            "usage": null
+          }
+        },
+        {
+          "type": "response.in_progress",
+          "sequence_number": 1,
+          "response": {
+            "id": "resp_fixture_2",
+            "object": "response",
+            "created_at": 1,
+            "model": "glm-5.3",
+            "incomplete_details": null,
+            "status": "in_progress",
+            "output": [],
+            "usage": null
+          }
+        },
+        {
+          "type": "response.output_item.added",
+          "sequence_number": 2,
+          "output_index": 0,
+          "item": {
+            "id": "msg_fixture",
+            "type": "message",
+            "role": "assistant",
+            "status": "in_progress",
+            "content": []
+          }
+        },
+        {
+          "type": "response.content_part.added",
+          "sequence_number": 3,
+          "item_id": "msg_fixture",
+          "output_index": 0,
+          "content_index": 0,
+          "part": {
+            "type": "output_text",
+            "text": "",
+            "annotations": []
+          }
+        },
+        {
+          "type": "response.output_text.delta",
+          "sequence_number": 4,
+          "item_id": "msg_fixture",
+          "output_index": 0,
+          "content_index": 0,
+          "delta": "Fixture result is 42."
+        },
+        {
+          "type": "response.output_text.done",
+          "sequence_number": 5,
+          "item_id": "msg_fixture",
+          "output_index": 0,
+          "content_index": 0,
+          "text": "Fixture result is 42."
+        },
+        {
+          "type": "response.content_part.done",
+          "sequence_number": 6,
+          "item_id": "msg_fixture",
+          "output_index": 0,
+          "content_index": 0,
+          "part": {
+            "type": "output_text",
+            "text": "Fixture result is 42.",
+            "annotations": []
+          }
+        },
+        {
+          "type": "response.output_item.done",
+          "sequence_number": 7,
+          "output_index": 0,
+          "item": {
+            "id": "msg_fixture",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "Fixture result is 42.",
+                "annotations": []
+              }
+            ]
+          }
+        },
+        {
+          "type": "response.completed",
+          "sequence_number": 8,
+          "response": {
+            "id": "resp_fixture_2",
+            "object": "response",
+            "created_at": 1,
+            "model": "glm-5.3",
+            "incomplete_details": null,
+            "status": "completed",
+            "output": [
+              {
+                "id": "msg_fixture",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [
+                  {
+                    "type": "output_text",
+                    "text": "Fixture result is 42.",
+                    "annotations": []
+                  }
+                ]
+              }
+            ],
+            "usage": {
+              "input_tokens": 17,
+              "input_tokens_details": {
+                "cached_tokens": 2
+              },
+              "output_tokens": 4,
+              "output_tokens_details": {
+                "reasoning_tokens": 1
+              },
+              "total_tokens": 21
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

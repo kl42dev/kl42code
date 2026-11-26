@@ -9,11 +9,13 @@ import {
 import { msg, useGT, useMessages } from "gt-react";
 import {
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   Minimize2Icon,
   PlayIcon,
   CornerUpRightIcon,
   ListPlusIcon,
+  RotateCcwIcon,
 } from "lucide-react";
 import { useEnvironmentIdentificationMode } from "~/hooks/useSettings";
 import type { MessageResolver } from "~/i18n/messages";
@@ -22,12 +24,25 @@ import { cn, isMacPlatform } from "~/lib/utils";
 import { useShortcutModifierState } from "../../shortcutModifierState";
 import { StageBackdropButtonArt, useSidebarStageBackdropVariant } from "../SidebarStageBackdrop";
 import { Button } from "../ui/button";
+import {
+  Menu,
+  MenuGroup,
+  MenuGroupLabel,
+  MenuPopup,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuRadioItemIndicator,
+  MenuTrigger,
+} from "../ui/menu";
 import { Spinner } from "../ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
-  alternateComposerDispatchAction,
-  resolveComposerDispatchMode,
+  isActiveTurnComposerAction,
+  type ActiveTurnComposerAction,
+  type ComposerDeliveryState,
+  type ComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import { useComposerMenuProps } from "./composerEventScope";
 
 interface PendingActionState {
   questionIndex: number;
@@ -43,12 +58,13 @@ interface ComposerPrimaryActionsProps {
   compact: boolean;
   canOperateThread: boolean;
   pendingAction: PendingActionState | null;
-  isRunning: boolean;
+  deliveryState?: ComposerDeliveryState;
   canInterrupt: boolean;
-  runId?: string | null;
-  followUpBehavior?: "queue" | "steer";
-  canSteer?: boolean;
+  stopPhase: StopPhase;
+  approvalSubmitLabel?: string | null;
   alternateShortcutLabel?: string | null;
+  deliveryShortcutLabel?: string | null;
+  onSelectDeliveryMode?: (mode: ActiveTurnComposerAction) => void;
   /** Dictation is running; Send finishes it and submits once the transcript lands. */
   voiceInputActive?: boolean;
   isSendBusy: boolean;
@@ -57,6 +73,7 @@ interface ComposerPrimaryActionsProps {
   isPreparingWorktree: boolean;
   hasSendableContent: boolean;
   canResume?: boolean;
+  resumeBlockedReason?: string | null;
   preserveComposerFocusOnPointerDown?: boolean;
   isEditingQueuedMessage?: boolean;
   onSubmitMessage?: MouseEventHandler<HTMLButtonElement>;
@@ -105,35 +122,55 @@ const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
 
 type StopPhase = "pending" | "timedOut" | "landed" | null;
 
-function useStopPhase(input: {
+interface StopRequest {
+  readonly phase: NonNullable<StopPhase>;
+  readonly id: symbol;
+}
+
+export function useStopPhase(input: {
+  threadKey: string;
   runId: string | null;
   canInterrupt: boolean;
   canOperateThread: boolean;
+  onInterrupt: () => Promise<boolean>;
 }) {
-  const { runId, canInterrupt, canOperateThread } = input;
-  const [stopPhase, setStopPhase] = useState<StopPhase>(null);
+  const { threadKey, runId, canInterrupt, canOperateThread, onInterrupt } = input;
+  const [stop, setStop] = useState<StopRequest | null>(null);
+  const stopPhase = stop?.phase ?? null;
   const [stopRunId, setStopRunId] = useState(runId);
-  if (runId !== null && stopRunId !== runId) {
+  const [stopThreadKey, setStopThreadKey] = useState(threadKey);
+  if (stopThreadKey !== threadKey || (runId !== null && stopRunId !== runId)) {
+    setStopThreadKey(threadKey);
     setStopRunId(runId);
-    setStopPhase(null);
-  } else if (canOperateThread) {
+    setStop(null);
+  } else if (canOperateThread && stop !== null) {
     // Losing permission also clears canInterrupt; it does not acknowledge the stop.
-    if ((stopPhase === "pending" || stopPhase === "timedOut") && !canInterrupt)
-      setStopPhase("landed");
-    else if (stopPhase === "landed" && canInterrupt) setStopPhase(null);
+    if (stop.phase !== "landed" && !canInterrupt) setStop({ ...stop, phase: "landed" });
+    else if (stop.phase === "landed" && canInterrupt) setStop(null);
   }
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers that re-enable an unsettled Stop and end the landed click guard
   useEffect(() => {
-    if (stopPhase === "pending") {
-      const timeout = setTimeout(() => setStopPhase("timedOut"), STOP_PENDING_MAX_MS);
-      return () => clearTimeout(timeout);
-    }
-    if (stopPhase === "landed") {
-      const timeout = setTimeout(() => setStopPhase(null), STOP_LANDED_CLICK_GUARD_MS);
-      return () => clearTimeout(timeout);
-    }
-  }, [stopPhase]);
-  return [stopPhase, setStopPhase] as const;
+    if (stop === null || stop.phase === "timedOut") return;
+    const pending = stop.phase === "pending";
+    const next: StopRequest | null = pending ? { ...stop, phase: "timedOut" } : null;
+    const timeout = setTimeout(
+      () => setStop((current) => (current === stop ? next : current)),
+      pending ? STOP_PENDING_MAX_MS : STOP_LANDED_CLICK_GUARD_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [stop]);
+
+  const requestStop = () => {
+    if (!canInterrupt || stopPhase === "pending") return;
+    const id = Symbol();
+    setStop({ id, phase: "pending" });
+    const clearFailedStop = () =>
+      setStop((current) => (current?.id === id && current.phase !== "landed" ? null : current));
+    void onInterrupt().then((succeeded) => {
+      if (!succeeded) clearFailedStop();
+    }, clearFailedStop);
+  };
+  return [stopPhase, requestStop] as const;
 }
 
 function StopGenerationButton({
@@ -141,14 +178,12 @@ function StopGenerationButton({
   canOperateThread,
   insidePendingAction,
   preserveComposerFocusOnPointerDown,
-  onStopRequested,
   onInterrupt,
 }: {
   stopPhase: StopPhase;
   canOperateThread: boolean;
   insidePendingAction: boolean;
   preserveComposerFocusOnPointerDown: boolean;
-  onStopRequested: () => void;
   onInterrupt: () => void;
 }) {
   const gt = useGT();
@@ -167,7 +202,6 @@ function StopGenerationButton({
             disabled={!canOperateThread || isStopDisabled}
             onClick={() => {
               if (!canOperateThread || isStopDisabled) return;
-              onStopRequested();
               onInterrupt();
             }}
             aria-label={stopPhase === "pending" ? gt("Stopping") : gt("Stop generation")}
@@ -187,48 +221,39 @@ function StopGenerationButton({
   );
 }
 
-/** The collapsed mobile composer's Stop, shown in place of `children` while a turn can be stopped. */
-export function CollapsedComposerStopAction({
-  children,
-  canOperateThread,
-  canInterrupt,
-  runId,
-  hasSendableContent,
-  isEditingQueuedMessage,
-  onInterrupt,
-}: {
-  children: ReactNode;
-  canOperateThread: boolean;
-  canInterrupt: boolean;
-  runId: string | null;
-  hasSendableContent: boolean;
-  isEditingQueuedMessage: boolean;
-  onInterrupt: () => void;
-}) {
-  const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
-  if (
-    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
-    hasSendableContent ||
-    isEditingQueuedMessage
-  ) {
-    return children;
+function deliveryOptionCopy(mode: ActiveTurnComposerAction, resolve: MessageResolver) {
+  switch (mode) {
+    case "queue":
+      return {
+        label: resolve(msg("Queue", { $context: "verb, follow-up delivery mode" })),
+        description: resolve(msg("Send after the current turn finishes")),
+      };
+    case "steer":
+      return {
+        label: resolve(msg("Steer", { $context: "verb, follow-up delivery mode" })),
+        description: resolve(msg("Send into the running turn")),
+      };
+    case "restart":
+      return {
+        label: resolve(msg("Interrupt and send")),
+        description: resolve(
+          msg(
+            "Stop the agent's current work, including work running in the background, and send now",
+          ),
+        ),
+      };
   }
-  return (
-    <span
-      data-chat-composer-transition-actions="true"
-      data-chat-composer-collapsed-controls="true"
-      className="flex shrink-0"
-    >
-      <StopGenerationButton
-        stopPhase={stopPhase}
-        canOperateThread={canOperateThread}
-        insidePendingAction={false}
-        preserveComposerFocusOnPointerDown
-        onStopRequested={() => setStopPhase("pending")}
-        onInterrupt={onInterrupt}
-      />
-    </span>
-  );
+}
+
+function DeliveryActionIcon({ mode }: { readonly mode: ActiveTurnComposerAction }) {
+  switch (mode) {
+    case "queue":
+      return <ListPlusIcon className="size-4" aria-hidden="true" />;
+    case "steer":
+      return <CornerUpRightIcon className="size-4" aria-hidden="true" />;
+    case "restart":
+      return <RotateCcwIcon className="size-4" aria-hidden="true" />;
+  }
 }
 
 export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
@@ -236,12 +261,13 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   compact,
   canOperateThread,
   pendingAction,
-  isRunning,
+  deliveryState,
   canInterrupt,
-  runId = null,
-  followUpBehavior = "steer",
-  canSteer = true,
+  stopPhase,
+  approvalSubmitLabel = null,
   alternateShortcutLabel = null,
+  deliveryShortcutLabel = null,
+  onSelectDeliveryMode,
   voiceInputActive = false,
   isSendBusy,
   sendDisabledReason,
@@ -249,6 +275,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   isPreparingWorktree,
   hasSendableContent,
   canResume = false,
+  resumeBlockedReason = null,
   preserveComposerFocusOnPointerDown = false,
   isEditingQueuedMessage = false,
   onSubmitMessage,
@@ -262,23 +289,20 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
 }: ComposerPrimaryActionsProps) {
   const gt = useGT();
   const m = useMessages();
-  const [stopPhase, setStopPhase] = useStopPhase({ runId, canInterrupt, canOperateThread });
+  const composerMenuProps = useComposerMenuProps();
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const shortcutModifiers = useShortcutModifierState();
-  const isQueuing =
-    !isEditingQueuedMessage &&
-    resolveComposerDispatchMode({
-      running: isRunning,
-      activeTurnDefault: followUpBehavior,
-      canSteer,
-      alternateModifier: shortcutModifiers.metaKey || shortcutModifiers.ctrlKey,
-    }) === "queue";
-  const alternateAction = alternateComposerDispatchAction(followUpBehavior);
+  const primaryAction = deliveryState?.primaryAction ?? "auto";
+  const alternateAction = deliveryState?.alternateAction ?? null;
+  const previewDispatchMode: ComposerDispatchMode =
+    (shortcutModifiers.metaKey || shortcutModifiers.ctrlKey ? alternateAction : null) ??
+    primaryAction;
   const isSendDisabled = !canOperateThread || sendDisabledReason !== null;
   const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const showStopButton = canInterrupt || stopPhase === "pending" || stopPhase === "timedOut";
 
   const renderStopGenerationButton = (insidePendingAction: boolean) => (
     <StopGenerationButton
@@ -287,18 +311,15 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       canOperateThread={canOperateThread}
       insidePendingAction={insidePendingAction}
       preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
-      onStopRequested={() => setStopPhase("pending")}
       onInterrupt={onInterrupt}
     />
   );
 
-  // Keep the clicked target at the right edge even if typing changes the primary action.
+  // Stop stays visible at the right edge while a run is active, even while composing a follow-up.
   const withStopButton = (action: ReactNode) => (
     <>
       {action}
-      {stopPhase === "pending" || stopPhase === "timedOut"
-        ? renderStopGenerationButton(false)
-        : null}
+      {showStopButton ? renderStopGenerationButton(false) : null}
     </>
   );
 
@@ -342,6 +363,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             isEnvironmentUnavailable ||
             isSendDisabled ||
             pendingAction.isResponding ||
+            stopPhase === "pending" ||
             (!voiceInputActive &&
               (pendingAction.isLastQuestion
                 ? !pendingAction.isComplete
@@ -358,18 +380,21 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             m,
           )}
         </button>
-        {canInterrupt || stopPhase === "pending" || stopPhase === "timedOut"
-          ? renderStopGenerationButton(true)
-          : null}
+        {showStopButton ? renderStopGenerationButton(true) : null}
       </div>
     );
   }
 
-  if (
-    (canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") &&
-    !hasSendableContent &&
-    !isEditingQueuedMessage
-  ) {
+  const showResume =
+    (canResume || resumeBlockedReason !== null) && !hasSendableContent && !isEditingQueuedMessage;
+  const resumeDisabledReason = showResume && !canResume ? resumeBlockedReason : null;
+  const showDeliveryMenu =
+    deliveryState !== undefined &&
+    isActiveTurnComposerAction(primaryAction) &&
+    onSelectDeliveryMode !== undefined &&
+    deliveryState.availableOptions.length > 1;
+
+  if (showStopButton && !hasSendableContent && !isEditingQueuedMessage && !showDeliveryMenu) {
     return (
       <>
         {children}
@@ -377,8 +402,6 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       </>
     );
   }
-
-  const showResume = canResume && !hasSendableContent && !isEditingQueuedMessage;
 
   const compactTokens =
     compactBeforeSendTokens !== null && !showResume && !isEditingQueuedMessage
@@ -390,16 +413,21 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     ? gt("Resume thread")
     : isEditingQueuedMessage
       ? gt("Update queued message")
-      : compactsBeforeSend
-        ? gt("Compact and send")
-        : isQueuing
-          ? gt("Queue message")
-          : isRunning
-            ? gt("Steer message")
-            : gt("Submit message");
+      : approvalSubmitLabel !== null
+        ? approvalSubmitLabel
+        : compactsBeforeSend
+          ? gt("Compact and send")
+          : previewDispatchMode === "queue"
+            ? gt("Queue message")
+            : previewDispatchMode === "restart"
+              ? gt("Interrupt and send")
+              : previewDispatchMode === "steer"
+                ? gt("Steer message")
+                : gt("Submit message");
   const submitStatus = isEnvironmentUnavailable
     ? gt("Environment disconnected")
-    : (sendDisabledReason ??
+    : (resumeDisabledReason ??
+      sendDisabledReason ??
       (isPreparingWorktree
         ? gt("Preparing worktree")
         : isSendBusy
@@ -408,86 +436,220 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             : gt("Submitting message")
           : null));
   const modifier = isMacPlatform(navigator.platform) ? "⌘" : "Ctrl";
-  const dispatchTooltip =
-    alternateAction === "queue"
-      ? alternateShortcutLabel
+  const dispatchTooltip = (() => {
+    if (alternateAction === null) return submitLabel;
+    if (primaryAction === "steer") {
+      return alternateShortcutLabel
         ? gt("Click to steer, {modifier}-click or {shortcut} to queue", {
             modifier,
             shortcut: alternateShortcutLabel,
           })
-        : gt("Click to steer, {modifier}-click to queue", { modifier })
-      : alternateShortcutLabel
-        ? gt("Click to queue, {modifier}-click or {shortcut} to steer", {
+        : gt("Click to steer, {modifier}-click to queue", { modifier });
+    }
+    if (primaryAction === "restart") {
+      return alternateShortcutLabel
+        ? gt("Click to interrupt and send, {modifier}-click or {shortcut} to queue", {
             modifier,
             shortcut: alternateShortcutLabel,
           })
-        : gt("Click to queue, {modifier}-click to steer", { modifier });
+        : gt("Click to interrupt and send, {modifier}-click to queue", { modifier });
+    }
+    return alternateShortcutLabel
+      ? gt("Click to queue, {modifier}-click or {shortcut} to steer", {
+          modifier,
+          shortcut: alternateShortcutLabel,
+        })
+      : gt("Click to queue, {modifier}-click to steer", { modifier });
+  })();
   const submitTooltip =
     submitStatus ??
     (compactsBeforeSend
       ? gt("Summarize {tokens} tokens of history, then send", { tokens: compactTokens })
-      : isRunning && !isEditingQueuedMessage && canSteer
+      : alternateAction !== null
         ? dispatchTooltip
         : submitLabel);
+  const sendActionDisabled =
+    isSendBusy ||
+    isSendDisabled ||
+    isEnvironmentUnavailable ||
+    stopPhase === "pending" ||
+    resumeDisabledReason !== null ||
+    (!hasSendableContent && !showResume);
+  const sendIcon = isSendBusy ? (
+    <Spinner size="sm" aria-hidden="true" />
+  ) : showResume ? (
+    <PlayIcon className="size-4 fill-current" aria-hidden="true" />
+  ) : isEditingQueuedMessage ? (
+    <CheckIcon className="size-4" aria-hidden="true" />
+  ) : previewDispatchMode !== "auto" ? (
+    <DeliveryActionIcon mode={previewDispatchMode} />
+  ) : (
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <path
+        d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
 
-  const sendButton = (
-    <button
-      type={showResume ? "button" : "submit"}
+  const deliveryMenuTriggerDisabled = !canOperateThread || isEnvironmentUnavailable;
+
+  const submit = showDeliveryMenu ? (
+    <div
+      key="submit"
+      data-composer-delivery-control="true"
       className={cn(
-        "relative isolate flex h-9 w-9 items-center justify-center overflow-hidden rounded-full shadow-xs transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-control-highlight hover:scale-105 active:inset-shadow-control-pressed active:shadow-none disabled:pointer-events-none disabled:shadow-none disabled:hover:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
+        "relative isolate inline-flex h-9 shrink-0 items-center overflow-hidden rounded-full shadow-xs transition-colors duration-150 sm:h-8",
         stageBackdropVariant
-          ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110 disabled:opacity-64"
-          : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
+          ? "bg-transparent text-white shadow-black/24"
+          : sendActionDisabled
+            ? "bg-foreground/12 text-muted-foreground shadow-none"
+            : "bg-message-action text-message-action-foreground shadow-message-action/24",
       )}
-      {...pointerFocusProps}
-      onClick={(event) => {
-        if (stopPhase === "landed") {
-          event.preventDefault();
-          return;
-        }
-        if (showResume) onResume?.();
-        else onSubmitMessage?.(event);
-      }}
-      disabled={
-        isSendBusy ||
-        isSendDisabled ||
-        isEnvironmentUnavailable ||
-        (!hasSendableContent && !showResume)
-      }
-      aria-label={submitStatus ?? submitLabel}
     >
       {stageBackdropVariant ? (
         <span className="pointer-events-none absolute inset-0 -z-10" aria-hidden="true">
           <StageBackdropButtonArt variant={stageBackdropVariant} />
         </span>
       ) : null}
-      {isSendBusy ? (
-        <Spinner size="sm" aria-hidden="true" />
-      ) : showResume ? (
-        <PlayIcon className="size-4 fill-current" aria-hidden="true" />
-      ) : isEditingQueuedMessage ? (
-        <CheckIcon className="size-4" aria-hidden="true" />
-      ) : isRunning && isQueuing ? (
-        <ListPlusIcon className="size-4" aria-hidden="true" />
-      ) : isRunning ? (
-        <CornerUpRightIcon className="size-4" aria-hidden="true" />
-      ) : (
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-          <path
-            d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      )}
-    </button>
-  );
-
-  const submit = (
+      <Tooltip>
+        <TooltipTrigger render={<span className="inline-flex h-full" />}>
+          <button
+            type="submit"
+            className={cn(
+              "flex h-full items-center justify-center ps-2.5 pe-1.5 outline-none transition-colors enabled:cursor-pointer focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 [&_svg]:pointer-events-none",
+              stageBackdropVariant
+                ? "enabled:hover:brightness-110"
+                : "enabled:hover:bg-message-action-hover",
+            )}
+            {...pointerFocusProps}
+            onClick={(event) => {
+              if (stopPhase === "landed") {
+                event.preventDefault();
+                return;
+              }
+              onSubmitMessage?.(event);
+            }}
+            disabled={sendActionDisabled}
+            aria-label={submitStatus ?? submitLabel}
+          >
+            {sendIcon}
+          </button>
+        </TooltipTrigger>
+        <TooltipPopup>{submitTooltip}</TooltipPopup>
+      </Tooltip>
+      <span aria-hidden="true" className="h-4 w-px shrink-0 bg-current/20" />
+      <Menu>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <MenuTrigger
+                render={
+                  <button
+                    type="button"
+                    data-composer-shortcut="composer.delivery"
+                    className={cn(
+                      "flex h-full items-center justify-center ps-1 pe-2 outline-none transition-colors enabled:cursor-pointer focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none",
+                      stageBackdropVariant
+                        ? "enabled:hover:brightness-110"
+                        : sendActionDisabled
+                          ? "enabled:hover:bg-foreground/16 enabled:hover:text-foreground"
+                          : "enabled:hover:bg-message-action-hover",
+                    )}
+                    {...pointerFocusProps}
+                    disabled={deliveryMenuTriggerDisabled}
+                    aria-label={gt("Delivery mode: {mode}", {
+                      mode: deliveryOptionCopy(primaryAction, m).label,
+                    })}
+                  />
+                }
+              />
+            }
+          >
+            <ChevronDownIcon className="size-3.5" aria-hidden="true" />
+          </TooltipTrigger>
+          <TooltipPopup side="top">
+            {deliveryShortcutLabel
+              ? gt("Delivery mode ({shortcut})", { shortcut: deliveryShortcutLabel })
+              : gt("Delivery mode")}
+          </TooltipPopup>
+        </Tooltip>
+        <MenuPopup align="end" side="top" {...composerMenuProps}>
+          <MenuGroup>
+            <MenuGroupLabel>{gt("While the agent is working")}</MenuGroupLabel>
+            <MenuRadioGroup
+              value={primaryAction}
+              onValueChange={(value) => {
+                if (isActiveTurnComposerAction(value)) {
+                  onSelectDeliveryMode(value);
+                }
+              }}
+            >
+              {deliveryState.availableOptions.map((mode) => {
+                const copy = deliveryOptionCopy(mode, m);
+                return (
+                  <MenuRadioItem key={mode} value={mode} closeOnClick>
+                    <span className="flex items-start gap-2 py-0.5">
+                      <span className="mt-0.5 shrink-0 text-muted-foreground">
+                        <DeliveryActionIcon mode={mode} />
+                      </span>
+                      <span className="grid min-w-0 flex-1 gap-0.5">
+                        <span className="truncate font-medium text-foreground text-sm leading-tight">
+                          {copy.label}
+                        </span>
+                        <span className="text-muted-foreground text-xs leading-tight">
+                          {copy.description}
+                        </span>
+                      </span>
+                      <MenuRadioItemIndicator className="mt-0.5 ms-2" />
+                    </span>
+                  </MenuRadioItem>
+                );
+              })}
+            </MenuRadioGroup>
+          </MenuGroup>
+        </MenuPopup>
+      </Menu>
+    </div>
+  ) : (
     <Tooltip key="submit">
-      <TooltipTrigger render={<span className="inline-flex" />}>{sendButton}</TooltipTrigger>
+      <TooltipTrigger render={<span className="inline-flex" />}>
+        <button
+          type={showResume ? "button" : "submit"}
+          className={cn(
+            "relative isolate flex h-9 w-9 items-center justify-center overflow-hidden rounded-full shadow-xs transition-all duration-150 enabled:cursor-pointer enabled:inset-shadow-control-highlight hover:scale-105 active:inset-shadow-control-pressed active:shadow-none disabled:pointer-events-none disabled:shadow-none disabled:hover:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
+            stageBackdropVariant
+              ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110 disabled:opacity-64"
+              : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
+          )}
+          {...pointerFocusProps}
+          onClick={(event) => {
+            if (stopPhase === "landed") {
+              event.preventDefault();
+              return;
+            }
+            if (showResume) {
+              if (canResume && resumeDisabledReason === null) onResume?.();
+            } else onSubmitMessage?.(event);
+          }}
+          disabled={sendActionDisabled}
+          aria-label={
+            resumeDisabledReason !== null
+              ? `${submitLabel}: ${resumeDisabledReason}`
+              : (submitStatus ?? submitLabel)
+          }
+        >
+          {stageBackdropVariant ? (
+            <span className="pointer-events-none absolute inset-0 -z-10" aria-hidden="true">
+              <StageBackdropButtonArt variant={stageBackdropVariant} />
+            </span>
+          ) : null}
+          {sendIcon}
+        </button>
+      </TooltipTrigger>
       <TooltipPopup>{submitTooltip}</TooltipPopup>
     </Tooltip>
   );

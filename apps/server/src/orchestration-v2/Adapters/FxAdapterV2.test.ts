@@ -1,6 +1,7 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import {
   MessageId,
   NodeId,
@@ -12,7 +13,11 @@ import {
   type RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
-import { ACP_PROTOCOL } from "@t3tools/provider-acp/server/adapter";
+import {
+  ACP_PROTOCOL,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+} from "@t3tools/provider-acp/server/adapter";
+import { FxDriver } from "@t3tools/provider-fx/server";
 import { FxSettings } from "@t3tools/provider-fx/settings";
 import { FX_DRIVER_KIND, makeFxAdapterV2 } from "@t3tools/provider-fx/testing";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -161,6 +166,7 @@ const openFxSession = Effect.fn("openFxSession")(function* (input: {
   readonly loadSessionId?: string;
   /** Then starts a turn on this model. */
   readonly turnModel?: string;
+  readonly activePrompts?: string;
 }) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -215,10 +221,12 @@ const openFxSession = Effect.fn("openFxSession")(function* (input: {
     interactionMode: "default",
     cwd: replayDir,
   });
-  yield* Effect.gen(function* () {
+  const observed = yield* Effect.gen(function* () {
+    const providerSessionId = ProviderSessionId.make(`provider-session-fx-${input.scenario}`);
     const session = yield* adapter.openSession({
       threadId,
-      providerSessionId: ProviderSessionId.make(`provider-session-fx-${input.scenario}`),
+      providerSessionId,
+      continuationGeneration: `gen-fx-${input.scenario}`,
       modelSelection,
       runtimePolicy,
       ...(input.loadSessionId === undefined ? {} : { initialNativeThreadId: input.loadSessionId }),
@@ -267,16 +275,125 @@ const openFxSession = Effect.fn("openFxSession")(function* (input: {
       },
       modelSelection: turnSelection,
       runtimePolicy,
+      contextPolicyAttachment: {
+        providerSessionId,
+        providerThreadId: providerThread.id,
+        nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? SESSION_ID,
+        generation: `gen-fx-${input.scenario}`,
+      },
+      ...(input.activePrompts === undefined ? {} : { activePrompts: input.activePrompts }),
     });
-    yield* session.events.pipe(
+    const events = yield* session.events.pipe(
       Stream.takeUntil((event) => event.type === "turn.terminal"),
-      Stream.runDrain,
+      Stream.runCollect,
     );
+    return {
+      providerThread,
+      events,
+      manualCompaction: session.compactThread !== undefined,
+      listsMcpTools: session.mcpApps?.listTools !== undefined,
+    };
   }).pipe(Effect.scoped);
   yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
+  return observed;
 });
 
 describe("FxAdapterV2", () => {
+  it.effect("matches advertised capabilities to its ACP prompt and usage events", () =>
+    Effect.gen(function* () {
+      const capabilities = FxDriver.getStaticCapabilities?.(ENABLED_FX_SETTINGS);
+      const reportsOccupancy: boolean[] = [];
+      const activePrompts = "Keep this project note with the request.";
+      for (const sendsUsageUpdate of [false, true]) {
+        const observed = yield* openFxSession({
+          scenario: `capabilities-${sendsUsageUpdate}`,
+          runtimeMode: "approval-required",
+          turnModel: "default",
+          activePrompts,
+          frames: [
+            ...initialize,
+            outbound("session/new"),
+            answer("session/new", fxSession({ model: FX_DEFAULT_MODEL, modes: FX_0_0_13_MODES })),
+            ...setConfig(
+              "mode",
+              "ask",
+              fxConfig({ model: FX_DEFAULT_MODEL, modes: FX_0_0_13_MODES }),
+            ),
+            outbound("session/prompt", {
+              sessionId: SESSION_ID,
+              prompt: [
+                {
+                  type: "text",
+                  text: `<t3_code_instructions>\n<any>${activePrompts}\n</t3_code_instructions>\n\n<user_request>\nSay hello\n</user_request>`,
+                },
+                { type: "text", text: "<any>" },
+              ],
+            }),
+            ...(sendsUsageUpdate
+              ? [
+                  {
+                    type: "emit_inbound",
+                    label: "usage.update",
+                    frame: {
+                      kind: "notification",
+                      method: "session/update",
+                      params: {
+                        sessionId: SESSION_ID,
+                        update: { sessionUpdate: "usage_update", used: 9, size: 100 },
+                      },
+                    },
+                  },
+                ]
+              : []),
+            answer("session/prompt", {
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 9,
+                inputTokens: 7,
+                outputTokens: 2,
+                cachedReadTokens: 2,
+                cachedWriteTokens: 1,
+                thoughtTokens: 1,
+              },
+            }),
+          ],
+        });
+        assert.isDefined(observed);
+        const { providerThread, events, manualCompaction, listsMcpTools } = observed!;
+        const completed = events.findLast((event) => event.type === "provider_turn.updated");
+        assert.equal(completed?.providerTurn.status, "completed");
+        const usage = completed?.providerTurn.turnTokenUsage;
+        expect.soft(capabilities?.usage?.tokens).toEqual(observedTurnTokenFields(usage));
+        expect.soft(capabilities?.context?.manualCompaction).toBe(manualCompaction);
+        expect
+          .soft(capabilities?.context?.autoCompaction?.threadPolicy)
+          .toEqual(ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY);
+        expect.soft(providerThread.contextPolicyNegotiation).toBeUndefined();
+        for (const event of events) {
+          if (event.type === "provider_thread.updated") {
+            expect.soft(event.providerThread.contextPolicyNegotiation).toBeUndefined();
+            expect.soft(event.providerThread.contextUsage?.policyMeasurement).toBeUndefined();
+          }
+        }
+        expect.soft(capabilities?.tools?.introspection).toBe(listsMcpTools ? "mcp" : "none");
+        reportsOccupancy.push(
+          events.some(
+            (event) =>
+              event.type === "provider_thread.updated" &&
+              event.providerThread.contextUsage?.usedTokens === 9,
+          ),
+        );
+      }
+      expect
+        .soft(capabilities?.context?.usageReporting)
+        .toBe(reportsOccupancy[1] && !reportsOccupancy[0] ? "conditional" : undefined);
+      // The replay requires instructions and project notes inside the prefix of the user prompt.
+      expect
+        .soft(capabilities?.instructions)
+        .toEqual({ channel: "prompt-prefix", userSections: false });
+    }).pipe(Effect.provide(testLayer)),
+  );
+
   it.effect("runs Auto as `code` on 0.0.13, and Auto and Full access as fx names them later", () =>
     Effect.forEach(
       [

@@ -17,6 +17,7 @@ import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import { isWsReleaseVersion, WS_APP_NAME } from "@t3tools/shared/cliRelease";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
 
 export interface MakeDesktopEnvironmentInput {
@@ -48,6 +49,7 @@ export class DesktopEnvironment extends Context.Service<
     readonly baseDir: string;
     readonly stateDir: string;
     readonly desktopSettingsPath: string;
+    readonly wsConnectDefaultUrl: string | null;
     readonly clientSettingsPath: string;
     readonly savedEnvironmentRegistryPath: string;
     readonly serverSettingsPath: string;
@@ -203,6 +205,7 @@ const make = Effect.fn("desktop.environment.make")(function* (
     baseDir,
     stateDir,
     desktopSettingsPath: path.join(stateDir, "desktop-settings.json"),
+    wsConnectDefaultUrl: normalizeWsConnectUrl(Option.getOrElse(config.wsConnectUrl, () => "")),
     clientSettingsPath: path.join(stateDir, "client-settings.json"),
     savedEnvironmentRegistryPath: path.join(stateDir, "saved-environments.json"),
     serverSettingsPath: path.join(stateDir, "settings.json"),

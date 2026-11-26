@@ -1,6 +1,9 @@
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+import {
+  resolveThreadWorkingStartedAt,
+  type EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
@@ -19,12 +22,14 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import { foldSearchQuery, rankSearchItems, scoreThreadSearch } from "@t3tools/shared/paletteSearch";
 import {
+  recoverySuspendsLiveWork,
   type ContextMenuItem,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { managedRecoveryStateMessage } from "@t3tools/client-runtime/managed-provider-host";
 import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import type { AsyncResult } from "effect/reactivity";
 import {
@@ -920,6 +925,7 @@ export type SidebarThreadStatus =
   | "approval"
   | "input"
   | "request"
+  | "recovery"
   | "preparing"
   | "working"
   | "waiting"
@@ -971,6 +977,9 @@ export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): Si
   // A guest is waiting on the owner; the agent's own requests come first.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) {
     return "request";
+  }
+  if (recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery)) {
+    return "recovery";
   }
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
     return "waiting";
@@ -1037,7 +1046,8 @@ export function resolveSidebarFolderDot(
     statuses.has("input") ||
     statuses.has("approval") ||
     statuses.has("request") ||
-    statuses.has("limited")
+    statuses.has("limited") ||
+    threads.some((thread) => thread.runtime?.managedHostRecovery?.state === "blocked")
   ) {
     return "attention";
   }
@@ -1251,6 +1261,19 @@ export function resolveThreadStatusPill(input: {
       label: msg("Guest Request"),
       colorClass: "text-guest-foreground",
       dotClass: "bg-guest",
+      pulse: false,
+    };
+  }
+
+  if (recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery)) {
+    const recovery = thread.runtime!.managedHostRecovery!;
+    const blocked = recovery.state === "blocked";
+    return {
+      label: managedRecoveryStateMessage(recovery.state),
+      colorClass: blocked
+        ? "text-amber-600 dark:text-amber-300/90"
+        : "text-sidebar-muted-foreground",
+      dotClass: blocked ? "bg-amber-500 dark:bg-amber-300/90" : "bg-sidebar-muted-foreground",
       pulse: false,
     };
   }
@@ -1495,4 +1518,48 @@ export function sortScopedProjectsForSidebar<
       left.environmentId.localeCompare(right.environmentId) ||
       left.id.localeCompare(right.id),
   );
+}
+
+/**
+ * Derives settled/snoozed key sets and per-row sections for Chat threads without adopting Code's
+ * shelf grouping, so context menus (Unsettle/Unsnooze), row actions, and next-thread navigation
+ * reflect each Chat row's real state.
+ */
+export function buildChatSidebarThreadStates(input: {
+  readonly threads: ReadonlyArray<
+    Pick<
+      EnvironmentThreadShell,
+      | "id"
+      | "environmentId"
+      | "settledOverride"
+      | "snoozedAt"
+      | "snoozedUntil"
+      | "pinnedAt"
+      | "hasPendingApprovals"
+      | "hasPendingUserInput"
+    >
+  >;
+  readonly loadedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly now: string;
+}): {
+  readonly settledThreadKeys: ReadonlySet<string>;
+  readonly snoozedThreadKeys: ReadonlySet<string>;
+  readonly sectionByThreadKey: ReadonlyMap<string, SidebarSection>;
+} {
+  const settledThreadKeys = new Set<string>();
+  const snoozedThreadKeys = new Set<string>();
+  const sectionByThreadKey = new Map<string, SidebarSection>();
+  for (const thread of input.threads) {
+    const configLoaded = input.loadedEnvironmentIds.has(thread.environmentId);
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const section = resolveSidebarThreadSection({
+      snoozed: configLoaded && effectiveSnoozed(thread, { now: input.now }),
+      settled: configLoaded && thread.settledOverride === "settled",
+      pinned: thread.pinnedAt != null,
+    });
+    sectionByThreadKey.set(key, section);
+    if (section === "settled") settledThreadKeys.add(key);
+    else if (section === "snoozed") snoozedThreadKeys.add(key);
+  }
+  return { settledThreadKeys, snoozedThreadKeys, sectionByThreadKey };
 }

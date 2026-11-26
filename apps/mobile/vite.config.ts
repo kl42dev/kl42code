@@ -4,6 +4,8 @@ import { defineConfig, normalizePath } from "vite-plus";
 import "vite-plus/test/config";
 
 const reactTests = [
+  "src/features/threads/AgentInspector.test.tsx",
+  "src/features/threads/AgentToolsSection.test.tsx",
   "src/features/threads/ThreadGuestShareSheet.test.tsx",
   "src/features/threads/useSubmitAfterNativeImages.test.tsx",
   "src/features/threads/git/GitBranchesSheet.test.tsx",
@@ -11,6 +13,7 @@ const reactTests = [
   "src/features/threads/NewTaskRouteScreen.test.tsx",
   "src/features/layout/workspace/workspace-tabs-state.test.ts",
   "src/state/use-thread-pr.demand.test.tsx",
+  "src/state/connectRegistry.test.tsx",
   "src/features/threads/git/GitBranchesSheet.occupancy.test.tsx",
   "src/features/files/useFileTreeEntries.test.tsx",
   "src/features/files/thread-file-navigator-pane.test.tsx",
@@ -31,10 +34,19 @@ const reactTests = [
   "src/features/files/ZipArchiveView.test.tsx",
   "src/features/pull-requests/guide/useReviewGuide.test.tsx",
   "src/features/settings/SettingsServerControlsRouteScreen.test.tsx",
+  "src/features/settings/components/ProjectContextPolicySection.test.tsx",
   "src/features/settings/SettingsScheduledTasksRouteScreen.test.tsx",
+  "src/features/settings/components/GatewayKeyField.test.tsx",
+  "src/features/settings/ModelGatewayPresetSettings.test.tsx",
   "src/features/settings/components/BranchNamingSettings.test.tsx",
+  "src/features/settings/components/ConnectRegistryParts.test.tsx",
+  "src/features/settings/components/WsConnectAccounts.test.tsx",
+  "src/features/settings/components/WsConnectTeams.test.tsx",
   "src/features/settings/components/SettingsDragHandle.test.tsx",
+  "src/features/settings/components/TeamHostAdminPanel.test.tsx",
+  "src/features/settings/components/TeamHostWorkspace.test.tsx",
   "src/features/threads/ThreadMarkdownImage.test.tsx",
+  "src/features/threads/ThreadActivePromptsSheet.test.tsx",
   "src/components/ui/FilePreviewSession.test.tsx",
   "src/features/threads/UsageLimitRecoveryCard.test.tsx",
   "src/features/threads/PendingUserInputCard.test.tsx",
@@ -49,6 +61,7 @@ const reactTests = [
   "src/features/terminal/useTerminalExitNavigation.test.tsx",
   "src/features/threads/use-thread-list-now.test.tsx",
   "src/features/threads/use-composer-command-menu.select.test.tsx",
+  "src/features/threads/useChatThreadList.test.tsx",
   "src/features/threads/useThreadListV2.test.tsx",
   "src/features/home/home-list-options.test.tsx",
   "src/features/home/home-route-visibility.test.tsx",
@@ -58,6 +71,12 @@ const reactTests = [
   "src/features/connection/LinkedEnvironmentsSection.test.tsx",
   "src/features/devices/device-stream.browser.test.ts",
   "src/features/keyboard/keyboardControllerState.test.tsx",
+  "src/features/threads/SubagentStopButton.test.tsx",
+  "src/features/threads/NativeChildWorkSheet.test.tsx",
+  "src/features/threads/ThreadDetailScreen.test.tsx",
+  "src/features/threads/AgentTasksSection.test.tsx",
+  "src/features/threads/LinkedThreadSheet.test.tsx",
+  "src/features/threads/ThreadAgentsSheet.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

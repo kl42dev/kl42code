@@ -42,6 +42,44 @@ downloaded versions after showing you the list and asking once. Your projects,
 threads, and settings under `~/.t3/userdata` are kept, along with `service.env`
 under T3 home. Pass `--yes` from a script.
 
+## Back up and restore an environment
+
+Create and check an encrypted backup from a terminal. T3 Code can keep running
+while you create the backup.
+
+```sh
+t3 backup create environment.t3backup
+t3 backup verify environment.t3backup
+```
+
+Both commands prompt for the passphrase without echoing it. For scripts, pass
+`--passphrase-file <path>` and keep that file private. You need the passphrase to
+restore the archive. Pass `--no-attachments` at creation to omit uploads.
+
+Stop the background service or quit the desktop app before restoring to a home
+it uses. Add `--base-dir <path>` when the source or destination uses a custom
+T3 home.
+
+```sh
+t3 backup restore environment.t3backup
+```
+
+Use `--replace` for a destination that already has state. T3 Code prints the
+path to the private rollback folder containing the previous state. Use
+`--new-identity` if the original environment will stay in use. Pair clients
+again, set up T3 Connect and Team Host access for the clone, and reconnect
+any peer environments. Use the clone's new webhook URLs for scheduled tasks.
+When recovering with the original identity, keep the original environment offline.
+
+Backups carry threads, settings, saved provider credentials in the T3 home,
+and Library data. Sign-ins in separate provider homes stay where they are.
+Sign in again if the destination uses a different provider home. Copy project
+folders and their Git history separately. Keep backups somewhere you can
+reach if the source disk fails.
+
+For backup size limits and a scratch restore drill, see the
+[backup and restore runbook](../operations/backup-restore.md#one-t3-environment).
+
 ## Local network access
 
 A new service answers only on this machine. Other devices reach it through

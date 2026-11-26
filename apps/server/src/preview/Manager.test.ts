@@ -1,13 +1,14 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { type PreviewEvent, ThreadId } from "@t3tools/contracts";
+import { type PreviewEvent, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import * as ModelGateway from "../gateway/ModelGateway.ts";
 import * as PreviewManager from "./Manager.ts";
 
 const DRAIN_LIMIT = 100;
@@ -31,9 +32,66 @@ const collectEvents = Effect.gen(function* () {
 }).pipe(Effect.withSpan("preview.test.collectEvents"));
 
 const layer = PreviewManager.layer.pipe(
+  Layer.provideMerge(ModelGateway.layer),
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-manager-" })),
   Layer.provide(NodeCrypto.layer),
   Layer.provide(NodeServices.layer),
+);
+
+it.live("refuses a server preview of the reserved loopback port before publishing a tab", () =>
+  Effect.gen(function* () {
+    const gateway = yield* ModelGateway.ModelGateway;
+    const grant = yield* gateway.acquireGrant({
+      instanceId: ProviderInstanceId.make("preview-fixture"),
+      protocol: "responses",
+      routeIds: ["kimi-k3.1-pro"],
+    });
+    const port = Number(new URL(grant.baseUrl).port);
+    const threadId = freshThreadId();
+    const manager = yield* PreviewManager.PreviewManager;
+    const collector = yield* collectEvents;
+    const result = yield* manager
+      .open({
+        threadId,
+        url: `http://localhost:${port}/`,
+        runtime: "server",
+      })
+      .pipe(Effect.result);
+
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "PreviewInvalidUrlError",
+        message: `Port ${port} is this T3 Code server's own port.`,
+      },
+    });
+    expect(yield* collector.drain).toEqual([]);
+    expect((yield* manager.list({ threadId })).sessions).toEqual([]);
+
+    const callbackPort = 54_545;
+    const reservation = yield* gateway.reserveCallbackPort(callbackPort);
+    const callbackRefused = yield* manager
+      .open({
+        threadId,
+        url: `http://127.0.0.1:${callbackPort}/callback`,
+        runtime: "server",
+      })
+      .pipe(Effect.result);
+    expect(callbackRefused).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "PreviewInvalidUrlError",
+        message: `Port ${callbackPort} is this T3 Code server's own port.`,
+      },
+    });
+    yield* reservation.release;
+    const openedAfterRelease = yield* manager.open({
+      threadId,
+      url: `http://127.0.0.1:${callbackPort}/callback`,
+      runtime: "server",
+    });
+    expect(openedAfterRelease.navStatus._tag).toBe("Loading");
+  }).pipe(Effect.provide(layer)),
 );
 
 it.layer(layer)("PreviewManager", (it) => {

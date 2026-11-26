@@ -15,6 +15,7 @@ import {
 
 import Animated, { FadeIn, useReducedMotion } from "react-native-reanimated";
 
+import { resolveComposerActionButtonSize } from "../lib/androidControlSizing";
 import { cn } from "../lib/cn";
 import { AppText as Text } from "./ui/AppText";
 import { SymbolView } from "./ui/AppSymbol";
@@ -286,10 +287,12 @@ export function ComposerToolbarScroller(props: {
 export function ComposerActionButton(props: {
   readonly size?: "regular" | "large";
   readonly accessibilityLabel: string;
+  readonly accessibilityHint?: string | undefined;
   readonly disabled?: boolean;
   readonly icon: ComponentProps<typeof SymbolView>["name"];
   readonly onPress: () => void;
   readonly variant?: "primary" | "danger";
+  readonly enforceAndroidTouchMinimum?: boolean;
   // Menu injects onLongPress on Android and onTouchStart/onPress on iOS.
   readonly onLongPress?: PressableProps["onLongPress"];
   readonly onTouchStart?: PressableProps["onTouchStart"];
@@ -297,13 +300,21 @@ export function ComposerActionButton(props: {
   const { scale, smallIconSize } = useAndroidControlSizing();
   const circleSize = Math.round((props.size === "large" ? 44 : 30) * scale);
   const fadeIcon = props.disabled === true && props.variant !== "danger";
+  const pressableSize = resolveComposerActionButtonSize({
+    platform: Platform.OS,
+    size: props.size,
+    enforceAndroidTouchMinimum: props.enforceAndroidTouchMinimum === true,
+  });
+  const needsExplicitSize =
+    props.size === "large" || pressableSize.width !== 44 || pressableSize.height !== 44;
   return (
     <Pressable
       accessibilityLabel={props.accessibilityLabel}
+      accessibilityHint={props.accessibilityHint}
       accessibilityRole="button"
       accessibilityState={{ disabled: props.disabled }}
       className="size-[44px] shrink-0 items-center justify-center active:opacity-70"
-      style={props.size === "large" ? { width: 62 } : undefined}
+      style={needsExplicitSize ? pressableSize : undefined}
       disabled={props.disabled}
       onPress={props.onPress}
       onLongPress={props.onLongPress}

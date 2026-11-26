@@ -43,7 +43,8 @@ import { filesystemEnvironment } from "../../state/filesystem";
 import { useEnvironmentQuery } from "../../state/query";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
-import { SlidersHorizontalIcon } from "lucide-react";
+import { Bot, SlidersHorizontalIcon } from "lucide-react";
+import { ThreadDetailsAgentCost } from "./ThreadDetailsAgentCost";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -87,6 +88,7 @@ interface ThreadDetailsPanelProps extends Pick<
   onCheckoutPullRequestRequest?: (reference: string) => void;
   onComposerFocusRequest: () => void;
   onOpenChanges?: () => void;
+  onOpenAgent?: () => void;
   onRunProjectScript: (script: ProjectScript) => void;
   onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
   onUpdateProjectScript: (
@@ -353,6 +355,31 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 
               {visible.context && props.usage.contextWindow ? (
                 <ThreadDetailsContext usage={props.usage.contextWindow} />
+              ) : null}
+
+              {props.onOpenAgent && (visible.agent || visible.cost) ? (
+                <ThreadDetailsSection
+                  headingId="thread-details-agent-heading"
+                  title={gt("Agent")}
+                  showHeading={false}
+                  separated={density === "full"}
+                >
+                  <div>
+                    {visible.agent ? (
+                      <ThreadDetailsControl size="xs" variant="ghost" onClick={props.onOpenAgent}>
+                        <Bot className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                        <span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>{gt("Agent")}</span>
+                      </ThreadDetailsControl>
+                    ) : null}
+                    {visible.cost ? (
+                      <ThreadDetailsAgentCost
+                        threadRef={activeThreadRef}
+                        config={serverConfig ?? null}
+                        onOpen={props.onOpenAgent}
+                      />
+                    ) : null}
+                  </div>
+                </ThreadDetailsSection>
               ) : null}
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}

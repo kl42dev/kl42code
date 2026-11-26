@@ -2,10 +2,11 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type {
-  ManagedPolicyDocument,
-  ProviderDriverKind,
-  ProviderReplayTranscript,
+import {
+  defaultInstanceIdForDriver,
+  type ManagedPolicyDocument,
+  type ProviderDriverKind,
+  type ProviderReplayTranscript,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -19,7 +20,9 @@ import type { SqlError } from "effect/sql/SqlError";
 
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as AuthSessions from "../../persistence/AuthSessions.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as TeamHostEnrollments from "../../persistence/TeamHostEnrollments.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../ThreadManagementService.ts";
@@ -70,6 +73,8 @@ import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 import * as RuntimeRequestService from "../RuntimeRequestService.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as ThreadForkService from "../ThreadForkService.ts";
+import * as ThreadTaskStopService from "../ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "../ThreadTaskStopStore.ts";
 import {
   runOrchestratorV2Scenario,
   type OrchestratorV2ScenarioStepError,
@@ -264,8 +269,10 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
   } = {},
 ): Layer.Layer<
   | Orchestrator.OrchestratorV2
+  | EffectOutbox.EffectOutboxV2
   | EffectWorker.OrchestrationEffectWorkerV2
   | EventSink.EventSinkV2
+  | ProjectionStore.ProjectionStoreV2
   | CommandOutputRecorder.CommandOutputRecorder
   | ProviderSessionManager.ProviderSessionManagerV2,
   Error | MigrationError | PlatformError.PlatformError | SqlError
@@ -274,7 +281,15 @@ export function layerProviderReplay<Transcript extends ProviderReplayTranscript,
     scenario.transcript,
     options.replayGate === undefined ? {} : { replayGate: options.replayGate },
   );
-  return layerWithRegistry(scenario, layerRegistry, options);
+  const { driver } = harness;
+  // Replay bypasses instance setup, which supplies settings for opt-in providers.
+  return layerWithRegistry(scenario, layerRegistry, {
+    ...options,
+    serverSettings:
+      options.runContinuationWorker === true
+        ? { providerInstances: { [defaultInstanceIdForDriver(driver)]: { driver, enabled: true } } }
+        : undefined,
+  });
 }
 
 export function layerWithRegistry<Error>(
@@ -293,11 +308,17 @@ export function layerWithRegistry<Error>(
     readonly runContinuationWorker?: boolean;
     readonly recoverOnStartup?: boolean;
     readonly continueThreadsAfterServerUpdate?: boolean;
+    readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
     /** Lets a test hold a projection read open to order concurrent dispatches. */
     readonly wrapProjectionStore?: (
       store: ProjectionStore.ProjectionStoreV2Shape,
     ) => ProjectionStore.ProjectionStoreV2Shape;
+    readonly wrapEventSink?: (sink: EventSink.EventSinkV2Shape) => EventSink.EventSinkV2Shape;
+    readonly wrapEffectOutbox?: (
+      outbox: EffectOutbox.EffectOutboxV2Shape,
+    ) => EffectOutbox.EffectOutboxV2Shape;
     readonly managedPolicy?: ManagedPolicyDocument;
+    readonly serverSettingsLayer?: Layer.Layer<ServerSettings.ServerSettingsService>;
     /** The instances the ingestor reads snapshots from, such as an endpoint behind a hub. */
     readonly providerInstances?: Partial<
       ProviderInstanceRegistry.ProviderInstanceRegistry["Service"]
@@ -308,9 +329,16 @@ export function layerWithRegistry<Error>(
   | EffectOutbox.EffectOutboxV2
   | EffectWorker.OrchestrationEffectWorkerV2
   | EventSink.EventSinkV2
+  | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | CommandOutputRecorder.CommandOutputRecorder
-  | ThreadCommandExecutor.ThreadCommandExecutor,
+  | ThreadCommandExecutor.ThreadCommandExecutor
+  | AuthSessions.AuthSessionRepository
+  | TeamHostEnrollments.TeamHostEnrollments
+  | ThreadTaskStopStore
+  | ThreadTaskStopService.ThreadTaskStopService
+  | ThreadTaskStopService.ThreadTaskStopWorker
+  | ManagedPolicy.ManagedPolicy,
   Error | MigrationError | PlatformError.PlatformError | SqlError
 > {
   const layerServerConfig = Layer.effect(
@@ -330,20 +358,32 @@ export function layerWithRegistry<Error>(
   const layerProvidedRegistry = registryLayer.pipe(
     Layer.provide(Layer.merge(layerContinuationRequests, McpProviderSessions.layer)),
   );
-  const layerServerSettings = Layer.unwrap(
-    Effect.map(ManagedPolicy.fromDocument("/test/policy.json", options.managedPolicy), (policy) =>
-      ServerSettings.layerTest(
-        {
-          responseStreamingMode: "turn",
-          ...(options.continueThreadsAfterServerUpdate === undefined
-            ? {}
-            : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
-        },
-        policy.summary,
+  const layerManagedPolicy = ManagedPolicy.layerTest(options.managedPolicy).pipe(Layer.orDie);
+  const layerServerSettings =
+    options.serverSettingsLayer ??
+    Layer.unwrap(
+      Effect.map(ManagedPolicy.ManagedPolicy, (policy) =>
+        ServerSettings.layerTest(
+          {
+            responseStreamingMode: "turn",
+            ...options.serverSettings,
+            ...(options.continueThreadsAfterServerUpdate === undefined
+              ? {}
+              : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
+          },
+          policy.summary,
+        ),
       ),
-    ),
-  ).pipe(Layer.orDie);
-  const layerEffectOutboxProvided = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+    ).pipe(Layer.provide(layerManagedPolicy), Layer.orDie);
+  const wrapEffectOutbox = options.wrapEffectOutbox;
+  const layerEffectOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+  const layerEffectOutboxProvided =
+    wrapEffectOutbox === undefined
+      ? layerEffectOutbox
+      : Layer.effect(
+          EffectOutbox.EffectOutboxV2,
+          Effect.map(EffectOutbox.EffectOutboxV2, wrapEffectOutbox),
+        ).pipe(Layer.provide(layerEffectOutbox));
   const wrapProjectionStore = options.wrapProjectionStore;
   const layerProjectionStore =
     wrapProjectionStore === undefined
@@ -362,9 +402,16 @@ export function layerWithRegistry<Error>(
     layerEffectOutboxProvided,
     TurnItemPositionStore.layer,
   ).pipe(Layer.provide(layerDatabase));
-  const layerEventSinkProvided = EventSink.layerFromStores.pipe(
+  const layerEventSink = EventSink.layerFromStores.pipe(
     Layer.provide(Layer.mergeAll(layerStores, layerDatabase, ThreadViewers.layer)),
   );
+  const wrapEventSink = options.wrapEventSink;
+  const layerEventSinkProvided =
+    wrapEventSink === undefined
+      ? layerEventSink
+      : Layer.effect(EventSink.EventSinkV2, Effect.map(EventSink.EventSinkV2, wrapEventSink)).pipe(
+          Layer.provide(layerEventSink),
+        );
   const layerRuntime = RuntimePolicy.layerEnforcingCeiling.pipe(
     Layer.provide(Layer.merge(layerRuntimeBase, layerServerSettings)),
   );
@@ -487,7 +534,9 @@ export function layerWithRegistry<Error>(
     ),
   );
   const layerRuntimeRequestServiceProvided = RuntimeRequestService.layer.pipe(
-    Layer.provide(Layer.merge(layerStores, layerProviderSessionManagerProvided)),
+    Layer.provide(
+      Layer.mergeAll(layerStores, layerProviderSessionManagerProvided, layerEventSinkProvided),
+    ),
   );
   const layerCheckpointRollbackServiceProvided = CheckpointRollbackService.layer.pipe(
     Layer.provide(
@@ -549,6 +598,8 @@ export function layerWithRegistry<Error>(
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       return Layer.mock(ThreadManagementService.ThreadManagementService)({
         dispatch: orchestrator.dispatch,
+        commitProtectedSteer: orchestrator.commitProtectedSteer,
+        sealUnsentProtectedSteer: orchestrator.sealUnsentProtectedSteer,
         getThreadRecords: orchestrator.getThreadRecords,
         getThreadProjection: orchestrator.getThreadProjection,
         recoverDelegatedTask: orchestrator.recoverDelegatedTask,
@@ -586,15 +637,53 @@ export function layerWithRegistry<Error>(
       ),
     ),
   );
+  const layerThreadTaskStopStoreProvided = ThreadTaskStopStore.layer.pipe(
+    Layer.provide(layerDatabase),
+  );
+  const layerAuthSessionsProvided = AuthSessions.layer.pipe(Layer.provide(layerDatabase));
+  const layerTeamHostEnrollmentsProvided = TeamHostEnrollments.layer.pipe(
+    Layer.provide(layerDatabase),
+  );
+  const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerThreadTaskStopStoreProvided,
+        layerAuthSessionsProvided,
+        layerTeamHostEnrollmentsProvided,
+        layerManagedPolicy,
+      ),
+    ),
+  );
+  const layerThreadTaskStopServiceProvided = ThreadTaskStopService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestratorProvided,
+        layerThreadTaskStopStoreProvided,
+        layerAuthSessionsProvided,
+        layerTeamHostEnrollmentsProvided,
+        layerManagedPolicy,
+      ),
+    ),
+  );
   const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-    Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
+    Layer.provide(
+      Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
+    ),
   );
   const layerReplayRuntime = Layer.mergeAll(
+    layerManagedPolicy,
     layerEffectOutboxProvided,
     layerOrchestratorProvided,
     layerProviderSessionManagerProvided,
+    layerAuthSessionsProvided,
+    layerTeamHostEnrollmentsProvided,
+    layerThreadTaskStopStoreProvided,
+    layerThreadTaskStopWorkerProvided,
+    layerThreadTaskStopServiceProvided,
     layerEffectWorkerProvided,
     layerEventSinkProvided,
+    layerStores,
     layerContinuationWorkerProvided,
     layerCommandOutputHubProvided,
     ThreadCommandExecutor.layer,
@@ -624,6 +713,7 @@ export function layerWithRegistry<Error>(
               layerEventSinkProvided,
               IdAllocator.layer,
               layerServerSettings,
+              layerThreadTaskStopStoreProvided,
             ),
           ),
         )

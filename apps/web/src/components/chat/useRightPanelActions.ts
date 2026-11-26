@@ -36,6 +36,7 @@ import type { threadPullRequestPanelTarget } from "../pullRequest/pullRequestDet
 import type { useDeviceState } from "../../state/device";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { openDeviceSetupDialog } from "./ChatOverlayHosts";
+import { openAgentTasks } from "./agentPanel.logic";
 import { previewEnvironment } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
@@ -61,6 +62,7 @@ interface RightPanelActionsInput {
   readonly canMaximizeRightPanel: boolean;
   readonly rightPanelMaximized: boolean;
   readonly supportsPullRequests: boolean;
+  readonly supportsTasks: boolean;
   readonly pullRequestsSurfaceAvailable: boolean;
   readonly gitCwd: string | null;
   readonly activeProjectCwd: string | null;
@@ -94,6 +96,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     canMaximizeRightPanel,
     rightPanelMaximized,
     supportsPullRequests,
+    supportsTasks,
     pullRequestsSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
@@ -113,6 +116,16 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     }
   };
   const onToggleDiffStable = useStableCallback(onToggleDiff);
+  const agentPanelAvailable = isServerThread && !embedded && activeThreadRef !== null;
+  const addAgentSurface = () => {
+    if (!agentPanelAvailable || !activeThreadRef) return;
+    if (supportsTasks) {
+      openAgentTasks(activeThreadRef);
+    } else {
+      useRightPanelStore.getState().open(activeThreadRef, "agent");
+    }
+  };
+  const addAgentSurfaceStable = useStableCallback(addAgentSurface);
   const createBrowserSurface = (profileId?: string, duplicateFrom?: PreviewSessionSnapshot) => {
     if (!activeThreadRef || !canOperatePreview) return;
     void addBrowserSurface({
@@ -333,6 +346,10 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
 
   const shortcuts = {
     "rightPanel.toggle": () => toggleRightPanel(),
+    "rightPanel.openAgent": ({ event }) => {
+      if (!agentPanelAvailable) return false;
+      if (!event.repeat) addAgentSurface();
+    },
     "rightPanel.toggleMaximized": ({ event }) => {
       if (!event.repeat) toggleRightPanelMaximized();
     },
@@ -347,6 +364,8 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   return {
     shortcuts,
     activateRightPanelSurfaceStable,
+    agentPanelAvailable,
+    addAgentSurfaceStable,
     addDeviceSurfaceStable,
     addDiffSurfaceStable,
     addFilesSurfaceStable,

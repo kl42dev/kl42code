@@ -4,11 +4,13 @@ import {
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import type { ThreadTasksState } from "@t3tools/client-runtime/state/thread-tasks";
 import {
   ThreadId,
   type EnvironmentId,
   type OrchestrationV2Subagent,
   type ServerProvider,
+  type ThreadTaskGeneration,
 } from "@t3tools/contracts";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
@@ -48,6 +50,8 @@ export function ThreadWorkflowGroup(props: {
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent;
   readonly group: SubagentWorkflowGroup;
+  readonly provenGeneration?: ThreadTaskGeneration | null;
+  readonly batchedTasksState?: ThreadTasksState;
   readonly onOpen: (threadId: ThreadId) => void;
 }) {
   const { group } = props;
@@ -93,6 +97,8 @@ export function ThreadWorkflowGroup(props: {
           <SubagentStopButton
             environmentId={props.environmentId}
             subagent={props.subagent}
+            provenGeneration={props.provenGeneration}
+            batchedTasksState={props.batchedTasksState}
             className="mr-2"
           />
         </View>

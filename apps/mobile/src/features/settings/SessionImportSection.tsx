@@ -9,6 +9,7 @@ import {
   type AgentSessionProjectCandidate,
 } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
+import { T, useGT } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { View } from "react-native";
 import { uuidv4 } from "../../lib/uuid";
@@ -23,16 +24,23 @@ import { SettingsSection } from "./components/SettingsSection";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 import { importSessionCandidate } from "./sessionImport";
 
-const SOURCE_LABELS = { omp: "OMP", pi: "Pi", codex: "Codex", claudeAgent: "Claude" };
+const SOURCE_LABELS = {
+  omp: "OMP",
+  pi: "Pi",
+  piDurable: "Pi Durable",
+  codex: "Codex",
+  claudeAgent: "Claude",
+};
 
 export function SessionImportSection() {
+  const gt = useGT();
   const { selectedTargets } = useSettingsEnvironmentFilter();
   const [open, setOpen] = useState(false);
   return (
-    <SettingsSection title="Existing sessions">
+    <SettingsSection title={gt("Existing sessions")}>
       <ListActionRow
         icon="arrow.down.circle"
-        label={open ? "Close session import" : "Import existing sessions"}
+        label={open ? gt("Close session import") : gt("Import existing sessions")}
         onPress={() => setOpen(!open)}
       />
       {open
@@ -45,6 +53,7 @@ export function SessionImportSection() {
 }
 
 function EnvironmentImport({ environment }: { readonly environment: SettingsTarget }) {
+  const gt = useGT();
   const environmentId = environment.environmentId;
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const scanPermission = useAtomValue(agentSessionScan.permissionAtom(environmentId));
@@ -68,7 +77,9 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
     try {
       await action();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Could not import sessions. Try again.");
+      setMessage(
+        error instanceof Error ? error.message : gt("Could not import sessions. Try again."),
+      );
     }
     pending.current = false;
     setBusy(false);
@@ -81,7 +92,7 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
       if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
       setCandidates(result.value.candidates);
       if (result.value.truncated)
-        setMessage("The scan reached its limit. Some sessions may be missing.");
+        setMessage(gt("The scan reached its limit. Some sessions may be missing."));
     });
   }
 
@@ -92,11 +103,11 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
       setBusy(false);
       if (AsyncResult.isFailure(result)) {
         const error = squashAtomCommandFailure(result);
-        setMessage(error instanceof Error ? error.message : "Could not scan sessions.");
+        setMessage(error instanceof Error ? error.message : gt("Could not scan sessions."));
       } else {
         setCandidates(result.value.candidates);
         if (result.value.truncated)
-          setMessage("The scan reached its limit. Some sessions may be missing.");
+          setMessage(gt("The scan reached its limit. Some sessions may be missing."));
       }
     });
   });
@@ -148,7 +159,10 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
         },
       });
       setMessage(
-        `Imported ${result.importedCount} threads; ${result.skippedCount} skipped. Already imported history is not duplicated.`,
+        gt(
+          "Imported {imported} threads; {skipped} skipped. Already imported history is not duplicated.",
+          { imported: result.importedCount, skipped: result.skippedCount },
+        ),
       );
     });
   }
@@ -157,17 +171,19 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
     <View className="gap-2 p-4">
       <Text className="text-base text-foreground">{environment.label}</Text>
       <Text className="text-sm text-foreground-muted">
-        Scan Claude, Codex, Pi and OMP history on this machine. Existing projects can be imported
-        again.
+        <T>
+          Scan Claude, Codex, Pi and OMP history on this machine. Existing projects can be imported
+          again.
+        </T>
       </Text>
       {!canOperate ? (
         <Text className="text-sm text-foreground-muted">
-          This connection cannot import projects or thread history.
+          <T>This connection cannot import projects or thread history.</T>
         </Text>
       ) : null}
       <ListActionRow
         icon="arrow.clockwise"
-        label="Scan existing sessions"
+        label={gt("Scan existing sessions")}
         disabled={busy || !scanPermission || !canOperate}
         loading={busy}
         onPress={scanSessions}
@@ -178,19 +194,23 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
         </Text>
       ) : null}
       {candidates?.length === 0 ? (
-        <Text className="text-sm text-foreground-muted">No sessions found.</Text>
+        <Text className="text-sm text-foreground-muted">
+          <T>No sessions found.</T>
+        </Text>
       ) : null}
       {candidates?.slice(0, visibleCount).map((candidate) => (
         <View key={candidate.path} className="gap-1">
           <Text className="text-base text-foreground">{candidate.title}</Text>
           <Text className="text-sm text-foreground-muted">{candidate.path}</Text>
           <Text className="text-sm text-foreground-muted">
-            {candidate.sources.map((source) => SOURCE_LABELS[source]).join(", ")} ·{" "}
-            {candidate.threadCount} threads
+            {gt("{sources} · {count} threads", {
+              sources: candidate.sources.map((source) => SOURCE_LABELS[source]).join(", "),
+              count: candidate.threadCount,
+            })}
           </Text>
           <ListActionRow
             icon="arrow.down.circle"
-            label={candidate.alreadyImported ? "Import new history" : "Import history"}
+            label={candidate.alreadyImported ? gt("Import new history") : gt("Import history")}
             disabled={busy || !canOperate || !importPermission}
             onPress={() => importCandidate(candidate)}
           />
@@ -199,7 +219,7 @@ function EnvironmentImport({ environment }: { readonly environment: SettingsTarg
       {candidates && candidates.length > visibleCount ? (
         <ListActionRow
           icon="chevron.down"
-          label="Show more projects"
+          label={gt("Show more projects")}
           onPress={() => setVisibleCount((count) => count + 25)}
         />
       ) : null}

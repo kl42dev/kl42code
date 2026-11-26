@@ -1,8 +1,8 @@
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import {
   type ModelSelection,
   type ProviderOptionDescriptor,
-  ProviderDriverKind,
   type RuntimeMode,
 } from "@t3tools/contracts";
 import type { FxSettings } from "../settings.ts";
@@ -24,7 +24,7 @@ import {
 } from "@t3tools/provider-acp/server/clientPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
-export const FX_DRIVER_KIND = ProviderDriverKind.make("fx");
+export const FX_DRIVER_KIND = T3_INSTRUCTION_DRIVERS.fx;
 /** T3's slug for "Default": the model `fx status` reports, never an fx model id. */
 export const FX_DEFAULT_MODEL_SLUG = "default";
 const FX_PROVIDER_CONFIG_ID = "provider";

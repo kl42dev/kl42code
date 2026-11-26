@@ -1,6 +1,9 @@
 import type {
+  OrchestrationV2ProviderTurn,
   ProviderInstanceId,
   ServerSettings,
+  TurnCost,
+  TurnTokenUsage,
   UsageProviderKind,
   UsageReadError,
   UsageSource,
@@ -46,6 +49,85 @@ export function totalTokens(totals: UsageTokenTotals): number {
 
 export function tokenCount(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+export function providerReportedTurnCost(amount: unknown, currency = "USD"): TurnCost | undefined {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) return undefined;
+  return { amount, currency, source: "providerReported" };
+}
+
+const messageUsageTokenFields = [
+  "input",
+  "output",
+  "cacheRead",
+  "cacheWrite",
+  "reasoning",
+] as const;
+type MessageUsageTokenField = (typeof messageUsageTokenFields)[number];
+
+/** Pi and OMP report disjoint input categories and USD cost on each completed assistant message. */
+export class MessageTurnUsage {
+  readonly #tokens: Partial<Record<MessageUsageTokenField, number>> = {};
+  readonly #models = new Set<string>();
+  #costUsd: number | undefined;
+  #missingCost = false;
+  #missingCounts = false;
+
+  add(usage: unknown, model: string | undefined): void {
+    const sample = (typeof usage === "object" && usage !== null ? usage : {}) as Record<
+      string,
+      unknown
+    >;
+    const cost = sample.cost as { readonly total?: unknown } | null | undefined;
+    const reported = providerReportedTurnCost(cost?.total);
+    if (reported === undefined) this.#missingCost = true;
+    else this.#costUsd = (this.#costUsd ?? 0) + reported.amount;
+
+    for (const field of messageUsageTokenFields) {
+      const count = sample[field];
+      if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) {
+        this.#tokens[field] = (this.#tokens[field] ?? 0) + count;
+      } else if (field === "input" || field === "output") {
+        this.#missingCounts = true;
+      }
+    }
+    if (model !== undefined) this.#models.add(model);
+  }
+
+  finish(
+    status: OrchestrationV2ProviderTurn["status"],
+    hasSubagents: boolean,
+  ): Pick<OrchestrationV2ProviderTurn, "turnTokenUsage" | "cost"> {
+    const { input, output, cacheRead, cacheWrite, reasoning } = this.#tokens;
+    const cost = this.#missingCost ? undefined : providerReportedTurnCost(this.#costUsd);
+    if (Object.keys(this.#tokens).length === 0) return cost === undefined ? {} : { cost };
+
+    const inputTokens =
+      input === undefined ? undefined : input + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    const known = {
+      usageScope: "main_agent",
+      hasSubagents,
+      ...(cacheRead === undefined ? {} : { cachedInputTokens: cacheRead }),
+      ...(cacheWrite === undefined ? {} : { cacheCreationTokens: cacheWrite }),
+      ...(reasoning === undefined
+        ? {}
+        : { reasoningTokens: Math.min(reasoning, output ?? reasoning) }),
+      ...(this.#models.size === 0 ? {} : { models: [...this.#models] }),
+    } as const;
+    const turnTokenUsage: TurnTokenUsage =
+      status === "completed" &&
+      !this.#missingCounts &&
+      inputTokens !== undefined &&
+      output !== undefined
+        ? { ...known, usageStatus: "complete", inputTokens, outputTokens: output }
+        : {
+            ...known,
+            usageStatus: "partial",
+            ...(inputTokens === undefined ? {} : { inputTokens }),
+            ...(output === undefined ? {} : { outputTokens: output }),
+          };
+    return { turnTokenUsage, ...(cost === undefined ? {} : { cost }) };
+  }
 }
 
 export function parseTimestampMs(value: unknown): number | null {

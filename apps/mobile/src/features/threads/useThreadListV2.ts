@@ -29,6 +29,7 @@ function useKeySet(newlineSeparatedKeys: string): ReadonlySet<string> {
 }
 
 type LayoutInput = Parameters<typeof buildThreadListV2Items>[0];
+const subscribeWhileHidden = () => () => {};
 
 /**
  * The React Compiler drops unread dependencies, so pass the expired-grace version through
@@ -46,6 +47,7 @@ function observeInbox(
  * its own memo boundary to preserve the list's identity during unrelated navigation renders.
  */
 export function useThreadListV2(input: {
+  readonly enabled?: boolean;
   readonly threads: LayoutInput["threads"];
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
@@ -70,20 +72,25 @@ export function useThreadListV2(input: {
   /** Labs groups, from `useMobileSidebarGroups().listGroups`; null keeps the plain list. */
   readonly sidebarGroups: SidebarGroupsState | null;
   readonly collapsedSidebarGroupIds: ReadonlyArray<string>;
+  /** Explicit older-settled scopes matching the caller's Code/Chat partition; defaults to projectRefs. */
+  readonly olderSettledScopes?: ReadonlyArray<OlderSettledScope>;
 }) {
-  const { threads, workingShelfEnabled } = input;
+  const { threads, workingShelfEnabled, enabled = true } = input;
   const layoutTime = useMemo(
     () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
     [threads, input.now, input.searchQuery],
   );
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
-    threadListInboxReturns.subscribe,
+    enabled ? threadListInboxReturns.subscribe : subscribeWhileHidden,
     threadListInboxReturns.getSnapshot,
   );
   const inbox = useMemo(
-    () => observeInbox(workingShelfEnabled ? threads : null, inboxVersion),
-    [threads, workingShelfEnabled, inboxVersion],
+    () =>
+      enabled
+        ? observeInbox(workingShelfEnabled ? threads : null, inboxVersion)
+        : threadListInboxReturns,
+    [enabled, threads, workingShelfEnabled, inboxVersion],
   );
   // Compute move availability per section; per-row planning is quadratic.
   const moveAvailability = useMemo(() => {
@@ -124,12 +131,18 @@ export function useThreadListV2(input: {
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const scopes = useMemo(
     () =>
+      input.olderSettledScopes ??
       olderSettledScopes({
         environmentId: input.environmentId,
         projectRefs: input.projectRefs,
         settlementEnvironmentIds: input.settlementEnvironmentIds,
       }),
-    [input.environmentId, input.projectRefs, input.settlementEnvironmentIds],
+    [
+      input.olderSettledScopes,
+      input.environmentId,
+      input.projectRefs,
+      input.settlementEnvironmentIds,
+    ],
   );
   const olderSettledShelf = useOlderSettledShelf({
     scopes,

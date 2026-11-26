@@ -39,13 +39,15 @@ import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPorta
 
 import * as RelayDb from "../db.ts";
 import {
-  relayRegistryAccounts,
   relayRegistryPlacements,
   relayRegistryProjects,
   relayRegistryRevisionFiles,
   relayRegistryRevisions,
 } from "../persistence/schema.ts";
+import { wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
+import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
+import { lockRegistryNamespaces, reserveRegistryRevisions } from "./RegistryStorage.ts";
 
 export class ConnectRegistryPersistenceError extends Schema.TaggedError<ConnectRegistryPersistenceError>()(
   "ConnectRegistryPersistenceError",
@@ -73,6 +75,26 @@ const isDomainError = Schema.is(
 
 // Rows are typed as plain strings; decoding restores the contract brands and rejects corrupt rows.
 const decodeSummary = Schema.decodeUnknownEffect(ConnectRegistryRevisionSummary);
+const decodeStoredSummary = ({
+  publisherUserId,
+  publisherUsername,
+  publisherDisplayName,
+  ...summary
+}: Omit<typeof relayRegistryRevisions.$inferSelect, "userId"> & {
+  readonly publisherDisplayName: string | null;
+}) =>
+  decodeSummary({
+    ...summary,
+    ...(publisherUserId === null || publisherUsername === null
+      ? {}
+      : {
+          publisher: {
+            userId: publisherUserId,
+            username: publisherUsername,
+            ...(publisherDisplayName === null ? {} : { displayName: publisherDisplayName }),
+          },
+        }),
+  });
 const decodeProject = Schema.decodeUnknownEffect(ConnectRegistryProject);
 const decodePlacement = Schema.decodeUnknownEffect(ConnectRegistryPlacement);
 const decodeFile = Schema.decodeUnknownEffect(LibraryRevisionFile);
@@ -96,6 +118,10 @@ interface ProjectWrite extends Account {
   readonly requirePublishedSelection?: boolean;
 }
 
+export const RegistryTeamAuditScope = Context.Reference<
+  { readonly teamId: string; readonly actor: NonNullable<AuditEvent["actor"]> } | undefined
+>("t3code-relay/registry/ConnectRegistry/TeamAuditScope", { defaultValue: () => undefined });
+
 export class ConnectRegistry extends Context.Service<
   ConnectRegistry,
   {
@@ -109,6 +135,7 @@ export class ConnectRegistry extends Context.Service<
       input: Account & {
         readonly packageId: LibraryPackageId;
         readonly request: ConnectRegistryPublishRequest;
+        readonly publisher?: ConnectRegistryRevisionSummary["publisher"];
       },
     ) => Effect.Effect<
       ConnectRegistryPublishResponse,
@@ -220,7 +247,7 @@ const conflict = (
 const notFound = (resource: ConnectRegistryNotFoundError["resource"]) =>
   new ConnectRegistryNotFoundError({ code: "registry_not_found", resource });
 
-const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"], max: number) =>
+export const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"], max: number) =>
   new ConnectRegistryLimitExceededError({ code: "registry_limit_exceeded", limit, max });
 
 const make = Effect.gen(function* () {
@@ -228,6 +255,13 @@ const make = Effect.gen(function* () {
   const { withTransaction } = yield* RelayDb.RelayTransactions;
 
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+
+  const auditTeamChange = Effect.fn("relay.registry.audit_team_change")(function* (
+    event: Omit<AuditEvent, "actor" | "teamId">,
+  ) {
+    const scope = yield* RegistryTeamAuditScope;
+    if (scope) yield* appendAuditEvent(db, { ...event, ...scope });
+  });
 
   /** Domain errors pass through; anything else from the database becomes a persistence error. */
   const persisted =
@@ -243,25 +277,10 @@ const make = Effect.gen(function* () {
 
   /** One writer per account at a time, so quota checks and compare-and-set reads stay current. */
   const inAccountTransaction = <A, E, R>(userId: string, effect: Effect.Effect<A, E, R>) =>
-    withTransaction(
-      db
-        .execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${`connect-registry:${userId}`}, 0))`,
-        )
-        .pipe(Effect.andThen(effect)),
-    );
+    withTransaction(lockRegistryNamespaces(db, [userId]).pipe(Effect.andThen(effect)));
 
   /** Issues the account's next project or placement revision. Call inside the account lock. */
-  const nextRevision = (userId: string) =>
-    db
-      .insert(relayRegistryAccounts)
-      .values({ userId, revisionClock: 1 })
-      .onConflictDoUpdate({
-        target: relayRegistryAccounts.userId,
-        set: { revisionClock: sql`${relayRegistryAccounts.revisionClock} + 1` },
-      })
-      .returning({ revision: relayRegistryAccounts.revisionClock })
-      .pipe(Effect.map((rows) => rows[0]!.revision));
+  const nextRevision = (userId: string) => reserveRegistryRevisions(db, userId);
 
   const revisionColumns = {
     packageId: relayRegistryRevisions.packageId,
@@ -272,12 +291,17 @@ const make = Effect.gen(function* () {
     totalBytes: relayRegistryRevisions.totalBytes,
     sourceEnvironmentId: relayRegistryRevisions.sourceEnvironmentId,
     publishedAt: relayRegistryRevisions.publishedAt,
+    publisherUserId: relayRegistryRevisions.publisherUserId,
+    publisherUsername: relayRegistryRevisions.publisherUsername,
+    publisherDisplayName: wsConnectUsers.displayName,
   };
+  const publisherMatch = eq(relayRegistryRevisions.publisherUserId, wsConnectUsers.userId);
 
   const findRevision = (userId: string, packageId: string, revisionId: string) =>
     db
       .select(revisionColumns)
       .from(relayRegistryRevisions)
+      .leftJoin(wsConnectUsers, publisherMatch)
       .where(
         and(
           eq(relayRegistryRevisions.userId, userId),
@@ -286,7 +310,9 @@ const make = Effect.gen(function* () {
         ),
       )
       .limit(1)
-      .pipe(Effect.flatMap((rows) => (rows[0] ? decodeSummary(rows[0]) : Effect.succeed(null))));
+      .pipe(
+        Effect.flatMap((rows) => (rows[0] ? decodeStoredSummary(rows[0]) : Effect.succeed(null))),
+      );
 
   // Check under the same namespace lock that protects revision deletion.
   const checkPublishedSelection = Effect.fn("relay.registry.check_published_selection")(function* (
@@ -373,6 +399,7 @@ const make = Effect.gen(function* () {
     const rows = yield* db
       .select(revisionColumns)
       .from(relayRegistryRevisions)
+      .leftJoin(wsConnectUsers, publisherMatch)
       .where(
         and(
           eq(relayRegistryRevisions.userId, input.userId),
@@ -383,7 +410,7 @@ const make = Effect.gen(function* () {
       .orderBy(desc(relayRegistryRevisions.publishedAt), asc(relayRegistryRevisions.revisionId))
       .limit(limit + 1)
       .pipe(persisted("list-revisions"));
-    const page = yield* Effect.forEach(rows.slice(0, limit), (row) => decodeSummary(row)).pipe(
+    const page = yield* Effect.forEach(rows.slice(0, limit), decodeStoredSummary).pipe(
       persisted("list-revisions-decode"),
     );
     const last = page.at(-1);
@@ -442,6 +469,8 @@ const make = Effect.gen(function* () {
             totalBytes: revision.totalBytes,
             sourceEnvironmentId: input.request.sourceEnvironmentId ?? null,
             publishedAt,
+            publisherUserId: input.publisher?.userId ?? null,
+            publisherUsername: input.publisher?.username ?? null,
           };
           yield* db.insert(relayRegistryRevisions).values(row);
           yield* db.insert(relayRegistryRevisionFiles).values(
@@ -457,7 +486,13 @@ const make = Effect.gen(function* () {
             })),
           );
           const { userId: _userId, ...summary } = row;
-          return { revision: yield* decodeSummary(summary), created: true };
+          return {
+            revision: yield* decodeStoredSummary({
+              ...summary,
+              publisherDisplayName: input.publisher?.displayName ?? null,
+            }),
+            created: true,
+          };
         }),
       ).pipe(persisted("publish"));
     },
@@ -477,6 +512,7 @@ const make = Effect.gen(function* () {
           content: relayRegistryRevisionFiles.content,
         })
         .from(relayRegistryRevisions)
+        .leftJoin(wsConnectUsers, publisherMatch)
         .leftJoin(
           relayRegistryRevisionFiles,
           and(
@@ -496,16 +532,15 @@ const make = Effect.gen(function* () {
         .pipe(persisted("pull"));
       const first = rows[0];
       if (!first) return yield* notFound("revision");
-      const summary = yield* decodeSummary({
-        packageId: first.packageId,
-        revisionId: first.revisionId,
-        version: first.version,
-        name: first.name,
-        fileCount: first.fileCount,
-        totalBytes: first.totalBytes,
-        sourceEnvironmentId: first.sourceEnvironmentId,
-        publishedAt: first.publishedAt,
-      }).pipe(persisted("pull-decode"));
+      const {
+        path: _path,
+        size: _size,
+        executable: _executable,
+        sha256: _sha,
+        content: _content,
+        ...storedSummary
+      } = first;
+      const summary = yield* decodeStoredSummary(storedSummary).pipe(persisted("pull-decode"));
       // A revision without file rows decodes a null path and fails here as corrupt storage.
       const portableFiles = yield* Effect.forEach(
         rows,
@@ -568,7 +603,7 @@ const make = Effect.gen(function* () {
               eq(relayRegistryRevisionFiles.revisionId, input.revisionId),
             ),
           );
-        const removed = yield* db
+        const [removed] = yield* db
           .delete(relayRegistryRevisions)
           .where(
             and(
@@ -577,8 +612,16 @@ const make = Effect.gen(function* () {
               eq(relayRegistryRevisions.revisionId, input.revisionId),
             ),
           )
-          .returning({ revisionId: relayRegistryRevisions.revisionId });
-        return { removed: removed.length > 0 };
+          .returning({ name: relayRegistryRevisions.name });
+        if (removed) {
+          yield* auditTeamChange({
+            action: "library.revision_remove",
+            targetType: "library_revision",
+            targetId: input.revisionId,
+            details: { packageId: input.packageId, before: { name: removed.name }, after: null },
+          });
+        }
+        return { removed: removed !== undefined };
       }),
     ).pipe(persisted("remove-revision"));
   });
@@ -705,7 +748,14 @@ const make = Effect.gen(function* () {
             updatedAt: at,
           })
           .returning();
-        return { project: yield* toProject(row!, []), created: true };
+        if (!row) return yield* Effect.die("PostgreSQL did not return the new Library project");
+        yield* auditTeamChange({
+          action: "library.project_create",
+          targetType: "library_project",
+          targetId: row.projectId,
+          details: { before: null, after: { name: row.name, revision: row.revision } },
+        });
+        return { project: yield* toProject(row, []), created: true };
       }),
     ).pipe(persisted("register-project"));
   });
@@ -754,6 +804,15 @@ const make = Effect.gen(function* () {
           )
           .returning();
         if (!row) return yield* conflict("revision_mismatch");
+        yield* auditTeamChange({
+          action: "library.project_update",
+          targetType: "library_project",
+          targetId: row.projectId,
+          details: {
+            before: { name: existing.name, revision: existing.revision },
+            after: { name: row.name, revision: row.revision },
+          },
+        });
         return yield* loadProject(input.userId, row);
       }),
     ).pipe(persisted("update-project"));
@@ -786,6 +845,12 @@ const make = Effect.gen(function* () {
               eq(relayRegistryProjects.projectId, input.projectId),
             ),
           );
+        yield* auditTeamChange({
+          action: "library.project_remove",
+          targetType: "library_project",
+          targetId: existing.projectId,
+          details: { before: { name: existing.name, revision: existing.revision }, after: null },
+        });
         return { removed: true };
       }),
     ).pipe(persisted("remove-project"));
@@ -803,6 +868,23 @@ const make = Effect.gen(function* () {
       eq(relayRegistryPlacements.environmentId, input.environmentId),
       eq(relayRegistryPlacements.localProjectId, input.localProjectId),
     );
+
+  const auditPlacement = Effect.fn("relay.registry.audit_placement")(function* (
+    input: {
+      readonly projectId: string;
+      readonly environmentId: string;
+      readonly localProjectId: string;
+    },
+    before: Pick<PlacementRow, "kind" | "revision"> | null,
+    after: Pick<PlacementRow, "kind" | "revision"> | null,
+  ) {
+    yield* auditTeamChange({
+      action: after ? "library.placement_set" : "library.placement_remove",
+      targetType: "library_placement",
+      targetId: input.localProjectId,
+      details: { projectId: input.projectId, environmentId: input.environmentId, before, after },
+    });
+  });
 
   const putPlacement: ConnectRegistry["Service"]["putPlacement"] = Effect.fn(
     "relay.registry.put_placement",
@@ -865,7 +947,9 @@ const make = Effect.gen(function* () {
               updatedAt: at,
             })
             .returning();
-          return { placement: yield* toPlacement(row!), created: true };
+          if (!row) return yield* Effect.die("PostgreSQL did not return the new Library placement");
+          yield* auditPlacement(input, null, { kind: row.kind, revision: row.revision });
+          return { placement: yield* toPlacement(row), created: true };
         }
         if (!existing) return yield* notFound("placement");
         if (existing.revision !== request.expectedRevision) {
@@ -883,6 +967,11 @@ const make = Effect.gen(function* () {
           .where(and(placementKey(input), eq(relayRegistryPlacements.revision, existing.revision)))
           .returning();
         if (!row) return yield* conflict("revision_mismatch");
+        yield* auditPlacement(
+          input,
+          { kind: existing.kind, revision: existing.revision },
+          { kind: row.kind, revision: row.revision },
+        );
         return { placement: yield* toPlacement(row), created: false };
       }),
     ).pipe(persisted("put-placement"));
@@ -895,7 +984,10 @@ const make = Effect.gen(function* () {
       input.userId,
       Effect.gen(function* () {
         const [existing] = yield* db
-          .select({ revision: relayRegistryPlacements.revision })
+          .select({
+            revision: relayRegistryPlacements.revision,
+            kind: relayRegistryPlacements.kind,
+          })
           .from(relayRegistryPlacements)
           .where(placementKey(input))
           .limit(1);
@@ -904,6 +996,7 @@ const make = Effect.gen(function* () {
           return yield* conflict("revision_mismatch", { currentRevision: existing.revision });
         }
         yield* db.delete(relayRegistryPlacements).where(placementKey(input));
+        yield* auditPlacement(input, existing, null);
         return { removed: true };
       }),
     ).pipe(persisted("remove-placement"));

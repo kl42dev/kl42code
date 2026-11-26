@@ -1,7 +1,7 @@
 import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import type { ReactNode } from "react";
-import { act } from "react";
+import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -14,6 +14,19 @@ const { Children, mocks } = vi.hoisted(() => ({
     targets: [] as ReturnType<typeof environment>[],
     readOnly: new Set<string>(),
     projectSelected: false,
+    projectKey: "project",
+    projectMembers: null as ReadonlyArray<{
+      readonly environmentId: string;
+      readonly id: string;
+      readonly workspaceRoot?: string;
+    }> | null,
+    projectContextPolicyProps: [] as Array<{
+      readonly scopeKey: string;
+      readonly isAggregate: boolean;
+      readonly writableCount: number;
+    }>,
+    filterVersion: 0,
+    filterListeners: new Set<() => void>(),
   },
 }));
 
@@ -47,6 +60,19 @@ vi.mock("../../state/preferences", () => ({
 vi.mock("./SessionImportSection", () => ({ SessionImportSection: () => null }));
 vi.mock("./components/AutoSettleDaysField", () => ({ AutoSettleDaysField: () => null }));
 vi.mock("./components/IssueTrackerSection", () => ({ IssueTrackerSection: () => null }));
+vi.mock("./components/ProjectContextPolicySection", () => ({
+  ProjectContextPolicySection: (props: {
+    readonly scopeKey: string;
+    readonly state: { readonly isAggregate: boolean; readonly writableCount: number };
+  }) => {
+    mocks.projectContextPolicyProps.push({
+      scopeKey: props.scopeKey,
+      isAggregate: props.state.isAggregate,
+      writableCount: props.state.writableCount,
+    });
+    return null;
+  },
+}));
 vi.mock("./components/SourceControlProvidersSection", () => ({
   SourceControlProvidersSection: () => null,
 }));
@@ -131,23 +157,38 @@ vi.mock("./components/BranchNamingSettings", () => ({
   },
 }));
 vi.mock("./settings-environment-filter", () => ({
-  useSettingsEnvironmentFilter: () => ({
-    selectedTargets: mocks.targets,
-    projectGroups: [
-      {
-        key: "project",
-        label: "Project",
-        members: mocks.targets.map((target) => ({
-          project: { environmentId: target.environmentId, id: "project" },
-        })),
+  useSettingsEnvironmentFilter: () => {
+    useSyncExternalStore(
+      (listener) => {
+        mocks.filterListeners.add(listener);
+        return () => mocks.filterListeners.delete(listener);
       },
-    ],
-    selectedProjectKey: mocks.projectSelected ? "project" : null,
-    selectedProjectGroup: mocks.projectSelected ? { key: "project", label: "Project" } : undefined,
-    selectedProjectMembers: mocks.projectSelected
-      ? mocks.targets.map((target) => ({ environmentId: target.environmentId, id: "project" }))
-      : [],
-  }),
+      () => mocks.filterVersion,
+    );
+    return {
+      selectedTargets: mocks.targets,
+      projectGroups: [
+        {
+          key: mocks.projectKey,
+          label: "Project",
+          members: mocks.targets.map((target) => ({
+            project: { environmentId: target.environmentId, id: mocks.projectKey },
+          })),
+        },
+      ],
+      selectedProjectKey: mocks.projectSelected ? mocks.projectKey : null,
+      selectedProjectGroup: mocks.projectSelected
+        ? { key: mocks.projectKey, label: "Project" }
+        : undefined,
+      selectedProjectMembers: mocks.projectSelected
+        ? (mocks.projectMembers ??
+          mocks.targets.map((target) => ({
+            environmentId: target.environmentId,
+            id: mocks.projectKey,
+          })))
+        : [],
+    };
+  },
 }));
 
 import {
@@ -182,6 +223,9 @@ beforeEach(() => {
   root = createRoot(container);
   mocks.targets = [environment("local", "Local")];
   mocks.projectSelected = false;
+  mocks.projectKey = "project";
+  mocks.projectMembers = null;
+  mocks.projectContextPolicyProps = [];
   mocks.readOnly = new Set();
   mocks.alert.mockReset();
   mocks.updateSettings.mockReset();
@@ -243,5 +287,57 @@ describe("SettingsServerControlsRouteScreen", () => {
       (button) => button.textContent === "Auto-settle merged threads",
     )!;
     expect(autoSettle.disabled).toBe(true);
+  });
+
+  it("changes the ProjectContextPolicySection scopeKey across project, membership, and checkout switches and keeps aggregate state when a checkout goes offline", () => {
+    const notifyFilter = () => {
+      mocks.filterVersion += 1;
+      for (const listener of mocks.filterListeners) listener();
+    };
+
+    mocks.projectSelected = true;
+    mocks.projectKey = "project-a";
+    mocks.targets = [environment("local", "Local"), environment("remote", "Remote")];
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+
+    mocks.projectKey = "project-b";
+    act(() => notifyFilter());
+
+    // Simulate remote checkout going offline while the aggregate scope still has both members.
+    mocks.projectMembers = [
+      { environmentId: "local", id: "project-b", workspaceRoot: "/work/b-local" },
+      { environmentId: "remote", id: "project-b", workspaceRoot: "/work/b-remote" },
+    ];
+    mocks.targets = [environment("local", "Local")];
+    act(() => notifyFilter());
+
+    // Narrow to the single concrete checkout on local: scopeKey changes AND isAggregate drops to false.
+    mocks.projectMembers = [
+      { environmentId: "local", id: "project-b", workspaceRoot: "/work/b-local" },
+    ];
+    act(() => notifyFilter());
+
+    expect(mocks.projectContextPolicyProps).toEqual([
+      {
+        scopeKey: "project-a|local:project-a,remote:project-a|local:project-a,remote:project-a",
+        isAggregate: true,
+        writableCount: 0,
+      },
+      {
+        scopeKey: "project-b|local:project-b,remote:project-b|local:project-b,remote:project-b",
+        isAggregate: true,
+        writableCount: 0,
+      },
+      {
+        scopeKey: "project-b|local:project-b,remote:project-b|local:project-b",
+        isAggregate: true,
+        writableCount: 0,
+      },
+      {
+        scopeKey: "project-b|local:project-b|local:project-b",
+        isAggregate: false,
+        writableCount: 0,
+      },
+    ]);
   });
 });

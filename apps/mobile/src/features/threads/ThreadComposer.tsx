@@ -17,6 +17,7 @@ import {
   type MessageId,
   type ModelSelection,
   type ProviderInteractionMode,
+  type RuntimeRequestId,
   type ServerConfig as T3ServerConfig,
   type UsageLimitsReport,
 } from "@t3tools/contracts";
@@ -28,7 +29,7 @@ import {
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
-import { useEffect, useEffectEvent, useRef, useState, type RefObject } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from "react";
 import { Keyboard, Platform, View } from "react-native";
 import { composerImageGallery } from "../../lib/composerImageGallery";
 import { filePreviewGallery } from "../../lib/filePreviewGallery";
@@ -83,6 +84,7 @@ import {
 } from "../../components/ComposerToolbar";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import { ComposerModelControl } from "../../components/ComposerModelControl";
+import { ANDROID_MIN_TOUCH_TARGET } from "../../lib/androidControlSizing";
 import {
   composerStripAttachments,
   type DraftComposerFileAttachment,
@@ -97,12 +99,19 @@ import { useComposerTextRole } from "../settings/appearance/useScaledTextRole";
 import type { RemoteClientConnectionState } from "../../lib/connection";
 import { Menu } from "../../components/ui/Menu";
 import {
+  classifyComposerDeliveryCommand,
   composerRunsDraftLocally,
   type ActiveTurnComposerAction,
+  resolveComposerDeliveryState,
+  type ComposerDeliveryDraft,
+  type ComposerDeliveryState,
+  type ComposerDeliverySubmission,
+  type ComposerRunTarget,
 } from "@t3tools/client-runtime/state/composer-dispatch";
-import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import {
   resolveComposerSendPresentation,
+  resolveMobileComposerActions,
+  resolveComposerStopAccessibilityLabel,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
@@ -157,10 +166,11 @@ export interface ThreadComposerProps {
   readonly offersSideChat?: boolean;
   readonly serverConfig: T3ServerConfig | null;
   readonly queueCount: number;
-  readonly activeThreadBusy: boolean;
-  /** Sending declines a pending approval and redirects the agent, so `/side` is plain text. */
-  readonly redirectsApproval: boolean;
+  readonly pendingApprovalIds: ReadonlyArray<RuntimeRequestId>;
+  readonly readPendingApprovalIds: () => ReadonlyArray<RuntimeRequestId>;
+  readonly onApprovalChanged: () => void;
   readonly canStopThread: boolean;
+  readonly cancellingWorktreeSetup?: boolean;
   readonly environmentId: EnvironmentId;
   readonly projectCwd: string | null;
   readonly sendBlockedReason?: string | null;
@@ -171,8 +181,13 @@ export interface ThreadComposerProps {
     readonly saving: boolean;
     readonly onRemoveExistingAttachment: (attachmentId: string) => void;
   } | null;
-  readonly followUpBehavior: FollowUpBehavior;
-  readonly canSteerActiveTurn: boolean;
+  readonly resolveDelivery?: (
+    draft: ComposerDeliveryDraft,
+    runsLocally?: boolean,
+  ) => ComposerDeliveryState;
+  readonly activeRunTarget?: ComposerRunTarget | null;
+  readonly stopPending?: boolean;
+  readonly approvalSubmitLabel?: string | undefined;
   readonly hidden: boolean;
   readonly editorRef?: RefObject<ComposerEditorHandle | null>;
   readonly onChangeDraftMessage: (value: string) => void;
@@ -182,12 +197,14 @@ export interface ThreadComposerProps {
   readonly onNativePasteText: (paste: ComposerTextPaste) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
+  readonly hasInterruptibleRecovery?: boolean;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  readonly resumeBlockedReason?: string | null;
   /** `stillSendable` reports whether the draft is unchanged after any wait before sending. */
   readonly onSendMessage: (
-    followUp?: ActiveTurnComposerAction,
-    stillSendable?: () => boolean,
+    submission: ComposerDeliverySubmission,
+    stillSendable: () => boolean,
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
@@ -210,8 +227,10 @@ const FOLLOW_UP_ACTION_LABEL = {
 
 const FOLLOW_UP_ACTION_SUBTITLE = {
   queue: msg("Run after the current turn"),
-  steer: msg("Interrupt what the agent is doing"),
-  restart: msg("Start the turn over with this message"),
+  steer: msg("Send into the running turn"),
+  restart: msg(
+    "Stop the agent's current work, including work running in the background, and send now",
+  ),
 } as const;
 
 function SendActionButton(props: {
@@ -237,9 +256,7 @@ function SendActionButton(props: {
   if (!presentation.offersFollowUpChoice || presentation.action === null || props.disabled) {
     return button;
   }
-  const actions = [presentation.action, presentation.alternate].filter(
-    (action): action is ActiveTurnComposerAction => action !== null,
-  );
+  const actions = presentation.availableActions;
   return (
     <Menu
       accessibilityLabel={gt("Choose how to send this message")}
@@ -307,17 +324,35 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     context: draftContext,
   } = useComposerDraft(composerDraftKey);
   const queuedEdit = props.queuedEdit ?? null;
+  const hasAttachments = draftAttachments.length > 0;
   const hasContent =
     draftMessage.trim().length > 0 ||
-    draftAttachments.length > 0 ||
+    hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
-  const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
+  const stopThreadAccessibilityLabel = resolveComposerStopAccessibilityLabel(
+    {
+      cancellingWorktreeSetup: props.cancellingWorktreeSetup === true,
+      supportsThreadStop: props.serverConfig?.environment.capabilities.threadStop === true,
+    },
+    messages,
+  );
   const onResumeQueue = props.onResumeQueue;
   const [resumingQueue, setResumingQueue] = useState(false);
-  const showResumeAction =
-    !hasContent && !showStopAction && queuedEdit === null && onResumeQueue !== null;
+  const composerActions = resolveMobileComposerActions({
+    hasContent,
+    canStopThread: props.canStopThread,
+    isEditingQueuedMessage: queuedEdit !== null,
+    canOperateThread: props.canOperateThread,
+    resumingQueue,
+    hasResumeHandler: onResumeQueue !== null,
+    resumeBlockedReason: props.resumeBlockedReason,
+    hasInterruptibleRecovery: props.hasInterruptibleRecovery === true,
+  });
+  const showStopAction = composerActions.showStopAction;
+  const showResumeAction = composerActions.showResumeAction;
+  const isRecoveryBlockedResume = showResumeAction && composerActions.resumeBlockedReason !== null;
   const handleResumeQueue = async () => {
-    if (resumingQueue || onResumeQueue === null) return;
+    if (resumingQueue || onResumeQueue === null || composerActions.resumeDisabled) return;
     setResumingQueue(true);
     await onResumeQueue();
     setResumingQueue(false);
@@ -378,24 +413,52 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     );
   const draftRunsLocally = composerRunsDraftLocally({
     text: draftMessage,
-    holdsOnlyText: draftAttachments.length === 0,
+    holdsOnlyText: !hasAttachments,
     // A redirect's text answers its approval, so `/side` there is that text.
-    sideChat: !props.redirectsApproval,
+    sideChat: props.pendingApprovalIds.length === 0,
     usageLimits: usageLimitsOffered,
     codexFeedback: selectedProviderStatus?.driver === "codex",
     freshSession: props.onFreshSession !== undefined && draftContext === undefined,
   });
-  const sendPresentation = resolveComposerSendPresentation(
-    {
-      editingQueuedMessage: queuedEdit !== null,
-      running: props.activeThreadBusy && !draftRunsLocally,
-      canSteer: props.canSteerActiveTurn,
-      followUpBehavior: props.followUpBehavior,
-      deliveryDeferred:
-        !draftRunsLocally &&
-        (props.connectionState !== "connected" || props.queueCount > 0 || attachmentsUploading),
-    },
-    messages,
+  const draftCommandKind = classifyComposerDeliveryCommand(draftMessage, hasAttachments);
+  const { resolveDelivery, approvalSubmitLabel } = props;
+  const { interactionMode } = props.selectedThread;
+  const editingQueuedMessage = queuedEdit !== null;
+  const deliveryDeferred =
+    !draftRunsLocally &&
+    (props.connectionState !== "connected" || props.queueCount > 0 || attachmentsUploading);
+  const sendPresentation = useMemo(
+    () =>
+      resolveComposerSendPresentation(
+        {
+          editingQueuedMessage,
+          delivery:
+            resolveDelivery?.(
+              {
+                commandKind: draftCommandKind,
+                hasAttachments,
+                modelSelection: currentModelSelection,
+                interactionMode,
+              },
+              draftRunsLocally,
+            ) ?? resolveComposerDeliveryState({ running: false }),
+          approvalSubmitLabel,
+          deliveryDeferred,
+        },
+        messages,
+      ),
+    [
+      editingQueuedMessage,
+      resolveDelivery,
+      draftCommandKind,
+      hasAttachments,
+      currentModelSelection,
+      interactionMode,
+      draftRunsLocally,
+      approvalSubmitLabel,
+      deliveryDeferred,
+      messages,
+    ],
   );
   const sendLabel = sendPresentation.label;
   const openUsageLimits = () => {
@@ -480,6 +543,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   );
   const showsCompactDictation = isVoiceInputPresented;
   const isToolbarVisible = isVoiceInputPresented;
+  const dictationUsesAndroidTouchMinimum =
+    Platform.OS === "android" &&
+    (composerActions.showStopBesideSend ||
+      (isRecoveryBlockedResume && voicePresentation.showsSend));
   const hasEditingAttachments =
     (queuedEdit !== null && queuedEdit.existingAttachments.length > 0) ||
     stripAttachments.length > 0;
@@ -497,6 +564,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const sendBlockedReason =
     (queuedEdit?.saving === true ? gt("Saving…") : null) ??
     props.sendBlockedReason ??
+    (props.stopPending ? gt("Stopping…") : null) ??
     (pendingPastedTextAttachmentCount > 0 ? gt("Attaching pasted text") : null) ??
     attachmentBlockReason;
   const canSend =
@@ -551,10 +619,27 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     settingsSheetPresentation.onEditorFocusChange(false);
     onEditorFocusChange?.(false);
   };
-  const handleSend = async (followUp?: ActiveTurnComposerAction) => {
+  const handleSend = async (
+    oneShotDelivery?: ActiveTurnComposerAction,
+    heldSubmission?: ComposerDeliverySubmission,
+  ) => {
     if (isSubmissionLocked || sendBlockedReason !== null) return;
-    // Sending now would leave a still-converting pasted image out of the turn, so wait for it.
-    if (nativeImageSubmit.deferSend(followUp)) return;
+    if (
+      heldSubmission === undefined &&
+      oneShotDelivery !== undefined &&
+      !sendPresentation.availableActions.includes(oneShotDelivery)
+    )
+      return;
+    const mode = oneShotDelivery ?? sendPresentation.action ?? "auto";
+    const submission = heldSubmission ?? {
+      mode,
+      activeRunTarget:
+        props.pendingApprovalIds.length === 0 && (mode === "steer" || mode === "restart")
+          ? (props.activeRunTarget ?? null)
+          : null,
+      approvalIds: props.pendingApprovalIds,
+    };
+    if (nativeImageSubmit.deferSend(submission)) return;
     if (pendingPastedTextAttachmentCountRef.current > 0) return;
     if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
       if (openUsageLimits()) onChangeDraftMessage("");
@@ -577,7 +662,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
-    const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
+    const sent = await settlePromise(() => onSendMessage(submission, stillSendable));
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {
       console.error("[composer] send failed", squashAtomCommandFailure(sent));
@@ -596,8 +681,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftKey: composerDraftKey,
     readResetGeneration,
     blocked: isSubmissionLocked || sendBlockedReason !== null,
+    readPendingApprovalIds: props.readPendingApprovalIds,
+    onApprovalChanged: props.onApprovalChanged,
     onPasteImages: props.onNativePasteImages,
-    onSubmit: (followUp) => void handleSend(followUp),
+    onSubmit: (submission) => void handleSend(undefined, submission),
   });
 
   const lockedProviderInstanceId = props.canSwitchProvider
@@ -876,7 +963,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                     minWidth:
                       compactEditor.isExpanded ||
                       stripAttachments.length > 0 ||
-                      compactControl !== null
+                      compactControl !== null ||
+                      composerActions.showStopBesideSend ||
+                      (Platform.OS === "android" && isRecoveryBlockedResume)
                         ? 0
                         : INLINE_EDITOR_MIN_WIDTH,
                   },
@@ -1001,13 +1090,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   placeholder={props.placeholder}
                   onFocus={handleFocus}
                   onBlur={handleBlur}
-                  onSubmit={(alternate) =>
-                    void handleSend(
-                      alternate && sendPresentation.alternate !== null
-                        ? sendPresentation.alternate
-                        : undefined,
-                    )
-                  }
+                  onSubmit={(alternate) => {
+                    if (!alternate) void handleSend();
+                    else if (sendPresentation.alternate !== null)
+                      void handleSend(sendPresentation.alternate);
+                  }}
                   submitTitle={sendPresentation.label}
                   alternateSubmitTitle={
                     sendPresentation.alternate === null
@@ -1070,7 +1157,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 {showStopAction ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={gt("Stop agent")}
+                    accessibilityLabel={stopThreadAccessibilityLabel}
                     icon="stop.fill"
                     variant="danger"
                     disabled={!props.canOperateThread}
@@ -1079,19 +1166,38 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 ) : showResumeAction ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={gt("Resume thread")}
+                    enforceAndroidTouchMinimum={isRecoveryBlockedResume}
+                    accessibilityLabel={
+                      composerActions.resumeBlockedReason !== null
+                        ? `${gt("Resume thread")}: ${composerActions.resumeBlockedReason}`
+                        : gt("Resume thread")
+                    }
+                    accessibilityHint={composerActions.resumeBlockedReason ?? undefined}
                     icon="play"
-                    disabled={!props.canOperateThread || resumingQueue}
+                    disabled={composerActions.resumeDisabled}
                     onPress={() => void handleResumeQueue()}
                   />
                 ) : (
-                  <SendActionButton
-                    size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={sendBlockedReason ?? sendLabel}
-                    presentation={sendPresentation}
-                    disabled={!canSend}
-                    onSend={handleSend}
-                  />
+                  <>
+                    {composerActions.showStopBesideSend ? (
+                      <ComposerActionButton
+                        size={usesLargeControls ? "large" : "regular"}
+                        enforceAndroidTouchMinimum
+                        accessibilityLabel={gt("Stop agent")}
+                        icon="stop.fill"
+                        variant="danger"
+                        disabled={!props.canOperateThread}
+                        onPress={props.onStopThread}
+                      />
+                    ) : null}
+                    <SendActionButton
+                      size={usesLargeControls ? "large" : "regular"}
+                      accessibilityLabel={sendBlockedReason ?? sendLabel}
+                      presentation={sendPresentation}
+                      disabled={!canSend}
+                      onSend={handleSend}
+                    />
+                  </>
                 )}
               </View>
             </ComposerDictationDraftContent>
@@ -1104,6 +1210,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
             style={{ position: "absolute", bottom: surfacePaddingVertical, left: 0, right: 0 }}
           >
             <ComposerDictationToolbar
+              height={dictationUsesAndroidTouchMinimum ? ANDROID_MIN_TOUCH_TARGET : undefined}
               showsDictation={isVoiceInputPresented}
               visible={isToolbarVisible}
             >
@@ -1138,7 +1245,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   {showStopAction ? (
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={gt("Stop agent")}
+                      accessibilityLabel={stopThreadAccessibilityLabel}
                       icon="stop.fill"
                       variant="danger"
                       disabled={!props.canOperateThread}
@@ -1147,20 +1254,41 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   ) : showResumeAction && voicePresentation.showsSend ? (
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={gt("Resume thread")}
+                      enforceAndroidTouchMinimum={isRecoveryBlockedResume}
+                      accessibilityLabel={
+                        composerActions.resumeBlockedReason !== null
+                          ? `${gt("Resume thread")}: ${composerActions.resumeBlockedReason}`
+                          : gt("Resume thread")
+                      }
+                      accessibilityHint={composerActions.resumeBlockedReason ?? undefined}
                       icon="play"
-                      disabled={!props.canOperateThread || resumingQueue}
+                      disabled={composerActions.resumeDisabled}
                       onPress={() => void handleResumeQueue()}
                     />
-                  ) : voicePresentation.showsSend ? (
-                    <SendActionButton
-                      size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={sendBlockedReason ?? sendLabel}
-                      presentation={sendPresentation}
-                      disabled={!canSend}
-                      onSend={handleSend}
-                    />
-                  ) : null}
+                  ) : (
+                    <>
+                      {composerActions.showStopBesideSend ? (
+                        <ComposerActionButton
+                          size={usesLargeControls ? "large" : "regular"}
+                          enforceAndroidTouchMinimum
+                          accessibilityLabel={gt("Stop agent")}
+                          icon="stop.fill"
+                          variant="danger"
+                          disabled={!props.canOperateThread}
+                          onPress={props.onStopThread}
+                        />
+                      ) : null}
+                      {voicePresentation.showsSend ? (
+                        <SendActionButton
+                          size={usesLargeControls ? "large" : "regular"}
+                          accessibilityLabel={sendBlockedReason ?? sendLabel}
+                          presentation={sendPresentation}
+                          disabled={!canSend}
+                          onSend={handleSend}
+                        />
+                      ) : null}
+                    </>
+                  )}
                 </View>
               </ComposerToolbarRow>
             </ComposerDictationToolbar>

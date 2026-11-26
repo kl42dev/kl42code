@@ -6,6 +6,8 @@ import * as Path from "effect/Path";
 
 import {
   DEFAULT_SERVER_SETTINGS,
+  MODEL_GATEWAY_DRIVER,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
@@ -13,7 +15,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 import * as ManagedPolicy from "./ManagedPolicy.ts";
-import { disallowedDriverReason, providerHostEnvironment } from "./managedProviders.ts";
+import {
+  disallowedDriverReason,
+  makeManagedProviders,
+  providerHostEnvironment,
+} from "./managedProviders.ts";
 import * as ManagedSettings from "./managedSettings.ts";
 
 it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
@@ -430,6 +436,56 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
       );
       assert.isUndefined(disallowedDriverReason(policy.summary, ProviderDriverKind.make("codex")));
     }),
+  );
+
+  it.each([
+    { harness: "codex", expected: "Allowed" },
+    { harness: "claudeAgent", expected: "Disallowed" },
+  ] as const)(
+    "checks the $harness preset's harness when enabling a project override",
+    ({ harness, expected }) => {
+      const configured = makeManagedProviders(
+        { allowedDrivers: [ProviderDriverKind.make("codex")] },
+        undefined,
+        "darwin",
+      );
+      if (configured._tag !== "Valid") throw new Error(configured.reason);
+      const { providers } = configured;
+      const instanceId = ProviderInstanceId.make("model-gateway-project-fixture");
+      const projectId = ProjectId.make("gateway-project");
+      const selection = { instanceId, model: "glm-5.3" };
+      const current = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [instanceId]: {
+            driver: MODEL_GATEWAY_DRIVER,
+            displayName: "Fixture GLM",
+            enabled: true,
+            config: { version: 1, preset: "glm", harness },
+          },
+        },
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [instanceId]: { enabled: false } } },
+        },
+        sourceControlWriterModelSelection: selection,
+        reviewGuideModelSelection: selection,
+      };
+      const next = {
+        ...current,
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+        },
+      };
+      const effective = providers.applyLimits(next);
+      assert.deepEqual(
+        {
+          projectEnable: providers.vetWrite(current, next)._tag,
+          writer: effective.sourceControlWriterModelSelection,
+          reviewer: effective.reviewGuideModelSelection,
+        },
+        { projectEnable: expected, writer: selection, reviewer: selection },
+      );
+    },
   );
 
   it.effect("refuses provider limits it cannot enforce", () =>

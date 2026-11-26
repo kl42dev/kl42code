@@ -201,16 +201,23 @@ export function acpPermissionDisposition(
   });
 }
 
+export function isAcpMcpToolApprovalElicitation(
+  request: EffectAcpSchema.CreateElicitationRequest,
+  nativeRequestId?: string,
+): boolean {
+  return (
+    request.mode === "form" &&
+    (unknownRecord(request._meta)?.codex_approval_kind === "mcp_tool_call" ||
+      nativeRequestId?.startsWith("mcp_tool_call_approval_") === true)
+  );
+}
+
 export function acpMcpToolApprovalElicitationDisposition(
   runtimePolicy: AcpRuntimePolicy,
   request: EffectAcpSchema.CreateElicitationRequest,
   nativeRequestId?: string,
 ): "ask" | "allow" | undefined {
-  if (
-    request.mode !== "form" ||
-    (unknownRecord(request._meta)?.codex_approval_kind !== "mcp_tool_call" &&
-      nativeRequestId?.startsWith("mcp_tool_call_approval_") !== true)
-  ) {
+  if (!isAcpMcpToolApprovalElicitation(request, nativeRequestId)) {
     return undefined;
   }
   // T3's authenticated MCP endpoint enforces scope; only explicit approval mode needs a user prompt.

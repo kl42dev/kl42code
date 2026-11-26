@@ -3,6 +3,12 @@ import { createContext, useMemo, useState } from "react";
 /** Closes the inspector from its bar: hides the column, or dismisses the sheet. */
 export const InspectorCloseContext = createContext<(() => void) | null>(null);
 
+/**
+ * Whether the native split host is currently showing this inspector column on screen.
+ * Defaults to `true` outside the native split host, where layout metrics govern visibility.
+ */
+export const InspectorColumnVisibleContext = createContext<boolean>(true);
+
 const NO_ROUTES: ReadonlyMap<string, object> = new Map();
 
 /** The options a pane's AppBar sets. External so a write re-renders the bar, not the pane. */

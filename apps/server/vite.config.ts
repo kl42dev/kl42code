@@ -3,6 +3,7 @@ import "vite-plus/test/config";
 import * as NodePath from "node:path";
 import { defineConfig, mergeConfig } from "vite-plus";
 
+import { PI_DURABLE_MANIFEST_DIGEST_ENV } from "../../scripts/pi-durable/build-input.ts";
 import { cliUndiciPlugin } from "../../scripts/lib/cli-undici-plugin.ts";
 
 import baseConfig from "../../vite.config.ts";
@@ -148,6 +149,9 @@ export default mergeConfig(
         js: "#!/usr/bin/env node\n",
       },
       define: {
+        __T3CODE_PI_DURABLE_MANIFEST_SHA256__: JSON.stringify(
+          process.env[PI_DURABLE_MANIFEST_DIGEST_ENV]?.trim() ?? "",
+        ),
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
         __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.T3CODE_RELAY_URL?.trim() ?? ""),

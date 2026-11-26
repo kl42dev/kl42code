@@ -2,13 +2,19 @@ import {
   ContextHandoffId,
   ContextTransferId,
   EventId,
+  GuestStreamEvent,
+  MessageId,
+  OrchestrationV2ThreadProjectionJson,
   OrchestrationV2ThreadStreamItem,
+  ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
@@ -17,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 
+import { teamHostThreadEvent, teamHostThreadProjection } from "../cloud/TeamHostView.ts";
 import {
   buildBoundedThreadStreamSnapshot,
   decideThreadResume,
@@ -26,13 +33,22 @@ import {
   THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES,
   THREAD_RESUME_MAX_REPLAY_EVENTS,
 } from "./ThreadStream.ts";
-import { projectDomainEventForWire } from "./WireProjection.ts";
+import {
+  projectDomainEventForWire,
+  projectStoredEventForWire,
+  projectThreadProjectionForWire,
+} from "./WireProjection.ts";
 
 const NOW = DateTime.makeUnsafe("2026-09-08T00:00:00.000Z");
 const THREAD_ID = ThreadId.make("thread-stream-test");
 const LARGE_PROJECTABLE_OUTPUT_BYTES = 10 * 1_048_576;
 const LARGE_PROJECTABLE_RAW_PAYLOAD_BYTES = 10_486_214;
 const MAX_PROJECTED_DYNAMIC_REPLAY_BYTES = 2_048;
+const encodeProjection = Schema.encodeSync(OrchestrationV2ThreadProjectionJson);
+const encodeThreadStreamItem = Schema.encodeSync(
+  Schema.toCodecJson(OrchestrationV2ThreadStreamItem),
+);
+const encodeGuestStreamEvent = Schema.encodeSync(Schema.toCodecJson(GuestStreamEvent));
 
 function timelineProjection(itemCount: number): OrchestrationV2ThreadProjection {
   const visibleTurnItems: OrchestrationV2ProjectedTurnItem[] = Array.from(
@@ -243,6 +259,86 @@ describe("decideThreadResume", () => {
       }),
     ).toEqual({ mode: "replay", afterSequence: 9, throughSequence: 10 });
   });
+});
+
+it("keeps provider continuation bindings out of client snapshots and run events", () => {
+  const instanceId = ProviderInstanceId.make("codex");
+  const run = {
+    id: RunId.make("provider-wake"),
+    threadId: THREAD_ID,
+    ordinal: 1,
+    providerInstanceId: instanceId,
+    modelSelection: { instanceId, model: "gpt-5" },
+    providerThreadId: ProviderThreadId.make("provider-thread:wire"),
+    userMessageId: MessageId.make("message:wire"),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "starting",
+    requestedAt: NOW,
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+    providerContinuation: {
+      id: ProviderSessionId.make("session:wire"),
+      nativeThreadId: "native-thread:wire",
+      generation: "wire-generation",
+    },
+  } satisfies OrchestrationV2Run;
+  const fixture = timelineProjection(0);
+  const raw = {
+    ...fixture,
+    thread: { ...fixture.thread, modelSelection: run.modelSelection },
+    runs: [run],
+  };
+  const projection = projectThreadProjectionForWire(raw);
+  const full = { kind: "snapshot" as const, snapshotSequence: 1, projection };
+  const bounded = buildBoundedThreadStreamSnapshot({ snapshotSequence: 1, projection: raw });
+  const teamHost = buildBoundedThreadStreamSnapshot({
+    snapshotSequence: 1,
+    projection: teamHostThreadProjection(raw),
+  });
+  const wireBodies: Record<string, unknown> = {
+    "HTTP projection": encodeProjection(projection),
+    "WebSocket full snapshot": encodeThreadStreamItem(full),
+    "WebSocket bounded snapshot": encodeThreadStreamItem(bounded),
+    "Team Host snapshot": encodeThreadStreamItem(teamHost),
+    "linked environment snapshot": encodeThreadStreamItem(bounded),
+    "Guest Share snapshot": encodeGuestStreamEvent({ type: "thread", item: bounded }),
+  };
+  for (const type of ["run.created", "run.updated"] as const) {
+    const event = {
+      id: EventId.make(type),
+      type,
+      threadId: THREAD_ID,
+      occurredAt: NOW,
+      payload: run,
+    };
+    const stored = projectStoredEventForWire({ event, commandId: null, sequence: 2 });
+    const live = { kind: "event" as const, sequence: stored.sequence, event: stored.event };
+    const replay = { ...live, event: projectDomainEventForWire(event) };
+    Object.assign(wireBodies, {
+      [`WebSocket live ${type}`]: encodeThreadStreamItem(live),
+      [`WebSocket replay ${type}`]: encodeThreadStreamItem(replay),
+      [`Team Host live ${type}`]: encodeThreadStreamItem({
+        ...live,
+        event: teamHostThreadEvent(live.event),
+      }),
+      [`Team Host replay ${type}`]: encodeThreadStreamItem({
+        ...replay,
+        event: projectDomainEventForWire(teamHostThreadEvent(event)),
+      }),
+      [`linked environment ${type}`]: encodeThreadStreamItem(live),
+      [`Guest Share ${type}`]: encodeGuestStreamEvent({ type: "thread", item: live }),
+    });
+  }
+  const leakingSurfaces = Object.entries(wireBodies).flatMap(([surface, body]) => {
+    const json = JSON.stringify(body);
+    expect(json).toContain(run.id);
+    return json.includes('"providerContinuation"') ? [surface] : [];
+  });
+  expect(leakingSurfaces).toEqual([]);
+  expect(raw.runs[0]?.providerContinuation).toBe(run.providerContinuation);
 });
 
 describe("compact bounded snapshots", () => {

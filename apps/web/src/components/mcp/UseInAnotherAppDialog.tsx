@@ -54,7 +54,11 @@ import { useEnvironmentScope, useEnvironmentSessionState } from "~/state/session
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useT3ConnectAuthPrompt } from "../clerk/useT3ConnectAuthPrompt";
 import { CommandBlock } from "../CommandBlock";
-import { AccessOption, accessConfig } from "../auth/ConnectAgentSurface";
+import {
+  AccessOption,
+  accessConfig,
+  OUTSIDE_AGENT_READ_ONLY_DESCRIPTION,
+} from "../auth/ConnectAgentSurface";
 import { useAccessEnvironment } from "../settings/useAccessEnvironment";
 import { Button } from "../ui/button";
 import { Dialog } from "../ui/dialog";
@@ -178,13 +182,21 @@ function Wizard({
                   selected={level === access}
                   disabledReason={levels.get(level)}
                   description={
-                    level === "full-access"
-                      ? gt("Runs commands and edits files without asking")
-                      : null
+                    level === "read-only"
+                      ? m(OUTSIDE_AGENT_READ_ONLY_DESCRIPTION)
+                      : level === "full-access"
+                        ? gt("Runs commands and edits files without asking")
+                        : null
                   }
                 />
               ))}
             </RadioGroup>
+            <p className="text-xs text-muted-foreground">
+              <T>
+                Beyond read only, it can start, message and stop threads, and write to connected
+                issue trackers. None of those threads can run with more than the mode you pick.
+              </T>
+            </p>
           </section>
         ) : choice !== null && (hostedApproval || access !== null) ? (
           <ConnectStep

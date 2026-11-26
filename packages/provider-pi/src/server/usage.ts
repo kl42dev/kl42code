@@ -1,3 +1,4 @@
+import { withProviderAgentDirectory } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -131,7 +132,11 @@ export const piUsageReader: ProviderUsageReader<PiSettings, Path.Path> = {
   format: piUsageFormat,
   // Pi model IDs are `<provider>/<rate model>`.
   rateModel: (model) => model.slice(model.indexOf("/") + 1),
-  directories: Effect.fn("piUsageReader.directories")(function* ({ config, environment }) {
+  directories: Effect.fn("piUsageReader.directories")(function* ({
+    config,
+    environment: baseEnvironment,
+  }) {
+    const environment = yield* withProviderAgentDirectory(baseEnvironment, config?.agentDirectory);
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;

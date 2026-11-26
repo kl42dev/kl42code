@@ -1,12 +1,22 @@
-import { useAtomValue } from "@effect/atom-react";
-import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostWorkspaceView,
+  type ToolkitPolicySummaryObservation,
+} from "@t3tools/client-runtime/relay/team-host-settings";
 import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { AgentToolsSection } from "../../threads/AgentToolsSection";
+
+const EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+).pipe(Atom.withLabel("team-host-tools-summary:empty"));
 
 export function TeamHostWorkspace({
   workspace,
@@ -26,13 +36,21 @@ export function TeamHostWorkspace({
     offline: gt("This device is offline."),
     retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
     denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
+    "proof-invalid": gt(
+      "Device proof was rejected. Refresh team servers and reconnect to try again.",
+    ),
+    "relay-internal": gt(
+      "The relay reported an internal error. Refresh team servers and try again.",
+    ),
     unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
   };
 
   return (
     <View className="gap-3 border-t border-border-subtle pt-4">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
-        <Text className="text-sm font-t3-semibold text-foreground">{workspace.label}</Text>
+        <Text className="text-sm font-t3-semibold text-foreground">
+          {workspace.teamLabel ? `${workspace.label} · ${workspace.teamLabel}` : workspace.label}
+        </Text>
         <Button size="compact" onPress={close} label={gt("Back to team servers")} />
       </View>
       {workspace.send === null ? (
@@ -83,9 +101,28 @@ function ThreadConversation({
   readonly threadId: ThreadId;
 }) {
   const gt = useGT();
+  const registry = useContext(RegistryContext);
   const result = useAtomValue(workspace.thread(threadId));
   const connected = workspace.phase === "connected";
   const projection = connected && result._tag === "Success" ? result.value : null;
+  const toolsTarget = useAtomValue(workspace.toolsTarget(threadId));
+  const attributionUnavailable = toolsTarget.kind === "unattributable";
+  const isNativeChild = toolsTarget.kind !== "self";
+  const targetThreadId =
+    toolsTarget.kind === "unattributable" ? threadId : toolsTarget.targetThreadId;
+  const toolsKey = `${workspace.key}:${threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
+  const [expandedToolsKey, setExpandedToolsKey] = useState<string | null>(null);
+  const toolsExpanded = expandedToolsKey === toolsKey;
+  const toolsAtom = workspace.tools(
+    threadId,
+    connected && !attributionUnavailable && toolsExpanded,
+  );
+  const toolsState = useAtomValue(toolsAtom);
+  const toolsSummaryAtom = connected
+    ? workspace.toolsSummary(threadId)
+    : EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM;
+  const collapsedToolsSummary = useAtomValue(toolsSummaryAtom).summary;
+
   return (
     <View className="gap-3">
       {projection ? (
@@ -118,6 +155,21 @@ function ThreadConversation({
             ? gt("Could not load the thread. Reopen it to try again.")
             : gt("Loading thread…")}
         </Text>
+      ) : null}
+      {connected ? (
+        <AgentToolsSection
+          key={toolsKey}
+          state={toolsState}
+          expanded={toolsExpanded}
+          onToggleExpanded={() =>
+            setExpandedToolsKey((current) => (current === toolsKey ? null : toolsKey))
+          }
+          onRefresh={attributionUnavailable ? undefined : () => registry.refresh(toolsAtom)}
+          collapsedSummary={collapsedToolsSummary}
+          environmentLabel={workspace.label}
+          isNativeChild={isNativeChild}
+          attributionUnavailable={attributionUnavailable}
+        />
       ) : null}
       {workspace.send ? (
         <Reply

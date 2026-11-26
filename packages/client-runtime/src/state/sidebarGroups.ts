@@ -1,3 +1,4 @@
+import { recoverySuspendsLiveWork } from "@t3tools/contracts";
 import type { SidebarGroup, SidebarGroupAssignments } from "@t3tools/contracts/settings";
 
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -203,13 +204,14 @@ type StatusThread = Pick<
   | "runtime"
 >;
 
-/** The sidebar's attention states: an approval, a question, a guest message, or a usage limit. */
+/** The sidebar's attention states: an approval, a question, a guest message, blocked recovery, or a usage limit. */
 function threadNeedsAction(thread: StatusThread): boolean {
   return (
     thread.hasPendingApprovals ||
     thread.hasPendingUserInput ||
     thread.pendingSubagentRequest != null ||
     (thread.pendingGuestMessageCount ?? 0) > 0 ||
+    thread.runtime?.managedHostRecovery?.state === "blocked" ||
     (thread.runtime?.status === "failed" && thread.runtime.lastErrorClass === "usage_limit")
   );
 }
@@ -224,7 +226,12 @@ export function resolveSidebarGroupStatus(
   let running = false;
   for (const thread of threads) {
     if (threadNeedsAction(thread)) return "action";
-    if (thread.runtime?.status === "running") running = true;
+    if (
+      thread.runtime?.status === "running" &&
+      !recoverySuspendsLiveWork(thread.runtime.managedHostRecovery)
+    ) {
+      running = true;
+    }
   }
   return running ? "running" : null;
 }

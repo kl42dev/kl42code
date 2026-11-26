@@ -24,6 +24,7 @@ vi.mock(import("./SettingsScopeContext"), async (original) => ({
       environmentId: "env",
       label: "Build workstation",
       serverConfig: {
+        environment: { capabilities: {} },
         keybindings: compileResolvedKeybindingsConfig([
           { command: "composer.sendBackground", key: "mod+alt+enter", when: "false" },
         ]),
@@ -135,16 +136,25 @@ it("unassigns a default shortcut and restores its condition when one is assigned
       const unassigned = screen.getByRole("button", {
         name: "Edit shortcut for Composer: Start in Background: Unassigned",
       });
+      const recorder = screen.getByRole("textbox", {
+        name: "Keybinding for Composer: Start in Background",
+      });
       const save = screen.getByRole("button", { name: "Save" });
       await unassigned.click();
+      await expect.element(recorder).toHaveFocus();
       await userEvent.keyboard("{Control>}{Alt>}j{/Alt}{/Control}");
-      await expect.element(save).toBeVisible();
+      await expect.element(save).toBeEnabled();
       await userEvent.keyboard("{Escape}");
       await expect.element(save).not.toBeInTheDocument();
+      await expect.element(unassigned).toHaveFocus();
 
-      await unassigned.click();
+      await userEvent.keyboard("{Enter}");
+      await expect.element(recorder).toHaveFocus();
       await userEvent.keyboard("{Control>}{Alt>}j{/Alt}{/Control}");
-      await save.click();
+      await expect.element(save).toBeEnabled();
+      await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+      await expect.element(save).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
       expect(mutate).toHaveBeenLastCalledWith({
         environmentId: "env",
         input: expect.objectContaining({

@@ -25,6 +25,7 @@ import * as IssueService from "../../../issue/IssueService.ts";
 import * as IssueTrackerRegistry from "../../../issue/IssueTrackerRegistry.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueService.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { v2PullRequestThread } from "../../../orchestration-v2/testkit/pullRequestFixtures.ts";
 import * as IssueTrackerBindings from "../../../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
@@ -148,12 +149,18 @@ const projectLayer = Layer.mock(ProjectService.ProjectService)({
 const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (
   issues: ReadonlyArray<ThreadIssueLink> = [],
   issueLayer?: Layer.Layer<IssueService.IssueService>,
+  threadManagementLayer: Layer.Layer<ThreadManagementService.ThreadManagementService> = McpToolAccessTestkit.liveThreadsLayer,
 ) {
   const links = yield* Ref.make<ReadonlyArray<ThreadIssueService.LinkThreadIssueInput>>([]);
+  const unlinks = yield* Ref.make<ReadonlyArray<ThreadIssueService.UnlinkThreadIssueInput>>([]);
+  const orchestratorReads = yield* Ref.make(0);
   const layerDependencies = Layer.mergeAll(
     projectLayer,
     Layer.mock(Orchestrator.OrchestratorV2)({
-      getThreadShell: (id) => Effect.succeed(id === THREAD_ID ? makeThread(issues) : null),
+      getThreadShell: (id) =>
+        Ref.update(orchestratorReads, (count) => count + 1).pipe(
+          Effect.as(id === THREAD_ID ? makeThread(issues) : null),
+        ),
     }),
     issueLayer ??
       Layer.mock(IssueService.IssueService)({
@@ -180,9 +187,12 @@ const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (
         Ref.update(links, (recorded) => [...recorded, input]).pipe(
           Effect.as({ alreadyLinked: false }),
         ),
-      unlink: () => Effect.succeed({ wasLinked: true }),
+      unlink: (input) =>
+        Ref.update(unlinks, (recorded) => [...recorded, input]).pipe(
+          Effect.as({ wasLinked: true }),
+        ),
     }),
-    McpToolAccessTestkit.liveThreadsLayer,
+    threadManagementLayer,
   );
   const toolkit = yield* IssuesToolkit.pipe(
     Effect.provide(
@@ -191,10 +201,10 @@ const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (
       ),
     ),
   );
-  const call = <Name extends keyof typeof IssuesToolkit.tools>(
+  const callWithScope = <Name extends keyof typeof IssuesToolkit.tools>(
     name: Name,
     params: Parameters<typeof toolkit.handle<Name>>[1],
-    capabilities: ReadonlyArray<McpInvocationContext.McpCapability> = ["issues"],
+    scope: McpInvocationContext.McpInvocationScope,
   ) =>
     toolkit.handle(name, params).pipe(
       Stream.unwrap,
@@ -202,10 +212,15 @@ const makeHarness = Effect.fn("makeIssuesToolkitHarness")(function* (
       Effect.map(
         (chunk) => chunk.at(-1)!.result as Tool.Success<(typeof IssuesToolkit.tools)[Name]>,
       ),
-      Effect.provideService(McpInvocationContext.McpInvocationContext, invocation(capabilities)),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provide(layerDependencies),
     );
-  return { links, call };
+  const call = <Name extends keyof typeof IssuesToolkit.tools>(
+    name: Name,
+    params: Parameters<typeof toolkit.handle<Name>>[1],
+    capabilities: ReadonlyArray<McpInvocationContext.McpCapability> = ["issues"],
+  ) => callWithScope(name, params, invocation(capabilities));
+  return { links, unlinks, orchestratorReads, call, callWithScope };
 });
 
 describe("issue toolkit handlers", () => {
@@ -439,5 +454,61 @@ describe("issue toolkit handlers", () => {
       const unlinked = yield* harness.call("unlink_issue", { url: detail.url });
       expect(unlinked.wasLinked).toBe(true);
     }),
+  );
+
+  it.effect(
+    "fails closed with IssueThreadNotFoundError when a fenced peer's target appears only on the handler lookup",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [
+            {
+              tracker: GITHUB,
+              host: "github.com",
+              scope: "t3tools/t3code",
+              key: "7",
+              projectId: PROJECT_ID,
+              url: detail.url,
+              source: "manual",
+              linkedAt: "2026-08-10T00:00:00.000Z",
+              displayKey: "#7",
+              title: "Seven",
+            },
+          ],
+          undefined,
+          // Guard lookup sees no thread while OrchestratorV2 (handler's second lookup) sees a live user thread.
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(null),
+          }),
+        );
+        const fencedPeer: McpInvocationContext.McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment-1"),
+          requestNamespace: "client:peer-1",
+          thread: undefined,
+          client: { sessionId: "peer-1", label: "Peer laptop", access: "auto", linked: true },
+          capabilities: new Set(["orchestration", "worktree", "pull-requests", "issues"]),
+          issuedAt: 1,
+        };
+
+        const linkError = yield* harness
+          .callWithScope("link_issue", { threadId: THREAD_ID, url: detail.url }, fencedPeer)
+          .pipe(Effect.flip);
+        expect(linkError).toMatchObject({
+          _tag: "IssueThreadNotFoundError",
+          threadId: THREAD_ID,
+        });
+
+        const unlinkError = yield* harness
+          .callWithScope("unlink_issue", { threadId: THREAD_ID, url: detail.url }, fencedPeer)
+          .pipe(Effect.flip);
+        expect(unlinkError).toMatchObject({
+          _tag: "IssueThreadNotFoundError",
+          threadId: THREAD_ID,
+        });
+
+        expect(yield* Ref.get(harness.orchestratorReads)).toBe(0);
+        expect(yield* Ref.get(harness.links)).toEqual([]);
+        expect(yield* Ref.get(harness.unlinks)).toEqual([]);
+      }),
   );
 });

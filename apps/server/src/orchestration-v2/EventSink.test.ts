@@ -1,25 +1,376 @@
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
+  MessageId,
+  NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunAttemptId,
   RunId,
   ThreadId,
+  ThreadTaskKey,
+  ThreadTaskRequestId,
+  TurnItemId,
+  type ContextPolicyAttachment,
+  OrchestrationV2ThreadProjectionJson,
   type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
+import * as ThreadTaskStopStore from "./ThreadTaskStopStore.ts";
+import * as ThreadViewers from "./ThreadViewers.ts";
+import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import {
+  piDurablePresentationFixtures,
+  piDurablePresentationNotice,
+} from "./testkit/PiDurableRecoveryPresentationFixtures.ts";
+import {
+  projectDomainEventForWire,
+  projectStoredEventForWire,
+  projectThreadProjectionForWire,
+} from "./WireProjection.ts";
 
 const layer = EventSink.layer.pipe(
   Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+  Layer.provideMerge(Sqlite.layerMemory),
+);
+
+const sharedStoresLayer = Layer.mergeAll(
+  CommandReceiptStore.layer,
+  EffectOutbox.layer,
+  EventStore.layer,
+  ProjectionStore.layer,
+  ProjectStore.layer,
+  TurnItemPositionStore.layer,
+  ThreadViewers.layer,
+  ThreadTaskStopStore.ThreadTaskStopStore.layer,
+);
+const sharedLayer = EventSink.layerFromStores.pipe(
+  Layer.provideMerge(sharedStoresLayer),
   Layer.provide(Sqlite.layerMemory),
+);
+const encodeThreadProjection = Schema.encodeEffect(OrchestrationV2ThreadProjectionJson);
+const decodeThreadProjection = Schema.decodeEffect(OrchestrationV2ThreadProjectionJson);
+const decodeLegacyNotice = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    type: Schema.Literal("system_notice"),
+    message: Schema.String,
+    level: Schema.String,
+  }),
+);
+
+it.effect(
+  "replays recovery notices and a queued steer handoff with their original item identities",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const store = yield* EventStore.EventStoreV2;
+      const at = DateTime.makeUnsafe("2026-11-24T00:00:00Z");
+      const threadId = ThreadId.make("durable-presentation");
+      const instanceId = ProviderInstanceId.make("piDurable_fixture");
+      const modelSelection = { instanceId, model: "fixture" };
+      const original: OrchestrationV2Run = {
+        id: RunId.make("durable-original"),
+        threadId,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId: null,
+        userMessageId: MessageId.make("original-input"),
+        rootNodeId: null,
+        activeAttemptId: RunAttemptId.make("durable-attempt"),
+        status: "running",
+        requestedAt: at,
+        startedAt: at,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      const cases = piDurablePresentationFixtures({
+        threadId,
+        runId: original.id,
+        attemptId: RunAttemptId.make("durable-attempt"),
+      });
+      const base = { threadId, occurredAt: at };
+      const thread: OrchestrationV2AppThread = {
+        id: threadId,
+        title: "Pi Durable recovery presentation",
+        projectId: ProjectId.make("durable-project"),
+        providerInstanceId: instanceId,
+        modelSelection,
+        createdBy: "user",
+        creationSource: "web",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: at,
+        updatedAt: at,
+        archivedAt: null,
+        deletedAt: null,
+        settledAt: null,
+        settledOverride: null,
+        lastVisitedAt: null,
+      };
+      const steerMessage: OrchestrationV2ConversationMessage = {
+        id: MessageId.make("late-steer-message"),
+        threadId,
+        runId: original.id,
+        nodeId: null,
+        role: "user",
+        text: "Check the next case.",
+        attachments: [],
+        streaming: false,
+        createdAt: at,
+        updatedAt: at,
+        createdBy: "user",
+        creationSource: "web",
+      };
+      const steerItem = {
+        id: TurnItemId.make("late-steer-item"),
+        threadId,
+        runId: original.id,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        title: null,
+        status: "completed",
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+        type: "user_message",
+        messageId: steerMessage.id,
+        inputIntent: "steer",
+        text: steerMessage.text,
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+      } as const satisfies OrchestrationV2TurnItem;
+      const putRun = (id: string, payload: OrchestrationV2Run) => ({
+        ...base,
+        id: EventId.make(id),
+        type: "run.updated" as const,
+        payload,
+      });
+      yield* sink.write({
+        events: [
+          { ...base, id: EventId.make("created"), type: "thread.created", payload: thread },
+          putRun("reconnecting", { ...original, managedHostRecovery: cases.reconnecting.run }),
+          { ...base, id: EventId.make("steer"), type: "message.updated", payload: steerMessage },
+          {
+            ...base,
+            id: EventId.make("steer-item"),
+            type: "turn-item.updated",
+            payload: steerItem,
+          },
+        ],
+      });
+      const reconnecting = yield* projections.getThreadSnapshot(threadId);
+      assert.deepEqual(
+        reconnecting.projection.runs[0]?.managedHostRecovery,
+        cases.reconnecting.run,
+      );
+      const reconnectingShell = yield* projections.getThreadShell(threadId);
+      assert.deepEqual(reconnectingShell?.managedHostRecovery, cases.reconnecting.run);
+      assert.isNull(reconnectingShell?.activityRunStatus);
+      assert.isNull(reconnectingShell?.activityRunStartedAt);
+      assert.equal(reconnectingShell?.activeRunId, original.id);
+      yield* sink.write({ events: [putRun("reconnected", original)] });
+      const connected = yield* projections.getThreadSnapshot(threadId);
+      assert.isUndefined(connected.projection.runs[0]?.managedHostRecovery);
+      assert.isEmpty(
+        connected.projection.turnItems.filter((item) => item.type === "system_notice"),
+      );
+
+      // A queued Pi Durable failure hold must not suppress an independently live Codex run in the shell.
+      const mixedThreadId = ThreadId.make("mixed-provider-thread");
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const codexRun: OrchestrationV2Run = {
+        ...original,
+        id: RunId.make("running-codex"),
+        threadId: mixedThreadId,
+        providerInstanceId: codexInstanceId,
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      };
+      const queuedPiHold: OrchestrationV2Run = {
+        ...original,
+        id: RunId.make("queued-pi-hold"),
+        threadId: mixedThreadId,
+        ordinal: 2,
+        activeAttemptId: null,
+        startedAt: null,
+        status: "queued",
+        queueHeld: true,
+        managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...base,
+            id: EventId.make("mixed-created"),
+            threadId: mixedThreadId,
+            type: "thread.created",
+            payload: {
+              ...thread,
+              id: mixedThreadId,
+              providerInstanceId: codexInstanceId,
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+            },
+          },
+          {
+            ...base,
+            id: EventId.make("mixed-codex-running"),
+            threadId: mixedThreadId,
+            runId: codexRun.id,
+            type: "run.updated",
+            payload: codexRun,
+          },
+          {
+            ...base,
+            id: EventId.make("mixed-pi-queued-hold"),
+            threadId: mixedThreadId,
+            runId: queuedPiHold.id,
+            type: "run.updated",
+            payload: queuedPiHold,
+          },
+        ],
+      });
+      const mixedShell = yield* projections.getThreadShell(mixedThreadId);
+      const mixedProjection = (yield* projections.getThreadSnapshot(mixedThreadId)).projection;
+      const mixedInMemoryShell = ProjectionStore.threadShellFromProjection(mixedProjection);
+      for (const shell of [mixedShell, mixedInMemoryShell]) {
+        assert.equal(shell?.activeRunId, codexRun.id);
+        assert.equal(shell?.activityRunStatus, "running");
+        assert.isNotNull(shell?.activityRunStartedAt);
+        assert.isUndefined(shell?.managedHostRecovery);
+      }
+
+      const warning = piDurablePresentationNotice({
+        run: original,
+        noticeCode: "pi-durable-shell-teardown-unconfirmed",
+        itemId: "durable-thread-crashed-launch-warning",
+        eventId: "crashed-launch-warning",
+        at,
+      });
+      const followUp: OrchestrationV2Run = {
+        ...original,
+        id: RunId.make("durable-follow-up"),
+        ordinal: 2,
+        userMessageId: steerMessage.id,
+        activeAttemptId: null,
+        startedAt: null,
+        status: "queued",
+      };
+      yield* sink.write({
+        events: [
+          warning,
+          putRun("finished-original", { ...original, status: "completed", completedAt: at }),
+          putRun("queued-follow-up", followUp),
+          {
+            ...base,
+            id: EventId.make("move-steer"),
+            type: "message.updated",
+            payload: { ...steerMessage, runId: followUp.id },
+          },
+          {
+            ...base,
+            id: EventId.make("hidden-steer"),
+            type: "turn-item.updated",
+            payload: {
+              ...steerItem,
+              runId: followUp.id,
+              inputIntent: "queued_turn",
+              status: "pending",
+            },
+          },
+        ],
+      });
+      const queued = yield* projections.getThreadSnapshot(threadId);
+      assert.isFalse(
+        queued.projection.visibleTurnItems.some((row) => row.item.id === steerItem.id),
+      );
+      assert.isUndefined(queued.projection.runs.find((run) => run.id === followUp.id)?.queueHeld);
+
+      yield* sink.write({
+        events: [
+          { ...warning, id: EventId.make("replayed-warning") },
+          putRun("started-follow-up", { ...followUp, status: "running", startedAt: at }),
+          {
+            ...base,
+            id: EventId.make("visible-steer"),
+            type: "turn-item.updated",
+            payload: { ...steerItem, runId: followUp.id, inputIntent: "queued_turn" },
+          },
+        ],
+      });
+      const replay = yield* store
+        .read({ afterSequence: queued.snapshotSequence, threadId })
+        .pipe(Stream.map(projectStoredEventForWire), Stream.runCollect);
+      assert.deepEqual(
+        replay.flatMap(({ event }) =>
+          event.type === "turn-item.updated" ? [event.payload.id] : [],
+        ),
+        [warning.payload.id, steerItem.id],
+      );
+
+      const fresh = (yield* projections.getThreadSnapshot(threadId)).projection;
+      const wire = yield* encodeThreadProjection(projectThreadProjectionForWire(fresh));
+      const reopened = yield* decodeThreadProjection(wire);
+      assert.deepEqual(
+        reopened.visibleTurnItems.map(({ item }) => [item.id, item.runId, item.type]),
+        [
+          [warning.payload.id, original.id, "system_notice"],
+          [steerItem.id, followUp.id, "user_message"],
+        ],
+      );
+      assert.deepEqual(
+        reopened.messages.filter(({ id }) => id === steerMessage.id).map(({ runId }) => runId),
+        [followUp.id],
+      );
+      const notice = wire.turnItems.find((item) => item.type === "system_notice");
+      assert.equal(notice?.noticeCode, warning.payload.noticeCode);
+      assert.deepEqual(yield* decodeLegacyNotice(notice), {
+        type: "system_notice",
+        level: "warning",
+        message: warning.payload.message,
+      });
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect("rejects a planned fork whose source was deleted before it committed", () =>
@@ -106,4 +457,1133 @@ it.effect("rejects a planned fork whose source was deleted before it committed",
     const missing = yield* projections.getThread(targetId).pipe(Effect.flip);
     assert.instanceOf(missing, ProjectionStore.ProjectionStoreThreadNotFoundError);
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect("persists caller-normalized session and error events and user prose verbatim", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const eventStore = yield* EventStore.EventStoreV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("sink-scrub-thread");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const thread: OrchestrationV2AppThread = {
+      id: threadId,
+      projectId: ProjectId.make("project"),
+      title: "Scrub direct writes",
+      createdBy: "user",
+      creationSource: "web",
+      providerInstanceId,
+      modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      lastVisitedAt: null,
+    };
+    const session: OrchestrationV2ProviderSession = {
+      id: ProviderSessionId.make("session:sink-scrub"),
+      driver: ProviderDriverKind.make("pi"),
+      providerInstanceId,
+      status: "ready",
+      cwd: "/tmp",
+      model: "gpt-5",
+      capabilities: CodexProviderCapabilitiesV2,
+      extensionStatuses: [{ key: "ext:1", text: "Ext data:image/png;base64,U0lOS0VYVA==" }],
+      createdAt: now,
+      updatedAt: now,
+      lastError: "Err data:image/png;base64,U0lOS0VSUg==",
+    };
+    const queuedError: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("turn-item:queued-error"),
+      threadId,
+      runId: RunId.make("run:queued"),
+      nodeId: NodeId.make("node:queued"),
+      providerThreadId: ProviderThreadId.make("pt:queued"),
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "failed",
+      title: "Queued provider could not start",
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "error",
+      failure: {
+        class: "unknown",
+        message: "Queued failure data:image/png;base64,UVVFVUVEQ0FOQVJZ",
+        code: "queued_start_failed",
+        retryable: null,
+      },
+    };
+    const userSteerNotice: OrchestrationV2TurnItem = {
+      id: TurnItemId.make("turn-item:unread-steer"),
+      threadId,
+      runId: RunId.make("run:queued"),
+      nodeId: NodeId.make("node:queued"),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "completed",
+      title: "Steer delivery not confirmed",
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "system_notice",
+      message: 'Resend it if needed: "data:image/png;base64,VVNFUlBST1NF"',
+    };
+
+    yield* sink.writeWithEffects({
+      events: [
+        {
+          id: EventId.make("evt:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: thread,
+        },
+        {
+          id: EventId.make("evt:session"),
+          type: "provider-session.updated",
+          threadId,
+          driver: session.driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: session,
+        },
+        {
+          id: EventId.make("evt:queued-error"),
+          type: "turn-item.updated",
+          threadId,
+          runId: queuedError.runId!,
+          nodeId: queuedError.nodeId!,
+          providerInstanceId,
+          occurredAt: now,
+          payload: queuedError,
+        },
+        {
+          id: EventId.make("evt:user-steer"),
+          type: "turn-item.updated",
+          threadId,
+          runId: userSteerNotice.runId!,
+          nodeId: userSteerNotice.nodeId!,
+          providerInstanceId,
+          occurredAt: now,
+          payload: userSteerNotice,
+        },
+      ],
+      effects: [],
+    });
+
+    const stored = yield* eventStore.read({ threadId }).pipe(Stream.runCollect);
+    const storedJson = JSON.stringify(Array.from(stored, (entry) => entry.event));
+    assert.deepEqual(
+      ["U0lOS0VYVA==", "U0lOS0VSUg==", "UVVFVUVEQ0FOQVJZ", "VVNFUlBST1NF"].map((canary) =>
+        storedJson.includes(canary),
+      ),
+      [true, true, true, true],
+    );
+
+    const storedEvents = Array.from(stored, (entry) => entry.event);
+    const storedSession = storedEvents.find((entry) => entry.type === "provider-session.updated");
+    assert.equal(
+      storedSession?.type === "provider-session.updated" ? storedSession.payload.lastError : null,
+      session.lastError,
+    );
+    assert.deepEqual(
+      storedSession?.type === "provider-session.updated"
+        ? storedSession.payload.extensionStatuses
+        : null,
+      session.extensionStatuses,
+    );
+
+    const projection = yield* projections.getThreadRecords(threadId, ["turnItems"]);
+    const projectedError = projection.turnItems.find((entry) => entry.id === queuedError.id);
+    assert.equal(
+      projectedError?.type === "error" ? projectedError.failure.message : null,
+      queuedError.failure.message,
+    );
+    const projectedNotice = projection.turnItems.find((entry) => entry.id === userSteerNotice.id);
+    assert.equal(
+      projectedNotice?.type === "system_notice" ? projectedNotice.message : null,
+      userSteerNotice.message,
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect("rolls back an interrupted durable unit and skips replay of a committed boundary", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("durable-unit");
+    const runId = RunId.make("durable-unit-run");
+    const attemptId = RunAttemptId.make("durable-unit-attempt");
+    const providerInstanceId = ProviderInstanceId.make("private-pi");
+    const effectId = "effect:durable-unit:start";
+    const owner = { epoch: "10000000-0000-4000-8000-000000000001", controllerGeneration: 1 };
+    const binding = { storageId: "20000000-0000-4000-8000-000000000001", conversationId: 1 };
+    const thread: OrchestrationV2AppThread = {
+      id: threadId,
+      projectId: ProjectId.make("project"),
+      title: "Initial",
+      createdBy: "user",
+      creationSource: "web",
+      providerInstanceId,
+      modelSelection: { instanceId: providerInstanceId, model: "fixture" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      lastVisitedAt: null,
+    };
+    const run: OrchestrationV2Run = {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId,
+      modelSelection: thread.modelSelection,
+      userMessageId: MessageId.make("durable-unit-message"),
+      activeAttemptId: attemptId,
+      providerThreadId: null,
+      rootNodeId: NodeId.make("durable-unit-root"),
+      status: "running",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("create-durable-unit"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: thread,
+        },
+        {
+          id: EventId.make("start-durable-unit"),
+          type: "run.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: run,
+        },
+      ],
+    });
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_deliveries
+        (effect_id, operation, thread_id, instance_id, run_id, attempt_id, storage_id,
+          conversation_id, phase, owner_epoch, controller_generation)
+      VALUES (${effectId}, 'start', ${threadId}, ${providerInstanceId}, ${runId}, ${attemptId},
+        ${binding.storageId}, ${binding.conversationId}, 'admitted', ${owner.epoch}, ${owner.controllerGeneration})
+    `;
+    const input = {
+      version: 1,
+      effectId,
+      binding,
+      owner,
+      sourceId: "fixture-page:1",
+      digest: "a".repeat(64),
+      from: null,
+      to: { token: "barrier:1", rawEntry: 18, revision: 1 },
+      nativeCursor: { epoch: owner.epoch, sequence: 12 },
+    } as const;
+    const write = sink.writeWithEffects({
+      events: [
+        {
+          id: EventId.make("durable-unit-update"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...thread, title: "Committed" },
+        },
+      ],
+      effects: [
+        {
+          id: "durable-unit-cleanup",
+          commandId: CommandId.make("durable-unit-cleanup"),
+          threadId,
+          request: { type: "preview.cleanup" },
+        },
+      ],
+    });
+    const before = yield* sink.latestSequence({ threadId });
+    const cut = yield* sink
+      .commitPiDurableUnit(
+        { boundary: input },
+        write.pipe(Effect.andThen(Effect.fail("fixture cut"))),
+      )
+      .pipe(Effect.flip);
+    assert.equal(cut, "fixture cut");
+    assert.equal((yield* projections.getThread(threadId)).title, "Initial");
+    assert.equal(yield* sink.latestSequence({ threadId }), before);
+    assert.isNull(yield* sink.getPiDurableCursor(effectId, binding));
+    assert.deepEqual(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`, []);
+
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: input, ownedConversations: [2] }, write),
+      "committed",
+    );
+    assert.equal((yield* projections.getThread(threadId)).title, "Committed");
+    assert.deepInclude(yield* sink.getPiDurableCursor(effectId, binding), {
+      nativeCursor: input.nativeCursor,
+    });
+    assert.deepEqual(yield* sql`SELECT raw_entry FROM orchestration_v2_pi_durable_cursors`, [
+      { raw_entry: 18 },
+    ]);
+    assert.deepEqual(yield* sql`SELECT effect_id FROM orchestration_v2_effect_outbox`, [
+      { effect_id: "durable-unit-cleanup" },
+    ]);
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: input }, Effect.die("Replay rewrote the unit")),
+      "duplicate",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
+        { boundary: { ...input, digest: "c".repeat(64) } },
+        Effect.die("Conflicting replay rewrote the unit"),
+      ),
+      "conflict",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
+        {
+          boundary: { ...input, owner: { ...owner, controllerGeneration: 2 } },
+        },
+        Effect.die("Stale owner rewrote the unit"),
+      ),
+      "conflict",
+    );
+    const { nativeCursor, ...page } = input;
+    const next = {
+      ...page,
+      sourceId: "fixture-page:2",
+      digest: "b".repeat(64),
+      from: input.to,
+      to: { token: "barrier:2", rawEntry: 36, revision: 2 },
+    };
+    assert.equal(
+      yield* sink.commitPiDurableUnit(
+        { boundary: { ...next, nativeCursor: { ...nativeCursor, sequence: 11 } } },
+        Effect.die("An older feed position rewrote the unit"),
+      ),
+      "conflict",
+    );
+    assert.equal(yield* sink.commitPiDurableUnit({ boundary: next }, Effect.void), "committed");
+    assert.deepInclude(yield* sink.getPiDurableCursor(effectId, binding), { nativeCursor });
+    assert.deepEqual(yield* sql`SELECT raw_entry FROM orchestration_v2_pi_durable_cursors`, [
+      { raw_entry: 36 },
+    ]);
+    const child = { ...input, binding: { ...binding, conversationId: 2 } };
+    const grandchild = { ...input, binding: { ...binding, conversationId: 3 } };
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: grandchild }, Effect.void),
+      "conflict",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: child, ownedConversations: [3] }, Effect.void),
+      "committed",
+    );
+    assert.equal(
+      yield* sink.commitPiDurableUnit({ boundary: grandchild }, Effect.void),
+      "committed",
+    );
+  }).pipe(Effect.provide(layer)),
+);
+
+const makeBindingWatermarkFixture = (now: DateTime.Utc) => {
+  const threadId = ThreadId.make("binding-watermark-thread");
+  const providerInstanceId = ProviderInstanceId.make("claudeAgent");
+  const driver = ProviderDriverKind.make("claudeAgent");
+  const modelSelection = { instanceId: providerInstanceId, model: "claude-sonnet-4-6" };
+  const attachment: ContextPolicyAttachment = {
+    providerSessionId: ProviderSessionId.make("watermark-session"),
+    providerThreadId: ProviderThreadId.make("watermark-provider-thread"),
+    nativeThreadId: "watermark-native-thread",
+    generation: "watermark-generation",
+  };
+  const threadCreated: OrchestrationV2DomainEvent = {
+    id: EventId.make("watermark-thread-created"),
+    type: "thread.created",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: threadId,
+      projectId: ProjectId.make("watermark-project"),
+      title: "Binding watermark",
+      createdBy: "user",
+      creationSource: "web",
+      providerInstanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      lastVisitedAt: null,
+    },
+  };
+  const snapshot = (input: {
+    readonly id: string;
+    readonly epoch?: number;
+    readonly status?: "active" | "idle";
+    readonly lastRunOrdinal?: number;
+    readonly withBinding?: boolean;
+  }): OrchestrationV2DomainEvent => ({
+    id: EventId.make(input.id),
+    type: "provider-thread.updated",
+    threadId,
+    driver,
+    providerInstanceId,
+    occurredAt: now,
+    payload: {
+      id: attachment.providerThreadId,
+      driver,
+      providerInstanceId,
+      providerSessionId: attachment.providerSessionId,
+      appThreadId: threadId,
+      ownerNodeId: null,
+      nativeThreadRef: { driver, nativeId: attachment.nativeThreadId, strength: "strong" },
+      nativeConversationHeadRef: null,
+      status: input.status ?? "idle",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: input.lastRunOrdinal ?? 1,
+      handoffIds: [],
+      forkedFrom: null,
+      pendingBackgroundTasks: [],
+      contextUsage: null,
+      nativeMetadata: null,
+      goal: null,
+      ...(input.withBinding === false
+        ? {}
+        : {
+            contextPolicyBinding: {
+              key: { source: "baseline" },
+              basis: { modelSelection, windowTokens: 200_000 },
+              attachment,
+              ...(input.epoch === undefined ? {} : { epoch: input.epoch }),
+              result: { status: "applied", target: { mode: "threshold", atTokens: 100_000 } },
+            },
+          }),
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
+  return { threadId, attachment, threadCreated, snapshot };
+};
+
+it.effect(
+  "keeps the binding epoch watermark on the stored row across rebinds, unbound writes, unrelated invalidations, and replay",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const replay = yield* ProjectionReplay.ProjectionReplay;
+      const now = yield* DateTime.now;
+      const { threadId, attachment, threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+      const projected = () =>
+        projections
+          .getThreadRecords(threadId, ["providerThreads"])
+          .pipe(
+            Effect.map((records) =>
+              records.providerThreads.find((entry) => entry.id === attachment.providerThreadId),
+            ),
+          );
+
+      yield* sink.write({ events: [threadCreated] });
+
+      // 1. Stale write before a fresh rebind contributes its other fields without restoring the cleared binding.
+      const delayedEpoch1BeforeRebind = snapshot({
+        id: "evt-delayed-1-before-rebind",
+        epoch: 1,
+        status: "idle",
+        lastRunOrdinal: 2,
+      });
+      yield* sink.write({
+        events: [snapshot({ id: "evt-orig-1", epoch: 1, status: "active", lastRunOrdinal: 1 })],
+      });
+      const [cleared1] = yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("evt-clear-1"),
+        threadId,
+        attachment,
+        throughEpoch: 1,
+        occurredAt: now,
+      });
+      assert.equal(
+        cleared1?.event.type === "provider-thread.updated"
+          ? cleared1.event.preserveActiveProviderThread
+          : undefined,
+        true,
+      );
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // An unbound update between clear and stale write must not wipe the stored epoch watermark.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-unbound-between",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 1,
+          }),
+        ],
+      });
+      yield* sink.write({ events: [delayedEpoch1BeforeRebind] });
+      const afterStaleBeforeRebind = yield* projected();
+      assert.isUndefined(afterStaleBeforeRebind?.contextPolicyBinding);
+      assert.equal(afterStaleBeforeRebind?.status, "idle");
+      assert.equal(afterStaleBeforeRebind?.lastRunOrdinal, 2);
+
+      // 2. Stale write after a fresh rebind contributes its other fields and leaves the newer binding intact.
+      yield* sink.write({
+        events: [snapshot({ id: "evt-rebind-2", epoch: 2, status: "active", lastRunOrdinal: 2 })],
+      });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 2);
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-delayed-1-after-rebind",
+            epoch: 1,
+            status: "idle",
+            lastRunOrdinal: 3,
+          }),
+        ],
+      });
+      const afterStaleAfterRebind = yield* projected();
+      assert.equal(afterStaleAfterRebind?.contextPolicyBinding?.epoch, 2);
+      assert.equal(afterStaleAfterRebind?.status, "idle");
+      assert.equal(afterStaleAfterRebind?.lastRunOrdinal, 3);
+
+      // 3. Stale writer held across 4,096 unrelated invalidations stays blocked (no FIFO eviction).
+      const heldEpoch3 = snapshot({
+        id: "evt-delayed-3",
+        epoch: 3,
+        status: "idle",
+        lastRunOrdinal: 4,
+      });
+      yield* sink.write({
+        events: [snapshot({ id: "evt-orig-3", epoch: 3, status: "active", lastRunOrdinal: 3 })],
+      });
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("evt-clear-3"),
+        threadId,
+        attachment,
+        throughEpoch: 3,
+        occurredAt: now,
+      });
+      for (let index = 0; index < 4_096; index += 1) {
+        yield* sink.invalidateContextPolicyBinding({
+          eventId: EventId.make(`evt-unrelated-clear-${index}`),
+          threadId,
+          attachment: {
+            providerSessionId: ProviderSessionId.make(`other-session-${index}`),
+            providerThreadId: ProviderThreadId.make(`other-provider-thread-${index}`),
+            nativeThreadId: `other-native-thread-${index}`,
+            generation: `other-generation-${index}`,
+          },
+          throughEpoch: 1,
+          occurredAt: now,
+        });
+      }
+      yield* sink.write({ events: [heldEpoch3] });
+      const afterManyUnrelated = yield* projected();
+      assert.isUndefined(afterManyUnrelated?.contextPolicyBinding);
+      assert.equal(afterManyUnrelated?.lastRunOrdinal, 4);
+
+      // 4. Rebuilding the projection from stored events preserves the row watermark.
+      yield* replay.rebuild;
+      yield* sink.write({
+        events: [snapshot({ id: "evt-delayed-3-after-replay", epoch: 3, lastRunOrdinal: 5 })],
+      });
+      const afterReplayStale = yield* projected();
+      assert.isUndefined(afterReplayStale?.contextPolicyBinding);
+      assert.equal(afterReplayStale?.lastRunOrdinal, 5);
+
+      // 5. Wire projection strips the server-internal watermark before delivery.
+      const wireCleared = projectDomainEventForWire(cleared1!.event);
+      assert.isUndefined(
+        wireCleared.type === "provider-thread.updated"
+          ? wireCleared.contextPolicyBindingEpoch
+          : "unexpected",
+      );
+
+      // 6. An older row with NULL context_policy_binding_epoch_json still derives its floor from its stored binding.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sink.write({
+        events: [snapshot({ id: "evt-rebind-4", epoch: 4, status: "active", lastRunOrdinal: 6 })],
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_provider_threads
+        SET context_policy_binding_epoch_json = NULL
+        WHERE provider_thread_id = ${attachment.providerThreadId}
+      `;
+      yield* sink.write({
+        events: [snapshot({ id: "evt-stale-against-legacy-row", epoch: 2, lastRunOrdinal: 7 })],
+      });
+      const afterLegacyCheck = yield* projected();
+      assert.equal(afterLegacyCheck?.contextPolicyBinding?.epoch, 4);
+      assert.equal(afterLegacyCheck?.lastRunOrdinal, 7);
+
+      // 7. Other providers' rows without a context policy leave the epoch column NULL.
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const codexProviderThreadId = ProviderThreadId.make("codex-provider-thread");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("evt-codex-thread-update"),
+            type: "provider-thread.updated",
+            threadId,
+            driver: codexDriver,
+            providerInstanceId: codexInstanceId,
+            occurredAt: now,
+            payload: {
+              id: codexProviderThreadId,
+              driver: codexDriver,
+              providerInstanceId: codexInstanceId,
+              providerSessionId: ProviderSessionId.make("codex-session"),
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: codexDriver,
+                nativeId: "codex-native",
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              pendingBackgroundTasks: [],
+              contextUsage: null,
+              nativeMetadata: null,
+              goal: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const codexEpochRows = yield* sql<{
+        readonly context_policy_binding_epoch_json: string | null;
+      }>`
+        SELECT context_policy_binding_epoch_json
+        FROM orchestration_v2_projection_provider_threads
+        WHERE provider_thread_id = ${codexProviderThreadId}
+      `;
+      assert.deepEqual(codexEpochRows, [{ context_policy_binding_epoch_json: null }]);
+
+      // 8. A leading unbound update followed by a stale bound snapshot inside one ordered
+      // EventSink.write batch produces the same unbound state and epoch floor as separate writes.
+      yield* sink.write({
+        events: [
+          snapshot({ id: "evt-batch-rebind-2", epoch: 5, status: "active", lastRunOrdinal: 8 }),
+        ],
+      });
+      const batched = yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-batch-leading-unbound",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 8,
+          }),
+          snapshot({
+            id: "evt-batch-trailing-stale",
+            epoch: 4,
+            status: "idle",
+            lastRunOrdinal: 9,
+          }),
+        ],
+      });
+      assert.isUndefined(
+        batched[0]?.event.type === "provider-thread.updated"
+          ? batched[0].event.payload.contextPolicyBinding
+          : "unexpected",
+      );
+      assert.isUndefined(
+        batched[1]?.event.type === "provider-thread.updated"
+          ? batched[1].event.payload.contextPolicyBinding
+          : "unexpected",
+      );
+      const afterBatchedUnboundAndStale = yield* projected();
+      assert.isUndefined(afterBatchedUnboundAndStale?.contextPolicyBinding);
+      assert.equal(afterBatchedUnboundAndStale?.lastRunOrdinal, 9);
+
+      // The epoch-5 floor remains distinct from the absent binding after the batch.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-after-batch-still-stale",
+            epoch: 4,
+            status: "idle",
+            lastRunOrdinal: 10,
+          }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // Separate writes produce the exact same unbound result.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-rebind-6",
+            epoch: 6,
+            status: "active",
+            lastRunOrdinal: 11,
+          }),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-unbound",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 11,
+          }),
+        ],
+      });
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-separate-stale-5",
+            epoch: 5,
+            status: "idle",
+            lastRunOrdinal: 12,
+          }),
+        ],
+      });
+      assert.isUndefined((yield* projected())?.contextPolicyBinding);
+
+      // A leading unbound update followed by a newer epoch in the same batch still binds.
+      yield* sink.write({
+        events: [
+          snapshot({
+            id: "evt-batch-unbound-then-fresh-0",
+            withBinding: false,
+            status: "idle",
+            lastRunOrdinal: 12,
+          }),
+          snapshot({
+            id: "evt-batch-unbound-then-fresh-7",
+            epoch: 7,
+            status: "active",
+            lastRunOrdinal: 13,
+          }),
+        ],
+      });
+      assert.equal((yield* projected())?.contextPolicyBinding?.epoch, 7);
+    }).pipe(
+      Effect.provide(
+        ProjectionReplay.layer.pipe(
+          Layer.provideMerge(EventSink.layer),
+          Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+          Layer.provideMerge(Sqlite.layerMemory),
+        ),
+      ),
+    ),
+);
+
+it.effect("keeps the invalidated binding epoch watermark across a server restart", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "t3-eventsink-restart-",
+    });
+    const dbPath = path.join(directory, "statev2.sqlite");
+    const now = yield* DateTime.now;
+    const { threadId, attachment, threadCreated, snapshot } = makeBindingWatermarkFixture(now);
+
+    const makeRuntimeLayer = () =>
+      EventSink.layer.pipe(
+        Layer.provideMerge(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+        Layer.provide(Sqlite.layerFromPath(dbPath)),
+      );
+
+    const delayedAfterRestart = snapshot({
+      id: "evt-stale-after-restart",
+      epoch: 1,
+      status: "idle",
+      lastRunOrdinal: 2,
+    });
+
+    // Process 1: write epoch 1, then invalidate epoch 1.
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      yield* sink.write({ events: [threadCreated] });
+      yield* sink.write({
+        events: [snapshot({ id: "evt-before-restart", epoch: 1, status: "active" })],
+      });
+      yield* sink.invalidateContextPolicyBinding({
+        eventId: EventId.make("evt-clear-before-restart"),
+        threadId,
+        attachment,
+        throughEpoch: 1,
+        occurredAt: now,
+      });
+    }).pipe(Effect.provide(makeRuntimeLayer()));
+
+    // Process 2 (fresh EventSink / ProjectionStore over the same SQLite database): stale epoch-1 write stays blocked.
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: [delayedAfterRestart] });
+      const row = (yield* projections.getThreadRecords(threadId, [
+        "providerThreads",
+      ])).providerThreads.find((entry) => entry.id === attachment.providerThreadId);
+      assert.isUndefined(row?.contextPolicyBinding);
+      assert.equal(row?.status, "idle");
+      assert.equal(row?.lastRunOrdinal, 2);
+
+      // A newer epoch still binds after the restart.
+      yield* sink.write({
+        events: [snapshot({ id: "evt-rebind-after-restart", epoch: 2, status: "idle" })],
+      });
+      const rebound = (yield* projections.getThreadRecords(threadId, [
+        "providerThreads",
+      ])).providerThreads.find((entry) => entry.id === attachment.providerThreadId);
+      assert.equal(rebound?.contextPolicyBinding?.epoch, 2);
+    }).pipe(Effect.provide(makeRuntimeLayer()));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "commitThreadTaskStop runs pending-only initial start CAS, rolls back whole set on miss, and allows event-free receipts",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const stopStore = yield* ThreadTaskStopStore.ThreadTaskStopStore;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("task-stop-cas-thread");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const providerThreadId = ProviderThreadId.make("pt-cas");
+
+      const thread: OrchestrationV2AppThread = {
+        id: threadId,
+        projectId: ProjectId.make("project"),
+        title: "CAS Thread",
+        createdBy: "user",
+        creationSource: "web",
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: providerThreadId,
+        lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        snoozedUntil: null,
+        snoozedAt: null,
+        lastVisitedAt: null,
+      };
+      const makeStartingRun = (
+        ordinal: number,
+      ): {
+        readonly run: OrchestrationV2Run;
+        readonly attempt: OrchestrationV2RunAttempt;
+        readonly effectId: string;
+      } => {
+        const runId = RunId.make(`run-${ordinal}`);
+        const attemptId = RunAttemptId.make(`attempt-${ordinal}`);
+        const rootNodeId = NodeId.make(`node-${ordinal}`);
+        return {
+          run: {
+            id: runId,
+            threadId,
+            ordinal,
+            providerInstanceId,
+            modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+            providerThreadId,
+            rootNodeId,
+            activeAttemptId: attemptId,
+            userMessageId: MessageId.make(`msg-${ordinal}`),
+            status: "starting",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+          attempt: {
+            id: attemptId,
+            runId,
+            attemptOrdinal: 1,
+            rootNodeId,
+            providerInstanceId,
+            providerThreadId,
+            providerTurnId: null,
+            reason: "initial",
+            status: "pending",
+            startedAt: null,
+            completedAt: null,
+          },
+          effectId: `effect:start:${ordinal}`,
+        };
+      };
+
+      const s1 = makeStartingRun(1);
+      const s2 = makeStartingRun(2);
+      const s3 = makeStartingRun(3);
+
+      yield* sink.writeWithEffects({
+        events: [
+          {
+            id: EventId.make("cas-thread-created"),
+            type: "thread.created",
+            threadId,
+            occurredAt: now,
+            payload: thread,
+          },
+          ...[s1, s2, s3].flatMap((entry, idx) => [
+            {
+              id: EventId.make(`cas-run-${idx}`),
+              type: "run.created" as const,
+              threadId,
+              runId: entry.run.id,
+              nodeId: entry.run.rootNodeId!,
+              providerInstanceId,
+              occurredAt: now,
+              payload: entry.run,
+            },
+            {
+              id: EventId.make(`cas-attempt-${idx}`),
+              type: "run-attempt.created" as const,
+              threadId,
+              runId: entry.run.id,
+              nodeId: entry.run.rootNodeId!,
+              providerInstanceId,
+              occurredAt: now,
+              payload: entry.attempt,
+            },
+          ]),
+        ],
+        effects: [s1, s2, s3].map((entry) => ({
+          id: entry.effectId,
+          commandId: CommandId.make(`cmd:${entry.effectId}`),
+          threadId,
+          request: { type: "provider-turn.start" as const, runId: entry.run.id },
+        })),
+      });
+
+      // 1. Retried start (attempt_count >= 1) is rejected by cancelPendingById.
+      const claimedForRetry = yield* outbox.claimNext({ workerId: "worker-retry" });
+      if (Option.isNone(claimedForRetry)) return assert.fail("expected s1 claimed");
+      assert.strictEqual(claimedForRetry.value.id, s1.effectId);
+      assert.isTrue(
+        yield* outbox.retry({
+          effectId: s1.effectId,
+          workerId: "worker-retry",
+          error: "transient",
+          delayMs: 0,
+        }),
+      );
+      assert.isFalse(
+        yield* outbox.cancelPendingById({
+          effectId: s1.effectId,
+          threadId,
+          runId: s1.run.id,
+          reason: "retried start should not cancel",
+        }),
+      );
+
+      // 2. Partial CAS miss (s2 matches, s1 misses because attempt_count = 1) rolls back EVERYTHING.
+      const seqBeforeRollback = yield* eventStore.latestSequence({ threadId });
+      const opRollback = "00000000-0000-4000-8000-000000000701" as ThreadTaskRequestId;
+      const rollbackResult = yield* sink.commitThreadTaskStop({
+        threadId,
+        commandId: CommandId.make(`tasks-stop:${opRollback}`),
+        events: [
+          {
+            id: EventId.make("cas-should-rollback"),
+            type: "run.updated",
+            threadId,
+            runId: s2.run.id,
+            nodeId: s2.run.rootNodeId!,
+            providerInstanceId,
+            occurredAt: now,
+            payload: { ...s2.run, status: "interrupted", completedAt: now },
+          },
+        ],
+        cancelPendingStarts: [
+          {
+            effectId: s2.effectId,
+            runId: s2.run.id,
+            attemptId: s2.attempt.id,
+            reason: "stop all",
+          },
+          {
+            effectId: s1.effectId,
+            runId: s1.run.id,
+            attemptId: s1.attempt.id,
+            reason: "stop all",
+          },
+        ],
+        writeReceipt: stopStore.insertOperationInTransaction({
+          operationId: opRollback,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "all",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: EnvironmentId.make("env-local"),
+          principal: "op",
+          audience: "ordinary",
+          canonicalRequestDigest: "a".repeat(64),
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "1".repeat(64) as ThreadTaskKey,
+              action: "cancelStart",
+              targetKind: "sync",
+              outcome: { state: "confirmed", disposition: "cancelled" },
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(rollbackResult.status, "start_cas_missed");
+      if (rollbackResult.status === "start_cas_missed") {
+        assert.strictEqual(rollbackResult.missedEffectId, s1.effectId);
+      }
+      // Earlier matched s2 effect must still be pending, sequence unchanged, and receipt absent.
+      const s2AfterRollback = yield* outbox.get(s2.effectId);
+      assert.strictEqual(Option.getOrUndefined(s2AfterRollback)?.status, "pending");
+      assert.strictEqual(yield* eventStore.latestSequence({ threadId }), seqBeforeRollback);
+      assert.isTrue(Option.isNone(yield* stopStore.getOperation(opRollback)));
+
+      // 3. Winning CAS cancels s2 cleanly and prevents later worker claim.
+      const opWin = "00000000-0000-4000-8000-000000000702" as ThreadTaskRequestId;
+      const winResult = yield* sink.commitThreadTaskStop({
+        threadId,
+        commandId: CommandId.make(`tasks-stop:${opWin}`),
+        events: [
+          {
+            id: EventId.make("cas-win-run"),
+            type: "run.updated",
+            threadId,
+            runId: s2.run.id,
+            nodeId: s2.run.rootNodeId!,
+            providerInstanceId,
+            occurredAt: now,
+            payload: { ...s2.run, status: "interrupted", completedAt: now },
+          },
+        ],
+        cancelPendingStarts: [
+          {
+            effectId: s2.effectId,
+            runId: s2.run.id,
+            attemptId: s2.attempt.id,
+            reason: "cancelled before start",
+          },
+        ],
+        writeReceipt: stopStore.insertOperationInTransaction({
+          operationId: opWin,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: EnvironmentId.make("env-local"),
+          principal: "op",
+          audience: "ordinary",
+          canonicalRequestDigest: "b".repeat(64),
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "2".repeat(64) as ThreadTaskKey,
+              action: "cancelStart",
+              targetKind: "sync",
+              outcome: { state: "confirmed", disposition: "cancelled" },
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(winResult.status, "committed");
+      assert.strictEqual(
+        Option.getOrUndefined(yield* outbox.get(s2.effectId))?.status,
+        "cancelled",
+      );
+      assert.isTrue(Option.isSome(yield* stopStore.getOperation(opWin)));
+
+      // 4. Event-free receipt commit writes receipt without advancing orchestration sequence.
+      const seqBeforeEventFree = yield* eventStore.latestSequence({ threadId });
+      const opEventFree = "00000000-0000-4000-8000-000000000703" as ThreadTaskRequestId;
+      const eventFreeResult = yield* sink.commitThreadTaskStop({
+        threadId,
+        commandId: CommandId.make(`tasks-stop:${opEventFree}`),
+        events: [],
+        cancelPendingStarts: [],
+        writeReceipt: stopStore.insertOperationInTransaction({
+          operationId: opEventFree,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: EnvironmentId.make("env-local"),
+          principal: "op",
+          audience: "ordinary",
+          canonicalRequestDigest: "c".repeat(64),
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: "3".repeat(64) as ThreadTaskKey,
+              action: "interruptTurn",
+              targetKind: "provider",
+              outcome: { state: "accepted" },
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(eventFreeResult.status, "committed");
+      assert.strictEqual(yield* eventStore.latestSequence({ threadId }), seqBeforeEventFree);
+      assert.isTrue(Option.isSome(yield* stopStore.getOperation(opEventFree)));
+    }).pipe(Effect.provide(sharedLayer)),
 );

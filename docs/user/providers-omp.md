@@ -2,6 +2,11 @@
 
 T3 Code connects directly to the Oh My Pi (`omp`) native RPC interface. Install OMP 18.18.3 or newer on the machine running your T3 server, configure its model provider there, then enable **OMP** in Settings. If `omp` is not on that server's PATH, set its binary path.
 
+Set **Config folder** on an OMP instance in **Settings > Providers** to give it a
+separate directory for `models.yml`, sign-in, and sessions. The path is on the
+selected server. Leave it blank to use the existing configuration. An OMP
+instance using a named profile follows that profile's folder.
+
 OMP keeps its configured models, authentication, project context, extensions, and skills. The model picker uses OMP's discovered models and thinking levels. Choose **Omp default** in the picker to let OMP decide: it then follows OMP's own model roles, `/model`, and fallbacks, and the conversation shows a notice when OMP falls back to another model. Picking a specific model pins only the main agent for that thread; subagents, commits, and other roles keep using OMP's role models. Workspace slash commands and skills appear in the composer. Terminal-only widgets and editors that require a custom terminal renderer are not displayed.
 
 Assistant text, reasoning, tool output, compaction, usage, and native subagent progress appear in the conversation. You can stop or steer a running turn and queue subsequent messages. A yielded model response remains active while OMP reports pending asynchronous work. OMP confirmation, selection, text-input, editor, and structured question dialogs appear in T3 Code; pending dialogs do not survive a process restart.

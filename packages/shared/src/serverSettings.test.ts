@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  MODEL_GATEWAY_DRIVER,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -428,6 +429,53 @@ describe("serverSettings helpers", () => {
     );
     expect(settings.sourceControlWriterModelSelection).toBe(sourceControlWriterModelSelection);
   });
+
+  it.each(["ready", "disabled", "removed"] as const)(
+    "preserves gateway selections for application text when the preset is %s",
+    (state) => {
+      const instanceId = ProviderInstanceId.make("model-gateway-claude-glm");
+      const writer = createModelSelection(instanceId, "glm-5.3");
+      const review = createModelSelection(instanceId, "glm-5.3-flash");
+      const speech = createModelSelection(instanceId, "glm-5.3");
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances:
+          state === "removed"
+            ? {}
+            : {
+                [instanceId]: {
+                  driver: MODEL_GATEWAY_DRIVER,
+                  enabled: state === "ready",
+                  config: { version: 1, preset: "glm", harness: "claudeAgent" },
+                },
+              },
+        sourceControlWriterModelSelection: writer,
+        reviewGuideModelSelection: review,
+        speechPostProcessingModelSelection: speech,
+      };
+      const provider = {
+        instanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        supportsTextGeneration: false,
+        enabled: state === "ready",
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "unknown" },
+        checkedAt: "2026-07-27T00:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+      } satisfies ServerProvider;
+      const providers = state === "removed" ? [] : [provider];
+
+      expect([
+        resolveSourceControlWriterModelSelection(settings, providers, null),
+        resolveReviewGuideModelSelection(settings, providers, null),
+        resolveSpeechPostProcessingModelSelection(settings, providers),
+      ]).toEqual([writer, review, speech]);
+    },
+  );
 
   it("routes every text task but review guides to a text generator, until it is turned off", () => {
     const generatorId = ProviderInstanceId.make("openrouter");

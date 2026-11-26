@@ -47,6 +47,11 @@ apply, including images already in the conversation. A video attachment gives
 the agent a file path; only [Antigravity](./providers-antigravity.md#skills-and-attachments)
 sends supported videos to Gemini models as video.
 
+If the provider refuses an image, the conversation shows why the message could
+not be sent. Convert an unsupported format to PNG or JPEG, reattach an
+unreadable image, or reduce the size or number of images before resending.
+OpenCode 2 requires a server started by T3 Code to receive image attachments.
+
 Uploads begin when you add an attachment. All uploads must finish before the
 message can send. Retry or remove a failed upload. On web and desktop, reloading
 before an upload finishes requires you to attach that file again.
@@ -62,20 +67,32 @@ See [images and videos](#images-and-videos-in-messages) for previewing and savin
 
 ## Send while the agent is working
 
-On web and desktop, choose **Settings → Chat → Follow-up behavior** to queue
-new messages for a later turn or steer the running turn immediately. The setting
-applies to this client; already queued messages keep their place. Queued messages
-are saved on the server and can be edited or removed before they send.
-When Enter sends, `Cmd+Enter` on macOS or `Ctrl+Enter` on Windows and Linux uses
-the opposite action: it steers when your default is Queue and queues when your
-default is Steer.
-A slash command such as `/compact` or `/context` waits for the current turn to
-finish, because a command steered into a turn would replace the agent's task.
-Sending a queued command now moves it to the front of the queue. [Goal](#goals)
-commands are the exception: some can stop the current turn.
-If your **Send shortcut** requires `Cmd+Enter` or `Ctrl+Enter`, that shortcut uses
-your default follow-up behavior; add **Shift** to use the opposite action. This
-applies only to multiline messages when you choose the multiline send option.
+On web and desktop, choose **Settings → Chat → Follow-up behavior** to set your default action
+while a turn is running. **Queue** sends after the current turn finishes, and **Steer** sends into
+the running turn. **Interrupt and send** stops the agent's current work, including work it runs in
+the background, and sends your message now. A delayed interrupt is queued if the run or its attempt
+has changed. Queued messages are saved on the server and can be edited or removed before they send.
+
+**Stop** stays beside the send control during a run. When more than one delivery mode is available,
+use the chevron or search for **Delivery mode** in the command palette. The choice applies to this
+thread on this client. Pick your default to return to the setting. You can assign a shortcut to
+**Composer: Delivery Mode** in **Settings → Keybindings** on a server that supports it.
+
+Use the alternate shortcut to queue one message when the active mode is Steer or Interrupt and send,
+or to steer one message from Queue when the running turn can take it. **Mod** is **Cmd** on macOS
+and **Ctrl** on Windows and Linux.
+
+| Send shortcut preference        | Send with the active mode                      | Alternate for one message                                |
+| ------------------------------- | ---------------------------------------------- | -------------------------------------------------------- |
+| Enter                           | Enter                                          | Mod+Enter                                                |
+| Mod+Enter for multiline prompts | Enter on one line, Mod+Enter on multiple lines | Mod+Enter on one line, Mod+Shift+Enter on multiple lines |
+| Mod+Enter                       | Mod+Enter                                      | Mod+Shift+Enter                                          |
+
+A pending approval owns the send control. Approve, decline, or use the displayed feedback or
+redirect action. Delivery choices and the alternate shortcut return when the request clears.
+Standalone `/compact` and `/logout` run after the current turn. A fresh session or a Build/Plan
+change also needs its own turn. Other slash commands such as `/context` can use Interrupt and send
+when that option is available.
 
 Use `Cmd+Shift+Enter` on macOS or `Ctrl+Shift+Enter` on Windows and Linux to send
 the oldest queued message as a steer. This leaves the current draft intact and
@@ -97,12 +114,12 @@ Press `Option+Up` on macOS or `Alt+Up` on Windows and Linux with the cursor at t
 start of the composer to edit the most recently queued message. Change
 `thread.editQueuedMessage` to use another shortcut.
 
-Mobile has the same choice under **Settings → Chat**. While a turn is
-running the send button shows which action it will take. Long-press it to use the
-other action for a single message. From a hardware keyboard, `Cmd+Return`
-(`Ctrl+Return` on Android) uses the other action, or `Cmd+Shift+Return`
-(`Ctrl+Shift+Return`) when Return inserts a new line. The button only offers
-Steer when the running agent supports it.
+Mobile has the same three choices under **Settings → Chat**. While a turn is
+running the send button shows which action it will take. A long-press choice applies to that
+message, and the next mobile send follows the global setting. From a hardware keyboard,
+`Cmd+Return` (`Ctrl+Return` on Android) alternates when Return sends. When Return inserts a new
+line, `Cmd+Return` (`Ctrl+Return`) sends and adding Shift alternates. The menu offers **Steer now**
+when the running turn can take the draft as steering input.
 
 ## Queue messages offline on mobile
 
@@ -266,12 +283,12 @@ cancellation. The transcript stays in your draft until you send the message to t
 
 ## Queued messages
 
-On web and desktop, the composer shows **Interrupt** while the agent is working and the draft is
-empty. Adding text or attachments replaces it with a send button that shows your
-[Follow-up behavior](#send-while-the-agent-is-working): a queue icon for Queue or a steer arrow for
-Steer. Click it or press your send shortcut to use that action. Hold `Cmd` on macOS or `Ctrl` on
-Windows and Linux to switch the button to the opposite action, then click, or use the opposite-action
-shortcut described above.
+On web and desktop, **Stop** stays visible beside the send button while the agent is working. The
+send button shows your active [Follow-up behavior](#send-while-the-agent-is-working) — a queue
+icon for Queue, a steer arrow for Steer, or a restart arrow for Interrupt and send — with a menu to
+switch the mode for this thread. Click it or press your send shortcut to use that action. Hold
+`Cmd` on macOS or `Ctrl` on Windows and Linux to switch the button for one message, then click, or
+use the alternate-action shortcut described above.
 
 On web and desktop, queued messages appear at the end of the thread as dashed messages that have
 not been sent yet. On mobile they appear above the composer. Each shows its text and any attached
@@ -328,31 +345,79 @@ once the provider reports usage.
 Claude instances can also compact idle threads for you. See
 [compact long conversations](./providers-claude.md#compact-long-conversations).
 
+## Inspect a thread's agent
+
+On web and desktop, pick **Agent** from the right panel's add menu or search for **Open agent
+panel**, **context policy**, or **tools** in the command palette. Where the server supports Tasks,
+you can also choose **Tasks** in the thread header or search for **Tasks**. Assign a shortcut in
+**Settings → Keybindings**. On mobile, choose **Open agent panel** from the thread header. The
+inspector opens beside the conversation on wide screens and in a sheet on narrower screens.
+
+When available, **Tasks** appears at the top of the panel. It lists the thread’s work and shows
+recent stop summaries when available. Use the existing thread controls to stop work.
+
+**Session** shows the environment, provider account, model, and native session ID. **Context**
+shows the window, compaction policy, and last compaction when the provider reports them. **Compact
+now** sends `/compact` to the current session and keeps your draft. You can set a default
+compaction policy per project in **Settings → Projects** (on mobile, select a project in
+**Settings → Threads**) and override or bypass it for a thread in the Agent panel when the
+thread's provider supports it. Saved policies show whether they are **Applied** or **Saved, not
+applied** along with the reason (for example, when a provider or model version does not yet
+support custom compaction thresholds). A linked preview shows the saved policy with status
+unknown; open the thread directly on its owning environment to see whether it applies or to edit it.
+**Stats** shows recorded totals and the last finished
+turn. Costs stay in their reported currencies, and T3 labels its own estimates. A total marked
+**At least** excludes finished turns whose costs are unknown.
+
+**Tools** starts collapsed at the bottom of the Agent panel and is read-only. Expand it on a direct
+thread to inspect the thread's T3 tool groups, active tool connection, capability access, catalog
+mode, and—over a direct connection with full access—observed provider tools, provider MCP servers,
+and extensions. Choose **Refresh** to take a fresh sample. On a linked thread, **Tools** shows only
+the linked policy summary when available, or marks settings unknown when none is present; open the
+thread on its owning environment to inspect full details. Tool settings apply to new calls—the agent
+may still display an older list—and provider tools, shell commands, and independently configured
+MCP servers keep their own permissions.
+
 ## Active prompts
 
 Turn on **Active prompts** in Settings > Labs to keep a skill's instructions in force for a whole
 thread instead of adding it to one message. On web and desktop, open **Active prompts** in the
-thread details panel; on mobile, tap the pin button in the thread's top bar. Flip a skill's switch
-to turn it on or off for the thread; that never deletes the skill. Select a skill to read the
-instructions a turn receives. You can edit or delete a `SKILL.md` in the selected project or your
-personal folders; built-in, system, Library and linked skills from elsewhere are read-only, and a
-file over 128 KB is shown cut and read-only. **New** creates a project or personal skill for Claude,
-Codex, Cursor, fx, Antigravity and OpenCode, under the name the provider lists, and turns it on
-once the provider lists it. Other providers' skills can be listed and turned on but not created
-here.
+thread details panel; on mobile, tap the pin button in the thread's top bar. The manager lists the
+skills of every enabled provider on the environment, with the providers that list each one. Flip a
+skill's switch to turn it on or off for the thread; that never deletes the skill. A skill the
+thread's provider does not list still applies when another enabled provider lists it with a
+readable file: T3 Code reads that copy, preferring a personal copy over a project one so a
+repository cannot replace a skill you keep yourself, and marks it **Delivered by T3**. Skills a
+provider provides without a file, such as OMP's or an ACP agent's own, do not transfer. A skill no
+provider lists, or one the thread's provider has turned off (shown as **Off**), is skipped until it
+is available again. Select a skill to read the instructions a turn receives; when providers list
+different files under the same name, pick the copy to read or change. Viewing another copy does not
+change which one a turn receives. If a provider's list could not be read in time or is out of date,
+the manager says so; **Refresh** rereads every provider's list. You can edit or delete a
+`SKILL.md` in the selected project or your personal folders; built-in, system, Library and linked
+skills from elsewhere are read-only, and a file over 128 KB is shown cut and read-only. If the file
+changed or the name now leads to another file since you opened it, the save or delete is refused
+and the manager shows the current file. **New** asks for the provider and the location,
+creates a project or personal skill for Claude, Codex, Cursor, fx, Antigravity or OpenCode under the
+name that provider lists, and turns it on once it lists it. Other providers' skills can be listed
+and turned on but not created here.
+
+On **This thread**, open a section under **T3** to read the built-in instructions for the running
+session or preview what the next session will get. These instructions are read-only. **Agent browser
+access**, **Device hub**, and **Agent device access** can affect which sections apply, and **Linked
+environments** changes the content of **Threads and environments**.
 
 You can also set default active prompts for a project or the whole environment from the manager's
-scope tabs or from Settings, which needs one environment or project checkout selected and opens on
-the provider new threads there start with. Threads inherit those defaults until you customize them,
-and **Reset to defaults** returns a thread to them. A change applies from the thread's next turn; a
-message you send to steer a turn that is still running does not pick it up. Work the agent continues
-on its own, for example after a background task, picks up a change only from your next message:
-Claude, Grok, Kiro, fx, Antigravity, ACP Registry agents and Muse Code keep the earlier active
-prompts, and OMP and Pi may continue without them. Pins belong to the thread, so switching provider
-keeps them, but a skill the new provider doesn't list is skipped until it is available again. A
-fork keeps the pins of the thread it came from. Turning the setting off keeps each thread's pins and
-tells the agent that earlier active prompts no longer apply. Agents can read and set a thread's pins
-with `t3_thread_configure`.
+scope tabs or from Settings, which needs one environment or project checkout selected. Threads
+inherit those defaults until you customize them, and **Reset to defaults** returns a thread to them.
+A change applies from the thread's next turn; a message you send to steer a turn that is still
+running does not pick it up. Work the agent continues on its own, for example after a background
+task, picks up a change only from your next message: Claude, Grok, Kiro, fx, Antigravity, ACP
+Registry agents and Muse Code keep the earlier active prompts, and OMP and Pi may continue without
+them. Pins belong to the thread, so switching provider keeps them, and a skill the new provider
+doesn't list is delivered from another provider's copy. A fork keeps the pins of the thread it came
+from. Turning the setting off keeps each thread's pins and tells the agent that earlier active
+prompts no longer apply. Agents can read and set a thread's pins with `t3_thread_configure`.
 
 ## Plan mode
 
@@ -467,6 +532,11 @@ return to the thumbnail to open this menu after watching a full-screen video.
 File links refer to the environment's machine, including when you connect remotely.
 Previews use the original file, even outside the workspace. Moving or deleting it
 can break the preview, so save a copy if you need to keep it.
+
+Images attached to chat and supported images returned as tool previews remain
+available to open or save. T3 Code strips other inline image data from new
+tool activity and provider error details in thread history. To keep an image
+from a tool that offers no preview, have the agent save it to a file and share a link.
 
 ## Files outside the workspace
 

@@ -3295,6 +3295,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           },
         });
         const layerThreads = ThreadManagementService.layer.pipe(
+          Layer.provideMerge(layerSettings),
           Layer.provideMerge(layerOrchestrator),
           Layer.provide(
             LegacyV1ThreadImporter.layer.pipe(
@@ -3303,7 +3304,6 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
           ),
           Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-          Layer.provideMerge(layerSettings),
         );
         const layerTest = layerOrchestratorService.pipe(
           Layer.provideMerge(layerThreads),
@@ -3478,6 +3478,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           providerInstances: { [codexInstanceId]: { driver: "codex", enabled: true } },
         });
         const layerThreads = ThreadManagementService.layer.pipe(
+          Layer.provideMerge(layerSettings),
           Layer.provideMerge(layerOrchestrator),
           Layer.provide(
             LegacyV1ThreadImporter.layer.pipe(
@@ -3486,7 +3487,6 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
           ),
           Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-          Layer.provideMerge(layerSettings),
         );
         const waiting = yield* Deferred.make<void>();
         const layerWatchedThreads = Layer.effect(

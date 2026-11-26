@@ -20,7 +20,7 @@ export { EnvironmentNotRegisteredError, PlatformEnvironmentRemovalError } from "
 export * as EnvironmentSupervisor from "./supervisor.ts";
 export * as Wakeups from "./wakeups.ts";
 /** @public Account-scoped transport for the team host client surfaces. */
-export { TeamHostConnections } from "./teamHostConnections.ts";
+export { TeamHostConnections, teamHostScopeKey } from "./teamHostConnections.ts";
 export {
   type TeamHostConnection,
   type TeamHostConnectionState,

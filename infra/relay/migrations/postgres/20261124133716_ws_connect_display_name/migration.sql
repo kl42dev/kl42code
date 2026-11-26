@@ -1,0 +1,1 @@
+ALTER TABLE "ws_connect_users" ADD COLUMN "display_name" varchar(128);

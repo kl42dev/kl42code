@@ -278,6 +278,13 @@ it.layer(
         refused.message,
         "Example Corp limits threads to Auto-accept edits. Switch this thread's mode to continue.",
       );
+      assert.deepEqual(
+        yield* policy.resolveWorkspace({
+          thread: makeThread({ now, worktreePath: "/work", runtimeMode: "full-access" }),
+          modelSelection,
+        }),
+        { cwd: "/work" },
+      );
       const allowed = yield* resolve("auto-accept-edits");
       assert.equal(allowed.runtimeMode, "auto-accept-edits");
       assert.equal(allowed.maxRuntimeMode, "auto-accept-edits");

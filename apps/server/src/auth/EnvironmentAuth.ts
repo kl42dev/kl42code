@@ -19,6 +19,7 @@ import {
   type AuthSessionState,
   authScopeResponse,
   type ServerAuthDescriptor,
+  type ServerAuthPolicy,
   type ServerAuthSessionMethod,
   type AuthWebSocketTicketResult,
   type AuthWebSocketTicketUse,
@@ -864,7 +865,17 @@ export const make = Effect.gen(function* () {
       const rejected = new ServerAuthInvalidCredentialError({
         diagnostic: "Invalid team host session.",
       });
-      if (!ManagedLimits.allowsConnect(managedPolicy) || descriptor.policy === "unsafe-no-auth") {
+      if (
+        !sessionAllowedByDestinationPolicy({
+          managedPolicy,
+          authPolicy: descriptor.policy,
+          session: {
+            subject: session.subject,
+            client: { ipAddress: null },
+            isTeamHost: true,
+          },
+        })
+      ) {
         return yield* rejected;
       }
       const url = requestUrl(request);
@@ -881,6 +892,23 @@ export const make = Effect.gen(function* () {
         session.expiresAt === undefined
       ) {
         return yield* rejected;
+      }
+      if (session.teamHost.approvalId !== undefined) {
+        if (
+          session.teamHost.teamId === undefined ||
+          !(yield* teamHostEnrollments
+            .isLinkActive({
+              enrollmentId: session.teamHost.enrollmentId,
+              teamId: session.teamHost.teamId,
+              approvalId: session.teamHost.approvalId,
+              profile: session.teamHost.profile,
+            })
+            .pipe(
+              Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
+            ))
+        ) {
+          return yield* rejected;
+        }
       }
       const observedNanos = yield* Clock.monotonicTimeNanos;
       const now = yield* DateTime.now;
@@ -993,6 +1021,13 @@ export const make = Effect.gen(function* () {
                   teamHost: {
                     enrollmentId: session.teamHost.enrollmentId,
                     profile: session.teamHost.profile,
+                    ...(session.teamHost.teamId !== undefined &&
+                    session.teamHost.approvalId !== undefined
+                      ? {
+                          teamId: session.teamHost.teamId,
+                          approvalId: session.teamHost.approvalId,
+                        }
+                      : {}),
                   },
                 }
               : {}),
@@ -1852,6 +1887,45 @@ const mcpApprovalLevel = (subject: string): AuthMcpClientAccess | undefined => {
 const LINK_PAIRED_SUBJECTS = { link: "one-time-token", connect: CLOUD_CONNECT_SUBJECT } as const;
 
 /**
+ * Shared destination admission predicate enforcing the server's current managed policy
+ * (Connect and remote-client limits) and auth policy for both live requests and delayed work.
+ */
+export function sessionAllowedByDestinationPolicy(input: {
+  readonly managedPolicy: Pick<ManagedPolicy.ManagedPolicy["Service"], "document">;
+  readonly authPolicy?: ServerAuthPolicy | undefined;
+  readonly session: {
+    readonly subject: string;
+    readonly client: { readonly ipAddress?: string | null | undefined };
+    readonly isTeamHost: boolean;
+  };
+}): boolean {
+  const { managedPolicy, authPolicy, session } = input;
+  if (session.isTeamHost) {
+    return ManagedLimits.allowsConnect(managedPolicy) && authPolicy !== "unsafe-no-auth";
+  }
+  const remoteAllowed = ManagedLimits.allowsRemoteClients(managedPolicy);
+  if (!remoteAllowed) {
+    if (session.subject === LINK_PAIRED_SUBJECTS.link) return false;
+    // The startup link also pairs browsers on this machine; only a device elsewhere goes.
+    if (
+      session.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT &&
+      session.client.ipAddress !== undefined &&
+      session.client.ipAddress !== null &&
+      !isLocalLoopbackHost(session.client.ipAddress)
+    ) {
+      return false;
+    }
+  }
+  if (
+    !ManagedLimits.allowsConnect(managedPolicy) &&
+    session.subject === LINK_PAIRED_SUBJECTS.connect
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Revokes sessions and unused links from pairing the policy no longer allows, so a policy rolled
  * out to a machine that already had phones paired takes effect on the next start.
  */
@@ -1871,13 +1945,14 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
   if (disallowed.size === 0) return;
   const sessions = (yield* stores.sessions.listActive()).filter(
     (session) =>
-      disallowed.has(session.subject) ||
-      (disallowed.has(LINK_PAIRED_SUBJECTS.connect) && session.teamHost !== undefined) ||
-      // The startup link also pairs browsers on this machine; only a device elsewhere goes.
-      (!remoteAllowed &&
-        session.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT &&
-        session.client.ipAddress !== undefined &&
-        !isLocalLoopbackHost(session.client.ipAddress)),
+      !sessionAllowedByDestinationPolicy({
+        managedPolicy: policy,
+        session: {
+          subject: session.subject,
+          client: session.client,
+          isTeamHost: session.teamHost !== undefined,
+        },
+      }),
   );
   const links = (yield* stores.pairingLinks.listActive()).filter(
     (link) =>

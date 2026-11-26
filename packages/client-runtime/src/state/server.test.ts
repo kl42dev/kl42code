@@ -1,5 +1,7 @@
 import {
   EnvironmentId,
+  GatewayMutation,
+  type AuthEnvironmentScope,
   ProviderDriverKind,
   ServerSelfUpdateError,
   ProviderInstanceId,
@@ -28,6 +30,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
@@ -48,6 +51,7 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import { RpcPermissionGuard } from "../rpc/client.ts";
+import { gatewayMutationResult } from "../modelGatewaySettings.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -97,12 +101,182 @@ const snapshotEvent = (config: ServerConfig): ServerConfigStreamEvent => ({
   type: "snapshot",
   config,
 });
+const encodeGatewayMutation = Schema.encodeEffect(GatewayMutation);
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
   label: "Test environment",
   httpBaseUrl: "https://environment.example.test",
   wsBaseUrl: "wss://environment.example.test",
+});
+
+describe("gateway preset configuration commands", () => {
+  it.effect("checks the destination's permissions, current session, and key transport", () =>
+    Effect.gen(function* () {
+      const writes: EnvironmentId[] = [];
+      const destinations = [
+        {
+          id: "allowed",
+          capable: true,
+          secure: true,
+          scopes: ["providers:manage", "settings:write"],
+        },
+        { id: "no-settings", capable: true, secure: true, scopes: ["providers:manage"] },
+        { id: "no-providers", capable: true, secure: true, scopes: ["settings:write"] },
+        {
+          id: "older",
+          capable: false,
+          secure: true,
+          scopes: ["providers:manage", "settings:write"],
+        },
+        {
+          id: "plaintext",
+          capable: true,
+          secure: false,
+          scopes: ["providers:manage", "settings:write"],
+        },
+      ] as const satisfies ReadonlyArray<{
+        id: string;
+        capable: boolean;
+        secure: boolean;
+        scopes: readonly AuthEnvironmentScope[];
+      }>;
+      const supervisors = yield* Effect.forEach(destinations, (destination) =>
+        Effect.gen(function* () {
+          const target = new PrimaryConnectionTarget({
+            environmentId: EnvironmentId.make(destination.id),
+            label: destination.id,
+            httpBaseUrl: `https://${destination.id}.example.test`,
+            wsBaseUrl: `wss://${destination.id}.example.test`,
+          });
+          const client = {
+            [WS_METHODS.serverConfigureModelGateway]: (input: GatewayMutation) =>
+              encodeGatewayMutation(input).pipe(
+                Effect.map(() => {
+                  writes.push(target.environmentId);
+                  return {};
+                }),
+              ),
+          } as unknown as WsRpcProtocolClient;
+          const config = {
+            ...CONFIG,
+            environment: {
+              ...CONFIG.environment,
+              capabilities: { modelGatewayPresets: destination.capable },
+            },
+          } as ServerConfig;
+          return EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target,
+            state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+            session: yield* SubscriptionRef.make(
+              Option.some<RpcSession>({
+                ...session(client),
+                initialConfig: Effect.succeed(config),
+                secureOrLoopback: destination.secure,
+              }),
+            ),
+            prepared: yield* SubscriptionRef.make(
+              Option.some<PreparedConnection>({
+                environmentId: target.environmentId,
+                label: target.label,
+                httpBaseUrl: target.httpBaseUrl,
+                socketUrl: target.wsBaseUrl,
+                httpAuthorization: null,
+                target,
+              }),
+            ),
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          });
+        }),
+      );
+      const find = (id: EnvironmentId) =>
+        supervisors.find((supervisor) => supervisor.target.environmentId === id)!;
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            followStream: (id, stream) =>
+              Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, find(id)),
+            run: (id, effect) =>
+              Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, find(id)),
+          } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          RpcHttp.layerRemoteHttpClient(async (input) => {
+            const hostname = new URL(input instanceof Request ? input.url : String(input)).hostname;
+            const scopes = destinations.find((entry) =>
+              hostname.startsWith(`${entry.id}.`),
+            )?.scopes;
+            return Response.json({
+              authenticated: true,
+              auth: {
+                policy: "remote-reachable",
+                bootstrapMethods: [],
+                sessionMethods: [],
+                sessionCookieName: "test",
+              },
+              scopes,
+              permissions: scopes,
+            });
+          }),
+          Layer.succeed(Persistence.EnvironmentCacheStore, {
+            loadServerConfig: () => Effect.succeedNone,
+          } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+        ),
+      );
+      const atoms = createServerEnvironmentAtoms(runtime, {
+        initialConfigValueAtom: () =>
+          Atom.make({
+            ...CONFIG,
+            environment: {
+              ...CONFIG.environment,
+              capabilities: { modelGatewayPresets: true },
+            },
+          } as ServerConfig),
+      });
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+        Effect.sync(() => value.dispose()),
+      );
+      const configure = atoms.configureModelGateway;
+      const run = (
+        id: string,
+        input: GatewayMutation = {
+          operation: "replaceVendorKey",
+          vendor: "kimi",
+          key: Redacted.make("fixture-key"),
+        },
+      ) => {
+        const environmentId = EnvironmentId.make(id);
+        return configure
+          .run(registry, {
+            environmentId,
+            input,
+          })
+          .pipe(
+            Effect.exit,
+            Effect.map((exit) => gatewayMutationResult(AsyncResult.fromExit(exit))),
+          );
+      };
+      expect(yield* run("allowed")).toMatchObject({ kind: "success" });
+      expect(yield* run("no-settings")).toMatchObject({ reason: "read-only" });
+      expect(yield* run("no-providers")).toMatchObject({ reason: "read-only" });
+      expect(yield* run("older")).toMatchObject({ reason: "unsupported" });
+      expect(yield* run("plaintext")).toMatchObject({ reason: "insecure-transport" });
+      expect(
+        yield* run("plaintext", { operation: "clearVendorKey", vendor: "kimi" }),
+      ).toMatchObject({
+        kind: "success",
+      });
+      const keylessCreate = {
+        operation: "createPreset",
+        harness: "codex",
+        preset: "kimi",
+        label: "Codex · Kimi",
+        key: undefined,
+      } as unknown as GatewayMutation;
+      expect(yield* run("plaintext", keylessCreate)).toMatchObject({ kind: "success" });
+      expect(writes).toEqual(["allowed", "plaintext", "plaintext"]);
+    }),
+  );
 });
 
 function session(client: WsRpcProtocolClient): RpcSession {
@@ -984,6 +1158,36 @@ describe("server state projection", () => {
       config: CONFIG,
     });
     expect(Option.getOrThrow(afterReconnect).config.environmentThemes).toEqual(themes);
+  });
+
+  it("applies key presence updates without losing them on ordinary settings changes", () => {
+    const initial = applyServerConfigProjection(Option.none(), snapshotEvent(CONFIG));
+    const updated = applyServerConfigProjection(initial, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: CONFIG.settings, modelGatewayConfiguredVendors: ["kimi"] },
+    });
+    const settingsOnly = applyServerConfigProjection(updated, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: { ...CONFIG.settings, defaultAutoPull: true } },
+    });
+    expect(Option.getOrThrow(settingsOnly).config).toMatchObject({
+      modelGatewayConfiguredVendors: ["kimi"],
+      settings: { defaultAutoPull: true },
+    });
+    const cleared = applyServerConfigProjection(settingsOnly, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: Option.getOrThrow(settingsOnly).config.settings,
+        modelGatewayConfiguredVendors: [],
+      },
+    });
+    expect(Option.getOrThrow(cleared).config).toMatchObject({ modelGatewayConfiguredVendors: [] });
+    expect(
+      Option.getOrThrow(applyServerConfigProjection(cleared, snapshotEvent(CONFIG))).config,
+    ).not.toHaveProperty("modelGatewayConfiguredVendors");
   });
 
   it("keeps a current welcome on ready and rejects a buffered welcome from the old session", () => {

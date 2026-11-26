@@ -1,4 +1,7 @@
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
+import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
+import { AppText } from "../../components/ui/AppText";
+import { RetryProviderHostRecoveryButton } from "../../components/RetryProviderHostRecoveryButton";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useSidebarWorkspaceTabs } from "../layout/workspace/useSystemWorkspaceTabBar";
@@ -50,13 +53,14 @@ import type {
   ScopedThreadRef,
   ServerConfig as T3ServerConfig,
   UsageLimitsReport,
-  RunId,
 } from "@t3tools/contracts";
 import {
   appendCodexArtifactTemplateUsePrompt,
   type CodexArtifactTemplate,
 } from "@t3tools/shared/codexArtifactTemplates";
 import {
+  APPROVAL_CHANGED_DRAFT_NOTICE,
+  composerApprovalIdsMatch,
   declinePendingApprovals,
   sendApprovalFeedback,
   type ApprovalResponder,
@@ -79,8 +83,10 @@ import {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { isProviderNativeSubagentThread } from "@t3tools/contracts";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
-import type { FollowUpBehavior } from "../../lib/followUpBehavior";
-import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
+import type {
+  ComposerDeliverySubmission,
+  ComposerRunTarget,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import * as Haptics from "expo-haptics";
 import {
   useCallback,
@@ -161,7 +167,13 @@ import {
   subscribeThreadMessageJump,
 } from "./threadMessageJump";
 import {
+  finishThreadRequestFocus,
+  pendingThreadRequestFocusSnapshot,
+  subscribeThreadRequestFocus,
+} from "./threadRequestFocus";
+import {
   clearThreadComposerError,
+  setThreadComposerError,
   threadComposerErrorsAtom,
 } from "../../state/thread-composer-error";
 import {
@@ -172,9 +184,29 @@ import {
 import { appAtomRegistry } from "../../state/atom-registry";
 import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  classifyThreadTaskStopSummary,
+  resolveExactForceStopTaskAction,
+  threadTaskSelectionPendingKey,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  useApplyThreadTaskAction,
+  useResolveThreadTaskReceiptOutcome,
+  useTargetedThreadTasks,
+  useThreadTaskActionPending,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
+import {
+  threadTaskFeedbackMessage,
+  threadTaskOutcomeLabel,
+  threadTaskReceiptSummaryLabel,
+} from "./threadTasksPresentation";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
-import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
+import type {
+  managedThreadRecovery,
+  RunStopPresentation,
+} from "@t3tools/client-runtime/state/thread-execution";
 import type {
   PendingApproval,
   PendingUserInput,
@@ -223,7 +255,7 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
-import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderSession, ThreadTaskGeneration } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 
 export interface ThreadDetailScreenProps {
@@ -277,13 +309,19 @@ export interface ThreadDetailScreenProps {
   readonly activePendingUserInputAnswers: Record<string, string | ReadonlyArray<string>> | null;
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly connectionStateLabel: EnvironmentConnectionPhase;
+  readonly managedHostRecovery?: ReturnType<typeof managedThreadRecovery>;
   readonly historyControls?: ThreadFeedHistoryControls;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
+  readonly hasInterruptibleRecovery?: boolean;
+  readonly cancellingWorktreeSetup?: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
   readonly composerDraftKey: string | null;
-  readonly followUpBehavior: FollowUpBehavior;
-  readonly canSteerActiveTurn: boolean;
+  readonly resolveDelivery?: ThreadComposerProps["resolveDelivery"];
+  readonly activeRunTarget?: ComposerRunTarget | null;
+  readonly stopPending?: boolean;
+  /** Same-observation attempt generation proved by the unresponsive banner; absent until WP1b/WP2b. */
+  readonly forceStopProvenGeneration?: ThreadTaskGeneration | null;
   readonly isSavingQueuedEdit: boolean;
   readonly onCancelQueuedRunEdit: () => void;
   readonly onRemoveQueuedEditAttachment: (attachmentId: string) => void;
@@ -304,12 +342,14 @@ export interface ThreadDetailScreenProps {
   readonly onNativePasteImages: (uris: ReadonlyArray<string>) => Promise<boolean>;
   readonly onNativePasteText: (paste: ComposerTextPaste) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
+  readonly onOpenTasksInspector?: (() => void) | undefined;
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
+  readonly resumeBlockedReason?: string | null;
   readonly offersSideChat: boolean;
   readonly onSendMessage: (
-    followUp?: ActiveTurnComposerAction,
+    submission: ComposerDeliverySubmission,
     beforeDispatch?: (
       text: string,
       hasAttachmentsOrContext: boolean,
@@ -421,6 +461,10 @@ function ThreadDetailBody(
 ) {
   const gt = useGT();
   const messages = useMessages();
+  const hostRecovery =
+    props.connectionStateLabel === "connected" ? props.managedHostRecovery : null;
+  const recoveryDisplay =
+    hostRecovery && managedRecoveryPresentation(hostRecovery.recovery, messages);
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const deviceType = useDeviceType();
   const workspace = useWorkspaceTabs();
@@ -575,23 +619,128 @@ function ThreadDetailBody(
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
       ? null
       : anyRunStop;
+  const supportsTasks = props.serverConfig?.environment.capabilities.threadTasksV1 === true;
+  const supportsTaskActions =
+    props.serverConfig?.environment.capabilities.threadTaskActionsV1 === true;
+  const supportsThreadStop = props.serverConfig?.environment.capabilities.threadStop === true;
+  const connectionStatus = connectionFloatingStatus(
+    {
+      connectionError: props.connectionError,
+      connectionState: props.connectionStateLabel,
+      environmentLabel: props.environmentLabel,
+      onReconnect: props.onReconnectEnvironment,
+    },
+    messages,
+  );
+  const connectionOverridesBanner = connectionStatus !== null && !props.draftMode;
+  const forceBannerVisible =
+    !connectionOverridesBanner &&
+    runStop !== null &&
+    runStop.state === "unresponsive" &&
+    contentPresentationKind === "ready";
+  const forceRunId = runStop?.runId;
+  // Exact Force stop requires attempt generation proof from the same observation as the banner.
+  const useExactForceStop = supportsTaskActions && props.forceStopProvenGeneration != null;
+  const forceTasks = useTargetedThreadTasks(
+    useExactForceStop && forceBannerVisible && forceRunId !== undefined
+      ? {
+          environmentId: props.environmentId,
+          threadId: props.selectedThread.id,
+          targets: [{ kind: "run", runId: forceRunId }],
+        }
+      : null,
+  );
+  const forceTaskAction =
+    useExactForceStop && forceBannerVisible
+      ? resolveExactForceStopTaskAction(forceTasks.state, {
+          environmentId: props.environmentId,
+          threadId: props.selectedThread.id,
+          runId: forceRunId,
+          provenGeneration: props.forceStopProvenGeneration,
+        })
+      : null;
+  const forceSelection = forceTaskAction?.selection ?? null;
+  const canForceStopTasks = useThreadTaskActionPermission(
+    useExactForceStop && forceBannerVisible ? props.environmentId : null,
+    forceSelection,
+  );
+  const forcePendingKey =
+    forceSelection === null
+      ? null
+      : threadTaskSelectionPendingKey(props.environmentId, props.selectedThread.id, forceSelection);
+  const forceTaskPending = useThreadTaskActionPending(forcePendingKey);
+  const applyTaskAction = useApplyThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
+
   const forceStopThread = useAtomCommand(orchestrationEnvironment.forceStopThread, {
     reportFailure: false,
   });
-  const canForceStop =
+  const canForceStopLegacy =
     useAtomValue(orchestrationEnvironment.forceStopThread.permissionAtom(props.environmentId)) &&
-    props.serverConfig?.environment.capabilities.threadForceStop === true;
+    props.serverConfig?.environment.capabilities.threadForceStop === true &&
+    forceRunId !== undefined;
+  const canForceStop = useExactForceStop
+    ? forceSelection !== null && canForceStopTasks
+    : canForceStopLegacy;
   const [forceStoppingKey, setForceStoppingKey] = useState<string | null>(null);
-  // The run that ignored Stop, so a confirmation left open cannot hit a newer run.
-  const forceStop = async (runId: RunId | undefined) => {
+  const forceStopping = useExactForceStop
+    ? forceTaskPending
+    : forceStoppingKey === selectedThreadKey;
+  const forceStop = async () => {
+    if (useExactForceStop) {
+      if (forceSelection === null || forceTaskPending) return;
+      const outcome = await applyTaskAction({
+        environmentId: props.environmentId,
+        threadId: props.selectedThread.id,
+        selection: forceSelection,
+        expectedAccessKey: forceTaskAction?.expectedAccessKey ?? null,
+        ...(forceTaskAction?.row.sourceKey === undefined
+          ? {}
+          : { sourceKey: forceTaskAction.row.sourceKey }),
+      });
+      if (outcome.kind === "ambiguous") {
+        Dialog.alert(
+          gt("Force stop update"),
+          threadTaskFeedbackMessage(
+            { kind: "ambiguous", request: outcome.request, reason: outcome.reason },
+            messages,
+          ),
+        );
+      } else if (outcome.kind === "error") {
+        Dialog.alert(
+          gt("Could not force stop the agent"),
+          threadTaskFeedbackMessage({ kind: "error", reason: outcome.reason }, messages),
+        );
+      } else if (outcome.kind === "receipt") {
+        const status = classifyThreadTaskStopSummary(outcome.receipt);
+        if (status !== "confirmed" && status !== "accepted") {
+          const resolved = await resolveReceiptOutcome({
+            environmentId: props.environmentId,
+            threadId: props.selectedThread.id,
+            receipt: outcome.receipt,
+            row: forceTaskAction?.row ?? null,
+            selection: forceSelection,
+            expectedAccessKey: outcome.authorityKey,
+          });
+          if (resolved.kind === "discarded") return;
+          Dialog.alert(
+            gt("Force stop update"),
+            resolved.kind === "outcome"
+              ? threadTaskOutcomeLabel(resolved.outcome, messages)
+              : threadTaskReceiptSummaryLabel(outcome.receipt, messages, {
+                  action: forceSelection.action,
+                }),
+          );
+        }
+      }
+      return;
+    }
+    if (forceRunId === undefined || forceStoppingKey === selectedThreadKey) return;
     const threadKey = selectedThreadKey;
     setForceStoppingKey(threadKey);
     const result = await forceStopThread({
       environmentId: props.environmentId,
-      input:
-        runId === undefined
-          ? { threadId: props.selectedThread.id }
-          : { threadId: props.selectedThread.id, runId },
+      input: { threadId: props.selectedThread.id, runId: forceRunId },
     });
     setForceStoppingKey((current) => (current === threadKey ? null : current));
     if (result._tag === "Failure") {
@@ -752,6 +901,9 @@ function ThreadDetailBody(
     : null;
   const backgroundLine = ((): ThreadStatusLineModel | null => {
     if (pendingBackgroundWork === null || contentPresentationKind !== "ready") return null;
+    const stopLabel = supportsThreadStop
+      ? gt("Stop thread")
+      : gt("Stop", { $context: "verb, button" });
     return {
       key: "background",
       icon: pendingBackgroundWork.waiting ? "person.2" : "terminal",
@@ -761,14 +913,18 @@ function ThreadDetailBody(
         .join(", ")}`,
       onOpen: () => {
         Keyboard.dismiss();
+        if (supportsTasks && props.onOpenTasksInspector) {
+          props.onOpenTasksInspector();
+          return;
+        }
         navigation.navigate("ThreadBackgroundWork", {
           environmentId: props.environmentId,
           threadId: props.selectedThread.id,
         });
       },
       action: {
-        label: statusPending ? gt("Stopping...") : gt("Stop", { $context: "verb, button" }),
-        accessibilityLabel: gt("Stop background work"),
+        label: statusPending ? gt("Stopping...") : stopLabel,
+        accessibilityLabel: supportsThreadStop ? gt("Stop thread") : gt("Stop background work"),
         disabled: !props.canOperateThread || statusPending,
         onPress: () => void runStatusAction("stop"),
       },
@@ -814,16 +970,7 @@ function ThreadDetailBody(
   })();
   const statusLines = [backgroundLine, lifecycleLine].filter((line) => line !== null);
   const floatingStatus = ((): FloatingWorkingStatus | null => {
-    const connectionStatus = connectionFloatingStatus(
-      {
-        connectionError: props.connectionError,
-        connectionState: props.connectionStateLabel,
-        environmentLabel: props.environmentLabel,
-        onReconnect: props.onReconnectEnvironment,
-      },
-      messages,
-    );
-    if (connectionStatus !== null && !props.draftMode) {
+    if (connectionOverridesBanner) {
       return connectionStatus;
     }
     // Before the request check: an agent stuck on an approval may also ignore Stop.
@@ -836,22 +983,10 @@ function ThreadDetailBody(
         action:
           unresponsive && canForceStop
             ? {
-                label:
-                  forceStoppingKey === selectedThreadKey
-                    ? gt("Force stopping...")
-                    : gt("Force stop"),
+                label: forceStopping ? gt("Force stopping...") : gt("Force stop"),
                 accessibilityLabel: gt("Force stop the agent"),
-                disabled: forceStoppingKey === selectedThreadKey,
-                onPress: () =>
-                  Dialog.confirm({
-                    title: gt("Force stop the agent?"),
-                    message: gt(
-                      "It has not answered Stop. Force stop ends the turn and kills the agent's processes, unless other working threads share them.",
-                    ),
-                    confirmText: gt("Force stop"),
-                    destructive: true,
-                    onConfirm: () => void forceStop(runStop.runId),
-                  }),
+                disabled: forceStopping,
+                onPress: () => void forceStop(),
               }
             : null,
       };
@@ -983,10 +1118,14 @@ function ThreadDetailBody(
     COMPOSER_COLLAPSED_CHROME +
       (!isProviderSubagent && (deviceType === "pad" || hasSidebarTabBar) ? 14 : 0) +
       composerBottomInset;
-  // The last collapse toggle; it only applies to the request it was made on.
+  const focusedRequest = useSyncExternalStore(subscribeThreadRequestFocus, () =>
+    pendingThreadRequestFocusSnapshot(selectedThreadKey),
+  );
+  // The last collapse toggle; it only applies to the request it was made on until re-focused.
   const [userInputToggle, setUserInputToggle] = useState<{
     readonly requestId: RuntimeRequestId;
     readonly collapsed: boolean;
+    readonly focusSequence: number;
   } | null>(null);
   const activeUserInputRequestId = props.activePendingUserInput?.requestId ?? null;
   const questionInFlow = Platform.OS === "android" && activeUserInputRequestId !== null;
@@ -1008,6 +1147,7 @@ function ThreadDetailBody(
     props.selectedThread.modelSelection.instanceId,
     props.selectedThread.latestRun?.runId ?? "",
     props.activePendingApproval?.requestId ?? props.activePendingUserInput?.requestId ?? "",
+    focusedRequest?.sequence ?? "",
   ].join(":");
   if (usageLimitsPanel !== null && usageLimitsPanel.key !== usageLimitsKey) {
     setUsageLimitsPanel(null);
@@ -1039,7 +1179,13 @@ function ThreadDetailBody(
       current !== null && current.threadKey === threadKey ? null : current,
     );
   const userInputToggled =
-    userInputToggle !== null && userInputToggle.requestId === activeUserInputRequestId;
+    userInputToggle !== null &&
+    userInputToggle.requestId === activeUserInputRequestId &&
+    !(
+      focusedRequest !== null &&
+      focusedRequest.requestId === activeUserInputRequestId &&
+      focusedRequest.sequence > userInputToggle.focusSequence
+    );
   const userInputCollapsed = userInputToggled && userInputToggle.collapsed;
   // A height React sets from keyboard state lags the sticky translation by a Yoga pass and
   // flashes over the nav header on the way up, so the usage panel reserves the keyboard instead.
@@ -1217,17 +1363,19 @@ function ThreadDetailBody(
       scope.abort();
       if (composerHeightSettle.current !== null) clearTimeout(composerHeightSettle.current);
       finishThreadMessageJump(selectedThreadKey);
+      finishThreadRequestFocus(selectedThreadKey);
     };
   }, [selectedThreadKey]);
   const handleToggleUserInputCollapsed = () => {
     if (activeUserInputRequestId === null) {
       return;
     }
+    const focusSequence = focusedRequest?.sequence ?? 0;
     if (userInputCollapsed) {
-      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: false });
+      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: false, focusSequence });
     } else {
       Keyboard.dismiss();
-      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: true });
+      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: true, focusSequence });
     }
   };
   const showContent = props.showContent ?? true;
@@ -1291,17 +1439,28 @@ function ThreadDetailBody(
       : [];
   })();
 
-  const currentPendingApprovals = () =>
+  const pendingApprovalIds = props.activePendingApprovals.map((approval) => approval.requestId);
+  const readPendingApprovalIds = () =>
     props.selectedThreadDetailRef === null
       ? []
-      : (appAtomRegistry.get(
-          environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef),
-        )?.approvals ?? []);
+      : (appAtomRegistry
+          .get(environmentThreadDetails.pendingRequestsAtom(props.selectedThreadDetailRef))
+          ?.approvals.map((approval) => approval.requestId) ?? []);
+  const showApprovalChanged = () =>
+    setThreadComposerError(selectedThreadKey, messages(APPROVAL_CHANGED_DRAFT_NOTICE));
   const handleSendMessage = async (
-    followUp?: ActiveTurnComposerAction,
-    stillSendable?: () => boolean,
+    submission: ComposerDeliverySubmission,
+    stillSendable: () => boolean,
   ) => {
     const scope = threadScope.current.signal;
+    if (scope.aborted || props.stopPending || props.activePendingUserInput !== null) return null;
+    if (
+      !composerApprovalIdsMatch(pendingApprovalIds, submission.approvalIds) ||
+      !composerApprovalIdsMatch(readPendingApprovalIds(), submission.approvalIds)
+    ) {
+      showApprovalChanged();
+      return null;
+    }
     const targetThreadKey = selectedThreadKey;
     const hasUserMessage = selectedThreadFeed.some(
       (entry) => entry.type === "message" && entry.message.role === "user",
@@ -1310,10 +1469,14 @@ function ThreadDetailBody(
     // empty submit, a queued-message edit, or `/feedback` leaves approvals alone.
     const approvalsToDecline = props.activePendingApprovals;
     const declineBeforeDispatch =
-      approvalsToDecline.length > 0 && props.activePendingUserInput === null
+      submission.approvalIds.length > 0
         ? async (text: string, hasAttachmentsOrContext: boolean) => {
-            if (scope.aborted || stillSendable?.() === false || props.respondingApprovalId !== null)
+            if (scope.aborted || !stillSendable() || props.respondingApprovalId !== null)
               return false;
+            if (!composerApprovalIdsMatch(readPendingApprovalIds(), submission.approvalIds)) {
+              showApprovalChanged();
+              return false;
+            }
             const feedbackTarget = approvalsToDecline[0];
             if (feedbackTarget?.supportsFeedback) {
               if (hasAttachmentsOrContext) {
@@ -1327,23 +1490,20 @@ function ThreadDetailBody(
                 ? ("responded" as const)
                 : false;
             }
-            return (
-              props.respondingApprovalId === null &&
-              (await declinePendingApprovals(approvalsToDecline, props.onRespondToApproval)) &&
-              !scope.aborted &&
-              // A draft edited or pasted into during the decline isn't what the user sent.
-              stillSendable?.() !== false &&
-              // An approval that arrived during the decline would block the redirect; the draft
-              // stays so the next send declines it too.
-              !currentPendingApprovals().some(
-                (approval) =>
-                  !approvalsToDecline.some((declined) => declined.requestId === approval.requestId),
-              )
+            const declined = await declinePendingApprovals(
+              approvalsToDecline,
+              props.onRespondToApproval,
             );
+            if (!declined || scope.aborted || !stillSendable()) return false;
+            if (readPendingApprovalIds().some((id) => !submission.approvalIds.includes(id))) {
+              showApprovalChanged();
+              return false;
+            }
+            return true;
           }
         : undefined;
     let dismissingKeyboard = false;
-    const messageId = await props.onSendMessage(followUp, declineBeforeDispatch, () => {
+    const messageId = await props.onSendMessage(submission, declineBeforeDispatch, () => {
       if (
         scope.aborted ||
         Platform.OS !== "ios" ||
@@ -1710,6 +1870,33 @@ function ThreadDetailBody(
                     keyboardShouldPersistTaps="handled"
                     nestedScrollEnabled
                   >
+                    {recoveryDisplay ? (
+                      <View className="mx-3 my-1 gap-1.5 rounded-xl border border-border-subtle bg-subtle px-3 py-2">
+                        <AppText
+                          accessibilityLiveRegion="polite"
+                          className="text-sm text-foreground"
+                        >
+                          {recoveryDisplay.status}
+                        </AppText>
+                        {recoveryDisplay.reason ? (
+                          <AppText className="text-sm text-foreground-muted">
+                            {recoveryDisplay.reason}
+                          </AppText>
+                        ) : null}
+                        {hostRecovery?.retryTarget ? (
+                          <View className="items-start">
+                            <RetryProviderHostRecoveryButton
+                              key={JSON.stringify([
+                                props.environmentId,
+                                hostRecovery.retryTarget.attemptId,
+                              ])}
+                              environmentId={props.environmentId}
+                              target={hostRecovery.retryTarget}
+                            />
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
                     {props.queuedRunEdit !== null ? (
                       <Animated.View
                         className="shrink-0"
@@ -1952,12 +2139,12 @@ function ThreadDetailBody(
                         }
                         serverConfig={props.serverConfig}
                         queueCount={props.selectedThreadQueueCount}
-                        activeThreadBusy={props.activeThreadBusy}
-                        redirectsApproval={
-                          props.activePendingApprovals.length > 0 &&
-                          props.activePendingUserInput === null
-                        }
+                        pendingApprovalIds={pendingApprovalIds}
+                        readPendingApprovalIds={readPendingApprovalIds}
+                        onApprovalChanged={showApprovalChanged}
                         canStopThread={props.canStopThread}
+                        hasInterruptibleRecovery={props.hasInterruptibleRecovery === true}
+                        cancellingWorktreeSetup={props.cancellingWorktreeSetup === true}
                         environmentId={props.environmentId}
                         projectCwd={props.threadCwd ?? props.projectWorkspaceRoot}
                         // Keep follow-ups in the draft until server creation succeeds, or rejection strands them in the outbox.
@@ -1971,13 +2158,18 @@ function ThreadDetailBody(
                         }
                         interactionLocked={props.draftMode?.interactionLocked}
                         draftKey={props.composerDraftKey ?? undefined}
-                        followUpBehavior={
-                          props.activePendingApprovals.length > 0 &&
-                          props.activePendingUserInput === null
-                            ? "steer"
-                            : props.followUpBehavior
+                        {...(props.resolveDelivery === undefined
+                          ? {}
+                          : { resolveDelivery: props.resolveDelivery })}
+                        activeRunTarget={props.activeRunTarget ?? null}
+                        stopPending={props.stopPending === true}
+                        approvalSubmitLabel={
+                          props.activePendingApprovals[0]?.supportsFeedback
+                            ? gt("Send approval feedback")
+                            : props.activePendingApprovals.length > 0
+                              ? gt("Decline and redirect")
+                              : undefined
                         }
-                        canSteerActiveTurn={props.canSteerActiveTurn}
                         hidden={composerSlotHidden}
                         queuedEdit={
                           props.queuedRunEdit === null
@@ -1997,6 +2189,7 @@ function ThreadDetailBody(
                         onRemoveDraftImage={props.onRemoveDraftImage}
                         onStopThread={props.onStopThread}
                         onResumeQueue={props.onResumeQueue}
+                        resumeBlockedReason={props.resumeBlockedReason}
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}

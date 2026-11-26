@@ -41,10 +41,23 @@ export const migrate = Effect.gen(function* () {
   const path = yield* Path.Path;
   const directory = yield* path.fromFileUrl(new URL("../../migrations/postgres/", import.meta.url));
   const fs = yield* FileSystem.FileSystem;
-  yield* fs.access(path.join(directory, "20261120120000_ws_connect_auth", "migration.sql"));
+  for (const migration of [
+    "20261122202431_ws_connect_teams",
+    "20261122222600_ws_connect_administrators",
+    "20261122223420_ws_connect_audit_events",
+    "20261123000556_ws_connect_accounts",
+    "20261123001621_registry_publishers",
+    "20261123012526_team_host_link_approvals",
+    "20261123021556_ws_connect_audit_reads",
+    "20261124133716_ws_connect_display_name",
+  ]) {
+    yield* fs.access(path.join(directory, migration, "migration.sql"));
+  }
   yield* db.$client.withTransaction(
-    db.$client`SELECT pg_advisory_xact_lock(hashtextextended('ws-connect:migrations', 0))`.pipe(
-      Effect.andThen(Effect.suspend(() => drizzleMigrate(db, { migrationsFolder: directory }))),
-    ),
+    Effect.gen(function* () {
+      yield* db.$client`SET LOCAL statement_timeout = '0'`;
+      yield* db.$client`SELECT pg_advisory_xact_lock(hashtextextended('ws-connect:migrations', 0))`;
+      yield* drizzleMigrate(db, { migrationsFolder: directory });
+    }),
   );
 }).pipe(Effect.withSpan("wsConnect.database.migrate"));

@@ -8,6 +8,7 @@ import {
   requiredScopesForServerSettingsPatch,
   type EnvironmentId,
   type ProviderInstanceMutation,
+  type GatewayMutation,
   type ProviderInstanceId,
   ServerSettings,
   type ServerSettingsPatch,
@@ -26,6 +27,7 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { gatewayMutationResult } from "@t3tools/client-runtime/model-gateway-settings";
 import {
   filterSharedServerPatch,
   splitSharedServerPatch,
@@ -565,6 +567,15 @@ export function usePersistEnvironmentProviderInstanceMutation(environmentId: Env
       environmentId,
       input: { patch, providerInstanceMutation },
     });
+}
+
+export function useConfigureModelGateway(environmentId: EnvironmentId) {
+  const configure = useAtomCommand(serverEnvironment.configureModelGateway, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  return async (input: GatewayMutation) =>
+    gatewayMutationResult(await configure({ environmentId, input }));
 }
 
 export function usePrimarySettings<T = UnifiedSettings>(

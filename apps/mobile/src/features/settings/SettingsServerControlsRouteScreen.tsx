@@ -2,10 +2,12 @@ import { msg, T, useGT, useMessages, Var } from "gt-react-native";
 import { useNavigation } from "@react-navigation/native";
 import { SettingsRow } from "./components/SettingsRow";
 import { AuthSettingsWriteScope } from "@t3tools/contracts";
+import { useEnvironments } from "../../state/environments";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { AppText as Text } from "../../components/ui/AppText";
 import {
+  type ContextPolicy,
   type ResponseStreamingMode,
   type ServerSettings,
   type ServerSettingsPatch,
@@ -30,16 +32,21 @@ import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoi
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { IssueTrackerSection } from "./components/IssueTrackerSection";
+import { ProjectContextPolicySection } from "./components/ProjectContextPolicySection";
 import { SourceControlProvidersSection } from "./components/SourceControlProvidersSection";
 import { SettingsProjectOverridesSection } from "./components/SettingsProjectOverridesSection";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import { useSettingsWriter } from "./useSettingsWriter";
 import {
   managedSettingReason,
+  planMobileProjectContextPolicyPatch,
+  planMobileProjectContextPolicyWarningCheckouts,
   planMobileScopedSettingsClear,
   planMobileScopedSettingsPatch,
+  readMobileProjectContextPolicyState,
   resolveMobileSettingsTargets,
   uniformMobileSetting,
+  type MobileProjectContextPolicyScope,
   type ScopedMobileSettingsTarget,
 } from "./settings-scoped-server";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
@@ -193,8 +200,14 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
   const environmentMenu = useSettingsEnvironmentMenu();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { selectedTargets, selectedProjectKey, selectedProjectGroup, selectedProjectMembers } =
-    useSettingsEnvironmentFilter();
+  const {
+    availableTargets,
+    selectedTargets,
+    selectedProjectKey,
+    selectedProjectGroup,
+    selectedProjectMembers,
+    selectProjectCheckout,
+  } = useSettingsEnvironmentFilter();
   const writableEnvironments = useEnvironmentsWithScope(selectedTargets, AuthSettingsWriteScope);
   const projectSelected = selectedProjectKey !== null;
   const targets = resolveMobileSettingsTargets(
@@ -274,6 +287,74 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
       writeInFlight.current = false;
       // Resending a draft over these pre-clear targets would undo the clear.
       queuedPatch.current = null;
+      setPendingTargets(null);
+      setPendingWrites((count) => count - 1);
+    });
+  };
+  const { environments: knownEnvironments } = useEnvironments();
+  const knownEnvironmentById = new Map(
+    knownEnvironments.map((environment) => [environment.environmentId, environment]),
+  );
+  const projectContextPolicyScope: MobileProjectContextPolicyScope | null =
+    selectedProjectKey !== null
+      ? {
+          projectKey: selectedProjectKey,
+          members: selectedProjectMembers.map((member) => {
+            const environment = knownEnvironmentById.get(member.environmentId);
+            return {
+              environmentId: member.environmentId,
+              id: member.id,
+              workspaceRoot: member.workspaceRoot,
+              environmentLabel: environment?.label ?? null,
+              displayUrl: environment?.displayUrl ?? null,
+            };
+          }),
+        }
+      : null;
+  const projectContextPolicyScopeMembersKey =
+    projectContextPolicyScope === null
+      ? ""
+      : projectContextPolicyScope.members
+          .map((member) => `${member.environmentId}:${member.id}`)
+          .join(",");
+  const projectContextPolicyState =
+    projectContextPolicyScope !== null
+      ? readMobileProjectContextPolicyState(displayTargets, projectContextPolicyScope)
+      : null;
+  const availableEnvironmentIds = new Set(
+    (availableTargets ?? selectedTargets).map((target) => target.environmentId),
+  );
+  const projectContextPolicyWarningCheckouts =
+    projectContextPolicyScope !== null
+      ? planMobileProjectContextPolicyWarningCheckouts(
+          displayTargets,
+          projectContextPolicyScope,
+          availableEnvironmentIds,
+          knownEnvironments,
+        )
+      : [];
+  const writeProjectContextPolicy = (contextPolicy: ContextPolicy | null) => {
+    if (
+      projectContextPolicyScope === null ||
+      writeInFlight.current ||
+      !hasConnectedSelection ||
+      !targets.every((target) =>
+        readEnvironmentScope(target.environment.environmentId, AuthSettingsWriteScope),
+      )
+    ) {
+      return;
+    }
+    const writes = planMobileProjectContextPolicyPatch(
+      targets,
+      projectContextPolicyScope,
+      contextPolicy,
+    );
+    if (writes.length === 0) return;
+    writeInFlight.current = true;
+    setPendingTargets(targets);
+    setPendingWrites((count) => count + 1);
+    void writeSettings(targets, writes).finally(() => {
+      writeInFlight.current = false;
       setPendingTargets(null);
       setPendingWrites((count) => count - 1);
     });
@@ -414,6 +495,17 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   />
                 </SettingsSection>
                 <AutoSettleSettingsRows write={write} pending={pendingWrites > 0} />
+                {projectContextPolicyState !== null ? (
+                  <ProjectContextPolicySection
+                    scopeKey={`${selectedProjectKey ?? "none"}|${projectContextPolicyScopeMembersKey}|${targetsKey}`}
+                    state={projectContextPolicyState}
+                    warningCheckouts={projectContextPolicyWarningCheckouts}
+                    disabled={disabled}
+                    readOnly={!canWriteSettings}
+                    onSave={writeProjectContextPolicy}
+                    onSelectCheckout={selectProjectCheckout}
+                  />
+                ) : null}
                 {reference !== null &&
                 reference.environment.serverConfig?.environment.capabilities.activePromptsManage ===
                   true &&
