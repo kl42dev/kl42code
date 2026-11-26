@@ -22,7 +22,7 @@ import type {
   ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react-native";
-import { useState, type ReactNode } from "react";
+import { use, useState, type ReactNode } from "react";
 import { View, useWindowDimensions } from "react-native";
 
 import { AppBar } from "../../components/ui/AppBar";
@@ -31,9 +31,16 @@ import { Button } from "../../components/ui/Button";
 import * as Dialog from "../../components/ui/Dialog";
 import { IconButton } from "../../components/ui/IconButton";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { useAppActive } from "../../lib/appState";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { environmentSession } from "../../state/session";
+import { useWorkspacePaneState } from "../layout/adaptive-workspace-context";
+import { InspectorColumnVisibleContext } from "../layout/inspector-bar-store";
+import {
+  InspectorSheetContext,
+  InspectorSheetOpenContext,
+} from "../layout/workspace-inspector-sheet";
 import {
   useDirectThreadTools,
   useLinkedAgentPanel,
@@ -41,7 +48,7 @@ import {
   useMobileContextPolicyActions,
   type SaveMobileContextPolicyResult,
 } from "./agentPanel.logic";
-import type { UseDirectThreadToolsPort } from "./agentTools.logic";
+import { isAgentInspectorReadActive, type UseDirectThreadToolsPort } from "./agentTools.logic";
 import { AgentTasksSection } from "./AgentTasksSection";
 import { AgentToolsSection } from "./AgentToolsSection";
 import { MobileContextPolicySection } from "./ContextPolicySection";
@@ -400,6 +407,29 @@ export function AgentInspector({
       />
     </>
   );
+}
+
+/** Keeps inspector reads scoped to the active sheet or column without blanking the mounted surface. */
+export function AgentInspectorWhileVisible({
+  routeFocused,
+  ...props
+}: Parameters<typeof AgentInspector>[0] & { readonly routeFocused: boolean }) {
+  const { panes, fileInspector } = useWorkspacePaneState();
+  const inSheet = use(InspectorSheetContext) !== null;
+  const sheetOpen = use(InspectorSheetOpenContext);
+  const nativeColumnVisible = use(InspectorColumnVisibleContext);
+  const appActive = useAppActive();
+  const active =
+    routeFocused &&
+    appActive &&
+    isAgentInspectorReadActive({
+      inSheet,
+      sheetOpen,
+      columnSupported: fileInspector.supported,
+      auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
+      nativeColumnVisible,
+    });
+  return <AgentInspector {...props} active={active} />;
 }
 
 export function LinkedAgentInspector({ target }: { readonly target: LinkedThreadTarget }) {
