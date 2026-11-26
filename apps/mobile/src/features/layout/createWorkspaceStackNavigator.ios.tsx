@@ -312,6 +312,7 @@ function WorkspaceColumns(
     createNativeInspectorCollapseState(layout.usesSplitView),
   );
   const nextInspectorCollapseState = syncNativeInspectorCollapseState(inspectorCollapseState, {
+    tabActive: tabVisible,
     usesSplitView: layout.usesSplitView,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
@@ -322,6 +323,7 @@ function WorkspaceColumns(
     setInspectorCollapseState(nextInspectorCollapseState);
   }
   const inspector = resolveNativeColumnInspector({
+    tabActive: tabVisible,
     columnSupported: nativeInspector.columnSupported,
     visible: nativeInspector.visible,
     collapsed: nextInspectorCollapseState.collapsed,
@@ -409,19 +411,26 @@ function WorkspaceColumns(
   }, [compactColumn, layout.usesSplitView]);
 
   const awaitingCollapseHide = nextInspectorCollapseState.awaitingCollapseHide;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries hiding UIKit's collapsed inspector modal after the fold transition completes without dropping the outgoing pane before native reports hidden
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries hiding UIKit's collapsed inspector modal after the fold transition completes if the mid-transition hide was dropped
   useEffect(() => {
     if (!awaitingCollapseHide) return;
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
     const frame = requestAnimationFrame(() => {
       setInspectorCollapseState(retryNativeInspectorCollapseHide);
       settleTimer = setTimeout(() => {
         setInspectorCollapseState(retryNativeInspectorCollapseHide);
+        // The hide event for a modal UIKit presented during the collapse can arrive only after the
+        // column loses its screen, so the outgoing pane is released once the retries are spent.
+        releaseTimer = setTimeout(() => {
+          setInspectorCollapseState(handleNativeInspectorHidden);
+        }, 100);
       }, 450);
     });
     return () => {
       cancelAnimationFrame(frame);
       if (settleTimer !== null) clearTimeout(settleTimer);
+      if (releaseTimer !== null) clearTimeout(releaseTimer);
     };
   }, [awaitingCollapseHide]);
 

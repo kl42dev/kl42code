@@ -99,12 +99,13 @@ function sameNativeInspectorCollapseState(
 /**
  * Tracks when a visible native split inspector collapses out of column mode so UIKit's collapsed
  * inspector presentation is explicitly hidden after collapse settles rather than emptied in place.
- * The outgoing pane stays frozen in `retainedContent` until native reports hidden, the split
- * expands back into column mode, or the narrow sheet opens.
+ * The outgoing pane stays frozen in `retainedContent` until native reports hidden, the host
+ * releases it after its hide retries, the split expands again, or the narrow sheet opens.
  */
 export function syncNativeInspectorCollapseState(
   state: NativeInspectorCollapseState,
   input: {
+    readonly tabActive: boolean;
     readonly usesSplitView: boolean;
     readonly columnSupported: boolean;
     readonly visible: boolean;
@@ -115,7 +116,8 @@ export function syncNativeInspectorCollapseState(
   const collapsed =
     state.usesSplitView !== input.usesSplitView ? !input.usesSplitView : state.collapsed;
   const hasPane = hasActiveInspectorPane(input.content);
-  const activeVisible = input.columnSupported && input.visible && !collapsed && hasPane;
+  const activeVisible =
+    input.tabActive && input.columnSupported && input.visible && !collapsed && hasPane;
 
   let next: NativeInspectorCollapseState;
   if (activeVisible) {
@@ -127,7 +129,7 @@ export function syncNativeInspectorCollapseState(
       retainedContent: undefined,
       hideRevision: 0,
     };
-  } else if (input.sheetOpen) {
+  } else if (!input.tabActive || input.sheetOpen) {
     next = {
       usesSplitView: input.usesSplitView,
       collapsed,
@@ -225,6 +227,7 @@ export function retryNativeInspectorCollapseHide(
 }
 
 export function resolveNativeColumnInspector(input: {
+  readonly tabActive: boolean;
   readonly columnSupported: boolean;
   readonly visible: boolean;
   readonly collapsed: boolean;
@@ -236,6 +239,13 @@ export function resolveNativeColumnInspector(input: {
   readonly visible: boolean;
   readonly content: InspectorContent | undefined;
 } {
+  if (!input.tabActive) {
+    // A hidden tab's split host never shows its inspector, so a collapse has nothing of it to
+    // present; its panes stay mounted while columns exist so their state survives the tab switch.
+    const mounted =
+      input.columnSupported && !input.collapsed && hasActiveInspectorPane(input.content);
+    return { visible: false, content: mounted ? input.content : undefined };
+  }
   if (input.awaitingCollapseHide && !input.sheetOpen) {
     const outgoing = "retainedContent" in input ? input.retainedContent : input.content;
     return {
